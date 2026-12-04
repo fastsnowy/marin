@@ -21,6 +21,10 @@
 //! [`ReadError::Overwritten`] instead of returning them. The same check makes it safe for the
 //! writer to lap a slow reader. The index sits behind a mutex. Only the writer changes it, and
 //! handles get read access through [`RingBuffer::with_index`].
+//!
+//! A [`TsStream`] wraps a reader as an [`io::Read`] for a demuxer. It can follow the writer,
+//! waiting on a condvar the writer signals after each append, and ends once the [`Writer`] is
+//! dropped.
 
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -28,8 +32,9 @@ use std::io;
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
 
 use marin_ts::{PACKET_LEN, StreamIndex, TsEvent, TsParser};
 
@@ -56,7 +61,10 @@ pub fn create(path: &Path, capacity_packets: NonZeroU64) -> io::Result<(Writer, 
         capacity,
         oldest: AtomicU64::new(0),
         end: AtomicU64::new(0),
+        closed: AtomicBool::new(false),
+        appended: (Mutex::new(()), Condvar::new()),
         index: Mutex::new(StreamIndex::new()),
+        psi: Mutex::new(Arc::from([])),
     });
     let writer = Writer {
         shared: shared.clone(),
@@ -71,7 +79,13 @@ struct Shared {
     capacity: u64,
     oldest: AtomicU64,
     end: AtomicU64,
+    /// Set when the writer is dropped: nothing more will be appended.
+    closed: AtomicBool,
+    /// Signalled after each append and on close, for followers waiting at the end.
+    appended: (Mutex<()>, Condvar),
     index: Mutex<StreamIndex>,
+    /// The latest PAT and PMT as TS packets ([`TsParser::psi_packets`]).
+    psi: Mutex<Arc<[u8]>>,
 }
 
 impl Shared {
@@ -103,6 +117,28 @@ impl Shared {
         pwrite(&self.file, &data[first..], 0)
     }
 
+    fn signal(&self) {
+        let _guard = self
+            .appended
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.appended.1.notify_all();
+    }
+
+    /// Blocks until `end` passes `position`, the writer closes, or `timeout` runs out.
+    fn wait_past(&self, position: u64, timeout: Duration) {
+        let guard = self
+            .appended
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.end.load(SeqCst) > position || self.closed.load(SeqCst) {
+            return;
+        }
+        let _ = self.appended.1.wait_timeout(guard, timeout);
+    }
+
     fn read_at(&self, logical: u64, buf: &mut [u8]) -> io::Result<()> {
         let (at, first) = self.physical(logical, buf.len());
         let (head, tail) = buf.split_at_mut(first);
@@ -132,7 +168,17 @@ impl Writer {
         s.write_at(new_end - kept.len() as u64, kept)?;
         s.end.store(new_end, SeqCst);
 
+        s.signal();
+
         self.parser.feed(data, &mut self.events);
+        if self
+            .events
+            .iter()
+            .any(|e| matches!(e, TsEvent::Pat(_) | TsEvent::Pmt(_)))
+        {
+            *s.psi.lock().unwrap_or_else(PoisonError::into_inner) =
+                self.parser.psi_packets().into();
+        }
         let mut index = s.index.lock().unwrap_or_else(PoisonError::into_inner);
         for event in self.events.drain(..) {
             index.push(&event);
@@ -145,6 +191,14 @@ impl Writer {
         RingBuffer {
             shared: self.shared.clone(),
         }
+    }
+}
+
+/// Closes the buffer: following streams end once they have read everything.
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.shared.closed.store(true, SeqCst);
+        self.shared.signal();
     }
 }
 
@@ -172,6 +226,27 @@ impl RingBuffer {
         Ok(Reader {
             shared: self.shared.clone(),
             position: at,
+        })
+    }
+
+    /// An [`io::Read`] of the stream from logical offset `at`. See [`TsStream`].
+    pub fn stream(&self, at: u64, at_end: AtEnd) -> Result<TsStream, ReadError> {
+        let reader = self.reader(at)?;
+        let prefix = if at == 0 {
+            Arc::from([])
+        } else {
+            self.shared
+                .psi
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        };
+        Ok(TsStream {
+            position: Arc::new(AtomicU64::new(at)),
+            reader,
+            prefix,
+            prefix_read: 0,
+            at_end,
         })
     }
 
@@ -215,6 +290,93 @@ impl Reader {
         s.ensure_intact(self.position)?;
         self.position += n as u64;
         Ok(n)
+    }
+}
+
+/// What a [`TsStream`] does once it has read everything written so far.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtEnd {
+    /// End the stream: read what the buffer holds now.
+    Stop,
+    /// Wait for the writer, and end only after the [`Writer`] is dropped: follow a live stream.
+    Follow,
+}
+
+/// How long a following read waits before it returns [`io::ErrorKind::Interrupted`], so a caller
+/// such as FFmpeg's custom I/O can check its own cancel flag and retry.
+const FOLLOW_WAIT: Duration = Duration::from_millis(50);
+
+/// The stream from a logical offset, as an [`io::Read`] for a demuxer.
+///
+/// A stream that opens past offset 0 starts with the latest PAT and PMT ([`TsParser::psi_packets`]),
+/// so a demuxer can use the packets at the opening offset instead of dropping them until the
+/// tables repeat. Opened at a keyframe, the keyframe is the first picture it decodes.
+///
+/// With [`AtEnd::Follow`], a reader the writer laps jumps forward to the oldest keyframe the
+/// buffer still holds, as a timeshift that fell off the end of the buffer would.
+pub struct TsStream {
+    reader: Reader,
+    prefix: Arc<[u8]>,
+    prefix_read: usize,
+    at_end: AtEnd,
+    position: Arc<AtomicU64>,
+}
+
+impl TsStream {
+    /// The logical offset of the next byte to read from the buffer, kept current while another
+    /// thread owns the stream. Prefix bytes do not count.
+    pub fn position(&self) -> Arc<AtomicU64> {
+        self.position.clone()
+    }
+
+    /// The oldest keyframe at or after `oldest`, else `oldest` itself.
+    fn resume_point(&self, oldest: u64) -> u64 {
+        let index = self.reader.shared.index.lock();
+        let index = index.unwrap_or_else(PoisonError::into_inner);
+        index
+            .frames()
+            .find(|f| f.keyframe && f.offset >= oldest)
+            .map_or(oldest, |f| f.offset)
+    }
+}
+
+impl io::Read for TsStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.prefix_read < self.prefix.len() {
+            let n = buf.len().min(self.prefix.len() - self.prefix_read);
+            buf[..n].copy_from_slice(&self.prefix[self.prefix_read..][..n]);
+            self.prefix_read += n;
+            return Ok(n);
+        }
+        let n = match self.reader.read(buf) {
+            Ok(n) => n,
+            Err(ReadError::Overwritten { oldest, .. }) if self.at_end == AtEnd::Follow => {
+                let resume = self.resume_point(oldest);
+                self.reader
+                    .seek(resume)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                self.position.store(resume, SeqCst);
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Err(ReadError::Io(e)) => return Err(e),
+            Err(e) => return Err(io::Error::other(e.to_string())),
+        };
+        let position = self.reader.position;
+        self.position.store(position, SeqCst);
+        if n > 0 || self.at_end == AtEnd::Stop {
+            return Ok(n);
+        }
+        let shared = &self.reader.shared;
+        if !shared.closed.load(SeqCst) {
+            shared.wait_past(position, FOLLOW_WAIT);
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        // The writer raised `end` for its last append before it closed, so one more read gets
+        // anything that landed between that read and the close.
+        if shared.end.load(SeqCst) > position {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(0)
     }
 }
 

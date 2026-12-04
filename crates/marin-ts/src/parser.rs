@@ -41,6 +41,8 @@ pub struct TsParser {
     synced: bool,
     pat: SectionAssembler,
     last_pat: Option<Pat>,
+    /// The section behind `last_pat`, kept to re-send to a demuxer that starts mid-stream.
+    pat_section: Vec<u8>,
     tot: SectionAssembler,
     /// TOTs waiting for the next PCR.
     tots: Vec<(u64, jiff::Timestamp)>,
@@ -53,6 +55,7 @@ struct Program {
     pmt_pid: Pid,
     pmt: SectionAssembler,
     last_pmt: Option<Pmt>,
+    pmt_section: Vec<u8>,
     streams: HashMap<Pid, Stream>,
     pcr_pid: Option<Pid>,
     last_pcr: Option<(u64, Pts90k)>,
@@ -92,6 +95,7 @@ impl TsParser {
             synced: false,
             pat: SectionAssembler::default(),
             last_pat: None,
+            pat_section: Vec::new(),
             tot: SectionAssembler::default(),
             tots: Vec::new(),
             program: None,
@@ -204,6 +208,7 @@ impl TsParser {
                 pmt_pid: f.pmt_pid,
                 pmt: SectionAssembler::default(),
                 last_pmt: None,
+                pmt_section: Vec::new(),
                 streams: HashMap::new(),
                 pcr_pid: None,
                 last_pcr: None,
@@ -211,6 +216,22 @@ impl TsParser {
         }
         events.push(TsEvent::Pat(pat.clone()));
         self.last_pat = Some(pat);
+        self.pat_section = section.to_vec();
+    }
+
+    /// The current PAT and the followed program's PMT as TS packets, or nothing until both have
+    /// been seen. A demuxer that starts reading mid-stream drops every packet until these repeat;
+    /// putting them first lets it use the first packets it reads.
+    pub fn psi_packets(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if let Some(program) = &self.program
+            && !self.pat_section.is_empty()
+            && !program.pmt_section.is_empty()
+        {
+            psi::section_packets(Pid::PAT, &self.pat_section, &mut out);
+            psi::section_packets(program.pmt_pid, &program.pmt_section, &mut out);
+        }
+        out
     }
 
     fn on_tot(&mut self, offset: u64, time: jiff::Timestamp, events: &mut Vec<TsEvent>) {
@@ -254,6 +275,7 @@ impl Program {
         }
         events.push(TsEvent::Pmt(pmt.clone()));
         self.last_pmt = Some(pmt);
+        self.pmt_section = section.to_vec();
     }
 }
 
