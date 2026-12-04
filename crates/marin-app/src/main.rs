@@ -1,5 +1,7 @@
 //! marin: plays an MPEG-TS stream in a GPUI window.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -66,6 +68,8 @@ struct Meter {
     offset_min: f64,
     offset_max: f64,
     shown_pts: Option<Pts90k>,
+    /// Main-thread time spent painting each new frame, which is when GPUI uploads it to the atlas.
+    upload: Rc<Cell<Duration>>,
 }
 
 impl Meter {
@@ -82,6 +86,7 @@ impl Meter {
             offset_min: f64::MAX,
             offset_max: f64::MIN,
             shown_pts: None,
+            upload: Rc::default(),
         }
     }
 
@@ -104,13 +109,14 @@ impl Meter {
         let frames = s.frames - self.last_stats.frames;
         let per_frame = |ns: u64| if frames == 0 { 0.0 } else { ns as f64 / frames as f64 / 1e6 };
         let secs = |p: Option<Pts90k>| p.map_or(f64::NAN, |p| p.ticks() as f64 / Pts90k::HZ as f64);
-        let (avg, min, max) = if self.shown == 0 {
-            (f64::NAN, f64::NAN, f64::NAN)
+        let (avg, min, max, upload) = if self.shown == 0 {
+            (f64::NAN, f64::NAN, f64::NAN, f64::NAN)
         } else {
-            (self.offset_sum / self.shown as f64, self.offset_min, self.offset_max)
+            let shown = self.shown as f64;
+            (self.offset_sum / shown, self.offset_min, self.offset_max, self.upload.take().as_secs_f64() * 1e3 / shown)
         };
         println!(
-            "t={:6.1}s pts={:.3} clock={:.3} av_ms={avg:+.1} av_min={min:+.1} av_max={max:+.1} shown={} dropped={} dropped_total={} decoded={frames} decode_ms={:.2} convert_ms={:.2} vq={} aq_ms={} out_latency_ms={:.1}{}",
+            "t={:6.1}s pts={:.3} clock={:.3} av_ms={avg:+.1} av_min={min:+.1} av_max={max:+.1} shown={} dropped={} dropped_total={} decoded={frames} decode_ms={:.2} convert_ms={:.2} upload_ms={upload:.2} vq={} aq_ms={} out_latency_ms={:.1}{}",
             self.start.elapsed().as_secs_f64(),
             secs(self.shown_pts),
             secs(player.clock()),
@@ -124,7 +130,14 @@ impl Meter {
             s.output_latency_us as f64 / 1000.0,
             if player.is_paused() { " paused" } else { "" },
         );
-        *self = Self { start: self.start, dropped_total: self.dropped_total, last_stats: s, ..Self::new() };
+        *self = Self {
+            start: self.start,
+            dropped_total: self.dropped_total,
+            last_stats: s,
+            shown_pts: self.shown_pts,
+            upload: self.upload.clone(),
+            ..Self::new()
+        };
     }
 }
 
@@ -137,7 +150,9 @@ struct PlayerView {
 
 impl Render for PlayerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(due) = self.player.frame_for_display() {
+        let due = self.player.frame_for_display();
+        let fresh = due.is_some();
+        if let Some(due) = due {
             self.meter.frame(due.pts, due.clock, due.dropped);
             if let Some(old) = self.current.replace(due.frame) {
                 // Every frame is a new atlas texture; without this the atlas keeps them all.
@@ -148,6 +163,7 @@ impl Render for PlayerView {
         window.request_animation_frame();
 
         let picture = self.current.as_ref().map(|p| (p.image.clone(), p.aspect));
+        let upload = self.meter.upload.clone();
         div()
             .size_full()
             .bg(gpui::black())
@@ -159,7 +175,11 @@ impl Render for PlayerView {
                     move |bounds, (), window, _| {
                         if let Some((image, aspect)) = picture {
                             let target = fit(bounds, aspect);
+                            let start = Instant::now();
                             let _ = window.paint_image(target, target, Corners::default(), image, 0, false);
+                            if fresh {
+                                upload.set(upload.get() + start.elapsed());
+                            }
                         }
                     },
                 )
@@ -170,8 +190,13 @@ impl Render for PlayerView {
 
 fn main() {
     let path = std::env::args().nth(1).unwrap_or_else(|| "fixtures/sample.ts".into());
+    let player = Player::open_path(&path, to_picture).unwrap_or_else(|e| {
+        eprintln!("marin: {path}: {e}");
+        std::process::exit(1);
+    });
     gpui_platform::application().run(move |cx: &mut App| {
         cx.bind_keys([KeyBinding::new("space", TogglePause, None)]);
+        cx.on_window_closed(|cx, _| cx.quit()).detach();
         let bounds = Bounds::centered(None, size(px(960.), px(540.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -179,11 +204,6 @@ fn main() {
             ..Default::default()
         };
         let opened = cx.open_window(options, |window, cx| {
-            // Open here rather than before `run`, so playback starts when the window can show it.
-            let player = Player::open_path(&path, to_picture).unwrap_or_else(|e| {
-                eprintln!("marin: {path}: {e}");
-                std::process::exit(1);
-            });
             cx.new(|cx| {
                 let focus = cx.focus_handle();
                 window.focus(&focus, cx);
