@@ -1,0 +1,271 @@
+//! Capture against fixtures/sample.ts (scripts/make-fixture.sh), with the ffmpeg CLI as the
+//! reference for which picture a field index is.
+
+use std::num::NonZeroU64;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::Duration;
+
+use marin_buffer::{RingBuffer, Writer};
+use marin_capture::{Error, Meta, Session, Target, open_session, save};
+use marin_core::{Pts90k, VideoFrame};
+use marin_ts::PACKET_LEN;
+
+const WINDOW: Duration = Duration::from_secs(1);
+
+fn fixture_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sample.ts")
+}
+
+fn fixture() -> Vec<u8> {
+    std::fs::read(fixture_path()).unwrap_or_else(|e| {
+        panic!(
+            "{}: {e}. Run scripts/make-fixture.sh first.",
+            fixture_path().display()
+        )
+    })
+}
+
+/// A buffer holding `copies` back-to-back copies of the fixture, as the looping fake Mirakurun
+/// sends it. The writer stays alive with the buffer.
+fn buffer(name: &str, copies: usize) -> (Writer, RingBuffer, u64) {
+    let ts = fixture();
+    let path = std::env::temp_dir().join(format!("marin-capture-{}-{name}", std::process::id()));
+    let packets = (ts.len() * copies / PACKET_LEN + 1) as u64;
+    let (mut w, buf) = marin_buffer::create(&path, NonZeroU64::new(packets).unwrap()).unwrap();
+    for _ in 0..copies {
+        ts.chunks(50_000).for_each(|c| w.append(c).unwrap());
+    }
+    (w, buf, ts.len() as u64)
+}
+
+/// PTS of the first picture, which ffmpeg numbers frame 0.
+fn first_pts(buf: &RingBuffer) -> Pts90k {
+    buf.with_index(|idx| idx.frames().next().unwrap().pts)
+}
+
+/// PTS of field `n` counted from the first picture: two fields per 3003-tick frame, the second
+/// half a frame (1501.5 ticks, rounded up) after the first.
+fn field_pts(pts0: Pts90k, n: i64) -> Pts90k {
+    pts0.add_ticks(n / 2 * 3003 + n % 2 * 1502)
+}
+
+/// ffmpeg's bwdif output `n` with `then` appended to the filter chain, as raw bytes.
+fn ffmpeg_field(n: i64, then: &str, pix_fmt: &str) -> Vec<u8> {
+    let vf = format!("bwdif=mode=send_field:parity=auto:deint=all,select=eq(n\\,{n}){then}");
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(fixture_path())
+        .args([
+            "-vf",
+            &vf,
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            pix_fmt,
+            "-",
+        ])
+        .output()
+        .expect("ffmpeg must be on PATH");
+    assert!(
+        out.status.success(),
+        "ffmpeg: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+/// The reference scale of scripts/check-image.sh, with the stream's left chroma siting.
+const REFERENCE_1920: &str = ",scale=1920:1080:flags=lanczos+accurate_rnd+full_chroma_int:in_color_matrix=bt709:in_range=tv:out_range=pc:in_h_chr_pos=0:in_v_chr_pos=128,format=rgb24";
+
+/// The frame's planes without stride padding, as ffmpeg writes yuv420p.
+fn packed_yuv(f: &VideoFrame) -> Vec<u8> {
+    let (w, h) = (f.width as usize, f.height as usize);
+    let mut out = Vec::new();
+    for (i, plane) in f.planes.iter().enumerate() {
+        let (pw, ph) = if i == 0 { (w, h) } else { (w / 2, h / 2) };
+        for row in 0..ph {
+            out.extend_from_slice(&plane.data[row * plane.stride..][..pw]);
+        }
+    }
+    out
+}
+
+fn psnr(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let se: f64 = a
+        .iter()
+        .zip(b)
+        .map(|(&x, &y)| (x as f64 - y as f64).powi(2))
+        .sum();
+    let mse = se / a.len() as f64;
+    if mse == 0.0 {
+        f64::INFINITY
+    } else {
+        10.0 * (255.0f64 * 255.0 / mse).log10()
+    }
+}
+
+fn session_at(buf: &RingBuffer, pts: Pts90k, read_before: u64) -> Session {
+    open_session(buf, Target { pts, read_before }, WINDOW).unwrap()
+}
+
+fn assert_field_steps(s: &Session) {
+    for pair in s.frames.windows(2) {
+        let step = pair[1].pts.since(pair[0].pts);
+        assert!(
+            step == 1501 || step == 1502,
+            "step of {step} ticks between fields"
+        );
+    }
+}
+
+#[test]
+fn a_session_holds_the_target_field_and_a_window_either_side() {
+    let (_w, buf, len) = buffer("window", 1);
+    let pts0 = first_pts(&buf);
+    for n in [300, 301] {
+        let target = field_pts(pts0, n);
+        let s = session_at(&buf, target, len);
+        assert_eq!(s.frames[s.selected].pts, target);
+        assert_field_steps(&s);
+        assert!(
+            target.since(s.frames[0].pts) >= 90_000,
+            "starts a window before the target"
+        );
+        assert!(
+            s.frames.last().unwrap().pts.since(target) >= 90_000 - 1502,
+            "ends a window after it"
+        );
+        assert_eq!(s.step_by_time(s.selected, 90_000), s.selected + 60);
+        assert_eq!(s.step_by_time(s.selected, -90_000), s.selected - 60);
+    }
+}
+
+#[test]
+fn session_fields_are_ffmpegs_bwdif_fields_for_their_pts() {
+    let (_w, buf, len) = buffer("ffmpeg", 1);
+    let pts0 = first_pts(&buf);
+    let n = 301;
+    let s = session_at(&buf, field_pts(pts0, n), len);
+    for (i, k) in [
+        (s.selected, n),
+        (s.selected + 1, n + 1),
+        (s.selected - 1, n - 1),
+    ] {
+        let ours = packed_yuv(&s.frames[i]);
+        let theirs = ffmpeg_field(k, "", "yuv420p");
+        assert!(
+            ours == theirs,
+            "field {k}: PSNR {:.1} dB, not identical",
+            psnr(&ours, &theirs)
+        );
+    }
+}
+
+#[test]
+fn saving_writes_ffmpegs_1920_render_of_the_field_with_its_metadata() {
+    let (_w, buf, len) = buffer("save", 1);
+    let pts0 = first_pts(&buf);
+    let n = 301;
+    let target = field_pts(pts0, n);
+    let s = session_at(&buf, target, len);
+    let dir = std::env::temp_dir().join(format!("marin-capture-out-{}", std::process::id()));
+    let meta = Meta {
+        service: Some("マリンテレビ".into()),
+        source: "fixtures/sample.ts".into(),
+        ..Meta::default()
+    };
+    let saved = save(&s.frames[s.selected], &meta, &dir).unwrap();
+    assert!(saved.path.starts_with(dir.join("マリンテレビ")));
+    assert!(
+        saved
+            .path
+            .to_string_lossy()
+            .ends_with(&format!("_{}.png", target.ticks() / 90))
+    );
+
+    let decoder = png::Decoder::new(std::io::BufReader::new(
+        std::fs::File::open(&saved.path).unwrap(),
+    ));
+    let mut reader = decoder.read_info().unwrap();
+    let mut rgb = vec![0; reader.output_buffer_size().unwrap()];
+    reader.next_frame(&mut rgb).unwrap();
+    let info = reader.info();
+    assert_eq!((info.width, info.height), (1920, 1080));
+    let json = info
+        .utf8_text
+        .iter()
+        .find(|t| t.keyword == "marin")
+        .unwrap()
+        .get_text()
+        .unwrap();
+    let meta: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(meta["pts90k"], target.ticks());
+    assert_eq!(meta["service"], "マリンテレビ");
+
+    let expected = psnr(&rgb, &ffmpeg_field(n, REFERENCE_1920, "rgb24"));
+    let previous = psnr(&rgb, &ffmpeg_field(n - 1, REFERENCE_1920, "rgb24"));
+    let next = psnr(&rgb, &ffmpeg_field(n + 1, REFERENCE_1920, "rgb24"));
+    eprintln!(
+        "PSNR vs field {n}: {expected:.1} dB, vs {}: {previous:.1} dB, vs {}: {next:.1} dB",
+        n - 1,
+        n + 1
+    );
+    assert!(expected >= 45.0);
+    assert!(previous < expected - 3.0 && next < expected - 3.0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The fake Mirakurun loops the file, so every PTS is in the buffer once per lap. The frame on
+/// screen was read before the player's read position; the occurrence nearest before it is meant,
+/// even when that position has already crossed into the next lap.
+#[test]
+fn a_looping_source_resolves_the_occurrence_before_the_read_position() {
+    let (_w, buf, len) = buffer("loop", 2);
+    let pts0 = first_pts(&buf);
+    let last = buf.with_index(|idx| {
+        idx.frames()
+            .filter(|f| f.offset < len)
+            .map(|f| f.pts)
+            .max_by_key(|p| p.since(pts0))
+            .unwrap()
+    });
+
+    // The last field of lap one, while the player reads lap two.
+    let target = last.add_ticks(1502);
+    let s = session_at(&buf, target, len + 200_000);
+    assert_eq!(s.frames[s.selected].pts, target);
+    assert_eq!(
+        s.selected,
+        s.frames.len() - 1,
+        "lap two is not part of the session"
+    );
+    assert_field_steps(&s);
+
+    // A field early in lap two: the session does not reach back into lap one.
+    let target = field_pts(pts0, 20);
+    let s = session_at(&buf, target, 2 * len);
+    assert_eq!(s.frames[s.selected].pts, target);
+    assert_eq!(s.frames[0].pts, pts0);
+    assert_field_steps(&s);
+}
+
+#[test]
+fn a_pts_that_is_not_in_the_buffer_is_an_error() {
+    let (_w, buf, len) = buffer("missing", 1);
+    let target = first_pts(&buf).add_ticks(-90_000);
+    assert!(matches!(
+        open_session(
+            &buf,
+            Target {
+                pts: target,
+                read_before: len
+            },
+            WINDOW
+        ),
+        Err(Error::NotInBuffer(_))
+    ));
+}
