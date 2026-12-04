@@ -1,0 +1,8 @@
+ts	phase	decision	why	evidence	result
+2026-12-04T16:26:08Z	frame	first slice = P0 spikes on macOS plus the capture core, not the full app	the full design is months of work; prove the riskiest parts (GPUI video, A/V sync, frame-exact capture) first	design artifact roadmap P0-P2	open
+2026-12-04T16:26:08Z	frame	test without a real Mirakurun: generated 1080i MPEG-2 TS plus a fake Mirakurun server	no Mirakurun or Tailscale reachable from this machine; checks must rerun anywhere	scripts/make-fixture.sh	fixture: 1440x1080 tt SAR 4:3 bt709 + AAC
+2026-12-04T16:26:08Z	scaffold	pinned Rust 1.100.1, gpui-pre 0.3.15, ffmpeg-next 9.1	gpui-pre is the snapshot gpui-component 0.12 uses; installed rust 1.89 is too old	commit 6221607	build green
+2026-12-04T16:26:08Z	scaffold	enabled gpui runtime_shaders	no Xcode, so the metal shader compiler is missing; runtime compile works with Command Line Tools	commit 6221607	window renders text and fill
+2026-12-04T16:26:08Z	scaffold	screenshot only the app window by CGWindow id	full-screen capture showed the user's other apps, not marin	scripts/shot.sh	window-only capture works
+2026-12-04T16:26:08Z	scaffold	renamed project from Anicap to marin	user asked for marin as the development name	commit 6221607	done
+2026-12-04T16:26:08Z	core	shared Pts90k (33-bit wrap) and VideoFrame (planar yuv420p + sar + color) in marin-core	player, capture and image crates must agree on one time and picture shape before parallel work	commit 23ab36b	2 tests green
