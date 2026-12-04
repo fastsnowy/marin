@@ -1,0 +1,9 @@
+[package]
+name = "marin-ts"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+marin-core = { path = "../marin-core" }
+jiff = "1"
