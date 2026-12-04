@@ -6,8 +6,11 @@ license.workspace = true
 
 [dependencies]
 gpui.workspace = true
-marin-media = { path = "../marin-media" }
 gpui_platform.workspace = true
+image = { version = "0.25", default-features = false }
+marin-core = { path = "../marin-core" }
+marin-media = { path = "../marin-media" }
+yuvutils-rs = "0.8"
 
 [[bin]]
 name = "marin"
