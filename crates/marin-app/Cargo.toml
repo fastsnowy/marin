@@ -5,11 +5,15 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
+futures-util = "0.3.34"
 gpui.workspace = true
 gpui_platform.workspace = true
 image = { version = "0.25", default-features = false }
+marin-buffer = { path = "../marin-buffer" }
 marin-core = { path = "../marin-core" }
 marin-media = { path = "../marin-media" }
+marin-source = { path = "../marin-source" }
+tokio = { version = "1.54.1", features = ["rt", "time"] }
 yuvutils-rs = "0.8"
 
 [[bin]]

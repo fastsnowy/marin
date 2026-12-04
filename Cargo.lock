@@ -3283,11 +3283,15 @@ dependencies = [
 name = "marin-app"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "gpui-pre",
  "gpui-pre-platform",
  "image",
+ "marin-buffer",
  "marin-core",
  "marin-media",
+ "marin-source",
+ "tokio",
  "yuvutils-rs",
 ]
 
