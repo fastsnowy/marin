@@ -99,7 +99,7 @@ impl Output {
                     let latency = ts.playback.duration_since(ts.callback);
                     shared.stats.latency_us.store(latency.as_micros() as u64, Ordering::Relaxed);
                     if !primed.load(Ordering::Relaxed) {
-                        let ready = shared.video_ready.load(Ordering::Acquire) && shared.audio.queued_ms() >= PREROLL_MS;
+                        let ready = shared.viewer_ready.load(Ordering::Acquire) && shared.audio.queued_ms() >= PREROLL_MS;
                         primed.store(ready, Ordering::Relaxed);
                     }
                     if !primed.load(Ordering::Relaxed) || shared.paused.load(Ordering::Relaxed) {

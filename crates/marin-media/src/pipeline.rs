@@ -11,10 +11,10 @@ use marin_core::{ColorInfo, ColorMatrix, ColorRange, Plane, Pts90k, VideoFrame};
 
 use crate::Shared;
 
-/// Demux keeps reading while either decoder is short of input...
+/// Demux reads ahead until audio has this much queued and video this many packets.
 const AUDIO_AHEAD_MS: u32 = 300;
 const VIDEO_AHEAD_PACKETS: usize = 30;
-/// ...but never queues more compressed video than this, whatever the audio needs.
+/// Hard cap on queued compressed video, reached only when audio stays short.
 const MAX_VIDEO_BYTES: usize = 64 << 20;
 
 const DEINTERLACE: &str = "bwdif=mode=send_field:parity=auto:deint=all,format=yuv420p";
@@ -293,7 +293,6 @@ impl<T, F: FnMut(VideoFrame) -> T> VideoThread<T, F> {
             let stats = &self.shared.stats;
             stats.present_ns.fetch_add(present_ns, Ordering::Relaxed);
             stats.frames.fetch_add(1, Ordering::Relaxed);
-            self.shared.video_ready.store(true, Ordering::Release);
         }
         Some(excluded)
     }

@@ -89,7 +89,9 @@ struct Counters {
 pub(crate) struct Shared<T> {
     stop: Arc<AtomicBool>,
     paused: AtomicBool,
-    video_ready: AtomicBool,
+    /// Set once a frame is queued and the UI has asked for one, so the clock starts when the
+    /// window can show the first frame rather than while it is still opening.
+    viewer_ready: AtomicBool,
     packets: PacketQueue,
     frames: FrameQueue<T>,
     audio: AudioQueue,
@@ -122,7 +124,7 @@ impl<T: Send + 'static> Player<T> {
         let shared = Arc::new(Shared {
             stop,
             paused: AtomicBool::new(false),
-            video_ready: AtomicBool::new(false),
+            viewer_ready: AtomicBool::new(false),
             packets: PacketQueue::default(),
             frames: FrameQueue::new(FRAME_QUEUE),
             audio: out.queue(),
@@ -157,9 +159,15 @@ impl<T> Player<T> {
         self.shared.clock.at(Instant::now())
     }
 
-    /// The newest frame whose PTS the clock has reached, if one arrived since the last call.
+    /// The frame to show now, if one came due since the last call.
     pub fn frame_for_display(&self) -> Option<Due<T>> {
-        self.shared.frames.take_due(self.clock()?)
+        let Some(clock) = self.clock() else {
+            if self.shared.frames.len() > 0 {
+                self.shared.viewer_ready.store(true, Ordering::Release);
+            }
+            return None;
+        };
+        self.shared.frames.take_due(clock)
     }
 
     pub fn stats(&self) -> Stats {

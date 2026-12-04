@@ -48,13 +48,16 @@ fn secs_to_ticks(secs: f64) -> i64 {
     (secs * Pts90k::HZ as f64).round() as i64
 }
 
+/// How far past due the next frame must be before the current one is dropped (4 ms).
+const DROP_SLACK_TICKS: i64 = 360;
+
 /// A frame whose PTS has come due.
 pub struct Due<T> {
     pub pts: Pts90k,
     /// The clock reading the frame was picked against; `pts.since(clock)` is the A/V offset.
     pub clock: Pts90k,
     pub frame: T,
-    /// Frames that also came due but were skipped because a newer one was due.
+    /// Older frames skipped because a later one was already past due.
     pub dropped: u32,
 }
 
@@ -83,19 +86,23 @@ impl<T> FrameQueue<T> {
         true
     }
 
-    /// Removes every frame due at `clock` and returns the newest; older due frames count as dropped.
+    /// Removes and returns the oldest frame due at `clock`, dropping it in favour of the next one
+    /// only when that one is already `DROP_SLACK_TICKS` past due. Without the slack, clock and
+    /// render-tick jitter drops a frame whenever a PTS lands next to a display refresh.
     pub fn take_due(&self, clock: Pts90k) -> Option<Due<T>> {
         let mut q = self.frames.lock().unwrap();
-        let mut newest = None;
-        let mut taken = 0u32;
-        while q.front().is_some_and(|(pts, _)| pts.since(clock) <= 0) {
-            newest = q.pop_front();
-            taken += 1;
+        if !q.front().is_some_and(|(pts, _)| pts.since(clock) <= 0) {
+            return None;
         }
+        let mut dropped = 0;
+        while q.get(1).is_some_and(|(next, _)| clock.since(*next) >= DROP_SLACK_TICKS) {
+            q.pop_front();
+            dropped += 1;
+        }
+        let (pts, frame) = q.pop_front().expect("front checked above");
         drop(q);
-        let (pts, frame) = newest?;
         self.space.notify_one();
-        Some(Due { pts, clock, frame, dropped: taken - 1 })
+        Some(Due { pts, clock, frame, dropped })
     }
 
     pub fn len(&self) -> usize {
@@ -125,15 +132,18 @@ mod tests {
     }
 
     #[test]
-    fn take_due_returns_the_newest_due_frame_and_counts_the_rest_as_dropped() {
+    fn take_due_drops_frames_only_when_a_later_one_is_past_due_by_the_slack() {
         let q = FrameQueue::new(8);
         let stop = AtomicBool::new(false);
         for (i, pts) in [1000u64, 2500, 4000, 5500].into_iter().enumerate() {
             assert!(q.push(Pts90k::new(pts), i, &stop));
         }
         assert!(q.take_due(Pts90k::new(999)).is_none());
+        // 4000 has only just come due, so 2500 is shown late rather than dropped.
         let due = q.take_due(Pts90k::new(4000)).unwrap();
-        assert_eq!((due.pts.ticks(), due.frame, due.dropped), (4000, 2, 2));
-        assert_eq!(q.len(), 1);
+        assert_eq!((due.pts.ticks(), due.frame, due.dropped), (2500, 1, 1));
+        let due = q.take_due(Pts90k::new(5500 + 360)).unwrap();
+        assert_eq!((due.pts.ticks(), due.frame, due.dropped), (5500, 3, 1));
+        assert_eq!(q.len(), 0);
     }
 }
