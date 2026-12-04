@@ -1,0 +1,8 @@
+[package]
+name = "marin-media"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+ffmpeg-next.workspace = true
