@@ -39,12 +39,20 @@ impl StreamIndex {
             TsEvent::Pmt(pmt) => self.video_pid = pmt.video_pid(),
             TsEvent::Pes(pes) if Some(pes.pid) == self.video_pid => {
                 if let Some(pts) = pes.pts {
-                    self.frames.push_back(IndexEntry { offset: pes.offset, pts, keyframe: pes.random_access });
+                    self.frames.push_back(IndexEntry {
+                        offset: pes.offset,
+                        pts,
+                        keyframe: pes.random_access,
+                    });
                 }
             }
             TsEvent::Tot(tot) => {
                 if let Some(stc) = tot.stc {
-                    self.anchors.push_back(TimeAnchor { offset: tot.offset, stc, time: tot.time });
+                    self.anchors.push_back(TimeAnchor {
+                        offset: tot.offset,
+                        stc,
+                        time: tot.time,
+                    });
                 }
             }
             _ => {}
@@ -61,16 +69,29 @@ impl StreamIndex {
 
     /// The latest keyframe whose PTS is at or before `pts`: where decoding must start to show `pts`.
     pub fn keyframe_at_or_before(&self, pts: Pts90k) -> Option<IndexEntry> {
-        self.frames.iter().rev().filter(|f| f.keyframe).find(|f| pts.since(f.pts) >= 0).copied()
+        self.frames
+            .iter()
+            .rev()
+            .filter(|f| f.keyframe)
+            .find(|f| pts.since(f.pts) >= 0)
+            .copied()
     }
 
     /// Broadcast time of `pts`: the nearest anchor at or before it (else the first anchor) plus the
     /// PTS distance. Correct across the 33-bit wrap for distances under about 13 hours.
     pub fn broadcast_time(&self, pts: Pts90k) -> Option<Timestamp> {
-        let anchor = self.anchors.iter().rev().find(|a| pts.since(a.stc) >= 0).or(self.anchors.front())?;
+        let anchor = self
+            .anchors
+            .iter()
+            .rev()
+            .find(|a| pts.since(a.stc) >= 0)
+            .or(self.anchors.front())?;
         let ticks = pts.since(anchor.stc);
         let nanos = ticks * 1_000_000_000 / Pts90k::HZ as i64;
-        anchor.time.checked_add(SignedDuration::from_nanos(nanos)).ok()
+        anchor
+            .time
+            .checked_add(SignedDuration::from_nanos(nanos))
+            .ok()
     }
 
     /// Forgets frames that start before `offset`. Keeps the newest anchor before `offset`, since it
@@ -108,11 +129,21 @@ mod tests {
     }
 
     fn frame(offset: u64, pts: Pts90k, keyframe: bool) -> TsEvent {
-        TsEvent::Pes(Pes { pid: Pid::new(0x100), offset, pts: Some(pts), dts: None, random_access: keyframe })
+        TsEvent::Pes(Pes {
+            pid: Pid::new(0x100),
+            offset,
+            pts: Some(pts),
+            dts: None,
+            random_access: keyframe,
+        })
     }
 
     fn tot(offset: u64, stc: Pts90k, time: &str) -> TsEvent {
-        TsEvent::Tot(Tot { offset, time: time.parse().unwrap(), stc: Some(stc) })
+        TsEvent::Tot(Tot {
+            offset,
+            time: time.parse().unwrap(),
+            stc: Some(stc),
+        })
     }
 
     #[test]
@@ -122,14 +153,26 @@ mod tests {
         // 1.5 s after the anchor, past the wrap.
         let pts = stc.add_ticks(135_000);
         assert!(pts.ticks() < stc.ticks());
-        assert_eq!(index.broadcast_time(pts).unwrap().to_string(), "2026-12-05T12:00:01.5Z");
+        assert_eq!(
+            index.broadcast_time(pts).unwrap().to_string(),
+            "2026-12-05T12:00:01.5Z"
+        );
     }
 
     #[test]
     fn keyframe_lookup_crosses_the_pts_wrap() {
         let k = Pts90k::new(Pts90k::MASK - 3003);
-        let index = index_with(&[frame(0, k, true), frame(188, k.add_ticks(3003), false), frame(376, k.add_ticks(6006), false)]);
-        assert_eq!(index.keyframe_at_or_before(k.add_ticks(6006)).map(|f| f.offset), Some(0));
+        let index = index_with(&[
+            frame(0, k, true),
+            frame(188, k.add_ticks(3003), false),
+            frame(376, k.add_ticks(6006), false),
+        ]);
+        assert_eq!(
+            index
+                .keyframe_at_or_before(k.add_ticks(6006))
+                .map(|f| f.offset),
+            Some(0)
+        );
         assert_eq!(index.keyframe_at_or_before(k.add_ticks(-1)), None);
     }
 
@@ -142,8 +185,14 @@ mod tests {
             frame(400, Pts90k::new(93_003), true),
         ]);
         index.drop_before(350);
-        assert_eq!(index.frames().map(|f| f.offset).collect::<Vec<_>>(), vec![400]);
-        assert_eq!(index.anchors().map(|a| a.offset).collect::<Vec<_>>(), vec![300]);
+        assert_eq!(
+            index.frames().map(|f| f.offset).collect::<Vec<_>>(),
+            vec![400]
+        );
+        assert_eq!(
+            index.anchors().map(|a| a.offset).collect::<Vec<_>>(),
+            vec![300]
+        );
         assert!(index.broadcast_time(Pts90k::new(93_003)).is_some());
     }
 }

@@ -58,7 +58,11 @@ pub fn create(path: &Path, capacity_packets: NonZeroU64) -> io::Result<(Writer, 
         end: AtomicU64::new(0),
         index: Mutex::new(StreamIndex::new()),
     });
-    let writer = Writer { shared: shared.clone(), parser: TsParser::new(), events: Vec::new() };
+    let writer = Writer {
+        shared: shared.clone(),
+        parser: TsParser::new(),
+        events: Vec::new(),
+    };
     Ok((writer, RingBuffer { shared }))
 }
 
@@ -122,7 +126,8 @@ impl Writer {
         let end = s.end.load(SeqCst);
         let new_end = end + data.len() as u64;
         let new_oldest = new_end.saturating_sub(s.capacity);
-        s.oldest.store(new_oldest.max(s.oldest.load(SeqCst)), SeqCst);
+        s.oldest
+            .store(new_oldest.max(s.oldest.load(SeqCst)), SeqCst);
         let kept = &data[data.len() - data.len().min(s.capacity as usize)..];
         s.write_at(new_end - kept.len() as u64, kept)?;
         s.end.store(new_end, SeqCst);
@@ -137,7 +142,9 @@ impl Writer {
     }
 
     pub fn buffer(&self) -> RingBuffer {
-        RingBuffer { shared: self.shared.clone() }
+        RingBuffer {
+            shared: self.shared.clone(),
+        }
     }
 }
 
@@ -162,11 +169,18 @@ impl RingBuffer {
     /// Opens a reader at logical offset `at`, which may equal the end to follow live data.
     pub fn reader(&self, at: u64) -> Result<Reader, ReadError> {
         self.shared.check_open(at)?;
-        Ok(Reader { shared: self.shared.clone(), position: at })
+        Ok(Reader {
+            shared: self.shared.clone(),
+            position: at,
+        })
     }
 
     pub fn with_index<R>(&self, f: impl FnOnce(&StreamIndex) -> R) -> R {
-        f(&self.shared.index.lock().unwrap_or_else(PoisonError::into_inner))
+        f(&self
+            .shared
+            .index
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner))
     }
 }
 
@@ -207,9 +221,15 @@ impl Reader {
 #[derive(Debug)]
 pub enum ReadError {
     /// The bytes at `position` were overwritten; `oldest` is the first offset still held.
-    Overwritten { position: u64, oldest: u64 },
+    Overwritten {
+        position: u64,
+        oldest: u64,
+    },
     /// `position` is past `end`, the last byte written so far.
-    NotWritten { position: u64, end: u64 },
+    NotWritten {
+        position: u64,
+        end: u64,
+    },
     Io(io::Error),
 }
 
@@ -217,9 +237,15 @@ impl fmt::Display for ReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Overwritten { position, oldest } => {
-                write!(f, "offset {position} was overwritten; the buffer now starts at {oldest}")
+                write!(
+                    f,
+                    "offset {position} was overwritten; the buffer now starts at {oldest}"
+                )
             }
-            Self::NotWritten { position, end } => write!(f, "offset {position} is past the end of the buffer at {end}"),
+            Self::NotWritten { position, end } => write!(
+                f,
+                "offset {position} is past the end of the buffer at {end}"
+            ),
             Self::Io(e) => write!(f, "buffer file: {e}"),
         }
     }

@@ -28,7 +28,10 @@ pub struct Pmt {
 impl Pmt {
     /// The first video stream. ARIB lists the main video (component tag 0x00) first.
     pub fn video_pid(&self) -> Option<Pid> {
-        self.streams.iter().find(|s| matches!(s.kind, StreamKind::Video(_))).map(|s| s.pid)
+        self.streams
+            .iter()
+            .find(|s| matches!(s.kind, StreamKind::Video(_)))
+            .map(|s| s.pid)
     }
 
     pub fn audio_pids(&self) -> Vec<Pid> {
@@ -40,7 +43,11 @@ impl Pmt {
     }
 
     fn pids_of(&self, kind: StreamKind) -> Vec<Pid> {
-        self.streams.iter().filter(|s| s.kind == kind).map(|s| s.pid).collect()
+        self.streams
+            .iter()
+            .filter(|s| s.kind == kind)
+            .map(|s| s.pid)
+            .collect()
     }
 }
 
@@ -123,7 +130,13 @@ pub fn encode_jst(time: Timestamp) -> Option<[u8; 5]> {
     let sod = local.rem_euclid(86_400);
     let to_bcd = |v: i64| ((v / 10) << 4 | (v % 10)) as u8;
     let [hi, lo] = mjd.to_be_bytes();
-    Some([hi, lo, to_bcd(sod / 3600), to_bcd(sod / 60 % 60), to_bcd(sod % 60)])
+    Some([
+        hi,
+        lo,
+        to_bcd(sod / 3600),
+        to_bcd(sod / 60 % 60),
+        to_bcd(sod % 60),
+    ])
 }
 
 fn bcd(v: u8) -> Option<i64> {
@@ -134,11 +147,19 @@ fn bcd(v: u8) -> Option<i64> {
 pub(crate) fn parse_pat(s: &[u8]) -> Option<Pat> {
     let body = long_section_body(s, 0x00)?;
     let programs = body
-        .chunks_exact(4)
-        .map(|e| PatProgram { number: u16::from_be_bytes([e[0], e[1]]), pmt_pid: Pid::new(u16::from_be_bytes([e[2], e[3]])) })
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|e| PatProgram {
+            number: u16::from_be_bytes([e[0], e[1]]),
+            pmt_pid: Pid::new(u16::from_be_bytes([e[2], e[3]])),
+        })
         .filter(|p| p.number != 0)
         .collect();
-    Some(Pat { transport_stream_id: u16::from_be_bytes([s[3], s[4]]), programs })
+    Some(Pat {
+        transport_stream_id: u16::from_be_bytes([s[3], s[4]]),
+        programs,
+    })
 }
 
 pub(crate) fn parse_pmt(s: &[u8]) -> Option<Pmt> {
@@ -163,7 +184,11 @@ pub(crate) fn parse_pmt(s: &[u8]) -> Option<Pmt> {
         });
         rest = &rest[5 + es_len..];
     }
-    Some(Pmt { program: u16::from_be_bytes([s[3], s[4]]), pcr_pid, streams })
+    Some(Pmt {
+        program: u16::from_be_bytes([s[3], s[4]]),
+        pcr_pid,
+        streams,
+    })
 }
 
 /// The `JST_time` of a TDT (0x70) or TOT (0x73) section.
@@ -181,7 +206,8 @@ pub(crate) fn parse_tot_time(s: &[u8]) -> Option<Timestamp> {
 
 /// The bytes between the 8-byte long-form header and the CRC, if the section is current and intact.
 fn long_section_body(s: &[u8], table_id: u8) -> Option<&[u8]> {
-    let ok = s.len() >= 12 && s[0] == table_id && s[1] & 0x80 != 0 && s[5] & 0x01 != 0 && crc32(s) == 0;
+    let ok =
+        s.len() >= 12 && s[0] == table_id && s[1] & 0x80 != 0 && s[5] & 0x01 != 0 && crc32(s) == 0;
     ok.then(|| &s[8..s.len() - 4])
 }
 
@@ -203,7 +229,11 @@ pub(crate) fn crc32(data: &[u8]) -> u32 {
     for &b in data {
         crc ^= u32::from(b) << 24;
         for _ in 0..8 {
-            crc = if crc & 0x8000_0000 != 0 { (crc << 1) ^ 0x04C1_1DB7 } else { crc << 1 };
+            crc = if crc & 0x8000_0000 != 0 {
+                (crc << 1) ^ 0x04C1_1DB7
+            } else {
+                crc << 1
+            };
         }
     }
     crc
@@ -223,8 +253,12 @@ impl SectionAssembler {
     /// Feeds one packet's payload and appends each section it completes (table_id through CRC).
     pub(crate) fn push(&mut self, payload: &[u8], unit_start: bool, out: &mut Vec<Vec<u8>>) {
         if unit_start {
-            let Some((&pointer, rest)) = payload.split_first() else { return self.reset() };
-            let Some((tail, head)) = rest.split_at_checked(usize::from(pointer)) else { return self.reset() };
+            let Some((&pointer, rest)) = payload.split_first() else {
+                return self.reset();
+            };
+            let Some((tail, head)) = rest.split_at_checked(usize::from(pointer)) else {
+                return self.reset();
+            };
             if self.active {
                 self.buf.extend_from_slice(tail);
                 self.drain(out);
@@ -251,7 +285,8 @@ impl SectionAssembler {
     fn drain(&mut self, out: &mut Vec<Vec<u8>>) {
         let mut start = 0;
         while self.buf.len() - start >= 3 && self.buf[start] != 0xFF {
-            let len = 3 + (usize::from(self.buf[start + 1] & 0x0F) << 8 | usize::from(self.buf[start + 2]));
+            let len = 3
+                + (usize::from(self.buf[start + 1] & 0x0F) << 8 | usize::from(self.buf[start + 2]));
             if self.buf.len() - start < len {
                 break;
             }
@@ -288,15 +323,27 @@ mod tests {
     #[test]
     fn crc_of_an_intact_section_is_zero() {
         // A PAT written by ffmpeg: TSID 1, program 1 on PID 0x1000.
-        let pat = [0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xF0, 0x00, 0x2A, 0xB1, 0x04, 0xB2];
+        let pat = [
+            0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xF0, 0x00, 0x2A, 0xB1,
+            0x04, 0xB2,
+        ];
         assert_eq!(crc32(&pat), 0);
         let parsed = parse_pat(&pat).unwrap();
-        assert_eq!(parsed.programs, vec![PatProgram { number: 1, pmt_pid: Pid::new(0x1000) }]);
+        assert_eq!(
+            parsed.programs,
+            vec![PatProgram {
+                number: 1,
+                pmt_pid: Pid::new(0x1000)
+            }]
+        );
     }
 
     #[test]
     fn reassembles_a_section_split_across_packets() {
-        let pat = [0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xF0, 0x00, 0x2A, 0xB1, 0x04, 0xB2];
+        let pat = [
+            0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xF0, 0x00, 0x2A, 0xB1,
+            0x04, 0xB2,
+        ];
         let mut a = SectionAssembler::default();
         let mut out = Vec::new();
         let first = [&[0u8][..], &pat[..5]].concat();

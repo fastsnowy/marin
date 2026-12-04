@@ -14,7 +14,9 @@ mod psi;
 pub use index::{IndexEntry, StreamIndex, TimeAnchor};
 pub use packet::{PACKET_LEN, Packet, SYNC_BYTE};
 pub use parser::{Pes, TsEvent, TsParser};
-pub use psi::{ElementaryStream, Pat, PatProgram, Pmt, StreamKind, Tot, VideoCodec, decode_jst, encode_jst};
+pub use psi::{
+    ElementaryStream, Pat, PatProgram, Pmt, StreamKind, Tot, VideoCodec, decode_jst, encode_jst,
+};
 
 /// 13-bit packet identifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

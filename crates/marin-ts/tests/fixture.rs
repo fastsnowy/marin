@@ -15,14 +15,24 @@ fn fixture_path() -> PathBuf {
 
 fn fixture() -> Vec<u8> {
     let path = fixture_path();
-    std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}. Run scripts/make-fixture.sh first.", path.display()))
+    std::fs::read(&path).unwrap_or_else(|e| {
+        panic!(
+            "{}: {e}. Run scripts/make-fixture.sh first.",
+            path.display()
+        )
+    })
 }
 
 /// The first value ffprobe prints. It lists each stream twice: under its program and on its own.
 fn ffprobe_value<T: std::str::FromStr>(args: &[&str]) -> T {
     let out = ffprobe(args);
-    let line = out.lines().map(|l| l.trim().trim_end_matches(',')).find(|l| !l.is_empty()).expect("ffprobe printed a value");
-    line.parse().unwrap_or_else(|_| panic!("unexpected ffprobe output {line:?}"))
+    let line = out
+        .lines()
+        .map(|l| l.trim().trim_end_matches(','))
+        .find(|l| !l.is_empty())
+        .expect("ffprobe printed a value");
+    line.parse()
+        .unwrap_or_else(|_| panic!("unexpected ffprobe output {line:?}"))
 }
 
 fn ffprobe(args: &[&str]) -> String {
@@ -32,7 +42,11 @@ fn ffprobe(args: &[&str]) -> String {
         .arg(fixture_path())
         .output()
         .expect("ffprobe must be on PATH");
-    assert!(out.status.success(), "ffprobe failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "ffprobe failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8(out.stdout).unwrap()
 }
 
@@ -89,28 +103,58 @@ fn pmt_lists_video_and_audio_pids() {
 
 #[test]
 fn video_pes_count_matches_ffprobe_frame_count() {
-    let expected: usize = ffprobe_value(&["-select_streams", "v", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0"]);
+    let expected: usize = ffprobe_value(&[
+        "-select_streams",
+        "v",
+        "-count_packets",
+        "-show_entries",
+        "stream=nb_read_packets",
+        "-of",
+        "csv=p=0",
+    ]);
     assert_eq!(video_pes(&parse(&fixture())).len(), expected);
 }
 
 #[test]
 fn first_video_pts_matches_ffprobe_start_time() {
-    let start: f64 = ffprobe_value(&["-select_streams", "v", "-show_entries", "stream=start_time", "-of", "csv=p=0"]);
+    let start: f64 = ffprobe_value(&[
+        "-select_streams",
+        "v",
+        "-show_entries",
+        "stream=start_time",
+        "-of",
+        "csv=p=0",
+    ]);
     let first = video_pes(&parse(&fixture()))[0].pts.unwrap();
-    assert!((first.ticks() as f64 - start * 90_000.0).abs() <= 1.0, "first PTS {} vs ffprobe {start}", first.ticks());
+    assert!(
+        (first.ticks() as f64 - start * 90_000.0).abs() <= 1.0,
+        "first PTS {} vs ffprobe {start}",
+        first.ticks()
+    );
 }
 
 /// Byte offsets of the video packets ffprobe flags as key frames.
 fn ffprobe_keyframe_offsets() -> Vec<u64> {
-    ffprobe(&["-select_streams", "v", "-show_entries", "packet=pos,flags", "-of", "csv=p=0"])
-        .lines()
-        .filter(|l| l.contains('K'))
-        .map(|l| l.split(',').next().unwrap().parse().unwrap())
-        .collect()
+    ffprobe(&[
+        "-select_streams",
+        "v",
+        "-show_entries",
+        "packet=pos,flags",
+        "-of",
+        "csv=p=0",
+    ])
+    .lines()
+    .filter(|l| l.contains('K'))
+    .map(|l| l.split(',').next().unwrap().parse().unwrap())
+    .collect()
 }
 
 fn keyframe_offsets(ts: &[u8]) -> Vec<u64> {
-    index(&parse(ts)).frames().filter(|f| f.keyframe).map(|f| f.offset).collect()
+    index(&parse(ts))
+        .frames()
+        .filter(|f| f.keyframe)
+        .map(|f| f.offset)
+        .collect()
 }
 
 #[test]
@@ -121,7 +165,7 @@ fn keyframes_match_ffprobe_with_and_without_random_access_flags() {
     assert_eq!(keyframe_offsets(&ts), expected);
 
     // Clear random_access_indicator everywhere, so only the MPEG-2 payload can tell.
-    for p in ts.chunks_exact_mut(PACKET_LEN) {
+    for p in ts.as_chunks_mut::<PACKET_LEN>().0 {
         if p[3] & 0x20 != 0 && p[4] > 0 {
             p[5] &= !0x40;
         }
@@ -136,7 +180,12 @@ fn keyframe_lookup_points_at_the_gop_start() {
     let target = frames[20];
     let key = idx.keyframe_at_or_before(target.pts).unwrap();
     assert!(key.keyframe && key.offset <= target.offset);
-    assert!(frames.iter().filter(|f| f.keyframe && f.offset > key.offset).all(|f| f.offset > target.offset));
+    assert!(
+        frames
+            .iter()
+            .filter(|f| f.keyframe && f.offset > key.offset)
+            .all(|f| f.offset > target.offset)
+    );
 }
 
 #[test]
@@ -165,7 +214,9 @@ fn chunked_feeding_gives_identical_events() {
 fn resyncs_after_junk_between_packets() {
     let ts = fixture();
     let cut = 5_000 * PACKET_LEN;
-    let junk: Vec<u8> = (0..100u8).map(|i| if i % 9 == 0 { 0x47 } else { i }).collect();
+    let junk: Vec<u8> = (0..100u8)
+        .map(|i| if i % 9 == 0 { 0x47 } else { i })
+        .collect();
     let damaged = [&ts[..cut], &junk[..], &ts[cut..]].concat();
     let pts = |events: &[TsEvent]| video_pes(events).iter().map(|p| p.pts).collect::<Vec<_>>();
     assert_eq!(pts(&parse(&damaged)), pts(&parse(&ts)));
@@ -186,7 +237,8 @@ fn tot_round_trips_the_injected_time() {
     assert_eq!(times, expected);
     for t in &tots {
         // Where the TOT sits on the clock must agree with the time it carries.
-        let at = first_frame_time() + SignedDuration::from_nanos(t.stc.unwrap().since(pts0) * 100_000 / 9);
+        let at = first_frame_time()
+            + SignedDuration::from_nanos(t.stc.unwrap().since(pts0) * 100_000 / 9);
         let err_ms = at.duration_since(t.time).as_secs_f64() * 1000.0;
         assert!(err_ms.abs() < 3.0, "TOT {} is {err_ms:.2} ms off", t.time);
     }
@@ -198,9 +250,16 @@ fn broadcast_time_of_a_mid_stream_frame_is_exact_to_the_frame() {
     let idx = index(&parse(&ts));
     for n in [45i64, 150, 299] {
         let pts = pts0.add_ticks(n * FRAME_TICKS);
-        assert!(idx.frames().any(|f| f.pts == pts), "frame {n} is in the stream");
+        assert!(
+            idx.frames().any(|f| f.pts == pts),
+            "frame {n} is in the stream"
+        );
         let ticks = ticks_between(idx.broadcast_time(pts).unwrap(), first_frame_time());
         assert_eq!((ticks / FRAME_TICKS as f64).round() as i64, n);
-        assert!((ticks - (n * FRAME_TICKS) as f64).abs() < 270.0, "frame {n} off by {} ticks", ticks - (n * FRAME_TICKS) as f64);
+        assert!(
+            (ticks - (n * FRAME_TICKS) as f64).abs() < 270.0,
+            "frame {n} off by {} ticks",
+            ticks - (n * FRAME_TICKS) as f64
+        );
     }
 }

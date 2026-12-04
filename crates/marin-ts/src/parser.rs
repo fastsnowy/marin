@@ -2,9 +2,9 @@ use std::collections::HashMap;
 
 use marin_core::Pts90k;
 
+use crate::Pid;
 use crate::packet::{PACKET_LEN, Packet, SYNC_BYTE};
 use crate::psi::{self, Pat, Pmt, SectionAssembler, StreamKind, Tot, VideoCodec};
-use crate::Pid;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TsEvent {
@@ -149,7 +149,11 @@ impl TsParser {
             if let Some((prev_offset, prev_pcr)) = program.last_pcr {
                 for (tot_offset, time) in self.tots.drain(..) {
                     let stc = interpolate(prev_offset, prev_pcr, offset, pcr, tot_offset);
-                    events.push(TsEvent::Tot(Tot { offset: tot_offset, time, stc: Some(stc) }));
+                    events.push(TsEvent::Tot(Tot {
+                        offset: tot_offset,
+                        time,
+                        stc: Some(stc),
+                    }));
                 }
             }
             program.last_pcr = Some((offset, pcr));
@@ -157,12 +161,14 @@ impl TsParser {
 
         let mut sections = std::mem::take(&mut self.sections);
         if p.pid == Pid::PAT {
-            self.pat.push(p.payload, p.payload_unit_start, &mut sections);
+            self.pat
+                .push(p.payload, p.payload_unit_start, &mut sections);
             for s in sections.drain(..) {
                 self.on_pat(&s, events);
             }
         } else if p.pid == Pid::TOT {
-            self.tot.push(p.payload, p.payload_unit_start, &mut sections);
+            self.tot
+                .push(p.payload, p.payload_unit_start, &mut sections);
             for s in sections.drain(..) {
                 if let Some(time) = psi::parse_tot_time(&s) {
                     self.on_tot(offset, time, events);
@@ -170,7 +176,9 @@ impl TsParser {
             }
         } else if let Some(program) = &mut self.program {
             if p.pid == program.pmt_pid {
-                program.pmt.push(p.payload, p.payload_unit_start, &mut sections);
+                program
+                    .pmt
+                    .push(p.payload, p.payload_unit_start, &mut sections);
                 for s in sections.drain(..) {
                     program.on_pmt(&s, events);
                 }
@@ -182,7 +190,9 @@ impl TsParser {
     }
 
     fn on_pat(&mut self, section: &[u8], events: &mut Vec<TsEvent>) {
-        let Some(pat) = psi::parse_pat(section) else { return };
+        let Some(pat) = psi::parse_pat(section) else {
+            return;
+        };
         if self.last_pat.as_ref() == Some(&pat) {
             return;
         }
@@ -207,14 +217,20 @@ impl TsParser {
         if self.program.as_ref().is_some_and(|p| p.last_pcr.is_some()) {
             self.tots.push((offset, time));
         } else {
-            events.push(TsEvent::Tot(Tot { offset, time, stc: None }));
+            events.push(TsEvent::Tot(Tot {
+                offset,
+                time,
+                stc: None,
+            }));
         }
     }
 }
 
 impl Program {
     fn on_pmt(&mut self, section: &[u8], events: &mut Vec<TsEvent>) {
-        let Some(pmt) = psi::parse_pmt(section) else { return };
+        let Some(pmt) = psi::parse_pmt(section) else {
+            return;
+        };
         if pmt.program != self.number || self.last_pmt.as_ref() == Some(&pmt) {
             return;
         }
@@ -222,7 +238,15 @@ impl Program {
             .streams
             .iter()
             .filter(|s| s.kind.is_pes())
-            .map(|s| (s.pid, Stream { kind: s.kind, header: None }))
+            .map(|s| {
+                (
+                    s.pid,
+                    Stream {
+                        kind: s.kind,
+                        header: None,
+                    },
+                )
+            })
             .collect();
         if self.pcr_pid != Some(pmt.pcr_pid) {
             self.pcr_pid = Some(pmt.pcr_pid);
@@ -236,7 +260,11 @@ impl Program {
 impl Stream {
     fn on_packet(&mut self, p: Packet<'_>, offset: u64, events: &mut Vec<TsEvent>) {
         if p.payload_unit_start {
-            self.header = Some(PendingHeader { offset, random_access: p.random_access, bytes: p.payload.to_vec() });
+            self.header = Some(PendingHeader {
+                offset,
+                random_access: p.random_access,
+                bytes: p.payload.to_vec(),
+            });
         } else if let Some(h) = &mut self.header {
             h.bytes.extend_from_slice(p.payload);
         } else {
@@ -246,9 +274,15 @@ impl Stream {
         match parse_pes_header(&h.bytes) {
             Header::Incomplete if h.bytes.len() < MAX_PES_HEADER => return,
             Header::Incomplete | Header::Invalid => {}
-            Header::Complete { pts, dts, payload_start } => {
+            Header::Complete {
+                pts,
+                dts,
+                payload_start,
+            } => {
                 let codec_says = match self.kind {
-                    StreamKind::Video(codec) => starts_random_access(codec, &h.bytes[payload_start..]),
+                    StreamKind::Video(codec) => {
+                        starts_random_access(codec, &h.bytes[payload_start..])
+                    }
                     _ => false,
                 };
                 events.push(TsEvent::Pes(Pes {
@@ -291,7 +325,11 @@ fn interpolate(o0: u64, p0: Pts90k, o1: u64, p1: Pts90k, at: u64) -> Pts90k {
 enum Header {
     Incomplete,
     Invalid,
-    Complete { pts: Option<Pts90k>, dts: Option<Pts90k>, payload_start: usize },
+    Complete {
+        pts: Option<Pts90k>,
+        dts: Option<Pts90k>,
+        payload_start: usize,
+    },
 }
 
 fn parse_pes_header(b: &[u8]) -> Header {
@@ -304,7 +342,11 @@ fn parse_pes_header(b: &[u8]) -> Header {
     // Stream IDs with no optional header: program_stream_map, padding, private_stream_2, ECM,
     // EMM, DSM-CC, H.222.1 type E, program_stream_directory.
     if matches!(b[3], 0xBC | 0xBE | 0xBF | 0xF0 | 0xF1 | 0xF2 | 0xF8 | 0xFF) {
-        return Header::Complete { pts: None, dts: None, payload_start: 6 };
+        return Header::Complete {
+            pts: None,
+            dts: None,
+            payload_start: 6,
+        };
     }
     if b.len() < 9 {
         return Header::Incomplete;
@@ -327,7 +369,11 @@ fn parse_pes_header(b: &[u8]) -> Header {
     }
     let pts = (flags & 0b10 != 0).then(|| read_timestamp(&b[9..14]));
     let dts = (flags == 0b11).then(|| read_timestamp(&b[14..19]));
-    Header::Complete { pts, dts, payload_start }
+    Header::Complete {
+        pts,
+        dts,
+        payload_start,
+    }
 }
 
 fn read_timestamp(b: &[u8]) -> Pts90k {

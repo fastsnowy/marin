@@ -54,7 +54,10 @@ fn run(input: &str, output: &str, start: &str) -> Result<(), Box<dyn std::error:
             _ => None,
         })
         .collect();
-    let (first, last) = (tots.first().ok_or("no TOT in the output")?, tots.last().unwrap());
+    let (first, last) = (
+        tots.first().ok_or("no TOT in the output")?,
+        tots.last().unwrap(),
+    );
     println!(
         "{output}: first picture PTS {} at {} JST, {} TOTs from {} to {}",
         first_pts.ticks(),

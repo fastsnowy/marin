@@ -30,7 +30,7 @@ pub fn tot_packet(time: Timestamp, continuity_counter: u8) -> Option<[u8; PACKET
 /// from the nearest pair before the first PCR and after the last. `ts` must be whole packets.
 /// `None` when `ts` has fewer than two PCRs.
 pub fn inject_tot(ts: &[u8], pts: Pts90k, at: Timestamp) -> Option<Vec<u8>> {
-    let packets: Vec<&[u8; PACKET_LEN]> = ts.chunks_exact(PACKET_LEN).map(|c| c.try_into().unwrap()).collect();
+    let (packets, _) = ts.as_chunks::<PACKET_LEN>();
     // (packet index, PCR in ticks after `pts`)
     let pcrs: Vec<(usize, i64)> = packets
         .iter()
@@ -53,13 +53,17 @@ pub fn inject_tot(ts: &[u8], pts: Pts90k, at: Timestamp) -> Option<Vec<u8>> {
         let ((i0, c0), (i1, c1)) = (pcrs[segment], pcrs[segment + 1]);
         let stc = c0 as i128 + (i as i128 - i0 as i128) * (c1 - c0) as i128 / (i1 - i0) as i128;
         let wall = at_ticks + stc;
-        let next = next.get_or_insert(wall.div_euclid(second) + i128::from(wall.rem_euclid(second) != 0));
+        let next =
+            next.get_or_insert(wall.div_euclid(second) + i128::from(wall.rem_euclid(second) != 0));
         while wall >= *next * second {
-            out.extend_from_slice(&tot_packet(Timestamp::from_second(*next as i64).ok()?, continuity)?);
+            out.extend_from_slice(&tot_packet(
+                Timestamp::from_second(*next as i64).ok()?,
+                continuity,
+            )?);
             continuity = continuity.wrapping_add(1);
             *next += 1;
         }
-        out.extend_from_slice(*packet);
+        out.extend_from_slice(packet);
     }
     Some(out)
 }
