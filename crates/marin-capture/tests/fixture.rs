@@ -7,7 +7,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use marin_buffer::{RingBuffer, Writer};
-use marin_capture::{Error, Meta, Session, Target, open_session, save};
+use marin_capture::{Error, Meta, Session, Target, file_name, open_session, save};
 use marin_core::{Pts90k, VideoFrame};
 use marin_ts::PACKET_LEN;
 
@@ -29,7 +29,10 @@ fn fixture() -> Vec<u8> {
 /// A buffer holding `copies` back-to-back copies of the fixture, as the looping fake Mirakurun
 /// sends it. The writer stays alive with the buffer.
 fn buffer(name: &str, copies: usize) -> (Writer, RingBuffer, u64) {
-    let ts = fixture();
+    buffer_of(name, &fixture(), copies)
+}
+
+fn buffer_of(name: &str, ts: &[u8], copies: usize) -> (Writer, RingBuffer, u64) {
     let path = std::env::temp_dir().join(format!("marin-capture-{}-{name}", std::process::id()));
     let packets = (ts.len() * copies / PACKET_LEN + 1) as u64;
     let (mut w, buf) = marin_buffer::create(&path, NonZeroU64::new(packets).unwrap()).unwrap();
@@ -268,4 +271,32 @@ fn a_pts_that_is_not_in_the_buffer_is_an_error() {
         ),
         Err(Error::NotInBuffer(_))
     ));
+}
+
+#[test]
+fn a_stream_with_a_tot_dates_the_field_and_names_the_file_by_it() {
+    let raw = fixture();
+    let pts0 = first_pts(&buffer("tot-plain", 1).1);
+    let start: jiff::Timestamp = "2026-12-05T21:00:00+09:00".parse().unwrap();
+    let ts = marin_ts::fixture::inject_tot(&raw, pts0, start).unwrap();
+    let (_w, buf, len) = buffer_of("tot", &ts, 1);
+
+    let target = field_pts(pts0, 301);
+    let s = session_at(&buf, target, len);
+    let time = s.broadcast_time(s.selected).unwrap();
+    let expected = start + jiff::SignedDuration::from_nanos(target.since(pts0) * 100_000 / 9);
+    let error_ms = time.duration_since(expected).as_secs_f64() * 1000.0;
+    assert!(
+        error_ms.abs() < 3.0,
+        "broadcast time {time} is {error_ms:.2} ms off"
+    );
+
+    let meta = Meta {
+        service: Some("マリンテレビ".into()),
+        broadcast_time: Some(time),
+        ..Meta::default()
+    };
+    let name = file_name(&meta, target, jiff::Timestamp::UNIX_EPOCH);
+    let want = format!("マリンテレビ_20261205_210005_{}.png", target.ticks() / 90);
+    assert_eq!(name.file_name().unwrap().to_str().unwrap(), want);
 }
