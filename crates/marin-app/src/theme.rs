@@ -27,6 +27,10 @@ pub const ACCENT: u32 = 0x3DB2FFFF;
 pub const ACCENT_SOFT: u32 = 0x3DB2FF2E;
 pub const LIVE: u32 = 0xFF453AFF;
 pub const WARN: u32 = 0xFFB340FF;
+/// The settings window's sidebar, page background and hairlines between rows.
+pub const SIDEBAR_BG: u32 = 0x111318FF;
+pub const CONTENT_BG: u32 = 0x16181EFF;
+pub const DIVIDER: u32 = 0xFFFFFF12;
 
 /// The type scale, in points.
 pub const CAPTION: f32 = 11.;
@@ -154,6 +158,67 @@ pub fn shadow(color: u32, y: f32, blur: f32) -> BoxShadow {
 /// A small heading over a group of settings or list items.
 pub fn section_label(text: impl Into<SharedString>) -> Div {
     div().text_size(px(CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT_3)).child(text.into())
+}
+
+/// Sets the saved UI font on `d`, so everything inside inherits it. `None` keeps the OS default.
+pub fn apply_ui_font(d: Div, settings: &crate::state::Settings) -> Div {
+    d.when_some(settings.ui_font.clone().filter(|f| !f.trim().is_empty()), |d, f| d.font_family(f))
+}
+
+/// One settings row: title and optional description on the left, the control on the right,
+/// with a hairline under it.
+pub fn setting_item(title: impl Into<SharedString>, description: Option<impl Into<SharedString>>, control: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .justify_between()
+        .items_center()
+        .gap(px(16.))
+        .py(px(12.))
+        .border_b_1()
+        .border_color(c(DIVIDER))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(div().text_size(px(BODY)).font_weight(FontWeight::MEDIUM).text_color(c(TEXT)).child(title.into()))
+                .children(description.map(|d| div().text_size(px(SMALL)).text_color(c(TEXT_2)).child(d.into()))),
+        )
+        .child(div().flex_none().flex().flex_row().items_center().gap(px(8.)).child(control))
+}
+
+/// `setting_item` for a wide control (a text field, a list): the control goes under the words.
+pub fn setting_block(title: impl Into<SharedString>, description: Option<impl Into<SharedString>>, control: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .py(px(12.))
+        .border_b_1()
+        .border_color(c(DIVIDER))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(div().text_size(px(BODY)).font_weight(FontWeight::MEDIUM).text_color(c(TEXT)).child(title.into()))
+                .children(description.map(|d| div().text_size(px(SMALL)).text_color(c(TEXT_2)).child(d.into()))),
+        )
+        .child(control)
+}
+
+/// A heading that opens a group of `setting_item` rows.
+pub fn setting_group_heading(text: impl Into<SharedString>) -> Div {
+    div()
+        .mt(px(24.))
+        .pb(px(6.))
+        .text_size(px(CAPTION))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(c(TEXT_3))
+        .child(text.into())
 }
 
 /// Left padding that clears the macOS traffic lights in a frameless title bar.
