@@ -202,5 +202,13 @@ pub fn label(text: &'static str) -> Div {
 }
 
 pub fn setting_row(text: &'static str, control: impl IntoElement) -> Div {
-    div().flex().flex_row().items_center().justify_between().gap(px(12.)).child(label(text)).child(control)
+    div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .child(label(text))
+        .child(control)
 }

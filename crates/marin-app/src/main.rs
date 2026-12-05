@@ -358,17 +358,26 @@ impl Marin {
         self.tune(window, cx);
     }
 
+    /// Snapshot of the player's current source, buffer, and displayed frame for opening or
+    /// updating the capture window.
+    pub fn current_capture_snapshot(&self) -> Option<(Meta, RingBuffer, Target)> {
+        let (Some(tuned), Some(current)) = (&self.tuned, &self.current) else { return None };
+        let meta = self.origin.capture_meta();
+        let target = Target { pts: current.pts, read_before: tuned.head.read_position.load(Ordering::Acquire) };
+        Some((meta, tuned.buffer.clone(), target))
+    }
+
     /// Decodes the session around the frame on screen on a background thread without pausing
-    /// playback, then opens a separate capture window when ready.
+    /// playback, then opens or updates the capture window when ready.
     pub fn capture(&mut self, cx: &App) {
         if self.opening_capture.is_some() {
             return;
         }
-        let (Mode::Watching, Some(tuned), Some(current)) = (&self.mode, &self.tuned, &self.current) else { return };
-        let meta = self.origin.capture_meta();
-        let target = Target { pts: current.pts, read_before: tuned.head.read_position.load(Ordering::Acquire) };
+        if !matches!(self.mode, Mode::Watching) {
+            return;
+        }
+        let Some((meta, buffer, target)) = self.current_capture_snapshot() else { return };
         println!("capture: shown pts={} read_before={}", target.pts.ticks(), target.read_before);
-        let buffer = tuned.buffer.clone();
         let capture_window = Duration::from_millis(u64::from(prefs::get(cx).clamped_capture_window_ms()));
         let bg_buffer = buffer.clone();
         let (tx, rx) = mpsc::channel();
@@ -400,7 +409,12 @@ impl Marin {
                     session.selected,
                     f[session.selected].pts.ticks()
                 );
-                let config = CaptureConfig { meta, buffer: Some(buffer), read_before: session.read_before() };
+                let config = CaptureConfig {
+                    meta,
+                    buffer: Some(buffer),
+                    read_before: session.read_before(),
+                    marin: cx.weak_entity(),
+                };
                 cx.defer(move |cx| {
                     CaptureWindow::open(session, config, cx);
                 });

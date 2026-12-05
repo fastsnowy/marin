@@ -156,6 +156,13 @@ const TEMPLATE_CHIPS: &[(&str, &str)] = &[
 ];
 
 impl SettingsWindow {
+    /// Opens the settings window (or brings it to front) on a specific category.
+    pub fn open_category(marin: WeakEntity<Marin>, category: Category, cx: &mut App) {
+        if let Some(handle) = Self::open(marin, cx) {
+            let _ = handle.update(cx, |this, _, cx| this.show(category, cx));
+        }
+    }
+
     /// Opens the settings window, or brings the open one to the front.
     pub fn open(marin: WeakEntity<Marin>, cx: &mut App) -> Option<WindowHandle<SettingsWindow>> {
         if let Some(open) = cx.windows().into_iter().find_map(|w| w.downcast::<SettingsWindow>()) {

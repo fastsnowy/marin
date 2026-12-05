@@ -82,12 +82,12 @@ pub const COMMANDS: &[Spec] = &[
     Spec { command: Command::ToggleAnime, context: "Guide && !Search", group: "番組表", label: "アニメのみ切替", defaults: &["a"], action: || Box::new(ToggleAnime) },
     Spec { command: Command::OpenSearch, context: "Guide && !Search", group: "番組表", label: "番組を検索", defaults: &["/"], action: || Box::new(OpenSearch) },
     // キャプチャ
-    Spec { command: Command::PrevFrame, context: "Capture", group: "キャプチャ", label: "前のフレーム", defaults: &["left"], action: || Box::new(PrevFrame) },
-    Spec { command: Command::NextFrame, context: "Capture", group: "キャプチャ", label: "次のフレーム", defaults: &["right"], action: || Box::new(NextFrame) },
-    Spec { command: Command::BackSecond, context: "Capture", group: "キャプチャ", label: "1秒戻る", defaults: &["pageup"], action: || Box::new(BackSecond) },
-    Spec { command: Command::ForwardSecond, context: "Capture", group: "キャプチャ", label: "1秒進む", defaults: &["pagedown"], action: || Box::new(ForwardSecond) },
-    Spec { command: Command::SaveFrame, context: "Capture", group: "キャプチャ", label: "フレームを保存", defaults: &["enter"], action: || Box::new(SaveFrame) },
-    Spec { command: Command::CloseCapture, context: "Capture", group: "キャプチャ", label: "キャプチャを閉じる", defaults: &["escape"], action: || Box::new(CloseCapture) },
+    Spec { command: Command::PrevFrame, context: "Capture && !Search", group: "キャプチャ", label: "前のフレーム", defaults: &["left"], action: || Box::new(PrevFrame) },
+    Spec { command: Command::NextFrame, context: "Capture && !Search", group: "キャプチャ", label: "次のフレーム", defaults: &["right"], action: || Box::new(NextFrame) },
+    Spec { command: Command::BackSecond, context: "Capture && !Search", group: "キャプチャ", label: "1秒戻る", defaults: &["pageup"], action: || Box::new(BackSecond) },
+    Spec { command: Command::ForwardSecond, context: "Capture && !Search", group: "キャプチャ", label: "1秒進む", defaults: &["pagedown"], action: || Box::new(ForwardSecond) },
+    Spec { command: Command::SaveFrame, context: "Capture && !Search", group: "キャプチャ", label: "フレームを保存", defaults: &["enter"], action: || Box::new(SaveFrame) },
+    Spec { command: Command::CloseCapture, context: "Capture && !Search", group: "キャプチャ", label: "キャプチャを閉じる", defaults: &["escape"], action: || Box::new(CloseCapture) },
 ];
 
 pub fn spec(command: Command) -> &'static Spec {
