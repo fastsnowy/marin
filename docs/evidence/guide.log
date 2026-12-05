@@ -1,0 +1,60 @@
+guide: loaded 138 programs for 6 services: fetch+parse 1 ms, build 0.1 ms, at 4 ms after launch
+tune: start http://127.0.0.1:40797/api/services/3273601024/stream at 121 ms after launch
+tune: response headers after 0 ms
+tune: first data after 1 ms
+tune: http://127.0.0.1:40797/api/services/3273601024/stream opened in 960 ms
+t=   1.0s pts=NaN clock=1.422 epoch=0 av_ms=NaN av_min=NaN av_max=NaN shown=0 dropped=0 dropped_total=0 decoded=8 decode_ms=1.23 convert_ms=0.71 upload_ms=NaN vq=8 aq_ms=949 out_latency_ms=13.7
+frame: first shown 1152 ms after launch
+t=   2.0s pts=2.418 clock=2.422 epoch=0 av_ms=-4.7 av_min=-8.9 av_max=-4.0 shown=58 dropped=2 dropped_total=2 decoded=60 decode_ms=3.01 convert_ms=1.19 upload_ms=3.62 vq=8 aq_ms=917 out_latency_ms=13.7
+guide: open band=GR viewport=1220x541 top=1796434200000 now=1796436799931 left=0 body_y=68 gutter=44 col_w=150 px_per_min=3 columns=3
+t=   3.0s pts=3.419 clock=3.439 epoch=0 av_ms=-11.2 av_min=-20.2 av_max=-3.6 shown=59 dropped=1 dropped_total=3 decoded=59 decode_ms=1.89 convert_ms=1.06 upload_ms=1.43 vq=8 aq_ms=853 out_latency_ms=13.7
+guide: frames=61 frame_ms avg=0.87 max=6.69 cells=15 top=1796434200000 left=0 band=GR anime=off
+t=   4.0s pts=4.436 clock=4.455 epoch=0 av_ms=-19.3 av_min=-20.1 av_max=-18.8 shown=61 dropped=0 dropped_total=3 decoded=61 decode_ms=3.24 convert_ms=1.40 upload_ms=0.00 vq=7 aq_ms=906 out_latency_ms=13.7
+guide: frames=60 frame_ms avg=0.66 max=1.48 cells=15 top=1796434200000 left=0 band=GR anime=off
+guide: scroll top=1796436000000 left=0
+t=   5.1s pts=5.454 clock=5.472 epoch=0 av_ms=-10.0 av_min=-19.2 av_max=-1.9 shown=59 dropped=2 dropped_total=5 decoded=61 decode_ms=1.67 convert_ms=0.87 upload_ms=0.00 vq=7 aq_ms=853 out_latency_ms=13.7
+guide: frames=59 frame_ms avg=0.65 max=2.98 cells=15 top=1796448000000 left=0 band=GR anime=off
+t=   6.1s pts=6.455 clock=6.472 epoch=0 av_ms=-17.3 av_min=-20.5 av_max=-16.7 shown=60 dropped=0 dropped_total=5 decoded=60 decode_ms=2.84 convert_ms=1.36 upload_ms=0.00 vq=7 aq_ms=810 out_latency_ms=13.7
+guide: frames=61 frame_ms avg=0.90 max=2.23 cells=15 top=1796448000000 left=0 band=GR anime=off
+guide: scroll top=1796434200000 left=0
+t=   7.1s pts=7.473 clock=7.488 epoch=0 av_ms=-16.0 av_min=-18.0 av_max=-4.6 shown=60 dropped=1 dropped_total=6 decoded=61 decode_ms=2.58 convert_ms=1.22 upload_ms=0.00 vq=7 aq_ms=864 out_latency_ms=13.7
+guide: anime emphasis on
+guide: frames=61 frame_ms avg=0.54 max=3.99 cells=15 top=1796434200000 left=0 band=GR anime=on
+t=   8.1s pts=8.474 clock=8.488 epoch=0 av_ms=-15.0 av_min=-16.7 av_max=-4.0 shown=59 dropped=1 dropped_total=7 decoded=60 decode_ms=2.28 convert_ms=1.12 upload_ms=0.00 vq=7 aq_ms=821 out_latency_ms=13.7
+guide: frames=61 frame_ms avg=0.89 max=1.46 cells=15 top=1796434200000 left=0 band=GR anime=on
+t=   9.1s pts=9.508 clock=9.522 epoch=0 av_ms=-14.2 av_min=-14.7 av_max=-13.6 shown=61 dropped=1 dropped_total=8 decoded=61 decode_ms=3.00 convert_ms=1.46 upload_ms=0.00 vq=6 aq_ms=853 out_latency_ms=13.7
+guide: search open
+guide: frames=59 frame_ms avg=0.57 max=1.09 cells=15 top=1796434200000 left=0 band=GR anime=on
+[mpegts @ 0x966e1ef80] Packet corrupt (stream = 0, dts = 1023897).
+t=  10.1s pts=10.509 clock=10.524 epoch=0 av_ms=-13.6 av_min=-20.6 av_max=-0.1 shown=60 dropped=0 dropped_total=8 decoded=61 decode_ms=1.44 convert_ms=0.82 upload_ms=0.00 vq=7 aq_ms=896 out_latency_ms=13.7
+guide: search "灯台" -> program 327360102456670 service 3273601024 start 1796437800000 灯台守のマリン #7「霧の夜に」
+guide: frames=63 frame_ms avg=0.84 max=19.39 cells=15 top=1796436000000 left=0 band=GR anime=on
+guide: search "灯台" -> program 327360102556670 service 3273601025 start 1796437800000 灯台守のマリン #7「霧の夜に」
+t=  11.1s pts=1.500 clock=1.512 epoch=1 av_ms=-13.5 av_min=-19.1 av_max=-4.3 shown=58 dropped=2 dropped_total=10 decoded=60 decode_ms=1.55 convert_ms=0.82 upload_ms=0.00 vq=7 aq_ms=864 out_latency_ms=13.7
+guide: search "灯台" -> program 327370103256670 service 3273701032 start 1796437800000 灯台守のマリン #7「霧の夜に」
+guide: frames=61 frame_ms avg=0.68 max=2.79 cells=15 top=1796436000000 left=0 band=GR anime=on
+t=  12.1s pts=2.501 clock=2.513 epoch=1 av_ms=-12.7 av_min=-16.8 av_max=-11.9 shown=60 dropped=0 dropped_total=10 decoded=60 decode_ms=2.21 convert_ms=1.12 upload_ms=0.00 vq=7 aq_ms=821 out_latency_ms=13.7
+guide: frames=61 frame_ms avg=1.14 max=1.74 cells=15 top=1796436000000 left=0 band=GR anime=on
+t=  13.1s pts=3.519 clock=3.528 epoch=1 av_ms=-11.7 av_min=-19.8 av_max=-9.6 shown=59 dropped=2 dropped_total=12 decoded=61 decode_ms=2.42 convert_ms=1.25 upload_ms=0.00 vq=7 aq_ms=768 out_latency_ms=13.7
+guide: search close
+guide: frames=60 frame_ms avg=0.69 max=1.50 cells=15 top=1796436000000 left=0 band=GR anime=on
+guide: scroll top=1796437800000 left=0
+t=  14.2s pts=4.536 clock=4.545 epoch=1 av_ms=-9.5 av_min=-16.2 av_max=-8.6 shown=61 dropped=0 dropped_total=12 decoded=61 decode_ms=1.42 convert_ms=0.75 upload_ms=0.00 vq=7 aq_ms=810 out_latency_ms=13.7
+guide: scroll top=1796439600000 left=0
+guide: frames=60 frame_ms avg=0.48 max=1.75 cells=15 top=1796439600000 left=0 band=GR anime=on
+guide: select program 327360102556790 潮騒ニュース
+t=  15.2s pts=5.537 clock=5.547 epoch=1 av_ms=-9.1 av_min=-15.3 av_max=-8.2 shown=60 dropped=0 dropped_total=12 decoded=60 decode_ms=1.68 convert_ms=0.91 upload_ms=0.00 vq=7 aq_ms=778 out_latency_ms=13.7
+guide: frames=60 frame_ms avg=0.97 max=4.52 cells=15 top=1796439600000 left=0 band=GR anime=on
+t=  16.2s pts=6.555 clock=6.563 epoch=1 av_ms=-8.8 av_min=-10.1 av_max=-8.2 shown=61 dropped=0 dropped_total=12 decoded=61 decode_ms=2.57 convert_ms=1.29 upload_ms=0.00 vq=7 aq_ms=821 out_latency_ms=13.7
+guide: frames=58 frame_ms avg=0.77 max=1.51 cells=15 top=1796439600000 left=0 band=GR anime=on
+guide: scroll top=1796434200000 left=0
+t=  17.2s pts=7.573 clock=7.578 epoch=1 av_ms=-7.1 av_min=-19.4 av_max=-5.5 shown=59 dropped=2 dropped_total=14 decoded=61 decode_ms=1.44 convert_ms=0.72 upload_ms=0.00 vq=7 aq_ms=768 out_latency_ms=13.7
+guide: tune 3273601025 from program 327360102556640
+tune: start http://127.0.0.1:40797/api/services/3273601025/stream at 17375 ms after launch
+tune: response headers after 0 ms
+tune: first data after 2 ms
+tune: http://127.0.0.1:40797/api/services/3273601025/stream opened in 858 ms
+t=  18.2s pts=1.467 clock=1.476 epoch=0 av_ms=-9.5 av_min=-9.5 av_max=-9.5 shown=3 dropped=0 dropped_total=14 decoded=0 decode_ms=0.00 convert_ms=0.00 upload_ms=1.65 vq=8 aq_ms=896 out_latency_ms=13.7
+t=  19.2s pts=2.468 clock=2.476 epoch=0 av_ms=-9.0 av_min=-9.5 av_max=-8.5 shown=60 dropped=0 dropped_total=14 decoded=60 decode_ms=3.13 convert_ms=1.43 upload_ms=4.16 vq=8 aq_ms=853 out_latency_ms=13.7
+t=  20.2s pts=3.485 clock=3.493 epoch=0 av_ms=-8.1 av_min=-11.8 av_max=-7.5 shown=61 dropped=0 dropped_total=14 decoded=60 decode_ms=3.43 convert_ms=1.52 upload_ms=4.23 vq=7 aq_ms=800 out_latency_ms=13.7
+t=  21.2s pts=4.503 clock=4.510 epoch=0 av_ms=-7.0 av_min=-7.5 av_max=-6.5 shown=61 dropped=0 dropped_total=14 decoded=62 decode_ms=3.50 convert_ms=1.56 upload_ms=4.47 vq=8 aq_ms=853 out_latency_ms=13.7
