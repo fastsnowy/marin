@@ -9,7 +9,7 @@ use gpui::{App, Div, Entity, PathPromptOptions, SharedString, div, prelude::*, p
 use crate::icons::Icon;
 use crate::prefs;
 use crate::search::SearchField;
-use crate::state::{CaptureSize, Format, MAX_JPEG_QUALITY, MIN_JPEG_QUALITY};
+use crate::state::{CaptureSize, Format, MAX_JPEG_QUALITY, MIN_JPEG_QUALITY, Settings};
 use crate::theme::{self, CAPTION, SMALL, TEXT, TEXT_2, TEXT_3, WARN};
 
 const CAPTURE_WINDOW_PRESETS: &[(u32, &str)] = &[(500, "±0.5秒"), (1000, "±1.0秒"), (2000, "±2.0秒"), (3000, "±3.0秒")];
@@ -142,29 +142,34 @@ pub fn capture_section(fields: &CaptureFields, cx: &App) -> Div {
 
 /// The folder field and its 参照 button. 参照 saves the picked folder right away.
 pub fn capture_dir_row(fields: &CaptureFields) -> Div {
-    let field = fields.dir.clone();
+    folder_row(&fields.dir, "capture-dir-browse", "キャプチャ保存先フォルダを選択", |s, path| s.capture_dir = Some(path))
+}
+
+/// A folder field and a 参照 button that saves the picked folder with `save`.
+pub fn folder_row(field: &Entity<SearchField>, browse_id: &'static str, prompt: &'static str, save: fn(&mut Settings, PathBuf)) -> Div {
+    let browse = field.clone();
     div()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(8.))
-        .child(div().flex_1().min_w_0().child(fields.dir.clone()))
-        .child(theme::button("capture-dir-browse", "参照...", Some(Icon::FolderOpen), false).on_click(move |_, _, cx: &mut App| browse_capture_dir(field.clone(), cx)))
+        .child(div().flex_1().min_w_0().child(field.clone()))
+        .child(theme::button(browse_id, "参照...", Some(Icon::FolderOpen), false).on_click(move |_, _, cx: &mut App| browse_dir(browse.clone(), prompt, save, cx)))
 }
 
-fn browse_capture_dir(field: Entity<SearchField>, cx: &mut App) {
+fn browse_dir(field: Entity<SearchField>, prompt: &'static str, save: fn(&mut Settings, PathBuf), cx: &mut App) {
     let receiver = cx.prompt_for_paths(PathPromptOptions {
         files: false,
         directories: true,
         multiple: false,
-        prompt: Some("キャプチャ保存先フォルダを選択".into()),
+        prompt: Some(prompt.into()),
     });
     cx.spawn(async move |cx| {
         let Ok(Ok(Some(paths))) = receiver.await else { return };
         let Some(path) = paths.into_iter().next() else { return };
         cx.update(|cx| {
             field.update(cx, |f, cx| f.set_text(path.display().to_string(), cx));
-            prefs::edit(cx, |s| s.capture_dir = Some(path));
+            prefs::edit(cx, |s| save(s, path));
         });
     })
     .detach();

@@ -1,0 +1,100 @@
+guide: loaded 144 programs for 6 services: fetch+parse 14 ms, build 0.2 ms, at 29 ms after launch
+logos: fetched 6
+tune: start http://127.0.0.1:40799/api/services/3273601024/stream at 740 ms after launch, 0 ms after the request
+plugins: loaded 0 from /var/folders/8y/hq1l1f2s2j12xqylxypx5dxr0000gn/T/marin-state.RBmdzPd18M/plugins (0 failed)
+startup: response_headers 0 ms 
+startup: first_bytes 2 ms len=24064
+startup: opened 240 ms bytes=24064
+tune: http://127.0.0.1:40799/api/services/3273601024/stream opened in 550 ms
+startup: first_video_packet 551 ms pts=129003
+startup: first_keyframe 551 ms pts=129003
+startup: audio_device 554 ms 
+startup: first_audio 555 ms pts=127083
+startup: first_decoded 568 ms 
+startup: first_deinterlaced 572 ms pts=129003
+startup: first_shown 712 ms pts=129003
+frame: first shown 1452 ms after launch
+startup: clock_started 714 ms pts=127083
+startup: first_due 782 ms pts=130505 clock=131963
+t=   1.0s pts=1.684 clock=1.700 epoch=0 av_ms=-13.0 av_min=-19.8 av_max=-0.2 shown=12 dropped=3 dropped_total=3 decoded=24 decode_ms=8.36 convert_ms=2.97 upload_ms=5.19 vq=8 aq_ms=672 out_latency_ms=13.7
+t=   2.0s pts=2.701 clock=2.722 epoch=0 av_ms=-14.6 av_min=-20.3 av_max=-0.1 shown=56 dropped=5 dropped_total=8 decoded=60 decode_ms=4.12 convert_ms=1.15 upload_ms=3.40 vq=7 aq_ms=608 out_latency_ms=13.7
+record: start path=target/check-record/recordings/2026-12-05 2226 マリンテレビ 港町ドキュメント.ts at=462480
+t=   3.0s pts=3.719 clock=3.733 epoch=0 av_ms=-13.6 av_min=-19.7 av_max=-0.4 shown=50 dropped=11 dropped_total=19 decoded=61 decode_ms=4.44 convert_ms=1.62 upload_ms=4.27 vq=7 aq_ms=565 out_latency_ms=13.7
+t=   4.1s pts=4.737 clock=4.750 epoch=0 av_ms=-12.6 av_min=-19.9 av_max=-0.4 shown=55 dropped=6 dropped_total=25 decoded=61 decode_ms=7.56 convert_ms=1.41 upload_ms=5.73 vq=7 aq_ms=608 out_latency_ms=13.7
+t=   5.1s pts=5.738 clock=5.754 epoch=0 av_ms=-13.2 av_min=-19.6 av_max=-5.3 shown=53 dropped=7 dropped_total=32 decoded=56 decode_ms=6.77 convert_ms=1.64 upload_ms=4.87 vq=3 aq_ms=565 out_latency_ms=13.7
+t=   6.1s pts=6.739 clock=6.763 epoch=0 av_ms=-12.9 av_min=-19.9 av_max=-4.7 shown=44 dropped=16 dropped_total=48 decoded=64 decode_ms=9.00 convert_ms=2.00 upload_ms=8.62 vq=7 aq_ms=522 out_latency_ms=13.7
+t=   7.1s pts=7.756 clock=7.768 epoch=0 av_ms=-11.5 av_min=-18.4 av_max=-0.9 shown=52 dropped=9 dropped_total=57 decoded=58 decode_ms=8.63 convert_ms=1.43 upload_ms=6.23 vq=4 aq_ms=576 out_latency_ms=13.7
+t=   8.1s pts=8.774 clock=8.790 epoch=0 av_ms=-21.7 av_min=-164.7 av_max=-5.4 shown=40 dropped=21 dropped_total=78 decoded=58 decode_ms=9.33 convert_ms=4.47 upload_ms=11.58 vq=1 aq_ms=522 out_latency_ms=13.7
+t=   9.1s pts=9.792 clock=9.800 epoch=0 av_ms=-35.8 av_min=-275.6 av_max=-6.5 shown=44 dropped=17 dropped_total=95 decoded=67 decode_ms=9.66 convert_ms=1.41 upload_ms=8.67 vq=7 aq_ms=576 out_latency_ms=13.7
+record: done path=target/check-record/recordings/2026-12-05 2226 マリンテレビ 港町ドキュメント.ts bytes=2497768 skipped=0 ended=stopped
+[mpegts @ 0x914918a00] Packet corrupt (stream = 0, dts = 1023897).
+t=  10.2s pts=10.826 clock=10.835 epoch=0 av_ms=-9.9 av_min=-18.2 av_max=-4.3 shown=45 dropped=17 dropped_total=112 decoded=60 decode_ms=10.35 convert_ms=2.63 upload_ms=9.62 vq=5 aq_ms=586 out_latency_ms=13.7
+t=  11.2s pts=1.817 clock=1.823 epoch=1 av_ms=-8.1 av_min=-16.9 av_max=-5.8 shown=53 dropped=7 dropped_total=119 decoded=62 decode_ms=6.49 convert_ms=1.29 upload_ms=5.29 vq=7 aq_ms=554 out_latency_ms=13.7
+t=  12.2s pts=2.818 clock=2.824 epoch=1 av_ms=-6.8 av_min=-13.6 av_max=-5.1 shown=59 dropped=1 dropped_total=120 decoded=60 decode_ms=4.43 convert_ms=1.22 upload_ms=4.23 vq=7 aq_ms=512 out_latency_ms=13.7
+record: start path=target/check-record/recordings/2026-12-05 2226 マリンテレビ 港町ドキュメント (2).ts at=3605088
+t=  13.2s pts=3.836 clock=3.840 epoch=1 av_ms=-7.1 av_min=-17.8 av_max=-3.8 shown=59 dropped=2 dropped_total=122 decoded=62 decode_ms=7.39 convert_ms=1.48 upload_ms=5.65 vq=8 aq_ms=458 out_latency_ms=13.7
+t=  14.2s pts=4.853 clock=4.863 epoch=1 av_ms=-9.5 av_min=-20.3 av_max=-2.8 shown=56 dropped=5 dropped_total=127 decoded=60 decode_ms=7.40 convert_ms=1.10 upload_ms=4.98 vq=7 aq_ms=608 out_latency_ms=13.7
+t=  15.2s pts=5.871 clock=5.873 epoch=1 av_ms=-10.2 av_min=-20.1 av_max=-1.7 shown=49 dropped=12 dropped_total=139 decoded=56 decode_ms=12.08 convert_ms=2.36 upload_ms=8.89 vq=2 aq_ms=554 out_latency_ms=13.7
+t=  16.2s pts=6.872 clock=6.890 epoch=1 av_ms=-5.7 av_min=-20.2 av_max=-1.1 shown=56 dropped=4 dropped_total=143 decoded=60 decode_ms=5.77 convert_ms=1.91 upload_ms=5.48 vq=2 aq_ms=501 out_latency_ms=13.7
+tune: start http://127.0.0.1:40799/api/services/3273601025/stream at 17304 ms after launch, 38 ms after the request
+record: done path=target/check-record/recordings/2026-12-05 2226 マリンテレビ 港町ドキュメント (2).ts bytes=1631464 skipped=0 ended=stream-ended
+startup: response_headers 2 ms 
+startup: first_bytes 3 ms len=8186
+startup: opened 4 ms bytes=8186
+tune: http://127.0.0.1:40799/api/services/3273601025/stream opened in 159 ms
+startup: audio_device 165 ms 
+startup: first_video_packet 233 ms pts=129003
+startup: first_keyframe 233 ms pts=129003
+startup: first_decoded 238 ms 
+startup: first_audio 345 ms pts=127083
+startup: first_deinterlaced 389 ms pts=129003
+startup: first_shown 402 ms pts=129003
+startup: clock_started 410 ms pts=127083
+startup: first_due 468 ms pts=130505 clock=131009
+t=  17.2s pts=1.650 clock=1.661 epoch=0 av_ms=-4.9 av_min=-14.4 av_max=-0.7 shown=25 dropped=1 dropped_total=144 decoded=0 decode_ms=0.00 convert_ms=0.00 upload_ms=4.96 vq=6 aq_ms=181 out_latency_ms=13.7
+t=  18.2s pts=2.668 clock=2.672 epoch=0 av_ms=-8.0 av_min=-17.8 av_max=-4.1 shown=60 dropped=1 dropped_total=145 decoded=62 decode_ms=8.80 convert_ms=1.37 upload_ms=4.71 vq=7 aq_ms=128 out_latency_ms=13.7
+t=  19.3s pts=3.702 clock=3.708 epoch=0 av_ms=-6.4 av_min=-18.4 av_max=-3.3 shown=53 dropped=9 dropped_total=154 decoded=60 decode_ms=8.96 convert_ms=1.61 upload_ms=5.90 vq=5 aq_ms=160 out_latency_ms=13.7
+t=  20.3s pts=4.703 clock=4.722 epoch=0 av_ms=-5.4 av_min=-18.8 av_max=-2.8 shown=59 dropped=1 dropped_total=155 decoded=62 decode_ms=5.33 convert_ms=1.44 upload_ms=4.17 vq=7 aq_ms=106 out_latency_ms=13.7
+record: start path=target/check-record/recordings/2026-12-05 2226 マリンテレビ2 港町ドキュメント.ts at=934172
+t=  21.3s pts=5.738 clock=5.739 epoch=0 av_ms=-5.5 av_min=-20.6 av_max=-1.1 shown=54 dropped=8 dropped_total=163 decoded=62 decode_ms=7.78 convert_ms=1.19 upload_ms=5.03 vq=7 aq_ms=266 out_latency_ms=13.7
+t=  22.3s pts=6.755 clock=6.763 epoch=0 av_ms=-5.0 av_min=-19.7 av_max=-0.0 shown=57 dropped=4 dropped_total=167 decoded=61 decode_ms=5.06 convert_ms=1.49 upload_ms=4.64 vq=7 aq_ms=202 out_latency_ms=13.7
+t=  23.4s pts=7.756 clock=7.776 epoch=0 av_ms=-9.5 av_min=-19.6 av_max=-0.5 shown=53 dropped=7 dropped_total=174 decoded=58 decode_ms=9.46 convert_ms=1.14 upload_ms=3.78 vq=5 aq_ms=149 out_latency_ms=13.7
+t=  24.4s pts=8.807 clock=8.812 epoch=0 av_ms=-11.8 av_min=-20.5 av_max=-0.2 shown=49 dropped=14 dropped_total=188 decoded=62 decode_ms=8.85 convert_ms=1.21 upload_ms=5.43 vq=4 aq_ms=170 out_latency_ms=13.7
+record: done path=target/check-record/recordings/2026-12-05 2226 マリンテレビ2 港町ドキュメント.ts bytes=1568860 skipped=0 ended=stopped
+t=  25.4s pts=9.842 clock=9.849 epoch=0 av_ms=-11.3 av_min=-19.5 av_max=-0.1 shown=55 dropped=7 dropped_total=195 decoded=62 decode_ms=8.58 convert_ms=1.14 upload_ms=5.22 vq=4 aq_ms=202 out_latency_ms=13.7
+# mouse: PASS ended=stopped streams=[audio video] video_s=4.97 bytes=1568860 file=2026-12-05 2226 マリンテレビ2 港町ドキュメント.ts
+logos: fetched 1
+guide: loaded 841 programs for 1 services: fetch+parse 13 ms, build 0.9 ms, at 18 ms after launch
+tune: start http://127.0.0.1:40800/api/services/3273601024/stream at 744 ms after launch, 0 ms after the request
+plugins: loaded 0 from /var/folders/8y/hq1l1f2s2j12xqylxypx5dxr0000gn/T/marin-state.RBmdzPd18M/plugins (0 failed)
+startup: response_headers 1 ms 
+startup: first_bytes 2 ms len=24064
+startup: opened 14 ms bytes=24064
+tune: http://127.0.0.1:40800/api/services/3273601024/stream opened in 403 ms
+startup: first_video_packet 404 ms pts=129003
+startup: first_keyframe 404 ms pts=129003
+startup: first_audio 406 ms pts=127083
+startup: audio_device 409 ms 
+startup: first_decoded 418 ms 
+startup: first_deinterlaced 422 ms pts=129003
+startup: first_shown 537 ms pts=129003
+frame: first shown 1282 ms after launch
+startup: clock_started 547 ms pts=127083
+startup: first_due 615 ms pts=130505 clock=131960
+t=   1.0s pts=1.850 clock=1.866 epoch=0 av_ms=-13.6 av_min=-17.6 av_max=-2.8 shown=23 dropped=2 dropped_total=2 decoded=33 decode_ms=5.89 convert_ms=2.11 upload_ms=5.57 vq=7 aq_ms=512 out_latency_ms=13.7
+t=   2.0s pts=2.868 clock=2.883 epoch=0 av_ms=-14.1 av_min=-20.4 av_max=-0.6 shown=55 dropped=6 dropped_total=8 decoded=61 decode_ms=8.49 convert_ms=1.15 upload_ms=3.15 vq=7 aq_ms=448 out_latency_ms=13.7
+t=   3.0s pts=3.869 clock=3.883 epoch=0 av_ms=-12.2 av_min=-19.9 av_max=-0.5 shown=56 dropped=4 dropped_total=12 decoded=60 decode_ms=7.48 convert_ms=1.20 upload_ms=3.92 vq=7 aq_ms=416 out_latency_ms=13.7
+t=   4.0s pts=4.887 clock=4.891 epoch=0 av_ms=-13.8 av_min=-20.6 av_max=-4.2 shown=58 dropped=3 dropped_total=15 decoded=61 decode_ms=5.12 convert_ms=1.07 upload_ms=3.14 vq=7 aq_ms=469 out_latency_ms=13.7
+record: start path=target/check-record/recordings/2026-12-05 2226 マリンテレビ 一分番組.ts at=1091716
+t=   5.1s pts=5.888 clock=5.903 epoch=0 av_ms=-12.9 av_min=-19.8 av_max=-2.4 shown=41 dropped=19 dropped_total=34 decoded=60 decode_ms=9.19 convert_ms=1.51 upload_ms=8.08 vq=7 aq_ms=416 out_latency_ms=13.7
+t=   6.1s pts=6.889 clock=6.907 epoch=0 av_ms=-13.0 av_min=-20.0 av_max=-1.6 shown=56 dropped=4 dropped_total=38 decoded=60 decode_ms=8.89 convert_ms=1.02 upload_ms=4.38 vq=7 aq_ms=373 out_latency_ms=13.7
+t=   7.1s pts=7.907 clock=7.920 epoch=0 av_ms=-12.5 av_min=-19.5 av_max=-1.3 shown=58 dropped=3 dropped_total=41 decoded=60 decode_ms=7.00 convert_ms=1.14 upload_ms=3.74 vq=6 aq_ms=426 out_latency_ms=13.7
+t=   8.1s pts=8.924 clock=8.938 epoch=0 av_ms=-11.6 av_min=-18.2 av_max=-8.8 shown=60 dropped=1 dropped_total=42 decoded=61 decode_ms=8.08 convert_ms=1.13 upload_ms=3.18 vq=6 aq_ms=373 out_latency_ms=13.7
+t=   9.1s pts=9.942 clock=9.950 epoch=0 av_ms=-8.9 av_min=-18.2 av_max=-7.7 shown=61 dropped=0 dropped_total=42 decoded=62 decode_ms=4.87 convert_ms=1.07 upload_ms=3.28 vq=7 aq_ms=426 out_latency_ms=13.7
+[mpegts @ 0xa0895cf00] Packet corrupt (stream = 0, dts = 1023897).
+t=  10.1s pts=10.943 clock=10.954 epoch=0 av_ms=-8.9 av_min=-17.0 av_max=-6.7 shown=60 dropped=0 dropped_total=42 decoded=58 decode_ms=6.05 convert_ms=1.03 upload_ms=2.93 vq=5 aq_ms=469 out_latency_ms=13.7
+t=  11.1s pts=1.934 clock=1.941 epoch=1 av_ms=-9.1 av_min=-19.8 av_max=-6.1 shown=59 dropped=1 dropped_total=43 decoded=62 decode_ms=7.53 convert_ms=1.71 upload_ms=4.50 vq=7 aq_ms=437 out_latency_ms=13.7
+t=  12.1s pts=2.952 clock=2.956 epoch=1 av_ms=-6.4 av_min=-11.5 av_max=-4.6 shown=59 dropped=2 dropped_total=45 decoded=61 decode_ms=2.82 convert_ms=1.01 upload_ms=3.67 vq=7 aq_ms=373 out_latency_ms=13.7
+t=  13.1s pts=3.969 clock=3.973 epoch=1 av_ms=-5.4 av_min=-16.2 av_max=-3.6 shown=61 dropped=0 dropped_total=45 decoded=61 decode_ms=5.35 convert_ms=1.10 upload_ms=3.19 vq=7 aq_ms=320 out_latency_ms=13.7
+record: done path=target/check-record/recordings/2026-12-05 2226 マリンテレビ 一分番組.ts bytes=3206340 skipped=0 ended=program-ended
+# program-end: PASS ended=program-ended streams=[audio video] video_s=10.04 stopped_at_second=00 bytes=3206340 file=2026-12-05 2226 マリンテレビ 一分番組.ts

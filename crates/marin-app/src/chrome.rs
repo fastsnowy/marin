@@ -16,7 +16,8 @@ use crate::model::Playback;
 use crate::plugin_ui;
 use crate::plugins;
 use crate::prefs;
-use crate::theme::{self, ACCENT, BODY, BORDER, CAPTION, FILL, FILL_ACTIVE, FILL_HOVER, LIVE, R_MD, R_SM, SMALL, TEXT, TEXT_2, TEXT_3, TITLE};
+use crate::record;
+use crate::theme::{self, ACCENT, BODY, BORDER, CAPTION, FILL, FILL_ACTIVE, FILL_HOVER, LIVE, R_MD, R_SM, SMALL, SURFACE, TEXT, TEXT_2, TEXT_3, TITLE};
 use crate::timeshift::{self, Goal, Timeline};
 use crate::{GuideState, Marin, Origin};
 
@@ -41,6 +42,53 @@ impl Marin {
                 .justify_between()
                 .child(top)
                 .child(bottom)
+                .into_any_element(),
+        )
+    }
+
+    /// The recording in the top bar: elapsed time and, when armed, the programme-end stop time.
+    /// It hides with the controls. Clicking it stops the recording.
+    fn render_record_pill(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+        let r = self.recording.as_ref()?;
+        let stop_at = record::stop_at(prefs::get(cx).record_stop_at_program_end, self.recording_program_end());
+        let label: SharedString = match stop_at {
+            _ if r.is_stopping() => "保存中...".into(),
+            Some(end) => format!("録画中 {} · {} で停止", record::elapsed_label(r.elapsed()), jst::hhmm(end)).into(),
+            None => format!("録画中 {}", record::elapsed_label(r.elapsed())).into(),
+        };
+        Some(
+            corner_pill()
+                .flex_none()
+                .id("record-pill")
+                .cursor_pointer()
+                .hover(|d| d.border_color(theme::c(LIVE)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_recording(cx)))
+                .child(div().size(px(8.)).rounded_full().bg(theme::c(LIVE)))
+                .child(label),
+        )
+    }
+
+    /// Pills in the top right corner, below the top bar: a notice and a capture being prepared.
+    pub fn render_corner(&self) -> Option<AnyElement> {
+        let notice = self.notice.as_ref().map(|(text, _)| {
+            corner_pill().max_w(px(520.)).child(theme::icon(Icon::Check, 13., ACCENT)).child(div().min_w_0().truncate().child(SharedString::from(text.clone())))
+        });
+        let capture = self.opening_capture.is_some().then(|| corner_pill().child(theme::icon(Icon::Camera, 13., ACCENT)).child("キャプチャを準備中..."));
+        if notice.is_none() && capture.is_none() {
+            return None;
+        }
+        Some(
+            div()
+                .absolute()
+                .top(px(64.))
+                .right(px(16.))
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(px(6.))
+                .children(notice)
+                .children(capture)
                 .into_any_element(),
         )
     }
@@ -92,6 +140,7 @@ impl Marin {
                         d.child(div().text_size(px(SMALL)).text_color(theme::c(TEXT_2)).truncate().child(subtitle))
                     }),
             )
+            .children(self.render_record_pill(cx))
             .children(self.enrich.render_pill())
             .when_some(self.status.clone(), |d, s| {
                 d.child(
@@ -297,6 +346,14 @@ impl Marin {
                             }
                         })),
                 )
+            })
+            .when(is_live_source, |d| {
+                let button = if self.recording.is_some() {
+                    theme::icon_button_in("btn-record", Icon::Square, 32., LIVE).bg(theme::c(0xFF453A2E))
+                } else {
+                    theme::icon_button("btn-record", Icon::Record, 32.)
+                };
+                d.child(button.on_click(cx.listener(|this, _, _, cx| this.toggle_recording(cx))))
             })
             .child(theme::icon_button("btn-capture", Icon::Camera, 32.).on_click(cx.listener(|this, _, _, cx| {
                 this.capture(cx);
@@ -709,6 +766,22 @@ impl Marin {
                 .into_any_element(),
         )
     }
+}
+
+fn corner_pill() -> gpui::Div {
+    div()
+        .px(px(12.))
+        .py(px(6.))
+        .rounded_full()
+        .bg(theme::c(SURFACE))
+        .border_1()
+        .border_color(theme::c(BORDER))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .text_size(px(CAPTION))
+        .text_color(theme::c(TEXT))
 }
 
 pub fn logo_box(image: Arc<RenderImage>, w: f32, h: f32) -> gpui::Div {

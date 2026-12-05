@@ -45,6 +45,11 @@ pub fn icon(icon: Icon, size: f32, color: u32) -> Svg {
 
 /// A round button holding one icon, for the bars and panel headers.
 pub fn icon_button(id: impl Into<ElementId>, glyph: Icon, size: f32) -> Stateful<Div> {
+    icon_button_in(id, glyph, size, TEXT)
+}
+
+/// `icon_button` with the icon drawn in `color`.
+pub fn icon_button_in(id: impl Into<ElementId>, glyph: Icon, size: f32, color: u32) -> Stateful<Div> {
     div()
         .id(id)
         .flex_none()
@@ -56,7 +61,7 @@ pub fn icon_button(id: impl Into<ElementId>, glyph: Icon, size: f32) -> Stateful
         .cursor_pointer()
         .hover(|d| d.bg(c(FILL_HOVER)))
         .active(|d| d.bg(c(FILL_ACTIVE)))
-        .child(icon(glyph, (size * 0.5).round(), TEXT))
+        .child(icon(glyph, (size * 0.5).round(), color))
 }
 
 /// A pill that toggles: filters, presets.

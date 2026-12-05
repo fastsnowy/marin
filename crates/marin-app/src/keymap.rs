@@ -20,7 +20,7 @@ use crate::state::Settings;
 use crate::{
     BackSecond, Capture, CloseCapture, CloseGuide, ClosePanel, CloseSearch, CopyFrame, ForwardSecond, GuideDown, GuideLeft, GuideNow, GuidePageDown,
     GuidePageUp, GuideRight, GuideUp, NextBand, NextChannel, NextFrame, OpenGuide, OpenSearch, PrevChannel, PrevFrame, SaveFrame, SearchNext,
-    SendToSink, ToggleAnime, TogglePause, TogglePluginStep, search, settings, setup,
+    SendToSink, ToggleAnime, TogglePause, TogglePluginStep, ToggleRecording, search, settings, setup,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -30,6 +30,7 @@ pub enum Command {
     PrevChannel,
     NextChannel,
     Capture,
+    ToggleRecording,
     OpenGuide,
     ClosePanel,
     CloseGuide,
@@ -89,6 +90,7 @@ pub const COMMANDS: &[Spec] = &[
     Spec { command: Command::PrevChannel, context: "Player", group: "再生", label: "前のチャンネル", defaults: &["up"], action: || Box::new(PrevChannel) },
     Spec { command: Command::NextChannel, context: "Player", group: "再生", label: "次のチャンネル", defaults: &["down"], action: || Box::new(NextChannel) },
     Spec { command: Command::Capture, context: "Player", group: "再生", label: "キャプチャを開く", defaults: &["c"], action: || Box::new(Capture) },
+    Spec { command: Command::ToggleRecording, context: "Player", group: "再生", label: "録画を開始/停止", defaults: &["r"], action: || Box::new(ToggleRecording) },
     Spec { command: Command::OpenGuide, context: "Player", group: "再生", label: "番組表を開く", defaults: &["g"], action: || Box::new(OpenGuide) },
     Spec { command: Command::ClosePanel, context: "Player", group: "再生", label: "パネルを閉じる", defaults: &["escape"], action: || Box::new(ClosePanel) },
     // 番組表
@@ -373,6 +375,7 @@ mod tests {
         assert_eq!(entries.len(), COMMANDS.iter().map(|s| s.defaults.len()).sum::<usize>());
         assert!(conflicts(&settings, None, os).is_empty());
         assert_eq!(effective_keys(&settings, Command::Capture), vec!["c"]);
+        assert_eq!(effective_keys(&settings, Command::ToggleRecording), vec!["r"]);
         assert_eq!(effective_keys(&settings, Command::CloseGuide), vec!["g", "escape"]);
         assert_eq!(effective_keys(&settings, Command::ClosePanel), vec!["escape"]);
         assert_eq!(effective_keys(&settings, Command::CloseCapture), vec!["escape"]);
