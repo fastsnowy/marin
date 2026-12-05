@@ -1,22 +1,45 @@
 name: FFmpeg (Windows)
 
-# Cross-compiles the LGPL FFmpeg that the Windows jobs link and ship (scripts/build-ffmpeg.sh) and
-# hands it on as the `ffmpeg-windows-x86_64` artifact, a tarball of the install prefix.
+# Ensures the LGPL FFmpeg for Windows x86_64 is ready: if the prebuilt archive matching
+# scripts/build-ffmpeg.sh already exists in the `ffmpeg-<version>` GitHub Release, this job
+# exits in a few seconds with `prebuilt=true` so the Windows job downloads it directly.
+# Otherwise (e.g. on a PR editing scripts/build-ffmpeg.sh before publishing), it cross-compiles
+# FFmpeg with mingw-w64 and uploads it as the `ffmpeg-windows-x86_64` workflow artifact.
 on:
   workflow_call:
+    outputs:
+      prebuilt:
+        description: "'true' when the matching archive is already published on GitHub Releases"
+        value: ${{ jobs.prepare.outputs.prebuilt }}
 
 permissions:
   contents: read
 
 jobs:
-  build:
-    name: Build FFmpeg (Windows x86_64)
+  prepare:
+    name: Prepare FFmpeg (Windows x86_64)
     runs-on: ubuntu-latest
+    outputs:
+      prebuilt: ${{ steps.check.outputs.prebuilt }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
 
-      - name: Restore FFmpeg build
+      - name: Check prebuilt FFmpeg release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if scripts/fetch-ffmpeg.sh has windows; then
+            echo "Found prebuilt $(scripts/fetch-ffmpeg.sh asset windows) in release $(scripts/fetch-ffmpeg.sh tag)"
+            echo "prebuilt=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Prebuilt $(scripts/fetch-ffmpeg.sh asset windows) not published yet; will build from source"
+            echo "prebuilt=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Restore FFmpeg build cache
+        if: steps.check.outputs.prebuilt != 'true'
         id: cache
         uses: actions/cache@v6.1.0
         with:
@@ -24,17 +47,19 @@ jobs:
           key: ffmpeg-windows-x86_64-${{ hashFiles('scripts/build-ffmpeg.sh') }}
 
       - name: Install mingw-w64 and nasm
-        if: steps.cache.outputs.cache-hit != 'true'
+        if: steps.check.outputs.prebuilt != 'true' && steps.cache.outputs.cache-hit != 'true'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-win32 binutils-mingw-w64-x86-64 nasm
 
       - name: Build FFmpeg
-        if: steps.cache.outputs.cache-hit != 'true'
+        if: steps.check.outputs.prebuilt != 'true' && steps.cache.outputs.cache-hit != 'true'
         run: scripts/build-ffmpeg.sh windows "$RUNNER_TEMP/ffmpeg"
 
       - name: Pack FFmpeg
+        if: steps.check.outputs.prebuilt != 'true'
         run: tar -czf ffmpeg-windows-x86_64.tar.gz -C "$RUNNER_TEMP/ffmpeg" .
 
       - name: Upload FFmpeg artifact
+        if: steps.check.outputs.prebuilt != 'true'
         uses: actions/upload-artifact@v7.0.2
         with:
           name: ffmpeg-windows-x86_64
