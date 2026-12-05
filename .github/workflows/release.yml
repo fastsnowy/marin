@@ -229,7 +229,9 @@ jobs:
           set -euo pipefail
           (cd release-assets && sha256sum marin-macos-arm64.tar.gz marin-windows-x86_64.zip marin-plugins.zip > SHA256SUMS.txt)
 
+      # Artifact attestations on private repositories require GitHub Enterprise Cloud.
       - name: Attest build provenance
+        if: ${{ !github.event.repository.private }}
         uses: actions/attest-build-provenance@v4.2.2
         with:
           subject-path: |
