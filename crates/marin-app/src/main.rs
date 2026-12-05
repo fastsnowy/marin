@@ -14,6 +14,7 @@ mod feed;
 mod grid;
 mod icons;
 mod jst;
+mod keymap;
 mod logos;
 mod meter;
 mod model;
@@ -40,8 +41,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Bounds, Context, Corners, ExternalPaths, FocusHandle, KeyBinding, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Render,
-    Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, canvas, div, point, prelude::*, px, size,
+    App, Bounds, Context, Corners, ExternalPaths, FocusHandle, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Render, Subscription,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, actions, canvas, div, point, prelude::*, px, size,
 };
 use marin_buffer::RingBuffer;
 use marin_capture::{Meta, Session, Target};
@@ -66,7 +67,7 @@ use tune::{Playhead, Source, Tuned};
 use ui_plugins::UiPlugins;
 use video::{Picture, fit};
 
-actions!(marin, [TogglePause, PrevChannel, NextChannel, Capture, PrevFrame, NextFrame, BackSecond, ForwardSecond, SaveFrame, CloseCapture]);
+actions!(marin, [TogglePause, PrevChannel, NextChannel, Capture, ClosePanel, PrevFrame, NextFrame, BackSecond, ForwardSecond, SaveFrame, CloseCapture]);
 actions!(guide, [OpenGuide, CloseGuide, GuideUp, GuideDown, GuidePageUp, GuidePageDown, GuideLeft, GuideRight, GuideNow, NextBand, ToggleAnime, OpenSearch, SearchNext, CloseSearch]);
 
 /// What the window plays from. Only a Mirakurun has channels to switch between.
@@ -552,7 +553,7 @@ impl Render for Marin {
             .on_action(cx.listener(|this, _: &PrevChannel, window, cx| this.step_channel(-1, window, cx)))
             .on_action(cx.listener(|this, _: &NextChannel, window, cx| this.step_channel(1, window, cx)))
             .on_action(cx.listener(|this, _: &Capture, _, cx| this.capture(cx)))
-            .on_action(cx.listener(|this, _: &CloseCapture, _, _| {
+            .on_action(cx.listener(|this, _: &ClosePanel, _, _| {
                 if this.channels_open {
                     this.channels_open = false;
                 } else if this.plugin_panel_open {
@@ -763,45 +764,6 @@ pub fn open_player(origin: Origin, logos: Logos, launched: Instant, cx: &mut App
     cx.activate(true);
 }
 
-fn bind_keys(cx: &mut App) {
-    let player = Some("Player");
-    let capture = Some("Capture");
-    let guide = Some("Guide && !Search");
-    let search = Some("Search");
-    cx.bind_keys([
-        KeyBinding::new("space", TogglePause, player),
-        KeyBinding::new("up", PrevChannel, player),
-        KeyBinding::new("down", NextChannel, player),
-        KeyBinding::new("c", Capture, player),
-        KeyBinding::new("escape", CloseCapture, player),
-        KeyBinding::new("escape", settings::CloseSettings, Some("SettingsWindow")),
-        KeyBinding::new("enter", setup::Start, Some("Setup")),
-        KeyBinding::new("left", PrevFrame, capture),
-        KeyBinding::new("right", NextFrame, capture),
-        KeyBinding::new("pageup", BackSecond, capture),
-        KeyBinding::new("pagedown", ForwardSecond, capture),
-        KeyBinding::new("enter", SaveFrame, capture),
-        KeyBinding::new("escape", CloseCapture, capture),
-        KeyBinding::new("g", OpenGuide, player),
-        KeyBinding::new("g", CloseGuide, guide),
-        KeyBinding::new("escape", CloseGuide, guide),
-        KeyBinding::new("up", GuideUp, guide),
-        KeyBinding::new("down", GuideDown, guide),
-        KeyBinding::new("pageup", GuidePageUp, guide),
-        KeyBinding::new("pagedown", GuidePageDown, guide),
-        KeyBinding::new("left", GuideLeft, guide),
-        KeyBinding::new("right", GuideRight, guide),
-        KeyBinding::new("home", GuideNow, guide),
-        KeyBinding::new("tab", NextBand, guide),
-        KeyBinding::new("a", ToggleAnime, guide),
-        KeyBinding::new("/", OpenSearch, guide),
-        KeyBinding::new("enter", SearchNext, Some("Guide && Search")),
-        KeyBinding::new("escape", CloseSearch, Some("Guide && Search")),
-        KeyBinding::new("backspace", search::Backspace, search),
-        KeyBinding::new(if cfg!(target_os = "macos") { "cmd-v" } else { "ctrl-v" }, search::Paste, search),
-    ]);
-}
-
 fn main() {
     let launched = Instant::now();
     let settings = state::load_settings();
@@ -815,7 +777,7 @@ fn main() {
     gpui_platform::application().with_assets(icons::Assets).run(move |cx: &mut App| {
         prefs::init(settings, out_override, cx);
         cx.set_global(plugins);
-        bind_keys(cx);
+        keymap::install(cx);
         // The run ends with the player, or with the setup window when it closes without one.
         cx.on_window_closed(|cx, _| {
             let running = cx.windows().iter().any(|w| w.downcast::<Marin>().is_some() || w.downcast::<SetupWindow>().is_some());

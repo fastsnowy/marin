@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
-    App, Context, Entity, ExternalPaths, FocusHandle, FontWeight, PathPromptOptions, Render, SharedString, Subscription, Task, TitlebarOptions,
-    WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions, actions, div, point, prelude::*, px, size,
+    App, Context, Entity, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent, MouseButton, PathPromptOptions, Render, SharedString, Subscription,
+    Task, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions, actions, div, point, prelude::*, px, size,
 };
 use marin_capture::{DEFAULT_TEMPLATE, Format, Meta, NameTemplate, Timestamp};
 use marin_core::Pts90k;
@@ -18,6 +18,7 @@ use marin_source::BaseUrl;
 
 use crate::Marin;
 use crate::icons::Icon;
+use crate::keymap::{self, Command};
 use crate::plugin_install::InstallPanel;
 use crate::plugins::{self, Plugins};
 use crate::prefs::{self, Prefs};
@@ -36,11 +37,19 @@ pub enum Category {
     Playback,
     Capture,
     FileName,
+    Keyboard,
     Plugins,
 }
 
 impl Category {
-    const ALL: [Category; 5] = [Category::Connection, Category::Playback, Category::Capture, Category::FileName, Category::Plugins];
+    const ALL: [Category; 6] = [
+        Category::Connection,
+        Category::Playback,
+        Category::Capture,
+        Category::FileName,
+        Category::Keyboard,
+        Category::Plugins,
+    ];
 
     fn label(self) -> &'static str {
         match self {
@@ -48,6 +57,7 @@ impl Category {
             Category::Playback => "再生・タイムシフト",
             Category::Capture => "キャプチャ",
             Category::FileName => "ファイル名",
+            Category::Keyboard => "キーボード",
             Category::Plugins => "プラグイン",
         }
     }
@@ -58,6 +68,7 @@ impl Category {
             Category::Playback => Icon::Play,
             Category::Capture => Icon::Camera,
             Category::FileName => Icon::FilePlus,
+            Category::Keyboard => Icon::Sliders,
             Category::Plugins => Icon::Plugin,
         }
     }
@@ -108,6 +119,8 @@ pub struct SettingsWindow {
     template_field: Entity<SearchField>,
     connection: Probe,
     capture: CaptureFields,
+    /// When set, the next key-down in the settings window becomes a binding for this command.
+    recording: Option<Command>,
     plugin_forms: HashMap<PluginId, PluginSettingsForm>,
     pub(crate) install: InstallPanel,
     _observers: [Subscription; 3],
@@ -214,6 +227,7 @@ impl SettingsWindow {
             template_field,
             connection: Probe::Idle,
             capture: CaptureFields::new(cx),
+            recording: None,
             plugin_forms: HashMap::new(),
             install: InstallPanel::new(cx),
             _observers: [
@@ -232,9 +246,34 @@ impl SettingsWindow {
     pub(crate) fn show(&mut self, category: Category, cx: &mut Context<Self>) {
         if self.category != category {
             self.category = category;
+            self.recording = None;
             println!("settings: category {category:?}");
             cx.notify();
         }
+    }
+
+    fn on_capture_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cmd) = self.recording else { return };
+        cx.stop_propagation();
+        window.prevent_default();
+        if ev.keystroke.key.is_empty() {
+            return;
+        }
+        if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.modified() {
+            self.recording = None;
+            cx.notify();
+            return;
+        }
+        let raw = ev.keystroke.unparse(cx.platform_info().os);
+        prefs::edit(cx, |s| {
+            let mut keys = keymap::effective_keys(s, cmd);
+            if !keys.contains(&raw) {
+                keys.push(raw);
+            }
+            keymap::set_keys(s, cmd, keys);
+        });
+        self.recording = None;
+        cx.notify();
     }
 
     /// Tests the URL in the field and saves it once it answers; the player then switches to it.
@@ -562,6 +601,210 @@ impl SettingsWindow {
                     .child(div().flex().flex_row().flex_wrap().gap(px(6.)).children(chips)),
             )
     }
+
+    fn render_keyboard(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let os = cx.platform_info().os;
+        let settings = prefs::get(cx);
+        let all_conflicts = keymap::conflicts(settings, os);
+        let has_any_override = !settings.keys.is_empty();
+
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(
+                div()
+                    .text_size(px(SMALL))
+                    .text_color(theme::c(TEXT_2))
+                    .child("変更はプレーヤー・番組表・キャプチャにすぐ反映されます。+ を押してから割り当てたいキーを押してください。"),
+            )
+            .when(has_any_override, |d| {
+                d.child(
+                    theme::button("keys-reset-all", "すべてデフォルトに戻す", Some(Icon::Back), false)
+                        .h(px(28.))
+                        .px(px(10.))
+                        .on_click(|_, _, cx: &mut App| prefs::edit(cx, |s| s.keys.clear())),
+                )
+            });
+
+        let groups = keymap::GROUPS.iter().map(|&group_name| {
+            let rows = keymap::COMMANDS.iter().filter(|s| s.group == group_name).map(|spec| {
+                let cmd = spec.command;
+                let keys = keymap::effective_keys(settings, cmd);
+                let overridden = keymap::is_overridden(settings, cmd);
+                let recording_this = self.recording == Some(cmd);
+                let row_conflicts = all_conflicts.get(&cmd);
+
+                let chips = keys.iter().enumerate().map(|(idx, raw)| {
+                    let display = keymap::format_key(raw, os);
+                    let conflicted = row_conflicts.is_some_and(|list| list.iter().any(|(k, _)| k == raw));
+                    let raw_to_remove = raw.clone();
+                    div()
+                        .id(("key-chip", (cmd as usize) * 32 + idx))
+                        .flex_none()
+                        .h(px(26.))
+                        .pl(px(9.))
+                        .pr(px(5.))
+                        .rounded(px(R_SM))
+                        .border_1()
+                        .bg(theme::c(if conflicted { 0xFFB34024 } else { FILL }))
+                        .border_color(theme::c(if conflicted { WARN } else { BORDER }))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(SMALL))
+                        .text_color(theme::c(if conflicted { WARN } else { TEXT }))
+                        .child(SharedString::from(display))
+                        .child(
+                            div()
+                                .id(("key-del", (cmd as usize) * 32 + idx))
+                                .size(px(16.))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|d| d.bg(theme::c(FILL_HOVER)))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |_, _, cx: &mut App| {
+                                    let remove = raw_to_remove.clone();
+                                    prefs::edit(cx, |s| {
+                                        let mut cur = keymap::effective_keys(s, cmd);
+                                        cur.retain(|k| k != &remove);
+                                        keymap::set_keys(s, cmd, cur);
+                                    });
+                                })
+                                .child(theme::icon(Icon::Close, 10., TEXT_2)),
+                        )
+                });
+
+                let add_control = if recording_this {
+                    div()
+                        .id(("key-rec", cmd as usize))
+                        .flex_none()
+                        .h(px(26.))
+                        .px(px(10.))
+                        .rounded(px(R_SM))
+                        .bg(theme::c(theme::ACCENT_SOFT))
+                        .border_1()
+                        .border_color(theme::c(ACCENT))
+                        .flex()
+                        .items_center()
+                        .text_size(px(SMALL))
+                        .text_color(theme::c(TEXT))
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.recording = None;
+                            cx.notify();
+                        }))
+                        .child("キーを押してください…")
+                } else {
+                    div()
+                        .id(("key-add", cmd as usize))
+                        .flex_none()
+                        .h(px(26.))
+                        .px(px(9.))
+                        .rounded(px(R_SM))
+                        .bg(theme::c(FILL))
+                        .border_1()
+                        .border_color(theme::c(BORDER))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(BODY))
+                        .text_color(theme::c(TEXT_2))
+                        .cursor_pointer()
+                        .hover(|d| d.bg(theme::c(FILL_HOVER)).text_color(theme::c(TEXT)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.recording = Some(cmd);
+                            window.focus(&this.focus, cx);
+                            cx.notify();
+                        }))
+                        .child("+")
+                };
+
+                let conflict_note = row_conflicts.map(|list| {
+                    let msg = list
+                        .iter()
+                        .map(|(k, others)| {
+                            let names: Vec<&str> = others.iter().map(|c| keymap::spec(*c).label).collect();
+                            format!("{} が「{}」と競合しています", keymap::format_key(k, os), names.join("・"))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" / ");
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_size(px(CAPTION))
+                        .text_color(theme::c(WARN))
+                        .child(theme::icon(Icon::Alert, 12., WARN))
+                        .child(SharedString::from(msg))
+                });
+
+                div()
+                    .py(px(8.))
+                    .px(px(10.))
+                    .rounded(px(R_SM))
+                    .bg(theme::c(0xFFFFFF05))
+                    .border_1()
+                    .border_color(theme::c(if row_conflicts.is_some() { WARN } else { BORDER }))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(div().text_size(px(BODY)).text_color(theme::c(TEXT)).child(spec.label))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap(px(6.))
+                                    .children(chips)
+                                    .when(keys.is_empty() && !recording_this, |d| {
+                                        d.child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).child("未割り当て"))
+                                    })
+                                    .child(add_control)
+                                    .when(overridden, |d| {
+                                        d.child(
+                                            theme::icon_button(("key-reset", cmd as usize), Icon::Back, 24.)
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                .on_click(move |_, _, cx: &mut App| {
+                                                    prefs::edit(cx, |s| {
+                                                        s.keys.remove(&cmd);
+                                                    });
+                                                }),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .children(conflict_note)
+            });
+
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(theme::section_label(group_name))
+                .children(rows)
+        });
+
+        div().flex().flex_col().gap(px(16.)).child(header).children(groups)
+    }
 }
 
 impl Render for SettingsWindow {
@@ -571,6 +814,7 @@ impl Render for SettingsWindow {
             Category::Playback => self.render_playback(cx),
             Category::Capture => prefs_ui::capture_section(&self.capture, cx),
             Category::FileName => self.render_filename(cx),
+            Category::Keyboard => self.render_keyboard(cx),
             Category::Plugins => self.render_plugins_section(cx),
         };
         let title = div()
@@ -591,6 +835,13 @@ impl Render for SettingsWindow {
             .text_color(theme::c(TEXT))
             .track_focus(&self.focus)
             .key_context("SettingsWindow")
+            .capture_key_down(cx.listener(Self::on_capture_key_down))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if this.recording.is_some() {
+                    this.recording = None;
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(|_, _: &CloseSettings, window, _| window.remove_window()))
             .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(theme::c(0x182230FF)))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.install_dropped(paths.paths(), cx)))

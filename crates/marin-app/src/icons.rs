@@ -59,6 +59,7 @@ icons! {
     Download => "download",
     FilePlus => "file-plus",
     Paste => "clipboard-paste",
+    Sliders => "sliders-horizontal",
 }
 
 pub struct Assets;

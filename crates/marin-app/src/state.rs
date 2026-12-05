@@ -4,11 +4,14 @@
 //! `MARIN_STATE_DIR` overrides the folder, so check scripts start from a known channel and
 //! default settings, and find plugins in `$MARIN_STATE_DIR/plugins`.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use marin_plugin_host::PipelineConfig;
 use marin_source::{BaseUrl, ServiceItemId};
 use serde::{Deserialize, Serialize};
+
+use crate::keymap::Command;
 
 const LAST_SERVICE: &str = "last-service";
 const SETTINGS: &str = "settings.json";
@@ -118,6 +121,8 @@ pub struct Settings {
     pub capture_window_ms: u32,
     /// The plugin extensions that run on a capture, in order per stage.
     pub pipeline: PipelineConfig,
+    /// Keyboard shortcut overrides; absent commands use defaults, an empty list unbinds.
+    pub keys: BTreeMap<Command, Vec<String>>,
 }
 
 impl Settings {
@@ -180,6 +185,7 @@ impl Default for Settings {
             controls_hide_ms: DEFAULT_CONTROLS_HIDE_MS,
             capture_window_ms: DEFAULT_CAPTURE_WINDOW_MS,
             pipeline: PipelineConfig::default(),
+            keys: BTreeMap::new(),
         }
     }
 }
