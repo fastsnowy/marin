@@ -556,6 +556,12 @@ impl SettingsWindow {
                     )
                     .child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).truncate().child(record_in_use)),
             )
+            .child(prefs_ui::setting_row(
+                "番組終了で録画を停止",
+                theme::switch("record-stop-at-program-end", prefs::get(cx).record_stop_at_program_end).on_click(cx.listener(|_, _, _, cx| {
+                    prefs::edit(cx, |s| s.record_stop_at_program_end = !s.record_stop_at_program_end);
+                })),
+            ))
             .child(
                 div()
                     .pt(px(12.))

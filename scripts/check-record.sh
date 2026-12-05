@@ -6,7 +6,9 @@
 #   2. R, then Down (next channel) ends the recording with ended=stream-ended, and that file has
 #      a video and an audio stream too,
 #   3. with the mouse: clicking the record button in the bottom bar starts a recording, and
-#      clicking the 録画中 pill in the top right stops it with ended=stopped.
+#      clicking the 録画中 pill in the top right stops it with ended=stopped,
+#   4. with 番組終了で録画を停止 on and a fake whose programmes last one minute, R pressed in the
+#      last seconds of a minute ends the recording at the minute with ended=program-ended.
 # Recordings go to a scratch folder through $MARIN_STATE_DIR/settings.json and are deleted at the
 # end. The log and screenshots (the pill with the controls hidden, the bar while recording, the
 # saved notice) go to the out dir. Keys go through System
@@ -29,8 +31,8 @@ rec_dir="$work/recordings"
 rm -rf "$rec_dir"
 printf '{"record_dir": "%s"}\n' "$rec_dir" > "$MARIN_STATE_DIR/settings.json"
 
-app_pid=; fake_pid=
-cleanup() { kill $app_pid $fake_pid 2>/dev/null || true; rm -rf "$rec_dir"; }
+app_pid=; fake_pid=; fake2_pid=
+cleanup() { kill $app_pid $fake_pid $fake2_pid 2>/dev/null || true; rm -rf "$rec_dir"; }
 trap cleanup EXIT
 start_fake "$addr" "$ts"
 
@@ -113,6 +115,52 @@ verdict=PASS
 [ "$e3" = stopped ] && [ "$s3" = "audio video" ] || verdict=FAIL
 awk -v v="$v3" 'BEGIN { exit !(v >= 2) }' || verdict=FAIL
 summary="mouse: $verdict ended=$e3 streams=[$s3] video_s=$v3 bytes=$(stat -f%z "$p3") file=$(basename "$p3")"
+echo "# $summary" >> "$log"; echo "$summary"
+[ "$verdict" = PASS ] || status=1
+
+kill "$app_pid"; wait "$app_pid" 2>/dev/null || true; app_pid=
+
+# 4. Stop at the programme's end. One service whose programmes start on every whole minute.
+cat > "$work/one-minute.toml" <<'EOF2'
+event_interval_ms = 1000
+
+[[services]]
+network_id = 32736
+service_id = 1024
+name = "マリンテレビ"
+channel_type = "GR"
+channel = "27"
+
+[[tuners]]
+name = "fake-gr-0"
+types = ["GR"]
+
+[[schedule]]
+name = "一分番組"
+description = "一分で終わる。"
+minutes = 1
+genre = [0, 0]
+EOF2
+printf '{"record_dir": "%s", "record_stop_at_program_end": true}\n' "$rec_dir" > "$MARIN_STATE_DIR/settings.json"
+addr2=127.0.0.1:40800
+target/release/fake-mirakurun --listen "$addr2" --ts "$ts" --config "$work/one-minute.toml" > /dev/null 2>&1 & fake2_pid=$!
+for _ in $(seq 50); do curl -sf "http://$addr2/api/services" > /dev/null && break; sleep 0.1; done
+"$bin" --mirakurun "http://$addr2" >> "$log" 2>&1 & app_pid=$!
+wait_for_count "$log" "guide: loaded" 2 20
+# Start between :50 and :54 of a minute, so the programme on air ends a few seconds in. Entering
+# later than :54 waits for the next minute, so R never lands on the far side of the boundary.
+until sec=$((10#$(date +%S))); [ "$sec" -ge 50 ] && [ "$sec" -le 54 ]; do sleep 0.5; done
+press "$app_pid" $K_R "$log" "record: start"
+sleep 1
+shot "$out/record-program-end.png" || true
+wait_for_count "$log" "^record: done " 4 20
+p4=$(done_path 4); e4=$(done_ended 4); s4=$(streams "$p4"); v4=$(video_secs "$p4")
+stopped_at=$(date +%S)
+verdict=PASS
+[ "$e4" = program-ended ] && [ "$s4" = "audio video" ] || verdict=FAIL
+# Stopped within a few seconds after the minute turned, not before it.
+[ "$((10#$stopped_at))" -lt 15 ] || verdict=FAIL
+summary="program-end: $verdict ended=$e4 streams=[$s4] video_s=$v4 stopped_at_second=$stopped_at bytes=$(stat -f%z "$p4") file=$(basename "$p4")"
 echo "# $summary" >> "$log"; echo "$summary"
 [ "$verdict" = PASS ] || status=1
 

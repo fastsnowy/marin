@@ -393,9 +393,13 @@ impl Marin {
         let Some(tuned) = self.tuned.as_ref().filter(|t| t.live) else { return };
         let start = record::start_point(&tuned.buffer, self.shown(tuned));
         let meta = self.origin.capture_meta();
+        let program = self.live().and_then(|live| live.on_air_program(&live.service)).map(|p| p.id);
         let name = record::file_name(start.broadcast_ms.unwrap_or_else(now_ms), meta.service.as_deref(), meta.program.as_deref());
         match Recording::start(&tuned.buffer, start.offset, prefs::record_dir(cx).join(name)) {
-            Ok(recording) => self.recording = Some(recording),
+            Ok(mut recording) => {
+                recording.program = program;
+                self.recording = Some(recording);
+            }
             Err(e) => {
                 eprintln!("marin: record: {e}");
                 self.status = Some(format!("録画を開始できません: {e}"));
@@ -403,7 +407,19 @@ impl Marin {
         }
     }
 
-    fn poll_recording(&mut self) {
+    /// The end of the programme being recorded, per the guide as it is now: SSE updates can move it.
+    pub fn recording_program_end(&self) -> Option<marin_guide::Millis> {
+        let id = self.recording.as_ref()?.program?;
+        self.live()?.guide.find(id).and_then(record::program_end)
+    }
+
+    fn poll_recording(&mut self, cx: &App) {
+        let (end, enabled) = (self.recording_program_end(), prefs::get(cx).record_stop_at_program_end);
+        if let Some(recording) = self.recording.as_mut().filter(|r| !r.is_stopping())
+            && record::should_stop(now_ms(), end, enabled)
+        {
+            recording.stop_at_program_end();
+        }
         if !self.recording.as_ref().is_some_and(Recording::is_finished) {
             return;
         }
@@ -572,7 +588,7 @@ impl Render for Marin {
         self.poll_tuning(cx);
         self.poll_seeking(cx);
         self.poll_capture(cx);
-        self.poll_recording();
+        self.poll_recording(cx);
         plugins::poll(cx);
         self.logos.poll();
         if let Origin::Mirakurun(live) = &mut self.origin {

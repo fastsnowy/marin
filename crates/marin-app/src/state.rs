@@ -100,6 +100,8 @@ pub struct Settings {
     pub capture_dir: Option<PathBuf>,
     /// Where recordings go; `None` is `~/Movies/marin` (macOS) or `~/Videos/marin`.
     pub record_dir: Option<PathBuf>,
+    /// Whether a recording stops when the programme on air at its start ends.
+    pub record_stop_at_program_end: bool,
     /// Relative path template for saved captures, parsed where used.
     pub file_name_template: String,
     pub format: Format,
@@ -179,6 +181,7 @@ impl Default for Settings {
             mirakurun: None,
             capture_dir: None,
             record_dir: None,
+            record_stop_at_program_end: false,
             file_name_template: marin_capture::DEFAULT_TEMPLATE.to_owned(),
             format: Format::Png,
             jpeg_quality: DEFAULT_JPEG_QUALITY,
@@ -271,6 +274,7 @@ mod tests {
         assert!(partial.copy_on_save);
         assert_eq!(partial.buffer_dir, None);
         assert_eq!(partial.record_dir, None);
+        assert!(!partial.record_stop_at_program_end);
         assert_eq!(partial.seek_step_secs, DEFAULT_SEEK_STEP_SECS);
         assert_eq!(partial.controls_hide_ms, DEFAULT_CONTROLS_HIDE_MS);
     }

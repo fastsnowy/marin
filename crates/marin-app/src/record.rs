@@ -15,16 +15,21 @@ use std::time::{Duration, Instant};
 use marin_buffer::{AtEnd, RingBuffer, TsStream};
 use marin_core::Pts90k;
 use marin_guide::Millis;
+use marin_source::{Program, ProgramId};
 
 use crate::jst;
 
 /// A recording in progress. Dropping it stops the copy and waits for the thread.
 pub struct Recording {
     pub path: PathBuf,
+    /// The programme on air when the recording started, for stopping at its end.
+    pub program: Option<ProgramId>,
     started: Instant,
     /// Bytes in the file so far.
     written: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
+    /// What a stop means in the summary: the user's, or the programme's end.
+    stopped_by: EndReason,
     thread: Option<JoinHandle<Result<Summary, String>>>,
 }
 
@@ -34,21 +39,24 @@ pub struct Summary {
     pub bytes: u64,
     /// Bytes the buffer overwrote before the copy read them.
     pub skipped: u64,
-    pub ended: Ended,
+    pub ended: EndReason,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Ended {
+pub enum EndReason {
     Stopped,
+    /// Stopped because the programme on air at the start ended.
+    ProgramEnded,
     /// The writer closed: a channel change, or the server ended the stream.
     StreamEnded,
 }
 
-impl Ended {
+impl EndReason {
     fn label(self) -> &'static str {
         match self {
-            Ended::Stopped => "stopped",
-            Ended::StreamEnded => "stream-ended",
+            EndReason::Stopped => "stopped",
+            EndReason::ProgramEnded => "program-ended",
+            EndReason::StreamEnded => "stream-ended",
         }
     }
 }
@@ -72,7 +80,7 @@ impl Recording {
                 .map_err(|e| e.to_string())?
         };
         println!("record: start path={} at={at}", path.display());
-        Ok(Recording { path, started: Instant::now(), written, stop, thread: Some(thread) })
+        Ok(Recording { path, program: None, started: Instant::now(), written, stop, stopped_by: EndReason::Stopped, thread: Some(thread) })
     }
 
     pub fn elapsed(&self) -> Duration {
@@ -87,6 +95,12 @@ impl Recording {
     /// after, without blocking the caller.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
+    }
+
+    /// `stop`, reported as the programme's end.
+    pub fn stop_at_program_end(&mut self) {
+        self.stopped_by = EndReason::ProgramEnded;
+        self.stop();
     }
 
     pub fn is_stopping(&self) -> bool {
@@ -108,6 +122,8 @@ impl Recording {
             Some(thread) => thread.join().unwrap_or_else(|_| Err("the record thread panicked".into())),
             None => Err("already finished".into()),
         };
+        let stopped_by = self.stopped_by;
+        let result = result.map(|s| Summary { ended: if s.ended == EndReason::Stopped { stopped_by } else { s.ended }, ..s });
         match &result {
             Ok(s) => println!("record: done path={} bytes={} skipped={} ended={}", s.path.display(), s.bytes, s.skipped, s.ended.label()),
             Err(e) => eprintln!("marin: record {}: {e}", self.path.display()),
@@ -127,14 +143,14 @@ impl Drop for Recording {
 /// Copies `stream` into `out` until the stream ends or `stop` is set while it waits for data.
 /// Each chunk goes straight to the file, so a crash loses at most one chunk. Returns the bytes
 /// skipped where the buffer lapped the copy.
-fn copy(mut stream: TsStream, out: &mut File, stop: &AtomicBool, written: &AtomicU64) -> Result<(u64, Ended), String> {
+fn copy(mut stream: TsStream, out: &mut File, stop: &AtomicBool, written: &AtomicU64) -> Result<(u64, EndReason), String> {
     let position = stream.position();
     let mut read_to = position.load(Ordering::Acquire);
     let mut skipped = 0;
     let mut chunk = vec![0; 188 * 1024];
     loop {
         match stream.read(&mut chunk) {
-            Ok(0) => return Ok((skipped, Ended::StreamEnded)),
+            Ok(0) => return Ok((skipped, EndReason::StreamEnded)),
             Ok(n) => {
                 out.write_all(&chunk[..n]).map_err(|e| format!("write: {e}"))?;
                 written.fetch_add(n as u64, Ordering::Release);
@@ -146,7 +162,7 @@ fn copy(mut stream: TsStream, out: &mut File, stop: &AtomicBool, written: &Atomi
                 skipped += now.saturating_sub(read_to);
                 read_to = read_to.max(now);
                 if stop.load(Ordering::Acquire) {
-                    return Ok((skipped, Ended::Stopped));
+                    return Ok((skipped, EndReason::Stopped));
                 }
             }
             Err(e) => return Err(format!("buffer: {e}")),
@@ -193,6 +209,22 @@ pub fn start_point(buffer: &RingBuffer, shown: Option<(Pts90k, u64)>) -> StartPo
             None => StartPoint { offset: oldest, broadcast_ms: None },
         }
     })
+}
+
+/// When `program` ends, if the guide knows. Mirakurun gives a programme whose end is not
+/// decided yet a duration of 1 ms.
+pub fn program_end(program: &Program) -> Option<Millis> {
+    (program.duration > 1).then(|| program.end_at())
+}
+
+/// When a recording stops by itself: at its programme's end, if the option is on and the end is
+/// known.
+pub fn stop_at(enabled: bool, program_end: Option<Millis>) -> Option<Millis> {
+    program_end.filter(|_| enabled)
+}
+
+pub fn should_stop(now: Millis, program_end: Option<Millis>, enabled: bool) -> bool {
+    stop_at(enabled, program_end).is_some_and(|end| now >= end)
 }
 
 /// `2026-12-05 2134 <service> <program>.ts`, broadcast style, in JST.
@@ -275,7 +307,7 @@ mod tests {
         wait_until("the copy to catch up", || rec.bytes() == ts.len() as u64);
         assert!(!rec.is_finished(), "a recording of a live stream runs until stopped");
         let summary = rec.finish().unwrap();
-        assert_eq!(summary.ended, Ended::Stopped);
+        assert_eq!(summary.ended, EndReason::Stopped);
         assert_eq!((summary.bytes, summary.skipped), (ts.len() as u64, 0));
         assert_eq!(std::fs::read(&summary.path).unwrap(), ts);
         let _ = std::fs::remove_dir_all(&dir);
@@ -291,7 +323,7 @@ mod tests {
         drop(w);
         wait_until("the stream to end", || rec.is_finished());
         let summary = rec.finish().unwrap();
-        assert_eq!(summary.ended, Ended::StreamEnded);
+        assert_eq!(summary.ended, EndReason::StreamEnded);
 
         let file = std::fs::read(&summary.path).unwrap();
         let tail = &ts[key.offset as usize..];
@@ -313,7 +345,7 @@ mod tests {
         drop(w);
         wait_until("the stream to end", || rec.is_finished());
         let summary = rec.finish().unwrap();
-        assert_eq!(summary.ended, Ended::StreamEnded);
+        assert_eq!(summary.ended, EndReason::StreamEnded);
         assert_eq!(std::fs::read(&summary.path).unwrap(), ts);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -346,6 +378,45 @@ mod tests {
         assert_eq!(start_point(&buf, Some((shown.pts, shown.offset + 1))).offset, keys[2]);
         assert_eq!(start_point(&buf, None).offset, *keys.last().unwrap());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stop_at_the_programme_end_says_so_in_the_summary() {
+        let (dir, mut w, buf) = setup("program-end", 1024);
+        w.append(&[0x47; 188]).unwrap();
+        let mut rec = Recording::start(&buf, 0, dir.join("p.ts")).unwrap();
+        rec.stop_at_program_end();
+        wait_until("the copy to stop", || rec.is_finished());
+        let summary = rec.finish().unwrap();
+        assert_eq!((summary.ended, summary.bytes), (EndReason::ProgramEnded, 188));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stops_at_the_programme_end_only_when_asked_and_known() {
+        let end = 1_796_475_000_000;
+        assert!(!should_stop(end - 1, Some(end), true));
+        assert!(should_stop(end, Some(end), true));
+        assert!(should_stop(end + 60_000, Some(end), true));
+        assert!(!should_stop(end, Some(end), false));
+        assert!(!should_stop(end, None, true));
+        // The guide moved the end later: the same moment no longer stops.
+        assert!(!should_stop(end, Some(end + 10 * 60_000), true));
+        assert_eq!(stop_at(true, Some(end)), Some(end));
+        assert_eq!(stop_at(false, Some(end)), None);
+    }
+
+    #[test]
+    fn a_programme_with_an_undecided_end_has_no_end() {
+        let program = |duration| -> Program {
+            serde_json::from_value(serde_json::json!({
+                "id": 3273601024_u64 * 100_000 + 1, "eventId": 1, "serviceId": 1024, "networkId": 32736,
+                "startAt": 1_796_474_000_000_i64, "duration": duration, "isFree": true
+            }))
+            .unwrap()
+        };
+        assert_eq!(program_end(&program(1_800_000)), Some(1_796_474_000_000 + 1_800_000));
+        assert_eq!(program_end(&program(1)), None);
     }
 
     #[test]

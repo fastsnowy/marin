@@ -49,8 +49,13 @@ impl Marin {
     /// Pills in the top right corner, below the top bar: the recording, which stays when the
     /// controls hide and stops when clicked, a notice, and a capture being prepared.
     pub fn render_corner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let stop_at = record::stop_at(prefs::get(cx).record_stop_at_program_end, self.recording_program_end());
         let recording = self.recording.as_ref().map(|r| {
-            let label: SharedString = if r.is_stopping() { "保存中...".into() } else { format!("録画中 {}", record::elapsed_label(r.elapsed())).into() };
+            let label: SharedString = match stop_at {
+                _ if r.is_stopping() => "保存中...".into(),
+                Some(end) => format!("録画中 {} · {} で停止", record::elapsed_label(r.elapsed()), jst::hhmm(end)).into(),
+                None => format!("録画中 {}", record::elapsed_label(r.elapsed())).into(),
+            };
             corner_pill()
                 .id("record-pill")
                 .cursor_pointer()
