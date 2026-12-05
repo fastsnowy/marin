@@ -33,6 +33,7 @@ icons! {
     Channels => "tv",
     Guide => "calendar-days",
     Camera => "camera",
+    Record => "circle-dot",
     Settings => "settings",
     Maximize => "maximize",
     Minimize => "minimize",

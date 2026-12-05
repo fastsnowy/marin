@@ -7,8 +7,8 @@
 //! the saved Mirakurun, or opens the setup window when there is none or it does not answer.
 //!
 //! Mouse-first controls appear on hover; keyboard shortcuts remain available: Space pauses,
-//! Up/Down switch channels, C opens the capture picker, G opens the programme guide, Esc closes
-//! panels or the picker.
+//! Up/Down switch channels, C opens the capture picker, R starts or stops recording, G opens the
+//! programme guide, Esc closes panels or the picker.
 
 mod captions;
 mod chrome;
@@ -69,6 +69,7 @@ use picker::{CaptureConfig, CaptureWindow};
 use plugin_ui::PluginForms;
 use plugins::Plugins;
 use prefs::Prefs;
+use record::Recording;
 use settings::SettingsWindow;
 use setup::SetupWindow;
 use state::Settings;
@@ -77,7 +78,7 @@ use tune::{Playhead, Source, Tuned};
 use ui_plugins::UiPlugins;
 use video::{Picture, fit};
 
-actions!(marin, [TogglePause, PrevChannel, NextChannel, Capture, ClosePanel, PrevFrame, NextFrame, BackSecond, ForwardSecond, SaveFrame, CopyFrame, CloseCapture]);
+actions!(marin, [TogglePause, PrevChannel, NextChannel, Capture, ToggleRecording, ClosePanel, PrevFrame, NextFrame, BackSecond, ForwardSecond, SaveFrame, CopyFrame, CloseCapture]);
 actions!(guide, [OpenGuide, CloseGuide, GuideUp, GuideDown, GuidePageUp, GuidePageDown, GuideLeft, GuideRight, GuideNow, NextBand, ToggleAnime, OpenSearch, SearchNext, CloseSearch]);
 
 /// Dispatched by a user-assigned shortcut in the capture window to send the selected frame to a
@@ -95,6 +96,9 @@ pub struct SendToSink {
 pub struct TogglePluginStep {
     pub step: marin_plugin_host::StepRef,
 }
+
+/// How long a notice stays over the video.
+const NOTICE_FOR: Duration = Duration::from_secs(6);
 
 /// What the window plays from. Only a Mirakurun has channels to switch between.
 pub enum Origin {
@@ -204,7 +208,11 @@ pub struct Marin {
     seeking: Option<mpsc::Receiver<Result<Playhead, String>>>,
     /// A capture session decoding on a background thread; playback continues uninterrupted.
     opening_capture: Option<PendingCapture>,
+    /// Copies the tuned buffer to a file. It outlives a tune and ends when the buffer closes.
+    pub recording: Option<Recording>,
     pub status: Option<String>,
+    /// A short message shown over the video for `NOTICE_FOR`, such as a saved recording.
+    notice: Option<(String, Instant)>,
     current: Option<Picture>,
     pub focus: FocusHandle,
     meter: Meter,
@@ -366,10 +374,50 @@ impl Marin {
         }
     }
 
+    /// The PTS on screen and a buffer offset its frame was read before.
+    fn shown(&self, tuned: &Tuned) -> Option<(marin_core::Pts90k, u64)> {
+        self.current.as_ref().map(|p| (p.pts, tuned.head.read_position.load(Ordering::Acquire)))
+    }
+
     fn current_timeline(&self) -> Option<Timeline> {
         let tuned = self.tuned.as_ref()?;
-        let shown = self.current.as_ref().map(|p| (p.pts, tuned.head.read_position.load(Ordering::Acquire)));
-        Timeline::read(&tuned.buffer, shown)
+        Timeline::read(&tuned.buffer, self.shown(tuned))
+    }
+
+    /// Starts recording a live channel from the frame on screen, or stops the recording.
+    pub fn toggle_recording(&mut self, cx: &App) {
+        if let Some(recording) = &self.recording {
+            recording.stop();
+            return;
+        }
+        let Some(tuned) = self.tuned.as_ref().filter(|t| t.live) else { return };
+        let start = record::start_point(&tuned.buffer, self.shown(tuned));
+        let meta = self.origin.capture_meta();
+        let name = record::file_name(start.broadcast_ms.unwrap_or_else(now_ms), meta.service.as_deref(), meta.program.as_deref());
+        match Recording::start(&tuned.buffer, start.offset, prefs::record_dir(cx).join(name)) {
+            Ok(recording) => self.recording = Some(recording),
+            Err(e) => {
+                eprintln!("marin: record: {e}");
+                self.status = Some(format!("録画を開始できません: {e}"));
+            }
+        }
+    }
+
+    fn poll_recording(&mut self) {
+        if !self.recording.as_ref().is_some_and(Recording::is_finished) {
+            return;
+        }
+        match self.recording.take().expect("checked above").finish() {
+            Ok(summary) => {
+                let name = summary.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let mut size = record::format_size(summary.bytes);
+                if summary.skipped > 0 {
+                    size = format!("{size}、欠落 {}", record::format_size(summary.skipped));
+                }
+                self.notice = Some((format!("録画を保存しました: {name} ({size})"), Instant::now()));
+            }
+            Err(e) => self.status = Some(format!("録画エラー: {e}")),
+        }
     }
 
     pub fn seek_relative(&mut self, delta: i64) {
@@ -524,6 +572,7 @@ impl Render for Marin {
         self.poll_tuning(cx);
         self.poll_seeking(cx);
         self.poll_capture(cx);
+        self.poll_recording();
         plugins::poll(cx);
         self.logos.poll();
         if let Origin::Mirakurun(live) = &mut self.origin {
@@ -635,24 +684,10 @@ impl Render for Marin {
                 )
             })
             .flatten();
-        let capture_pill = (watching && self.opening_capture.is_some()).then(|| {
-            div()
-                .absolute()
-                .top(px(64.))
-                .right(px(16.))
-                .px(px(12.))
-                .py(px(6.))
-                .rounded_full()
-                .bg(theme::c(theme::SURFACE))
-                .border_1()
-                .border_color(theme::c(theme::BORDER))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.))
-                .child(theme::icon(icons::Icon::Camera, 13., theme::ACCENT))
-                .child(div().text_size(px(theme::CAPTION)).text_color(theme::c(theme::TEXT)).child("キャプチャを準備中..."))
-        });
+        if self.notice.as_ref().is_some_and(|(_, at)| at.elapsed() > NOTICE_FOR) {
+            self.notice = None;
+        }
+        let corner = watching.then(|| self.render_corner(cx)).flatten();
 
         let key_ctx = if in_guide { "Guide" } else { "Player" };
 
@@ -703,6 +738,7 @@ impl Render for Marin {
             .on_action(cx.listener(|this, _: &PrevChannel, window, cx| this.step_channel(-1, window, cx)))
             .on_action(cx.listener(|this, _: &NextChannel, window, cx| this.step_channel(1, window, cx)))
             .on_action(cx.listener(|this, _: &Capture, _, cx| this.capture(cx)))
+            .on_action(cx.listener(|this, _: &ToggleRecording, _, cx| this.toggle_recording(cx)))
             .on_action(cx.listener(|this, ev: &TogglePluginStep, _, cx| this.handle_toggle_plugin_step(&ev.step, cx)))
             .on_action(cx.listener(|this, _: &ClosePanel, _, _| {
                 if this.tracks_open {
@@ -769,7 +805,7 @@ impl Render for Marin {
                 )
                 .children(overlay_layer)
                 .children(chrome_overlay)
-                .children(capture_pill)
+                .children(corner)
                 .children(track_menu)
                 .children(overlay_menu)
                 .children(drawer)
@@ -899,7 +935,9 @@ pub fn open_player(origin: Origin, logos: Logos, launched: Instant, cx: &mut App
                 tuning: None,
                 seeking: None,
                 opening_capture: None,
+                recording: None,
                 status: None,
+                notice: None,
                 current: None,
                 focus,
                 meter: Meter::new(),

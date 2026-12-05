@@ -340,7 +340,7 @@ mod tests {
         ts.chunks(10_000).for_each(|c| w.append(c).unwrap());
         let (keys, shown) = buf.with_index(|idx| {
             let keys: Vec<u64> = idx.frames().filter(|f| f.keyframe).map(|f| f.offset).collect();
-            let shown = *idx.frames().filter(|f| !f.keyframe && f.offset > keys[2] && f.offset < keys[3]).last().unwrap();
+            let shown = *idx.frames().rev().find(|f| !f.keyframe && f.offset > keys[2] && f.offset < keys[3]).unwrap();
             (keys, shown)
         });
         assert_eq!(start_point(&buf, Some((shown.pts, shown.offset + 1))).offset, keys[2]);
