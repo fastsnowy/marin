@@ -81,10 +81,11 @@ impl Tuned {
         let read_position = stream.position();
         let pace = Arc::new(Mutex::new(read_position.clone()));
         let stop = Arc::new(AtomicBool::new(false));
+        let receive_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let describe = source.describe();
         let live = matches!(source, Source::Mirakurun { .. });
         let thread = {
-            let (stop, pace, startup) = (stop.clone(), pace.clone(), startup.clone());
+            let (stop, pace, startup, receive_error) = (stop.clone(), pace.clone(), startup.clone(), receive_error.clone());
             std::thread::Builder::new()
                 .name("marin-receive".into())
                 .spawn(move || {
@@ -94,13 +95,25 @@ impl Tuned {
                     };
                     if let Err(e) = result {
                         eprintln!("marin: receive {}: {e}", source.describe());
+                        *receive_error.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
                     }
                 })
                 .map_err(|e| e.to_string())?
         };
-        // If the player fails to open, dropping the receiver stops the thread.
+        // If the player fails to open, dropping the receiver stops and joins the thread before we
+        // read `receive_error`, avoiding a race between `writer` drop waking the player and the
+        // thread storing its error.
         let receiver = Receiver { stop, thread: Some(thread) };
-        let player = Player::open(stream, startup, selection, |frame| picture_of(&frame)).map_err(|e| format!("player: {e}"))?;
+        let player = match Player::open(stream, startup, selection, |frame| picture_of(&frame)) {
+            Ok(player) => player,
+            Err(e) => {
+                drop(receiver);
+                if let Some(recv_err) = receive_error.lock().unwrap_or_else(PoisonError::into_inner).clone() {
+                    return Err(format!("受信エラー: {recv_err}"));
+                }
+                return Err(format!("player: {e}"));
+            }
+        };
         println!("tune: {describe} opened in {} ms", started.elapsed().as_millis());
         Ok(Tuned { buffer, head: Playhead { player, read_position, mode: Playback::Live }, live, pace, _receiver: receiver })
     }
@@ -148,26 +161,64 @@ fn pump_file(path: &std::path::Path, mut writer: Writer, stop: &AtomicBool, pace
     Ok(())
 }
 
+/// Backoff delays before retrying an initial Mirakurun stream request that failed before any
+/// bytes were received (e.g. a tuner briefly busy or warming up on first launch).
+const INITIAL_RETRY_BACKOFFS: [Duration; 2] = [Duration::from_millis(300), Duration::from_millis(800)];
+
 /// Appends the service's stream until `stop` is set or the server ends it.
 fn receive_stream(client: &Client, service: &Service, mut writer: Writer, stop: &AtomicBool, startup: &Startup) -> Result<(), String> {
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
-    runtime.block_on(async {
-        let mut stream = client.stream(service.id, 0).await.map_err(|e| e.to_string())?;
-        startup.mark(Mark::ResponseHeaders);
-        while !stop.load(Ordering::Acquire) {
-            // Wake now and then to see `stop` even if the server goes quiet.
-            match tokio::time::timeout(Duration::from_millis(200), stream.next()).await {
-                Err(_) => {}
-                Ok(None) => return Err("the server ended the stream".into()),
-                Ok(Some(chunk)) => {
-                    let chunk = chunk.map_err(|e| e.to_string())?;
-                    if !chunk.is_empty() {
-                        startup.mark_with(Mark::FirstBytes, format_args!("len={}", chunk.len()));
+    crate::tokio_runtime().block_on(async {
+        let mut received_any = false;
+        let mut attempt = 0usize;
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let err = match client.stream(service.id, 0).await {
+                Ok(mut stream) => {
+                    startup.mark(Mark::ResponseHeaders);
+                    let mut stream_err = None;
+                    while !stop.load(Ordering::Acquire) {
+                        // Wake now and then to see `stop` even if the server goes quiet.
+                        match tokio::time::timeout(Duration::from_millis(200), stream.next()).await {
+                            Err(_) => {}
+                            Ok(None) => {
+                                stream_err = Some("the server ended the stream".to_owned());
+                                break;
+                            }
+                            Ok(Some(chunk)) => match chunk {
+                                Ok(chunk) => {
+                                    if !chunk.is_empty() {
+                                        received_any = true;
+                                        startup.mark_with(Mark::FirstBytes, format_args!("len={}", chunk.len()));
+                                    }
+                                    writer.append(&chunk).map_err(|e| e.to_string())?;
+                                }
+                                Err(e) => {
+                                    stream_err = Some(e.to_string());
+                                    break;
+                                }
+                            },
+                        }
                     }
-                    writer.append(&chunk).map_err(|e| e.to_string())?
+                    match stream_err {
+                        None => return Ok(()),
+                        Some(e) => e,
+                    }
                 }
+                Err(e) => e.to_string(),
+            };
+
+            if received_any || stop.load(Ordering::Acquire) || attempt >= INITIAL_RETRY_BACKOFFS.len() {
+                return Err(err);
+            }
+            let wait = INITIAL_RETRY_BACKOFFS[attempt];
+            attempt += 1;
+            eprintln!("marin: receive {} attempt {attempt} failed before first bytes ({err}); retrying in {} ms", service.id, wait.as_millis());
+            let slept_until = Instant::now() + wait;
+            while Instant::now() < slept_until && !stop.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
-        Ok(())
     })
 }

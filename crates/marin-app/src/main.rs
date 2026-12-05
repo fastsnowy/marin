@@ -35,6 +35,7 @@ mod setup;
 mod state;
 mod theme;
 mod timeshift;
+mod topmost;
 mod tracks;
 mod tune;
 mod ui_plugins;
@@ -78,7 +79,7 @@ use tune::{Playhead, Source, Tuned};
 use ui_plugins::UiPlugins;
 use video::{Picture, fit};
 
-actions!(marin, [TogglePause, PrevChannel, NextChannel, Capture, ToggleRecording, ClosePanel, PrevFrame, NextFrame, BackSecond, ForwardSecond, SaveFrame, CopyFrame, CloseCapture]);
+actions!(marin, [TogglePause, PrevChannel, NextChannel, Capture, ToggleRecording, ToggleAlwaysOnTop, ClosePanel, PrevFrame, NextFrame, BackSecond, ForwardSecond, SaveFrame, CopyFrame, CloseCapture]);
 actions!(guide, [OpenGuide, CloseGuide, GuideUp, GuideDown, GuidePageUp, GuidePageDown, GuideLeft, GuideRight, GuideNow, NextBand, ToggleAnime, OpenSearch, SearchNext, CloseSearch]);
 
 /// Dispatched by a user-assigned shortcut in the capture window to send the selected frame to a
@@ -176,6 +177,21 @@ impl Origin {
             Origin::Mirakurun(live) => Source::Mirakurun { client: live.client.clone(), service: live.service.clone() },
         }
     }
+
+    /// Title shown by the OS window switcher / taskbar for the main player window.
+    fn window_title(&self) -> String {
+        match self {
+            Origin::File(path) => match path.file_name().map(|n| n.to_string_lossy()) {
+                Some(name) if !name.is_empty() => format!("{name} - marin"),
+                _ => "marin".into(),
+            },
+            Origin::Mirakurun(live) => match live.on_air_program(&live.service).and_then(|p| p.name.as_deref()).filter(|s| !s.is_empty()) {
+                Some(prog) => format!("{prog} · {} - marin", live.service.name),
+                None if !live.service.name.is_empty() => format!("{} - marin", live.service.name),
+                None => "marin".into(),
+            },
+        }
+    }
 }
 
 /// What the video area is doing.
@@ -202,6 +218,8 @@ pub struct Marin {
     pub logos: Logos,
     pub mode: Mode,
     pub tuned: Option<Tuned>,
+    /// A Mirakurun reconnect in progress on a background thread.
+    reconnecting: Option<mpsc::Receiver<Result<(Live, Logos), String>>>,
     /// A tune in progress on a background thread.
     tuning: Option<mpsc::Receiver<Result<Tuned, String>>>,
     /// A timeshift seek opening a new playhead on the existing buffer.
@@ -234,10 +252,25 @@ pub struct Marin {
     pub volume_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The saved Mirakurun as last seen, so only a change to it reconnects.
     seen_mirakurun: Option<String>,
+    /// Last window title sent to the OS, to avoid redundant native calls every frame.
+    window_title: String,
+    /// Tracks fullscreen transitions so macOS re-applies `always_on_top` after exiting fullscreen.
+    was_fullscreen: bool,
     _observers: [Subscription; 2],
 }
 
 impl Marin {
+    pub fn retry_tune(&mut self, window: &mut Window, cx: &App) {
+        if self.tuning.is_some() || self.reconnecting.is_some() {
+            return;
+        }
+        self.tune(window, cx);
+    }
+
+    pub fn is_busy_tuning(&self) -> bool {
+        self.tuning.is_some() || self.reconnecting.is_some()
+    }
+
     fn tune(&mut self, window: &mut Window, cx: &App) {
         let requested = Instant::now();
         self.opening_capture = None;
@@ -266,19 +299,55 @@ impl Marin {
         self.status = Some("選局中...".into());
     }
 
-    fn reconnect_mirakurun(&mut self, url: &str, window: &mut Window, cx: &App) -> Result<(), String> {
-        let (live, logos) = connect_mirakurun(url, None, self.launched)?;
-        self.channel_band = Band::of(&live.service);
-        self.origin = Origin::Mirakurun(Box::new(live));
-        self.logos = logos;
-        self.tune(window, cx);
-        Ok(())
+    fn start_reconnect_mirakurun(&mut self, url: String, window: &mut Window) {
+        self.opening_capture = None;
+        self.tuned = None;
+        self.tuning = None;
+        self.seeking = None;
+        self.tracks_open = false;
+        self.caption_cache.clear(window);
+        if let Some(old) = self.current.take() {
+            let _ = window.drop_image(old.image);
+        }
+        let launched = self.launched;
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("marin-reconnect".into())
+            .spawn(move || {
+                let _ = tx.send(connect_mirakurun(&url, None, launched));
+            })
+            .expect("spawn reconnect thread");
+        self.reconnecting = Some(rx);
+        self.status = Some("接続中...".into());
+    }
+
+    fn poll_reconnecting(&mut self, window: &mut Window, cx: &App) {
+        let Some(rx) = &self.reconnecting else { return };
+        match rx.try_recv() {
+            Ok(Ok((live, logos))) => {
+                self.reconnecting = None;
+                self.channel_band = Band::of(&live.service);
+                self.origin = Origin::Mirakurun(Box::new(live));
+                self.logos = logos;
+                self.tune(window, cx);
+            }
+            Ok(Err(e)) => {
+                self.reconnecting = None;
+                eprintln!("marin: {e}");
+                self.status = Some(format!("接続エラー: {e}"));
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.reconnecting = None;
+            }
+        }
     }
 
     /// Follows a change to the settings from any window: the volume, and the saved Mirakurun,
     /// which the player switches to when it differs from the one playing.
     fn prefs_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.apply_volume(cx);
+        topmost::set_always_on_top(window, prefs::get(cx).always_on_top);
         self.chrome.set_idle_hide(Duration::from_millis(u64::from(prefs::get(cx).clamped_controls_hide_ms())));
         let saved = prefs::get(cx).mirakurun.clone();
         if saved == self.seen_mirakurun {
@@ -290,10 +359,7 @@ impl Marin {
         if !should_reconnect(&base, self.live().map(|l| l.client.base())) {
             return;
         }
-        if let Err(e) = self.reconnect_mirakurun(&url, window, cx) {
-            eprintln!("marin: {e}");
-            self.status = Some(format!("接続エラー: {e}"));
-        }
+        self.start_reconnect_mirakurun(url, window);
     }
 
     fn apply_volume(&self, cx: &App) {
@@ -316,6 +382,10 @@ impl Marin {
 
     pub fn toggle_mute(&mut self, cx: &mut App) {
         prefs::edit(cx, |s| s.muted = !s.muted);
+    }
+
+    pub fn toggle_always_on_top(&mut self, cx: &mut App) {
+        prefs::edit(cx, |s| s.always_on_top = !s.always_on_top);
     }
 
     /// Saved when the drag ends.
@@ -590,6 +660,7 @@ impl Marin {
 impl Render for Marin {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let frame_start = Instant::now();
+        self.poll_reconnecting(window, cx);
         self.poll_tuning(cx);
         self.poll_seeking(cx);
         self.poll_capture(cx);
@@ -599,6 +670,16 @@ impl Render for Marin {
         if let Origin::Mirakurun(live) = &mut self.origin {
             live.poll_feed();
         }
+        let title = self.origin.window_title();
+        if title != self.window_title {
+            self.window_title = title;
+            window.set_window_title(&self.window_title);
+        }
+        let is_fullscreen = window.is_fullscreen();
+        if self.was_fullscreen && !is_fullscreen && prefs::get(cx).always_on_top {
+            topmost::set_always_on_top(window, true);
+        }
+        self.was_fullscreen = is_fullscreen;
         let mut fresh = false;
         if let Some(tuned) = &self.tuned {
             if let Some(due) = tuned.head.player.frame_for_display() {
@@ -708,6 +789,7 @@ impl Render for Marin {
         if self.notice.as_ref().is_some_and(|(_, at)| at.elapsed() > NOTICE_FOR) {
             self.notice = None;
         }
+        let empty_status = (watching && self.current.is_none()).then(|| self.render_empty_status(cx)).flatten();
         let corner = watching.then(|| self.render_corner()).flatten();
 
         let key_ctx = if in_guide { "Guide" } else { "Player" };
@@ -760,6 +842,7 @@ impl Render for Marin {
             .on_action(cx.listener(|this, _: &NextChannel, window, cx| this.step_channel(1, window, cx)))
             .on_action(cx.listener(|this, _: &Capture, _, cx| this.capture(cx)))
             .on_action(cx.listener(|this, _: &ToggleRecording, _, cx| this.toggle_recording(cx)))
+            .on_action(cx.listener(|this, _: &ToggleAlwaysOnTop, _, cx| this.toggle_always_on_top(cx)))
             .on_action(cx.listener(|this, ev: &TogglePluginStep, _, cx| this.handle_toggle_plugin_step(&ev.step, cx)))
             .on_action(cx.listener(|this, _: &ClosePanel, _, _| {
                 if this.tracks_open {
@@ -825,6 +908,7 @@ impl Render for Marin {
                         .children(caption_layer),
                 )
                 .children(overlay_layer)
+                .children(empty_status)
                 .children(chrome_overlay)
                 .children(corner)
                 .children(track_menu)
@@ -859,10 +943,26 @@ fn parse_args() -> Result<Args, String> {
     Ok(args)
 }
 
+/// Process-wide Tokio runtime shared by Mirakurun REST, logo, guide feed, and stream tasks.
+///
+/// Keeping one long-lived runtime avoids dropping a temporary `current_thread` runtime while
+/// `reqwest::Client`'s connection pool still holds idle keep-alive connections tied to that
+/// runtime's I/O reactor (which caused intermittent first-launch stream failures and hangs).
+pub fn tokio_runtime() -> &'static tokio::runtime::Runtime {
+    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("marin-tokio")
+            .enable_all()
+            .build()
+            .expect("tokio runtime")
+    })
+}
+
 pub fn connect_mirakurun(url: &str, want_service: Option<&str>, launched: Instant) -> Result<(Live, Logos), String> {
     let client = Client::new(BaseUrl::parse(url).map_err(|e| e.to_string())?);
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
-    let services = runtime.block_on(client.services()).map_err(|e| e.to_string())?;
+    let services = tokio_runtime().block_on(client.services()).map_err(|e| e.to_string())?;
     let logos = Logos::fetch(client.clone(), &services);
     let guide = Guide::new(services, Vec::new());
     let services = guide.services();
@@ -882,8 +982,7 @@ pub fn connect_mirakurun(url: &str, want_service: Option<&str>, launched: Instan
 /// Asks a Mirakurun for its services, to test a connection. Returns how many TV services it lists.
 pub fn probe_mirakurun(url: &str) -> Result<usize, String> {
     let client = Client::new(BaseUrl::parse(url).map_err(|e| e.to_string())?);
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
-    let services = runtime.block_on(client.services()).map_err(|e| e.to_string())?;
+    let services = tokio_runtime().block_on(client.services()).map_err(|e| e.to_string())?;
     Ok(Guide::new(services, Vec::new()).services().len())
 }
 
@@ -926,11 +1025,12 @@ pub fn open_player(origin: Origin, logos: Logos, launched: Instant, cx: &mut App
         Origin::Mirakurun(live) => Band::of(&live.service),
         Origin::File(_) => Band::GR,
     };
+    let initial_title = origin.window_title();
     let bounds = Bounds::centered(None, size(px(1120.), px(630.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {
-            title: None,
+            title: Some(initial_title.clone().into()),
             appears_transparent: true,
             traffic_light_position: Some(point(px(14.), px(20.))),
         }),
@@ -942,6 +1042,11 @@ pub fn open_player(origin: Origin, logos: Logos, launched: Instant, cx: &mut App
         cx.new(|cx| {
             let focus = cx.focus_handle();
             window.focus(&focus, cx);
+            window.set_window_title(&initial_title);
+            let always_on_top = prefs::get(cx).always_on_top;
+            if always_on_top {
+                topmost::set_always_on_top(window, true);
+            }
             let now = Instant::now();
             let mut marin = Marin {
                 origin,
@@ -953,6 +1058,7 @@ pub fn open_player(origin: Origin, logos: Logos, launched: Instant, cx: &mut App
                 logos,
                 mode: Mode::Watching,
                 tuned: None,
+                reconnecting: None,
                 tuning: None,
                 seeking: None,
                 opening_capture: None,
@@ -979,6 +1085,8 @@ pub fn open_player(origin: Origin, logos: Logos, launched: Instant, cx: &mut App
                 dragging_volume: false,
                 volume_bounds: Rc::default(),
                 seen_mirakurun: prefs::get(cx).mirakurun.clone(),
+                window_title: initial_title,
+                was_fullscreen: window.is_fullscreen(),
                 _observers: [
                     cx.observe_global_in::<Prefs>(window, |this: &mut Marin, window, cx| this.prefs_changed(window, cx)),
                     cx.observe_global::<Plugins>(|this, cx| {
@@ -1011,6 +1119,7 @@ pub fn open_player(origin: Origin, logos: Logos, launched: Instant, cx: &mut App
 
 fn main() {
     let launched = Instant::now();
+    marin_capture::cleanup_stale_sink_files(marin_capture::DEFAULT_SINK_TEMP_TTL);
     let settings = state::load_settings();
     let (start, out_override) = parse_args()
         .and_then(|args| Ok((start(&args, &settings, launched)?, args.out)))
@@ -1057,5 +1166,13 @@ mod tests {
         assert!(!should_reconnect(&a, Some(&a_slash)));
         assert!(should_reconnect(&b, Some(&a)));
         assert!(should_reconnect(&a, None));
+    }
+
+    #[test]
+    fn origin_window_title_includes_source_and_app_name() {
+        let file = Origin::File(PathBuf::from("/tmp/recording.ts"));
+        assert_eq!(file.window_title(), "recording.ts - marin");
+        let empty = Origin::File(PathBuf::from(""));
+        assert_eq!(empty.window_title(), "marin");
     }
 }

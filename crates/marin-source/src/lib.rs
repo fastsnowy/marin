@@ -88,6 +88,7 @@ impl Client {
         let http = reqwest::Client::builder()
             .user_agent(concat!("marin/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(5))
+            .pool_idle_timeout(Duration::from_secs(30))
             .build()
             .expect("reqwest client with rustls builds");
         Self { http, base }

@@ -17,7 +17,7 @@ use crate::plugin_ui;
 use crate::plugins;
 use crate::prefs;
 use crate::record;
-use crate::theme::{self, ACCENT, BODY, BORDER, CAPTION, FILL, FILL_ACTIVE, FILL_HOVER, LIVE, R_MD, R_SM, SMALL, SURFACE, TEXT, TEXT_2, TEXT_3, TITLE};
+use crate::theme::{self, ACCENT, BODY, BORDER, CAPTION, FILL, FILL_ACTIVE, FILL_HOVER, LIVE, R_MD, R_SM, SMALL, SURFACE, TEXT, TEXT_2, TEXT_3, TITLE, WARN};
 use crate::timeshift::{self, Goal, Timeline};
 use crate::{GuideState, Marin, Origin};
 
@@ -66,6 +66,50 @@ impl Marin {
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_recording(cx)))
                 .child(div().size(px(8.)).rounded_full().bg(theme::c(LIVE)))
                 .child(label),
+        )
+    }
+
+    /// Centered status pill shown while no video frame is on screen yet (tuning or tune failure),
+    /// so first-launch errors are visible even when the hover chrome is hidden.
+    pub fn render_empty_status(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let status = self.status.as_ref()?;
+        let failed = !self.is_busy_tuning() && self.tuned.is_none();
+        let (icon, color) = if failed { (Icon::Alert, WARN) } else { (Icon::Channels, ACCENT) };
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    theme::panel()
+                        .max_w(px(520.))
+                        .px(px(18.))
+                        .py(px(14.))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(10.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(theme::icon(icon, 16., color))
+                                .child(div().text_size(px(BODY)).text_color(theme::c(TEXT)).child(SharedString::from(status.clone()))),
+                        )
+                        .when(failed, |d| {
+                            d.child(
+                                theme::button("empty-status-retry", "再試行", Some(Icon::Back), true).on_click(cx.listener(|this, _, window, cx| {
+                                    this.retry_tune(window, cx);
+                                })),
+                            )
+                        }),
+                )
+                .into_any_element(),
         )
     }
 
@@ -208,6 +252,7 @@ impl Marin {
         };
 
         let settings = prefs::get(cx);
+        let always_on_top = settings.always_on_top;
         let vol = if settings.muted { 0.0 } else { settings.volume };
         let has_panels = !settings.pipeline.panels.is_empty();
         let has_overlays_installed = !plugin_ui::manifests_for_world(World::Overlay, cx).is_empty();
@@ -362,6 +407,16 @@ impl Marin {
                 this.open_settings(cx);
             })))
             .child(
+                if always_on_top {
+                    theme::icon_button_in("btn-always-on-top", Icon::Pin, 32., ACCENT).bg(theme::c(theme::ACCENT_SOFT))
+                } else {
+                    theme::icon_button("btn-always-on-top", Icon::Pin, 32.)
+                }
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_always_on_top(cx);
+                })),
+            )
+            .child(
                 theme::icon_button("btn-fullscreen", if fullscreen { Icon::Minimize } else { Icon::Maximize }, 32.).on_click(cx.listener(|_, _, window, _| {
                     window.toggle_fullscreen();
                 })),
@@ -489,6 +544,7 @@ impl Marin {
             .map(|(i, service)| {
                 let selected = service.id == live.service.id;
                 let logo = self.logos.get(service.id);
+                let has_logo = logo.is_some();
                 let on = live.guide.now_next(service.id, now).now;
                 let prog_name: SharedString = on.and_then(|p| p.name.clone()).unwrap_or_default().into();
                 let progress = on.map(|p| {
@@ -517,7 +573,7 @@ impl Marin {
                             .items_center()
                             .gap(px(10.))
                             .children(logo.map(|img| logo_box(img, 36., 22.)))
-                            .when(self.logos.get(service.id).is_none(), |d| {
+                            .when(!has_logo, |d| {
                                 d.child(
                                     div()
                                         .w(px(36.))

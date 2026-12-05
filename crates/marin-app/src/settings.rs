@@ -483,6 +483,12 @@ impl SettingsWindow {
                     prefs::edit(cx, |s| s.captions = !s.captions);
                 })),
             ))
+            .child(prefs_ui::setting_row(
+                "ウィンドウを常に最前面に表示",
+                theme::switch("settings-always-on-top-toggle", prefs::get(cx).always_on_top).on_click(cx.listener(|_, _, _, cx| {
+                    prefs::edit(cx, |s| s.always_on_top = !s.always_on_top);
+                })),
+            ))
             .child(
                 div()
                     .pt(px(12.))

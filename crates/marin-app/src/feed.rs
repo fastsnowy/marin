@@ -26,8 +26,7 @@ pub fn spawn(client: Client, launched: Instant) -> mpsc::Receiver<Feed> {
     std::thread::Builder::new()
         .name("marin-guide".into())
         .spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
-            runtime.block_on(async {
+            crate::tokio_runtime().block_on(async {
                 loop {
                     let error = match follow(&client, &tx, launched).await {
                         Ok(Gone::Receiver) => return,

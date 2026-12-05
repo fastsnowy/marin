@@ -160,6 +160,7 @@ impl Picker {
         let settings = prefs::get(cx);
         let options = settings.save_options();
         let host = plugins::host(cx);
+        let sink_step = step.clone();
         let pipeline_cfg = PipelineConfig {
             processors: settings.pipeline.processors.clone(),
             enrichers: settings.pipeline.enrichers.clone(),
@@ -171,8 +172,25 @@ impl Picker {
         let (tx, rx) = mpsc::channel();
         let note = format!("{label}中...");
         std::thread::spawn(move || {
+            let Some(host) = host else {
+                let _ = tx.send(Ok(format!("{label} 失敗: プラグインを読み込み中です")));
+                return;
+            };
             let frame = decode_full_res(preview, buffer.as_ref(), read_before);
-            let pipeline = resolve_pipeline(host.as_deref(), &pipeline_cfg);
+            let (pipeline, resolve_errors) = host.pipeline(&pipeline_cfg);
+            for e in &resolve_errors {
+                eprintln!("marin: plugin pipeline resolve failed: {e}");
+            }
+            if !pipeline.has_sinks() {
+                let reason = resolve_errors
+                    .iter()
+                    .find(|e| e.to_string().starts_with(&sink_step.to_string()))
+                    .or_else(|| resolve_errors.first())
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "送信先プラグインが見つかりません".into());
+                let _ = tx.send(Ok(format!("{label} 失敗: {reason}")));
+                return;
+            }
             let result = marin_capture::send_with(&frame, &meta, &options, &pipeline).map(|sent| {
                 for f in &sent.plugin_failures {
                     eprintln!("marin: plugin step {} failed: {}", f.step, f.error);
@@ -242,15 +260,24 @@ impl Picker {
                 .map(|i| (i, picture_of(&thumbnail(&self.session.frames[i]))))
                 .collect();
         }
-        if let Some(Ok(result)) = self.saving.as_ref().map(|rx| rx.try_recv()) {
-            self.note = Some(match result {
-                Ok(msg) => msg,
-                Err(e) => {
-                    eprintln!("marin: capture: {e}");
-                    format!("保存失敗: {e}")
+        if let Some(rx) = &self.saving {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.note = Some(match result {
+                        Ok(msg) => msg,
+                        Err(e) => {
+                            eprintln!("marin: capture: {e}");
+                            format!("保存失敗: {e}")
+                        }
+                    });
+                    self.saving = None;
                 }
-            });
-            self.saving = None;
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.note = Some("保存失敗: 処理スレッドが予期せず終了しました".into());
+                    self.saving = None;
+                }
+            }
         }
     }
 }
