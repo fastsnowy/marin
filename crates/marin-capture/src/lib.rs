@@ -5,7 +5,7 @@
 mod save;
 
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use jiff::{SignedDuration, Timestamp};
 use marin_buffer::{AtEnd, ReadError, RingBuffer};
@@ -121,6 +121,7 @@ pub fn open_session(
     window: Duration,
 ) -> Result<Session, Error> {
     let window_ticks = (window.as_secs_f64() * Pts90k::HZ as f64) as i64;
+    wait_for_window(buffer, target.pts, window_ticks, window * 2);
     let (start, target_time) = buffer.with_index(|index| {
         Ok::<_, Error>((
             start_point(index, &target, window_ticks)?,
@@ -155,6 +156,17 @@ pub fn open_session(
         selected,
         target_time,
     })
+}
+
+/// Live playback shows pictures soon after they arrive, so the window after the target may still be
+/// on its way. Waits until the buffer holds a picture past it, or `timeout` runs out, as it does
+/// when the buffer has stopped growing or jumped back after the target.
+fn wait_for_window(buffer: &RingBuffer, target: Pts90k, window: i64, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    let held = || buffer.with_index(|index| index.frames().next_back().is_some_and(|f| f.pts.since(target) > window + MAX_FRAME_TICKS));
+    while !held() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Where to start decoding: walking back from the read position, find the coded frame that shows
