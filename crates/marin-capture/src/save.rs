@@ -8,6 +8,8 @@ use jiff::Timestamp;
 use jiff::tz::{Offset, TimeZone};
 use marin_core::{Pts90k, VideoFrame};
 use marin_image::{RenderOptions, RgbImage};
+use marin_plugin_host::wit::types::{Capture, CaptureMeta, ProgramInfo};
+use marin_plugin_host::{Failure, Pipeline};
 use serde_json::json;
 
 use crate::Error;
@@ -18,8 +20,11 @@ const SIZE: (u32, u32) = (1920, 1080);
 /// What is known about a capture besides its pixels.
 #[derive(Clone, Debug, Default)]
 pub struct Meta {
-    /// The series, once a metadata source (しょぼいカレンダー) knows it.
+    /// The series, once a metadata source (しょぼいカレンダー, an enricher plugin) knows it.
     pub work: Option<String>,
+    /// Episode number or name, such as "9" or "SP".
+    pub episode: Option<String>,
+    pub tags: Vec<String>,
     pub program: Option<String>,
     pub service: Option<String>,
     /// Where the stream came from: a file path or a Mirakurun stream URL.
@@ -43,6 +48,10 @@ impl Meta {
 pub struct Saved {
     pub path: PathBuf,
     pub image: RgbImage,
+    /// The metadata as written, after enrichers filled it.
+    pub meta: Meta,
+    /// Plugin steps that failed. The capture was saved without them.
+    pub plugin_failures: Vec<Failure>,
 }
 
 /// `~/Pictures/marin`.
@@ -75,7 +84,54 @@ pub fn file_name(meta: &Meta, pts: Pts90k, captured: Timestamp) -> PathBuf {
 /// Renders `frame` at 1920x1080 through marin-image and writes it under `dir` as a PNG whose
 /// iTXt chunk `marin` holds the metadata as JSON.
 pub fn save(frame: &VideoFrame, meta: &Meta, dir: &Path) -> Result<Saved, Error> {
-    let image = marin_image::render(
+    save_with(frame, meta, dir, &Pipeline::default())
+}
+
+/// [`save`] with plugins, in this order:
+/// 1. enrichers fill `work`, `episode` and `tags` where `meta` leaves them empty (fields the
+///    caller set win; among enrichers the first non-empty answer wins, tags are the union);
+/// 2. yuv420p processors run on the decoded frame;
+/// 3. the frame is converted to RGB and resized to 1920x1080;
+/// 4. rgb8 processors run on that image;
+/// 5. the PNG is written;
+/// 6. sinks receive the written file and its metadata.
+///
+/// A failing plugin step is skipped and reported in [`Saved::plugin_failures`]; only I/O and
+/// image errors fail the save.
+pub fn save_with(
+    frame: &VideoFrame,
+    meta: &Meta,
+    dir: &Path,
+    pipeline: &Pipeline,
+) -> Result<Saved, Error> {
+    let mut failures = Vec::new();
+    let mut meta = meta.clone();
+    if !pipeline.is_empty() {
+        let (found, failed) = pipeline.enrich(&ProgramInfo {
+            name: meta.program.clone(),
+            service: meta.service.clone(),
+            broadcast_time: meta.broadcast_time.map(time),
+        });
+        failures.extend(failed);
+        meta.work = meta.work.or(found.work);
+        meta.episode = meta.episode.or(found.episode);
+        for tag in found.tags {
+            if !meta.tags.contains(&tag) {
+                meta.tags.push(tag);
+            }
+        }
+    }
+
+    let filtered;
+    let frame = if pipeline.has_yuv_processors() {
+        let mut f = frame.clone();
+        failures.extend(pipeline.process_yuv(&mut f));
+        filtered = f;
+        &filtered
+    } else {
+        frame
+    };
+    let mut image = marin_image::render(
         frame,
         &RenderOptions {
             crop: None,
@@ -83,16 +139,16 @@ pub fn save(frame: &VideoFrame, meta: &Meta, dir: &Path) -> Result<Saved, Error>
         },
     )
     .map_err(Error::Image)?;
+    failures.extend(pipeline.process_rgb(&mut image));
+
     let captured = Timestamp::now();
-    let path = dir.join(file_name(meta, frame.pts, captured));
-    let time = |t: Timestamp| {
-        t.to_zoned_datetime(jst())
-            .strftime("%Y-%m-%dT%H:%M:%S%.3f%:z")
-            .to_string()
-    };
+    let path =
+        std::path::absolute(dir.join(file_name(&meta, frame.pts, captured))).map_err(Error::Io)?;
     let json = json!({
         "format": "marin-capture/1",
         "work": meta.work,
+        "episode": meta.episode,
+        "tags": meta.tags,
         "program": meta.program,
         "service": meta.service,
         "source": meta.source,
@@ -105,8 +161,39 @@ pub fn save(frame: &VideoFrame, meta: &Meta, dir: &Path) -> Result<Saved, Error>
     });
     let png = marin_image::encode_png(&image, &json.to_string()).map_err(Error::Image)?;
     std::fs::create_dir_all(path.parent().expect("file_name has a folder")).map_err(Error::Io)?;
-    std::fs::write(&path, png).map_err(Error::Io)?;
-    Ok(Saved { path, image })
+    std::fs::write(&path, &png).map_err(Error::Io)?;
+
+    failures.extend(pipeline.send(&Capture {
+        path: path.to_string_lossy().into_owned(),
+        mime: "image/png".into(),
+        data: png,
+        meta: CaptureMeta {
+            work: meta.work.clone(),
+            episode: meta.episode.clone(),
+            tags: meta.tags.clone(),
+            program: meta.program.clone(),
+            service: meta.service.clone(),
+            source: meta.source.clone(),
+            pts90k: frame.pts.ticks(),
+            broadcast_time: meta.broadcast_time.map(time),
+            captured_at: time(captured),
+            width: image.width,
+            height: image.height,
+        },
+    }));
+    Ok(Saved {
+        path,
+        image,
+        meta,
+        plugin_failures: failures,
+    })
+}
+
+/// RFC 3339 in JST with milliseconds.
+fn time(t: Timestamp) -> String {
+    t.to_zoned_datetime(jst())
+        .strftime("%Y-%m-%dT%H:%M:%S%.3f%:z")
+        .to_string()
 }
 
 /// Puts the image on the system clipboard.

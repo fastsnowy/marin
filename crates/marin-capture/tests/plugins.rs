@@ -1,0 +1,239 @@
+//! Capture with plugins on fixtures/sample.ts: the example components from plugins/ run in
+//! the save pipeline at the stages the host assigns them.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::num::NonZeroU64;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+use marin_capture::{Meta, Target, open_session, save, save_with};
+use marin_core::VideoFrame;
+use marin_image::RenderOptions;
+use marin_plugin_host::{Host, HostConfig, PipelineConfig};
+
+fn fixture_session_frame() -> VideoFrame {
+    let ts_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sample.ts");
+    let ts = std::fs::read(&ts_path).expect("run scripts/make-fixture.sh first");
+    let path = std::env::temp_dir().join(format!("marin-capture-plugins-{}", std::process::id()));
+    let packets = (ts.len() / marin_ts::PACKET_LEN + 1) as u64;
+    let (mut w, buf) = marin_buffer::create(&path, NonZeroU64::new(packets).unwrap()).unwrap();
+    ts.chunks(50_000).for_each(|c| w.append(c).unwrap());
+    let pts0 = buf.with_index(|idx| idx.frames().next().unwrap().pts);
+    let target = Target {
+        pts: pts0.add_ticks(150 * 3003 + 1502),
+        read_before: ts.len() as u64,
+    };
+    let s = open_session(&buf, target, std::time::Duration::from_secs(1)).unwrap();
+    s.frames[s.selected].clone()
+}
+
+/// Root of a fresh test folder with the named example plugins installed, built by
+/// scripts/build-plugins.sh.
+fn host_with(test: &str, plugins: &[&str], edit: impl Fn(String) -> String) -> (Host, PathBuf) {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("capture-{test}"));
+    let _ = std::fs::remove_dir_all(&root);
+    let built = root.join("built");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/build-plugins.sh");
+    let ok = Command::new("bash")
+        .arg(script)
+        .arg(&built)
+        .status()
+        .unwrap();
+    assert!(ok.success(), "scripts/build-plugins.sh failed");
+    let installed = root.join("plugins");
+    for name in plugins {
+        std::fs::create_dir_all(installed.join(name)).unwrap();
+        for entry in std::fs::read_dir(built.join(name)).unwrap() {
+            let from = entry.unwrap().path();
+            let to = installed.join(name).join(from.file_name().unwrap());
+            if from.file_name().unwrap() == "plugin.toml" {
+                std::fs::write(to, edit(std::fs::read_to_string(&from).unwrap())).unwrap();
+            } else {
+                std::fs::copy(&from, to).unwrap();
+            }
+        }
+    }
+    let (host, errors) = Host::load(HostConfig::new(installed, root.join("data"))).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    (host, root)
+}
+
+fn read_png(path: &Path) -> (Vec<u8>, serde_json::Value) {
+    let decoder = png::Decoder::new(BufReader::new(std::fs::File::open(path).unwrap()));
+    let mut reader = decoder.read_info().unwrap();
+    let mut rgb = vec![0; reader.output_buffer_size().unwrap()];
+    reader.next_frame(&mut rgb).unwrap();
+    let text = reader.info().utf8_text[0].get_text().unwrap();
+    (rgb, serde_json::from_str(&text).unwrap())
+}
+
+/// What frame-filters' blank-rect does to its default rectangle [1200, 40, 200, 100].
+fn blank_default_rect(frame: &mut VideoFrame) {
+    for (i, plane) in frame.planes.iter_mut().enumerate() {
+        let (value, s) = if i == 0 { (16, 0) } else { (128, 1) };
+        for row in (40 >> s)..(140 >> s) {
+            plane.data[row * plane.stride + (1200 >> s)..][..200 >> s].fill(value);
+        }
+    }
+}
+
+#[test]
+fn the_yuv_processor_runs_before_rgb_conversion_and_the_rgb_one_after() {
+    let frame = fixture_session_frame();
+    let (host, root) = host_with("stages", &["frame-filters"], |t| t);
+    let config: PipelineConfig = toml::from_str(
+        // Listed RGB first on purpose: the stage, not the list order, puts blank-rect first.
+        r#"processors = ["dev.marin.frame-filters/invert", "dev.marin.frame-filters/blank-rect"]"#,
+    )
+    .unwrap();
+    let (pipeline, errors) = host.pipeline(&config);
+    assert!(errors.is_empty(), "{errors:?}");
+    let meta = Meta {
+        service: Some("マリンテレビ".into()),
+        ..Meta::default()
+    };
+
+    let plain = save(&frame, &meta, &root.join("plain")).unwrap();
+    let filtered = save_with(&frame, &meta, &root.join("filtered"), &pipeline).unwrap();
+    assert!(
+        filtered.plugin_failures.is_empty(),
+        "{:?}",
+        filtered.plugin_failures
+    );
+    let (plain_rgb, _) = read_png(&plain.path);
+    let (filtered_rgb, _) = read_png(&filtered.path);
+
+    // The reference: blank the rectangle in YUV, convert and resize, then invert.
+    let mut blanked = frame.clone();
+    blank_default_rect(&mut blanked);
+    let opts = RenderOptions {
+        crop: None,
+        size: Some((1920, 1080)),
+    };
+    let expected: Vec<u8> = marin_image::render(&blanked, &opts)
+        .unwrap()
+        .data
+        .iter()
+        .map(|b| 255 - b)
+        .collect();
+    assert!(
+        filtered_rgb == expected,
+        "PNG is not invert(render(blank(yuv)))"
+    );
+
+    // Against the unfiltered capture: inverted everywhere except where the blanked rectangle
+    // (x 1600..1867, y 40..140 at 1920 wide) and the resampling filter's reach change it.
+    let near_rect = |x: usize, y: usize| (1590..1877).contains(&x) && (30..150).contains(&y);
+    let mut changed_near = 0;
+    for (i, (p, f)) in plain_rgb.chunks(3).zip(filtered_rgb.chunks(3)).enumerate() {
+        let (x, y) = (i % 1920, i / 1920);
+        let inverted_plain: Vec<u8> = p.iter().map(|b| 255 - b).collect();
+        if near_rect(x, y) {
+            changed_near += usize::from(f != inverted_plain.as_slice());
+        } else {
+            assert_eq!(
+                f,
+                inverted_plain.as_slice(),
+                "pixel ({x}, {y}) away from the rectangle"
+            );
+        }
+        if (1610..1857).contains(&x) && (50..130).contains(&y) {
+            assert_eq!(
+                f,
+                [255, 255, 255],
+                "inside the rectangle: inverted black at ({x}, {y})"
+            );
+        }
+    }
+    eprintln!("{changed_near} pixels near the rectangle differ from the inverted plain capture");
+    assert!(changed_near > 266 * 100 / 2);
+}
+
+/// Each request's JSON body, and whether the file it names existed when it arrived.
+type Seen = Arc<Mutex<Vec<(serde_json::Value, bool)>>>;
+
+/// Answers 200 to every request and records it.
+fn mock_sink() -> (u16, Seen) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let existed = Path::new(body["path"].as_str().unwrap()).is_file();
+            record.lock().unwrap().push((body, existed));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                .unwrap();
+        }
+    });
+    (port, seen)
+}
+
+#[test]
+fn enrichers_name_the_capture_and_sinks_get_the_saved_file() {
+    let frame = fixture_session_frame();
+    let (port, seen) = mock_sink();
+    let (host, root) = host_with("enrich-send", &["episode-enricher", "eagle-sink"], |t| {
+        t.replace("localhost:41595", "127.0.0.1")
+    });
+    let sink = "dev.marin.eagle-sink".to_string().try_into().unwrap();
+    let url = format!("http://127.0.0.1:{port}/api/item/addFromPath");
+    host.set_settings(&sink, serde_json::json!({ "url": url }))
+        .unwrap();
+    let config: PipelineConfig = toml::from_str(
+        r#"enrichers = ["dev.marin.episode-enricher/episode"]
+           sinks = ["dev.marin.eagle-sink/add-from-path"]"#,
+    )
+    .unwrap();
+    let (pipeline, errors) = host.pipeline(&config);
+    assert!(errors.is_empty(), "{errors:?}");
+    let meta = Meta {
+        program: Some("[新]灯台守のマリン #7「霧の夜に」".into()),
+        service: Some("マリンテレビ".into()),
+        ..Meta::default()
+    };
+    let saved = save_with(&frame, &meta, &root.join("out"), &pipeline).unwrap();
+    assert!(
+        saved.plugin_failures.is_empty(),
+        "{:?}",
+        saved.plugin_failures
+    );
+    assert!(
+        saved
+            .path
+            .starts_with(root.join("out").join("灯台守のマリン"))
+    );
+    let (_, json) = read_png(&saved.path);
+    assert_eq!(json["work"], "灯台守のマリン");
+    assert_eq!(json["episode"], "7");
+    assert_eq!(json["tags"], serde_json::json!(["新番組"]));
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let (body, existed) = &seen[0];
+    assert_eq!(body["path"], saved.path.to_str().unwrap());
+    assert!(existed, "the file was on disk when the sink ran");
+    assert_eq!(
+        body["tags"],
+        serde_json::json!(["新番組", "灯台守のマリン"])
+    );
+}

@@ -1,5 +1,6 @@
 //! Frame capture from the ring buffer: decode the frames around one PTS exactly as playback
 //! showed them, then save one as a 1920x1080 PNG with metadata and copy it to the clipboard.
+//! Plugins run during the save through a resolved [`marin_plugin_host::Pipeline`].
 //! No GPUI here, so all of it runs headless in tests.
 
 mod save;
@@ -12,7 +13,7 @@ use marin_buffer::{AtEnd, ReadError, RingBuffer};
 use marin_core::{Pts90k, VideoFrame};
 use marin_ts::{IndexEntry, StreamIndex};
 
-pub use save::{Meta, Saved, copy_to_clipboard, default_dir, file_name, save};
+pub use save::{Meta, Saved, copy_to_clipboard, default_dir, file_name, save, save_with};
 
 /// The frame to capture.
 #[derive(Clone, Copy, Debug)]

@@ -41,7 +41,13 @@ impl Host for State {
             let end = message.floor_char_boundary(MAX_LOG);
             message.truncate(end);
         }
-        eprintln!("plugin {} {level:?}: {message}", self.plugin.manifest.id);
+        let level = match level {
+            LogLevel::Debug => "debug",
+            LogLevel::Info => "info",
+            LogLevel::Warn => "warn",
+            LogLevel::Error => "error",
+        };
+        eprintln!("plugin {} {level}: {message}", self.plugin.manifest.id);
     }
 
     fn storage_get(&mut self, key: String) -> Result<Option<Vec<u8>>, StorageError> {
