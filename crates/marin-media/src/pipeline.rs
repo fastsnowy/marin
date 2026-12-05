@@ -1,0 +1,455 @@
+//! The demux thread (reads packets, decodes and resamples audio, queues video packets), the video
+//! thread (decodes MPEG-2, deinterlaces with bwdif, converts to `VideoFrame`), and the field
+//! decoder they share with one-shot decoding.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use ffmpeg_next::{self as ffmpeg, ChannelLayout, Packet, Rational, Rescale, decoder, filter, format, frame, media};
+use marin_core::{ColorInfo, ColorMatrix, ColorRange, Plane, Pts90k, VideoFrame};
+
+use crate::Shared;
+use crate::startup::Mark;
+use crate::sync::{Continuity, Stamp};
+
+/// Demux reads ahead until audio has this much queued and video this many packets.
+const AUDIO_AHEAD_MS: u32 = 300;
+const VIDEO_AHEAD_PACKETS: usize = 30;
+/// Hard cap on queued compressed video, reached only when audio stays short.
+const MAX_VIDEO_BYTES: usize = 64 << 20;
+
+const DEINTERLACE: &str = "bwdif=mode=send_field:parity=auto:deint=all,format=yuv420p";
+
+pub(crate) struct VideoInput {
+    pub index: usize,
+    pub decoder: decoder::Video,
+    pub time_base: Rational,
+    pub frame_rate: Rational,
+}
+
+pub(crate) struct AudioInput {
+    pub index: usize,
+    pub decoder: decoder::Audio,
+    pub time_base: Rational,
+    /// PTS just past the last decoded frame, for frames that come without one.
+    pub next: Option<Pts90k>,
+}
+
+/// The first stream of `kind` in the PMT, which is the main one on ISDB. Not
+/// `av_find_best_stream`: it skips audio whose sample rate is not known, and nothing probes it.
+fn first_stream(input: &format::context::Input, kind: media::Type) -> Result<format::stream::Stream<'_>, ffmpeg::Error> {
+    input.streams().find(|s| s.parameters().medium() == kind).ok_or(ffmpeg::Error::StreamNotFound)
+}
+
+pub(crate) fn select_video(input: &format::context::Input) -> Result<VideoInput, ffmpeg::Error> {
+    let v = first_stream(input, media::Type::Video)?;
+    Ok(VideoInput {
+        index: v.index(),
+        decoder: ffmpeg::codec::Context::from_parameters(v.parameters())?.decoder().video()?,
+        time_base: v.time_base(),
+        frame_rate: v.avg_frame_rate(),
+    })
+}
+
+pub(crate) fn select_audio(input: &format::context::Input) -> Result<AudioInput, ffmpeg::Error> {
+    let a = first_stream(input, media::Type::Audio)?;
+    Ok(AudioInput {
+        index: a.index(),
+        decoder: ffmpeg::codec::Context::from_parameters(a.parameters())?.decoder().audio()?,
+        time_base: a.time_base(),
+        next: None,
+    })
+}
+
+fn to_pts90k(ts: i64, time_base: Rational) -> Pts90k {
+    Pts90k::new(ts.rescale(time_base, Rational(1, Pts90k::HZ as i32)) as u64)
+}
+
+/// The decode timestamp of a packet, for spotting discontinuities.
+fn packet_time(packet: &Packet, time_base: Rational) -> Option<Pts90k> {
+    packet.dts().or(packet.pts()).map(|ts| to_pts90k(ts, time_base))
+}
+
+/// Reads the next packet. `None` at the end of the input, on cancel, or on an I/O error.
+fn read_packet(input: &mut format::context::Input) -> Option<Packet> {
+    loop {
+        let mut packet = Packet::empty();
+        match packet.read(input) {
+            Ok(()) => return Some(packet),
+            // A damaged packet; the demuxer resyncs on the next one.
+            Err(ffmpeg::Error::InvalidData) => continue,
+            Err(ffmpeg::Error::Eof | ffmpeg::Error::Exit) => return None,
+            Err(e) => {
+                eprintln!("marin-media: demux: {e}");
+                return None;
+            }
+        }
+    }
+}
+
+/// What the demux thread hands the video thread.
+pub(crate) enum VideoItem {
+    Packet(Packet),
+    /// The stream's timestamps jumped back: finish the frames before it and start a new epoch.
+    Discontinuity,
+}
+
+/// Compressed video from the demux thread to the video thread.
+#[derive(Default)]
+pub(crate) struct PacketQueue {
+    state: Mutex<Packets>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Packets {
+    queue: VecDeque<VideoItem>,
+    bytes: usize,
+    finished: bool,
+}
+
+impl PacketQueue {
+    fn push(&self, item: VideoItem) {
+        let mut s = self.state.lock().unwrap();
+        if let VideoItem::Packet(p) = &item {
+            s.bytes += p.size();
+        }
+        s.queue.push_back(item);
+        drop(s);
+        self.changed.notify_all();
+    }
+
+    fn finish(&self) {
+        self.state.lock().unwrap().finished = true;
+        self.changed.notify_all();
+    }
+
+    /// Blocks until an item arrives. `None` once the stream ended and the queue is empty, or on stop.
+    fn pop(&self, stop: &AtomicBool) -> Option<VideoItem> {
+        let mut s = self.state.lock().unwrap();
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return None;
+            }
+            if let Some(item) = s.queue.pop_front() {
+                if let VideoItem::Packet(p) = &item {
+                    s.bytes -= p.size();
+                }
+                drop(s);
+                self.changed.notify_all();
+                return Some(item);
+            }
+            if s.finished {
+                return None;
+            }
+            s = self.changed.wait(s).unwrap();
+        }
+    }
+
+    /// Blocks while both decoders have enough input. Returns `false` on stop.
+    fn wait_for_room(&self, stop: &AtomicBool, audio_low: impl Fn() -> bool) -> bool {
+        let mut s = self.state.lock().unwrap();
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return false;
+            }
+            let video_low = s.queue.len() < VIDEO_AHEAD_PACKETS;
+            if (video_low || audio_low()) && s.bytes < MAX_VIDEO_BYTES {
+                return true;
+            }
+            // The audio callback never signals, so poll for the audio side draining.
+            s = self.changed.wait_timeout(s, Duration::from_millis(10)).unwrap().0;
+        }
+    }
+
+    pub fn wake(&self) {
+        let _s = self.state.lock().unwrap();
+        self.changed.notify_all();
+    }
+}
+
+/// Audio and video jump back at different packets, so each stream counts its own epochs. A jump
+/// shifts every stream of a program, so the counts agree once both have crossed it.
+pub(crate) fn run_demux<T>(mut input: format::context::Input, video: (usize, Rational), mut audio: AudioInput, shared: Arc<Shared<T>>) {
+    let mut resampler = None;
+    let (mut video_continuity, mut audio_continuity) = (Continuity::default(), Continuity::default());
+    let mut audio_epoch = 0;
+    let audio_low = || shared.audio.queued_ms() < AUDIO_AHEAD_MS;
+    while shared.packets.wait_for_room(&shared.stop, audio_low) {
+        let Some(packet) = read_packet(&mut input) else { break };
+        if packet.stream() == video.0 {
+            let pts = packet.pts().map_or(0, |t| to_pts90k(t, video.1).ticks());
+            shared.startup.mark_with(Mark::FirstVideoPacket, format_args!("pts={pts}"));
+            if packet.is_key() {
+                shared.startup.mark_with(Mark::FirstKeyframe, format_args!("pts={pts}"));
+            }
+            if packet_time(&packet, video.1).is_some_and(|t| video_continuity.jumped_back(t)) {
+                shared.packets.push(VideoItem::Discontinuity);
+            }
+            shared.packets.push(VideoItem::Packet(packet));
+        } else if packet.stream() == audio.index {
+            if packet_time(&packet, audio.time_base).is_some_and(|t| audio_continuity.jumped_back(t)) {
+                audio.decoder.flush();
+                audio.next = None;
+                audio_epoch += 1;
+            }
+            decode_audio(&mut audio, audio_epoch, &packet, &mut resampler, &shared);
+        }
+    }
+    shared.packets.finish();
+}
+
+fn decode_audio<T>(audio: &mut AudioInput, epoch: u32, packet: &Packet, resampler: &mut Option<ffmpeg::software::resampling::Context>, shared: &Shared<T>) {
+    if audio.decoder.send_packet(packet).is_err() {
+        return;
+    }
+    let out = &shared.audio;
+    let out_layout = ChannelLayout::default(out.channels as i32);
+    let out_format = format::Sample::F32(format::sample::Type::Packed);
+    let mut decoded = frame::Audio::empty();
+    while audio.decoder.receive_frame(&mut decoded).is_ok() {
+        // A PES that carries several AAC frames stamps only the first; the rest follow it.
+        let Some(pts) = decoded.timestamp().map(|ts| to_pts90k(ts, audio.time_base)).or(audio.next) else { continue };
+        audio.next = Some(pts.add_ticks(decoded.samples() as i64 * Pts90k::HZ as i64 / decoded.rate().max(1) as i64));
+        if resampler.is_none() {
+            let layout = if decoded.channel_layout().is_empty() { ChannelLayout::default(decoded.channels() as i32) } else { decoded.channel_layout() };
+            match ffmpeg::software::resampling::Context::get(decoded.format(), layout, decoded.rate(), out_format, out_layout, out.rate) {
+                Ok(r) => *resampler = Some(r),
+                Err(e) => {
+                    eprintln!("marin-media: audio resampler: {e}");
+                    return;
+                }
+            }
+        }
+        let r = resampler.as_mut().expect("resampler set above");
+        let capacity = decoded.samples() * out.rate as usize / decoded.rate().max(1) as usize + 256;
+        let mut resampled = frame::Audio::new(out_format, capacity, out_layout);
+        if r.run(&decoded, &mut resampled).is_err() {
+            continue;
+        }
+        let bytes = &resampled.data(0)[..resampled.samples() * out.channels * 4];
+        let samples = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_ne_bytes(*b)).collect();
+        shared.startup.mark_with(Mark::FirstAudio, format_args!("pts={}", pts.ticks()));
+        out.push(Stamp { epoch, pts }, samples);
+    }
+}
+
+/// bwdif in send_field mode: one output frame per field, so 29.97i becomes 59.94p.
+struct Deinterlacer {
+    graph: filter::Graph,
+    time_base: Rational,
+}
+
+impl Deinterlacer {
+    fn new(first: &frame::Video, time_base: Rational, frame_rate: Rational) -> Result<Self, ffmpeg::Error> {
+        let sar = first.aspect_ratio();
+        let sar = if sar.numerator() > 0 && sar.denominator() > 0 { sar } else { Rational(1, 1) };
+        let rate = if frame_rate.denominator() > 0 { frame_rate } else { Rational(0, 1) };
+        let pix_fmt: ffmpeg::ffi::AVPixelFormat = first.format().into();
+        let colorspace: ffmpeg::ffi::AVColorSpace = first.color_space().into();
+        let range: ffmpeg::ffi::AVColorRange = first.color_range().into();
+        let args = format!(
+            "video_size={}x{}:pix_fmt={}:colorspace={}:range={}:time_base={}/{}:pixel_aspect={}/{}:frame_rate={}/{}",
+            first.width(),
+            first.height(),
+            pix_fmt as i32,
+            colorspace as i32,
+            range as i32,
+            time_base.numerator(),
+            time_base.denominator(),
+            sar.numerator(),
+            sar.denominator(),
+            rate.numerator(),
+            rate.denominator(),
+        );
+        let mut graph = filter::Graph::new();
+        graph.add(&filter::find("buffer").ok_or(ffmpeg::Error::FilterNotFound)?, "in", &args)?;
+        graph.add(&filter::find("buffersink").ok_or(ffmpeg::Error::FilterNotFound)?, "out", "")?;
+        graph.output("in", 0)?.input("out", 0)?.parse(DEINTERLACE)?;
+        graph.validate()?;
+        let time_base = graph.get("out").expect("sink added above").sink().time_base();
+        Ok(Self { graph, time_base })
+    }
+
+    fn push(&mut self, frame: &frame::Video) {
+        let _ = self.graph.get("in").expect("source added above").source().add(frame);
+    }
+
+    fn flush(&mut self) {
+        let _ = self.graph.get("in").expect("source added above").source().flush();
+    }
+
+    /// Passes each frame the filter has ready to `out`. `false` once `out` asks to stop.
+    fn drain(&mut self, out: &mut impl FnMut(VideoFrame) -> bool) -> bool {
+        let mut filtered = frame::Video::empty();
+        while self.graph.get("out").expect("sink added above").sink().frame(&mut filtered).is_ok() {
+            if let Some(frame) = to_video_frame(&filtered, self.time_base)
+                && !out(frame)
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// MPEG-2 decoding followed by bwdif, one `VideoFrame` per field. Playback and
+/// [`crate::decode_video`] both decode through it, so a frame decoded for capture is the frame
+/// playback showed at that PTS.
+pub(crate) struct FieldDecoder {
+    input: VideoInput,
+    deint: Option<Deinterlacer>,
+    /// Pictures out of the MPEG-2 decoder so far, before deinterlacing.
+    pub decoded: u64,
+}
+
+impl FieldDecoder {
+    pub fn new(input: VideoInput) -> Self {
+        Self { input, deint: None, decoded: 0 }
+    }
+
+    /// Decodes one packet and passes each finished frame to `out`, in presentation order. `false`
+    /// once `out` asks to stop or the deinterlacer cannot be built.
+    pub fn decode(&mut self, packet: &Packet, out: &mut impl FnMut(VideoFrame) -> bool) -> bool {
+        let _ = self.input.decoder.send_packet(packet);
+        self.receive(out)
+    }
+
+    /// Drains the decoder and the deinterlacer, then resets both, so decoding can carry on after a
+    /// discontinuity without the deinterlacer pairing fields from either side of it.
+    pub fn finish(&mut self, out: &mut impl FnMut(VideoFrame) -> bool) -> bool {
+        let _ = self.input.decoder.send_eof();
+        let more = self.receive(out);
+        self.input.decoder.flush();
+        let Some(mut deint) = self.deint.take() else { return more };
+        deint.flush();
+        more && deint.drain(out)
+    }
+
+    fn receive(&mut self, out: &mut impl FnMut(VideoFrame) -> bool) -> bool {
+        let mut decoded = frame::Video::empty();
+        while self.input.decoder.receive_frame(&mut decoded).is_ok() {
+            self.decoded += 1;
+            let ts = decoded.timestamp();
+            decoded.set_pts(ts);
+            if self.deint.is_none() {
+                match Deinterlacer::new(&decoded, self.input.time_base, self.input.frame_rate) {
+                    Ok(d) => self.deint = Some(d),
+                    Err(e) => {
+                        eprintln!("marin-media: deinterlacer: {e}");
+                        return false;
+                    }
+                }
+            }
+            let deint = self.deint.as_mut().expect("deinterlacer set above");
+            deint.push(&decoded);
+            if !deint.drain(out) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+pub(crate) struct VideoThread<T, F> {
+    pub fields: FieldDecoder,
+    pub present: F,
+    pub shared: Arc<Shared<T>>,
+}
+
+impl<T, F: FnMut(VideoFrame) -> T> VideoThread<T, F> {
+    pub fn run(self) {
+        let Self { mut fields, mut present, shared } = self;
+        let mut epoch = 0;
+        while let Some(item) = shared.packets.pop(&shared.stop) {
+            let start = Instant::now();
+            // Time spent presenting and waiting for queue space, which is not decoding.
+            let mut excluded = Duration::ZERO;
+            let mut out = |frame| deliver(&mut present, &shared, epoch, frame, &mut excluded);
+            let more = match &item {
+                VideoItem::Packet(packet) => fields.decode(packet, &mut out),
+                VideoItem::Discontinuity => fields.finish(&mut out),
+            };
+            if fields.decoded > 0 {
+                shared.startup.mark(Mark::FirstDecoded);
+            }
+            let ns = start.elapsed().saturating_sub(excluded).as_nanos() as u64;
+            shared.stats.decode_ns.fetch_add(ns, Ordering::Relaxed);
+            if !more {
+                return;
+            }
+            if let VideoItem::Discontinuity = item {
+                epoch += 1;
+            }
+        }
+        if !shared.stop.load(Ordering::Acquire) {
+            let mut excluded = Duration::ZERO;
+            fields.finish(&mut |frame| deliver(&mut present, &shared, epoch, frame, &mut excluded));
+        }
+    }
+}
+
+/// Presents one frame and queues it for display. `false` on stop.
+fn deliver<T>(present: &mut impl FnMut(VideoFrame) -> T, shared: &Shared<T>, epoch: u32, frame: VideoFrame, excluded: &mut Duration) -> bool {
+    let pts = frame.pts;
+    shared.startup.mark_with(Mark::FirstDeinterlaced, format_args!("pts={}", pts.ticks()));
+    let start = Instant::now();
+    let shown = present(frame);
+    let present_ns = start.elapsed().as_nanos() as u64;
+    if !shared.frames.push(Stamp { epoch, pts }, shown, &shared.stop) {
+        return false;
+    }
+    *excluded += start.elapsed();
+    shared.stats.present_ns.fetch_add(present_ns, Ordering::Relaxed);
+    shared.stats.frames.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Decodes the video of `input` through a [`FieldDecoder`], restarting it at each jump back.
+pub(crate) fn decode_video(mut input: format::context::Input, mut out: impl FnMut(VideoFrame) -> bool) -> Result<(), ffmpeg::Error> {
+    let video = select_video(&input)?;
+    let (index, time_base) = (video.index, video.time_base);
+    let mut fields = FieldDecoder::new(video);
+    let mut continuity = Continuity::default();
+    while let Some(packet) = read_packet(&mut input) {
+        if packet.stream() != index {
+            continue;
+        }
+        if packet_time(&packet, time_base).is_some_and(|t| continuity.jumped_back(t)) && !fields.finish(&mut out) {
+            return Ok(());
+        }
+        if !fields.decode(&packet, &mut out) {
+            return Ok(());
+        }
+    }
+    fields.finish(&mut out);
+    Ok(())
+}
+
+fn to_video_frame(f: &frame::Video, time_base: Rational) -> Option<VideoFrame> {
+    let pts = to_pts90k(f.pts()?, time_base);
+    let sar = f.aspect_ratio();
+    let sar = if sar.numerator() > 0 && sar.denominator() > 0 { (sar.numerator() as u32, sar.denominator() as u32) } else { (1, 1) };
+    Some(VideoFrame {
+        pts,
+        width: f.width(),
+        height: f.height(),
+        sar,
+        color: color_info(f),
+        planes: [0, 1, 2].map(|i| Plane { data: f.data(i).to_vec(), stride: f.stride(i) }),
+    })
+}
+
+fn color_info(f: &frame::Video) -> ColorInfo {
+    use ffmpeg::color::{Range, Space};
+    let matrix = match f.color_space() {
+        Space::BT709 => ColorMatrix::Bt709,
+        Space::BT470BG | Space::SMPTE170M => ColorMatrix::Bt601,
+        _ if f.height() > 576 => ColorMatrix::Bt709,
+        _ => ColorMatrix::Bt601,
+    };
+    let range = if f.color_range() == Range::JPEG { ColorRange::Full } else { ColorRange::Limited };
+    ColorInfo { matrix, range }
+}

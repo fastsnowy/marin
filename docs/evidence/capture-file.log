@@ -1,0 +1,22 @@
+tune: start fixtures/sample.ts
+tune: fixtures/sample.ts opened in 89 ms
+t=   1.0s pts=2.301 clock=2.306 epoch=0 av_ms=-5.6 av_min=-10.7 av_max=-5.0 shown=53 dropped=0 dropped_total=0 decoded=61 decode_ms=1.75 convert_ms=0.91 upload_ms=2.56 vq=8 aq_ms=1130 out_latency_ms=13.7
+t=   2.0s pts=3.319 clock=3.323 epoch=0 av_ms=-4.5 av_min=-5.4 av_max=-4.0 shown=61 dropped=0 dropped_total=0 decoded=60 decode_ms=2.95 convert_ms=1.27 upload_ms=4.04 vq=7 aq_ms=1184 out_latency_ms=13.7
+t=   3.0s pts=4.336 clock=4.339 epoch=0 av_ms=-3.6 av_min=-9.6 av_max=-2.9 shown=61 dropped=0 dropped_total=0 decoded=61 decode_ms=2.86 convert_ms=1.29 upload_ms=3.81 vq=7 aq_ms=1130 out_latency_ms=13.7
+capture: shown pts=444318 read_before=1540096
+capture: session frames=123 first=354228 last=537411 selected=60 pts=444318
+t=   4.1s pts=4.970 clock=4.975 epoch=0 av_ms=-3.0 av_min=-13.2 av_max=-2.3 shown=38 dropped=0 dropped_total=0 decoded=39 decode_ms=1.79 convert_ms=0.94 upload_ms=2.63 vq=8 aq_ms=1152 out_latency_ms=13.7 paused
+capture: select index=120 pts=534408
+t=   5.1s pts=4.970 clock=4.975 epoch=0 av_ms=NaN av_min=NaN av_max=NaN shown=0 dropped=0 dropped_total=0 decoded=0 decode_ms=0.00 convert_ms=0.00 upload_ms=NaN vq=8 aq_ms=1152 out_latency_ms=13.7 paused
+capture: select index=60 pts=444318
+capture: select index=61 pts=445820
+t=   6.1s pts=4.970 clock=4.975 epoch=0 av_ms=NaN av_min=NaN av_max=NaN shown=0 dropped=0 dropped_total=0 decoded=0 decode_ms=0.00 convert_ms=0.00 upload_ms=NaN vq=8 aq_ms=1152 out_latency_ms=13.7 paused
+capture: select index=62 pts=447321
+capture: select index=61 pts=445820
+t=   7.1s pts=4.970 clock=4.975 epoch=0 av_ms=NaN av_min=NaN av_max=NaN shown=0 dropped=0 dropped_total=0 decoded=0 decode_ms=0.00 convert_ms=0.00 upload_ms=NaN vq=8 aq_ms=1152 out_latency_ms=13.7 paused
+capture: saved path=target/check-capture/out-file/sample/sample_20261205_101853_4953.png pts=445820
+capture: copied to clipboard
+capture: closed
+t=   8.1s pts=5.404 clock=5.417 epoch=0 av_ms=-12.8 av_min=-14.6 av_max=-12.6 shown=26 dropped=0 dropped_total=0 decoded=25 decode_ms=2.91 convert_ms=1.37 upload_ms=3.68 vq=7 aq_ms=1120 out_latency_ms=13.7
+t=   9.1s pts=6.405 clock=6.418 epoch=0 av_ms=-12.7 av_min=-14.9 av_max=-12.0 shown=59 dropped=1 dropped_total=1 decoded=60 decode_ms=3.06 convert_ms=1.38 upload_ms=4.28 vq=7 aq_ms=1184 out_latency_ms=13.7
+# file: PASS lap=1 shown_pts=444318 selected_pts=444318 field=211 expected_pts=445820 saved_pts=445820 itxt_pts=445820 size=1920x1080 psnr_db_by_field=[209:42.927763 210:50.208410 211:55.463757 212:42.192809 213:42.235118] margin_db=5.3 resumed_lines=2 clipboard=PNGf file=sample_20261205_101853_4953.png

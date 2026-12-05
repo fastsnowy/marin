@@ -1,0 +1,11 @@
+id = "dev.marin.lgd-delogo"
+name = "透過ロゴ除去 (.lgd)"
+version = "0.1.0"
+app_min_version = "0.1.0"
+wasm = "lgd_delogo.wasm"
+world = "processor"
+settings_schema = "settings.schema.json"
+
+[[extension]]
+id = "delogo"
+label = "AviUtl .lgd 透過ロゴ除去"

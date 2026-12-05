@@ -1,0 +1,231 @@
+//! Mirakurun client: services, programs, tuners, the TS stream, and the event stream.
+
+mod types;
+
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures_util::stream::BoxStream;
+use futures_util::{StreamExt, TryStreamExt};
+use reqwest::StatusCode;
+use serde::de::DeserializeOwned;
+use url::Url;
+
+pub use types::*;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("invalid Mirakurun base URL {input:?}: {reason}")]
+    BaseUrl { input: String, reason: String },
+    #[error("cannot reach {url}: {source}")]
+    Connect { url: Url, source: reqwest::Error },
+    #[error("{url} returned HTTP {status}")]
+    Status { url: Url, status: StatusCode },
+    #[error("{url}: reading the body failed: {source}")]
+    Body { url: Url, source: reqwest::Error },
+    #[error("{url}: unexpected response shape: {source}")]
+    Decode { url: Url, source: serde_json::Error },
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Root of a Mirakurun API, always ending in `/api/`.
+/// `http://host:40772`, `http://host:40772/api` and `http://proxy/mirakurun/api/` all parse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaseUrl(Url);
+
+impl BaseUrl {
+    pub fn parse(input: &str) -> Result<Self> {
+        let invalid = |reason: String| Error::BaseUrl {
+            input: input.to_owned(),
+            reason,
+        };
+        let mut url = Url::parse(input).map_err(|e| invalid(e.to_string()))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(invalid(format!(
+                "scheme {} is not http or https",
+                url.scheme()
+            )));
+        }
+        let path = url.path().trim_end_matches('/');
+        let path = if path.ends_with("/api") {
+            format!("{path}/")
+        } else {
+            format!("{path}/api/")
+        };
+        url.set_path(&path);
+        url.set_query(None);
+        url.set_fragment(None);
+        Ok(Self(url))
+    }
+
+    fn endpoint(&self, path: &str) -> Url {
+        self.0
+            .join(path)
+            .expect("relative API path joins onto an http base")
+    }
+}
+
+impl std::fmt::Display for BaseUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Client {
+    http: reqwest::Client,
+    base: BaseUrl,
+}
+
+impl Client {
+    pub fn new(base: BaseUrl) -> Self {
+        let http = reqwest::Client::builder()
+            .user_agent(concat!("marin/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .expect("reqwest client with rustls builds");
+        Self { http, base }
+    }
+
+    pub fn base(&self) -> &BaseUrl {
+        &self.base
+    }
+
+    pub async fn services(&self) -> Result<Vec<Service>> {
+        self.get_json(self.base.endpoint("services")).await
+    }
+
+    /// Every service's programs in one request, much cheaper than one request per service: a
+    /// server with 60 services and 8 days of EPG answers in about half a second.
+    pub async fn programs(&self) -> Result<Vec<Program>> {
+        self.get_json(self.base.endpoint("programs")).await
+    }
+
+    /// The service's logo as Mirakurun stores it: a PNG, usually 64x36. Only services with
+    /// `has_logo_data` have one.
+    pub async fn logo(&self, service: ServiceItemId) -> Result<Bytes> {
+        let url = self.base.endpoint(&format!("services/{service}/logo"));
+        let response = send(self.http.get(url.clone()), &url).await?;
+        response
+            .bytes()
+            .await
+            .map_err(|source| Error::Body { url, source })
+    }
+
+    pub async fn tuners(&self) -> Result<Vec<TunerDevice>> {
+        self.get_json(self.base.endpoint("tuners")).await
+    }
+
+    /// Decoded MPEG-TS for one service, as raw chunks. Chunk boundaries do not align to packets.
+    pub async fn stream(
+        &self,
+        service: ServiceItemId,
+        priority: u32,
+    ) -> Result<BoxStream<'static, Result<Bytes>>> {
+        let mut url = self.base.endpoint(&format!("services/{service}/stream"));
+        url.query_pairs_mut().append_pair("decode", "1");
+        let request = self
+            .http
+            .get(url.clone())
+            .header("X-Mirakurun-Priority", priority);
+        let response = send(request, &url).await?;
+        Ok(response
+            .bytes_stream()
+            .map_err(move |source| Error::Body {
+                url: url.clone(),
+                source,
+            })
+            .boxed())
+    }
+
+    /// `/api/events/stream`. Mirakurun frames it as a JSON array written one item per line
+    /// (`[`, then `<event>` and `,` lines), so each non-separator line is one event.
+    pub async fn events(&self) -> Result<BoxStream<'static, Result<Event>>> {
+        let url = self.base.endpoint("events/stream");
+        let body = send(self.http.get(url.clone()), &url).await?.bytes_stream();
+        Ok(futures_util::stream::try_unfold(
+            (body, Vec::<u8>::new(), url),
+            |(mut body, mut buf, url)| async move {
+                loop {
+                    if let Some(end) = buf.iter().position(|&b| b == b'\n') {
+                        let line: Vec<u8> = buf.drain(..=end).collect();
+                        let line = line.trim_ascii();
+                        if matches!(line, b"" | b"[" | b"," | b"]") {
+                            continue;
+                        }
+                        let event =
+                            serde_json::from_slice(line).map_err(|source| Error::Decode {
+                                url: url.clone(),
+                                source,
+                            })?;
+                        return Ok(Some((event, (body, buf, url))));
+                    }
+                    match body.next().await {
+                        Some(chunk) => {
+                            buf.extend_from_slice(&chunk.map_err(|source| Error::Body {
+                                url: url.clone(),
+                                source,
+                            })?)
+                        }
+                        None => return Ok(None),
+                    }
+                }
+            },
+        )
+        .boxed())
+    }
+
+    async fn get_json<T: DeserializeOwned>(&self, url: Url) -> Result<T> {
+        let response = send(self.http.get(url.clone()), &url).await?;
+        let body = response.bytes().await.map_err(|source| Error::Body {
+            url: url.clone(),
+            source,
+        })?;
+        serde_json::from_slice(&body).map_err(|source| Error::Decode { url, source })
+    }
+}
+
+async fn send(request: reqwest::RequestBuilder, url: &Url) -> Result<reqwest::Response> {
+    let response = request.send().await.map_err(|source| Error::Connect {
+        url: url.clone(),
+        source,
+    })?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(Error::Status {
+            url: url.clone(),
+            status,
+        });
+    }
+    Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_url_normalizes_to_api_root() {
+        for input in [
+            "http://h:40772",
+            "http://h:40772/",
+            "http://h:40772/api",
+            "http://h:40772/api/",
+        ] {
+            assert_eq!(
+                BaseUrl::parse(input).unwrap().to_string(),
+                "http://h:40772/api/",
+                "{input}"
+            );
+        }
+        assert_eq!(
+            BaseUrl::parse("http://p/mirakurun").unwrap().to_string(),
+            "http://p/mirakurun/api/"
+        );
+        assert!(matches!(
+            BaseUrl::parse("ftp://h"),
+            Err(Error::BaseUrl { .. })
+        ));
+    }
+}

@@ -1,0 +1,151 @@
+//! One look for every surface: colours, the type scale, and the few controls the app is built
+//! from (icon buttons, chips, segmented controls, switches, buttons, panels).
+
+use gpui::{
+    BoxShadow, ElementId, FontWeight, Hsla, SharedString, Stateful, Div, Svg, div, point, prelude::*, px, rgba, svg,
+};
+
+use crate::icons::Icon;
+
+/// `0xRRGGBBAA` as a colour.
+pub fn c(hex: u32) -> Hsla {
+    rgba(hex).into()
+}
+
+pub const TEXT: u32 = 0xF5F5F7FF;
+pub const TEXT_2: u32 = 0xEBEBF5A3;
+pub const TEXT_3: u32 = 0xEBEBF561;
+/// Panels and sheets over the picture.
+pub const SURFACE: u32 = 0x16171CF2;
+/// Controls on a surface.
+pub const FILL: u32 = 0xFFFFFF0F;
+pub const FILL_HOVER: u32 = 0xFFFFFF1F;
+pub const FILL_ACTIVE: u32 = 0xFFFFFF2E;
+pub const BORDER: u32 = 0xFFFFFF14;
+pub const ACCENT: u32 = 0x3DB2FFFF;
+pub const ACCENT_SOFT: u32 = 0x3DB2FF2E;
+pub const LIVE: u32 = 0xFF453AFF;
+pub const WARN: u32 = 0xFFB340FF;
+
+/// The type scale, in points.
+pub const CAPTION: f32 = 11.;
+pub const SMALL: f32 = 12.;
+pub const BODY: f32 = 13.;
+pub const TITLE: f32 = 17.;
+
+/// Corner radii.
+pub const R_SM: f32 = 6.;
+pub const R_MD: f32 = 10.;
+pub const R_LG: f32 = 16.;
+
+pub fn icon(icon: Icon, size: f32, color: u32) -> Svg {
+    svg().path(icon.path()).size(px(size)).flex_none().text_color(c(color))
+}
+
+/// A round button holding one icon, for the bars and panel headers.
+pub fn icon_button(id: impl Into<ElementId>, glyph: Icon, size: f32) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .size(px(size))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|d| d.bg(c(FILL_HOVER)))
+        .active(|d| d.bg(c(FILL_ACTIVE)))
+        .child(icon(glyph, (size * 0.5).round(), TEXT))
+}
+
+/// A pill that toggles: filters, presets.
+pub fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .h(px(28.))
+        .px(px(12.))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .rounded_full()
+        .border_1()
+        .text_size(px(BODY))
+        .cursor_pointer()
+        .when(on, |d| d.bg(c(ACCENT_SOFT)).border_color(c(0x3DB2FF80)).text_color(c(0xBFE5FFFF)))
+        .when(!on, |d| d.bg(c(FILL)).border_color(c(BORDER)).text_color(c(TEXT_2)).hover(|d| d.bg(c(FILL_HOVER)).text_color(c(TEXT))))
+        .child(label.into())
+}
+
+/// A row of mutually exclusive options. `items` are (id, label, selected).
+pub fn segmented(items: impl IntoIterator<Item = (Stateful<Div>, bool)>) -> Div {
+    div().flex_none().flex().flex_row().p(px(3.)).gap(px(2.)).rounded(px(R_MD)).bg(c(FILL)).children(items.into_iter().map(|(item, selected)| {
+        item.h(px(26.))
+            .px(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .rounded(px(R_MD - 3.))
+            .text_size(px(BODY))
+            .cursor_pointer()
+            .when(selected, |d| d.bg(c(FILL_ACTIVE)).text_color(c(TEXT)).font_weight(FontWeight::MEDIUM))
+            .when(!selected, |d| d.text_color(c(TEXT_2)).hover(|d| d.text_color(c(TEXT))))
+    }))
+}
+
+/// An on/off switch.
+pub fn switch(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .w(px(34.))
+        .h(px(20.))
+        .p(px(2.))
+        .rounded_full()
+        .cursor_pointer()
+        .bg(c(if on { ACCENT } else { 0xFFFFFF29 }))
+        .flex()
+        .when(on, |d| d.justify_end())
+        .child(div().size(px(16.)).rounded_full().bg(c(0xFFFFFFFF)).shadow(vec![shadow(0x00000040, 1., 2.)]))
+}
+
+/// A text button, optionally with a leading icon. Primary buttons are filled with the accent.
+pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, glyph: Option<Icon>, primary: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .h(px(34.))
+        .px(px(14.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(7.))
+        .rounded(px(R_MD))
+        .text_size(px(BODY))
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+        .when(primary, |d| d.bg(c(ACCENT)).text_color(c(0x04121EFF)).hover(|d| d.bg(c(0x62C2FFFF))))
+        .when(!primary, |d| d.bg(c(FILL)).border_1().border_color(c(BORDER)).text_color(c(TEXT)).hover(|d| d.bg(c(FILL_HOVER))))
+        .children(glyph.map(|g| icon(g, 15., if primary { 0x04121EFF } else { TEXT })))
+        .child(label.into())
+}
+
+/// A floating panel: dark, translucent, rounded, with a hairline border and a soft shadow.
+pub fn panel() -> Div {
+    div()
+        .bg(c(SURFACE))
+        .border_1()
+        .border_color(c(BORDER))
+        .rounded(px(R_LG))
+        .shadow(vec![shadow(0x00000066, 12., 40.), shadow(0x00000033, 2., 8.)])
+        .text_color(c(TEXT))
+}
+
+pub fn shadow(color: u32, y: f32, blur: f32) -> BoxShadow {
+    BoxShadow { color: c(color), offset: point(px(0.), px(y)), blur_radius: px(blur), spread_radius: px(0.), inset: false }
+}
+
+/// A small heading over a group of settings or list items.
+pub fn section_label(text: impl Into<SharedString>) -> Div {
+    div().text_size(px(CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT_3)).child(text.into())
+}

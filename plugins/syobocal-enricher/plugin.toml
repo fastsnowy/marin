@@ -1,0 +1,16 @@
+id = "dev.marin.syobocal-enricher"
+name = "しょぼいカレンダー"
+version = "0.1.0"
+app_min_version = "0.1.0"
+wasm = "syobocal_enricher.wasm"
+world = "enricher"
+settings_schema = "settings.schema.json"
+
+[permissions]
+hosts = ["cal.syoboi.jp"]
+storage = true
+program = true
+
+[[extension]]
+id = "syobocal"
+label = "しょぼいカレンダーから作品名・話数を補完"

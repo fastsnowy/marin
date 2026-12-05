@@ -1,0 +1,21 @@
+[package]
+name = "marin-capture"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+arboard = "3"
+jiff = "1"
+marin-buffer = { path = "../marin-buffer" }
+marin-core = { path = "../marin-core" }
+marin-image = { path = "../marin-image" }
+marin-media = { path = "../marin-media" }
+marin-plugin-host = { path = "../marin-plugin-host" }
+marin-ts = { path = "../marin-ts" }
+serde_json = "1.0.154"
+
+[dev-dependencies]
+png = "0.18.1"
+serde_json = "1.0.154"
+toml = "1.2.3"

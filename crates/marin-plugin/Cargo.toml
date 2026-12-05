@@ -1,0 +1,9 @@
+[package]
+name = "marin-plugin"
+description = "Rust SDK for marin plugins: bindings for the marin:plugin WIT worlds."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+wit-bindgen = "0.64.0"

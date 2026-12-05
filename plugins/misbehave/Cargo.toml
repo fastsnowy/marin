@@ -1,0 +1,12 @@
+[package]
+name = "misbehave"
+description = "Test fixture: a processor that panics, spins or eats memory. Do not install."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+marin-plugin.workspace = true

@@ -1,0 +1,26 @@
+[package]
+name = "marin-plugin-host"
+description = "Loads marin WASM component plugins, enforces their permissions and runs them in the capture pipeline."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+marin-core = { path = "../marin-core" }
+marin-image = { path = "../marin-image" }
+semver = { version = "1.0.28", features = ["serde"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+toml = "1.2.3"
+ureq = "3.5.2"
+url = "2.5.9"
+wasmtime = { version = "51.0.1", default-features = false, features = ["cranelift", "component-model", "runtime", "std", "parallel-compilation", "addr2line"] }
+wasmtime-wasi = "51.0.1"
+
+[dev-dependencies]
+serde_json = "1.0.154"
+toml = "1.2.3"
+
+[[example]]
+name = "measure-plugins"
+path = "examples/measure.rs"

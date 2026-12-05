@@ -1,0 +1,87 @@
+# Fictional broadcasters. Every service streams the same TS file.
+event_interval_ms = 1000
+
+[[services]]
+network_id = 32736
+service_id = 1024
+name = "マリンテレビ"
+channel_type = "GR"
+channel = "27"
+remote_control_key_id = 1
+
+[[services]]
+network_id = 32736
+service_id = 1025
+name = "マリンテレビ2"
+channel_type = "GR"
+channel = "27"
+remote_control_key_id = 1
+shares = 1024
+
+[[services]]
+network_id = 32737
+service_id = 1032
+name = "うみねこ放送"
+channel_type = "GR"
+channel = "22"
+remote_control_key_id = 3
+
+[[services]]
+network_id = 4
+service_id = 151
+name = "BSマリン"
+channel_type = "BS"
+channel = "BS01_0"
+remote_control_key_id = 1
+
+[[services]]
+network_id = 4
+service_id = 211
+name = "BSしおさい"
+channel_type = "BS"
+channel = "BS09_0"
+remote_control_key_id = 11
+
+[[services]]
+network_id = 7
+service_id = 333
+name = "CSみなと"
+channel_type = "CS"
+channel = "CS8"
+
+[[tuners]]
+name = "fake-gr-0"
+types = ["GR"]
+
+[[tuners]]
+name = "fake-gr-1"
+types = ["GR"]
+
+[[tuners]]
+name = "fake-bs-0"
+types = ["BS", "CS"]
+
+# Repeated back to back around the current time. genre = [lv1, lv2]; lv1 0x7 is anime.
+[[schedule]]
+name = "潮騒ニュース"
+description = "今日の出来事を伝える。"
+minutes = 30
+genre = [0, 0]
+
+[[schedule]]
+name = "灯台守のマリン #7「霧の夜に」"
+description = "霧で灯台の光が届かない夜、マリンは古い航海日誌を見つける。"
+minutes = 30
+genre = [7, 0]
+
+[[schedule]]
+name = "港町ドキュメント"
+description = "漁港の一日を追う。"
+minutes = 60
+genre = [8, 0]
+
+[[schedule]]
+name = "空色ステーション #12"
+description = "最終回直前、駅に最後の列車が来る。"
+minutes = 30
+genre = [7, 0]
