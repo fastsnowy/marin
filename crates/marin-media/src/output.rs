@@ -110,7 +110,12 @@ impl Output {
                         return;
                     }
                     // Keep the previous anchor when nothing played, so the clock holds at its end.
-                    if let Some((start, frames)) = shared.audio.fill(out) {
+                    let gain = f32::from_bits(shared.volume.load(Ordering::Relaxed));
+                    let filled = shared.audio.fill(out);
+                    if gain < 1.0 {
+                        out.iter_mut().for_each(|s| *s *= gain);
+                    }
+                    if let Some((start, frames)) = filled {
                         shared.startup.mark_with(Mark::ClockStarted, format_args!("pts={}", start.pts.ticks()));
                         let end = start.pts.add_ticks(shared.audio.frames_to_ticks(frames));
                         shared.clock.set(Anchor { start, at: Instant::now() + latency, end });
