@@ -197,6 +197,7 @@ impl Marin {
                     ),
             );
 
+        let seek_step = i64::from(settings.clamped_seek_step_secs()) * timeshift::SECOND;
         let left_controls = div()
             .flex()
             .flex_row()
@@ -205,11 +206,11 @@ impl Marin {
             .child(theme::icon_button("btn-play", if paused { Icon::Play } else { Icon::Pause }, 34.).on_click(cx.listener(|this, _, _, _| {
                 this.toggle_pause();
             })))
-            .child(theme::icon_button("btn-back10", Icon::Back, 30.).on_click(cx.listener(|this, _, _, _| {
-                this.seek_relative(-10 * timeshift::SECOND);
+            .child(theme::icon_button("btn-back10", Icon::Back, 30.).on_click(cx.listener(move |this, _, _, _| {
+                this.seek_relative(-seek_step);
             })))
-            .child(theme::icon_button("btn-fwd10", Icon::Forward, 30.).on_click(cx.listener(|this, _, _, _| {
-                this.seek_relative(10 * timeshift::SECOND);
+            .child(theme::icon_button("btn-fwd10", Icon::Forward, 30.).on_click(cx.listener(move |this, _, _, _| {
+                this.seek_relative(seek_step);
             })))
             .children(live_pill)
             .child(div().w(px(6.)))

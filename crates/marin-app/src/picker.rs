@@ -12,7 +12,7 @@ use gpui::{
     ScrollEvent, SharedString, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, canvas, div, point, prelude::*, px, size,
 };
 use marin_buffer::RingBuffer;
-use marin_capture::{Format, Meta, SaveOptions, Session, Target};
+use marin_capture::{Format, Meta, Session, Target};
 use marin_core::{Plane, VideoFrame};
 use marin_plugin_host::{Host, Pipeline, PipelineConfig};
 
@@ -98,30 +98,34 @@ impl Picker {
         let mut meta = config.meta.clone();
         meta.broadcast_time = self.session.broadcast_time(self.selected);
         let dir = prefs::capture_dir(cx);
-        let format: Format = prefs::get(cx).format.into();
+        let settings = prefs::get(cx);
+        let options = settings.save_options();
+        let copy_on_save = settings.copy_on_save;
         let host = plugins::host(cx);
-        let pipeline_cfg = prefs::get(cx).pipeline.clone();
+        let pipeline_cfg = settings.pipeline.clone();
         let buffer = config.buffer.clone();
         let read_before = config.read_before;
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let frame = decode_full_res(preview, buffer.as_ref(), read_before);
             let pipeline = resolve_pipeline(host.as_deref(), &pipeline_cfg);
-            let options = SaveOptions { format, ..SaveOptions::default() };
             let result = marin_capture::save_with(&frame, &meta, &dir, &options, &pipeline).and_then(|saved| {
                 println!("capture: saved path={} pts={}", saved.path.display(), frame.pts.ticks());
                 for f in &saved.plugin_failures {
                     eprintln!("marin: plugin step {} failed: {}", f.step, f.error);
                 }
-                marin_capture::copy_to_clipboard(&saved.image)?;
-                println!("capture: copied to clipboard");
+                if copy_on_save {
+                    marin_capture::copy_to_clipboard(&saved.image)?;
+                    println!("capture: copied to clipboard");
+                }
                 let name = saved.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 let warn = if saved.plugin_failures.is_empty() {
                     String::new()
                 } else {
                     format!(" (プラグイン失敗 {}件)", saved.plugin_failures.len())
                 };
-                Ok(format!("保存＆コピー完了: {name}{warn}"))
+                let prefix = if copy_on_save { "保存＆コピー完了" } else { "保存完了" };
+                Ok(format!("{prefix}: {name}{warn}"))
             });
             let _ = tx.send(result.map_err(|e| e.to_string()));
         });
@@ -135,15 +139,16 @@ impl Picker {
             return;
         }
         let preview = self.session.frames[self.selected].clone();
+        let settings = prefs::get(cx);
+        let options = settings.save_options();
         let host = plugins::host(cx);
-        let pipeline_cfg = prefs::get(cx).pipeline.clone();
+        let pipeline_cfg = settings.pipeline.clone();
         let buffer = config.buffer.clone();
         let read_before = config.read_before;
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let frame = decode_full_res(preview, buffer.as_ref(), read_before);
             let pipeline = resolve_pipeline(host.as_deref(), &pipeline_cfg);
-            let options = SaveOptions::default();
             let result = marin_capture::render_with(&frame, &options, &pipeline).and_then(|(image, failures)| {
                 for f in &failures {
                     eprintln!("marin: plugin step {} failed: {}", f.step, f.error);
@@ -348,7 +353,9 @@ impl Render for CaptureWindow {
         let origin_frac = index_to_fraction(origin_index, total);
         let busy = picker.saving.is_some();
         let note = picker.note.clone();
-        let format: Format = prefs::get(cx).format.into();
+        let settings = prefs::get(cx);
+        let format: Format = settings.format.into();
+        let save_label = if settings.copy_on_save { "保存してコピー" } else { "保存" };
         let subtitle: Option<String> = match (&self.config.meta.service, &self.config.meta.program) {
             (Some(s), Some(p)) => Some(format!("{s}  ·  {p}")),
             (Some(s), None) => Some(s.clone()),
@@ -571,7 +578,7 @@ impl Render for CaptureWindow {
                             .on_click(cx.listener(|this, _, _, cx| this.copy_only(cx))),
                     )
                     .child(
-                        theme::button("picker-save", "保存してコピー", Some(Icon::Save), true)
+                        theme::button("picker-save", save_label, Some(Icon::Save), true)
                             .when(busy, |d| d.opacity(0.5))
                             .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
                     ),

@@ -197,11 +197,13 @@ impl Marin {
             state::save_last_service(live.client.base(), live.service.id);
         }
         let source = self.origin.source();
-        let buffer_bytes = u64::from(prefs::get(cx).clamped_timeshift_buffer_mb()) * (1 << 20);
+        let settings = prefs::get(cx);
+        let buffer_bytes = u64::from(settings.clamped_timeshift_buffer_mb()) * (1 << 20);
+        let buffer_dir = settings.resolved_buffer_dir();
         println!("tune: start {} at {} ms after launch, {} ms after the request", source.describe(), self.launched.elapsed().as_millis(), requested.elapsed().as_millis());
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(Tuned::start(source, buffer_bytes));
+            let _ = tx.send(Tuned::start(source, buffer_bytes, buffer_dir));
         });
         self.tuning = Some(rx);
         self.status = Some("選局中...".into());
@@ -220,6 +222,7 @@ impl Marin {
     /// which the player switches to when it differs from the one playing.
     fn prefs_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.apply_volume(cx);
+        self.chrome.set_idle_hide(Duration::from_millis(u64::from(prefs::get(cx).clamped_controls_hide_ms())));
         let saved = prefs::get(cx).mirakurun.clone();
         if saved == self.seen_mirakurun {
             return;
@@ -736,7 +739,7 @@ pub fn open_player(origin: Origin, logos: Logos, launched: Instant, cx: &mut App
                 launched,
                 first_shown: false,
                 guide_filter: Filter::default(),
-                chrome: Chrome::hidden(now),
+                chrome: Chrome::hidden_with(now, Duration::from_millis(u64::from(prefs::get(cx).clamped_controls_hide_ms()))),
                 hover_controls: false,
                 channels_open: false,
                 channel_band,
