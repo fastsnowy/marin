@@ -13,11 +13,58 @@ use marin_plugin_host::{Failure, Pipeline};
 use serde_json::json;
 
 use crate::Error;
+use crate::template::NameTemplate;
 
-/// Capture output size: broadcast HD at square pixels.
-const SIZE: (u32, u32) = (1920, 1080);
-/// JPEG quality. High enough that line art shows no ringing at 1:1.
-const JPEG_QUALITY: u8 = 95;
+/// Output dimensions for a saved or copied capture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutputSize {
+    /// 1920x1080, broadcast HD at square pixels.
+    #[default]
+    Fhd,
+    /// 1280x720.
+    Hd,
+    /// 3840x2160.
+    Uhd,
+    /// The source frame's display size (width stretched by SAR).
+    Source,
+}
+
+impl OutputSize {
+    pub fn dimensions(self) -> Option<(u32, u32)> {
+        match self {
+            OutputSize::Fhd => Some((1920, 1080)),
+            OutputSize::Hd => Some((1280, 720)),
+            OutputSize::Uhd => Some((3840, 2160)),
+            OutputSize::Source => None,
+        }
+    }
+}
+
+/// Default JPEG quality. High enough that line art shows no ringing at 1:1.
+pub const DEFAULT_JPEG_QUALITY: u8 = 95;
+pub const MIN_JPEG_QUALITY: u8 = 50;
+pub const MAX_JPEG_QUALITY: u8 = 100;
+
+/// Options controlling how a capture is rendered, encoded, and named.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveOptions {
+    pub format: Format,
+    /// JPEG quality in `50..=100` (clamped when encoding).
+    pub jpeg_quality: u8,
+    pub size: OutputSize,
+    pub template: NameTemplate,
+}
+
+impl Default for SaveOptions {
+    fn default() -> Self {
+        Self {
+            format: Format::Png,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            size: OutputSize::Fhd,
+            template: NameTemplate::default(),
+        }
+    }
+}
 
 /// The file format of a saved capture.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -64,7 +111,7 @@ pub struct Meta {
 
 impl Meta {
     /// The folder and file name prefix: the work, else the program, else the service.
-    fn title(&self) -> String {
+    pub(crate) fn title(&self) -> String {
         let title = [&self.work, &self.program, &self.service]
             .into_iter()
             .flatten()
@@ -96,33 +143,31 @@ fn jst() -> TimeZone {
     TimeZone::fixed(Offset::constant(9))
 }
 
-/// `{title}/{title}_{time:%Y%m%d_%H%M%S}_{pts_ms}.{ext}`, relative to the output folder. The
-/// time is the broadcast time when known, else `captured`.
-pub fn file_name(meta: &Meta, pts: Pts90k, captured: Timestamp, format: Format) -> PathBuf {
-    let title = meta.title();
-    let time = meta
-        .broadcast_time
-        .unwrap_or(captured)
-        .to_zoned_datetime(jst())
-        .strftime("%Y%m%d_%H%M%S")
-        .to_string();
-    let pts_ms = pts.ticks() / (Pts90k::HZ / 1000);
-    PathBuf::from(&title).join(format!("{title}_{time}_{pts_ms}.{}", format.extension()))
+/// Renders the relative output path using `template`. The time is the broadcast time when known,
+/// else `captured`.
+pub fn file_name(
+    meta: &Meta,
+    pts: Pts90k,
+    captured: Timestamp,
+    format: Format,
+    template: &NameTemplate,
+) -> PathBuf {
+    template.render(meta, pts, captured, format)
 }
 
 /// Renders `frame` at 1920x1080 through marin-image and writes it under `dir` as a PNG whose
 /// iTXt chunk `marin` holds the metadata as JSON.
 pub fn save(frame: &VideoFrame, meta: &Meta, dir: &Path) -> Result<Saved, Error> {
-    save_with(frame, meta, dir, Format::Png, &Pipeline::default())
+    save_with(frame, meta, dir, &SaveOptions::default(), &Pipeline::default())
 }
 
-/// [`save`] with plugins, in this order:
+/// [`save`] with options and plugins, in this order:
 /// 1. enrichers fill `work`, `episode` and `tags` where `meta` leaves them empty (fields the
 ///    caller set win; among enrichers the first non-empty answer wins, tags are the union);
 /// 2. yuv420p processors run on the decoded frame;
-/// 3. the frame is converted to RGB and resized to 1920x1080;
+/// 3. the frame is converted to RGB and resized according to `options.size`;
 /// 4. rgb8 processors run on that image;
-/// 5. the file is written in `format`;
+/// 5. the file is written in `options.format` at the path from `options.template`;
 /// 6. sinks receive the written file and its metadata.
 ///
 /// A failing plugin step is skipped and reported in [`Saved::plugin_failures`]; only I/O and
@@ -131,7 +176,7 @@ pub fn save_with(
     frame: &VideoFrame,
     meta: &Meta,
     dir: &Path,
-    format: Format,
+    options: &SaveOptions,
     pipeline: &Pipeline,
 ) -> Result<Saved, Error> {
     let mut failures = Vec::new();
@@ -152,12 +197,18 @@ pub fn save_with(
         }
     }
 
-    let (image, failed) = render_with(frame, pipeline)?;
+    let (image, failed) = render_with(frame, options, pipeline)?;
     failures.extend(failed);
 
     let captured = Timestamp::now();
-    let path = std::path::absolute(dir.join(file_name(&meta, frame.pts, captured, format)))
-        .map_err(Error::Io)?;
+    let path = std::path::absolute(dir.join(file_name(
+        &meta,
+        frame.pts,
+        captured,
+        options.format,
+        &options.template,
+    )))
+    .map_err(Error::Io)?;
     let json = json!({
         "format": "marin-capture/1",
         "work": meta.work,
@@ -173,17 +224,20 @@ pub fn save_with(
         "source_size": [frame.width, frame.height],
         "deinterlace": "bwdif send_field",
     });
-    let data = match format {
+    let quality = options.jpeg_quality.clamp(MIN_JPEG_QUALITY, MAX_JPEG_QUALITY);
+    let data = match options.format {
         Format::Png => marin_image::encode_png(&image, &json.to_string()),
-        Format::Jpeg => marin_image::encode_jpeg(&image, JPEG_QUALITY),
+        Format::Jpeg => marin_image::encode_jpeg(&image, quality),
     }
     .map_err(Error::Image)?;
-    std::fs::create_dir_all(path.parent().expect("file_name has a folder")).map_err(Error::Io)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(Error::Io)?;
+    }
     std::fs::write(&path, &data).map_err(Error::Io)?;
 
     failures.extend(pipeline.send(&Capture {
         path: path.to_string_lossy().into_owned(),
-        mime: format.mime().into(),
+        mime: options.format.mime().into(),
         data,
         meta: CaptureMeta {
             work: meta.work.clone(),
@@ -207,10 +261,11 @@ pub fn save_with(
     })
 }
 
-/// Steps 2 to 4 of [`save_with`]: the 1920x1080 image a save would write, for copying it
+/// Steps 2 to 4 of [`save_with`]: the image a save would write, for copying it
 /// without saving. Failed processors are skipped and returned.
 pub fn render_with(
     frame: &VideoFrame,
+    options: &SaveOptions,
     pipeline: &Pipeline,
 ) -> Result<(RgbImage, Vec<Failure>), Error> {
     let mut failures = Vec::new();
@@ -227,7 +282,7 @@ pub fn render_with(
         frame,
         &RenderOptions {
             crop: None,
-            size: Some(SIZE),
+            size: options.size.dimensions(),
         },
     )
     .map_err(Error::Image)?;
@@ -264,7 +319,7 @@ pub fn copy_to_clipboard(image: &RgbImage) -> Result<(), Error> {
 }
 
 /// Makes `name` safe as a file name on macOS and Windows.
-fn sanitize(name: &str) -> String {
+pub(crate) fn sanitize(name: &str) -> String {
     let cleaned: String = name
         .chars()
         .map(|c| {
@@ -300,6 +355,7 @@ mod tests {
             Pts90k::new(900_090),
             Timestamp::UNIX_EPOCH,
             Format::Png,
+            &NameTemplate::default(),
         );
         assert_eq!(
             name,
@@ -317,11 +373,23 @@ mod tests {
         };
         let captured: Timestamp = "2026-12-05T00:00:00Z".parse().unwrap();
         assert_eq!(
-            file_name(&meta, Pts90k::new(90), captured, Format::Png),
+            file_name(
+                &meta,
+                Pts90k::new(90),
+                captured,
+                Format::Png,
+                &NameTemplate::default(),
+            ),
             PathBuf::from("BS_CS_ 1/BS_CS_ 1_20261205_090000_1.png")
         );
         assert_eq!(
-            file_name(&Meta::default(), Pts90k::new(0), captured, Format::Jpeg),
+            file_name(
+                &Meta::default(),
+                Pts90k::new(0),
+                captured,
+                Format::Jpeg,
+                &NameTemplate::default(),
+            ),
             PathBuf::from("marin/marin_20261205_090000_0.jpg")
         );
     }

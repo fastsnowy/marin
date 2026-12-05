@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, Context, Entity, FontWeight, Hsla, ScrollEvent, SharedString, Size, Window, WindowControlArea, canvas, div, prelude::*, px, rgb,
+    AnyElement, App, Context, Entity, FontWeight, Hsla, ScrollEvent, SharedString, Size, Window, canvas, div, prelude::*, px, rgb,
 };
 use marin_guide::{Band, Filter, Genre, Guide, Millis, Preset};
 use marin_source::{Program, ProgramId, Service};
@@ -27,7 +27,6 @@ pub const GUTTER_W: f32 = 46.;
 pub const COL_W: f32 = 154.;
 pub const PX_PER_MIN: f32 = 3.;
 const DETAILS_W: f32 = 330.;
-const TRAFFIC_LIGHT_PAD: f32 = if cfg!(target_os = "macos") { 78. } else { 14. };
 
 trait NextBand {
     fn next(self) -> Band;
@@ -188,7 +187,6 @@ impl Marin {
         }
         let Origin::Mirakurun(live) = &self.origin else { return };
         self.channels_open = false;
-        self.settings_panel = None;
         self.guide_filter.band = Band::of(&live.service);
         let viewport = window.viewport_size();
         let view = GuideView::new(live, &self.guide_filter, viewport);
@@ -303,14 +301,14 @@ impl Marin {
 
     /// A programme airing now tunes its service and returns to the player; any other shows its
     /// details.
-    fn guide_click(&mut self, id: ProgramId, window: &mut Window) {
+    fn guide_click(&mut self, id: ProgramId, window: &mut Window, cx: &App) {
         let Some(live) = self.live() else { return };
         let Some(p) = live.guide.find(id) else { return };
         let now = now_ms();
         if p.start_at <= now && now < p.end_at() {
             let Some(service) = live.guide.service(p.service_item_id()).cloned() else { return };
             println!("guide: tune {} from program {}", service.id, id);
-            self.watch(service, window);
+            self.watch(service, window, cx);
         } else {
             println!("guide: select program {} {}", id, p.name.as_deref().unwrap_or(""));
             if let Some(view) = self.guide_view() {
@@ -320,9 +318,9 @@ impl Marin {
     }
 
     /// Tunes a service and goes back to the player.
-    fn watch(&mut self, service: Service, window: &mut Window) {
+    fn watch(&mut self, service: Service, window: &mut Window, cx: &App) {
         self.mode = Mode::Watching;
-        self.select_service(service, window);
+        self.select_service(service, window, cx);
     }
 
     /// The guide view, filling the window.
@@ -388,7 +386,7 @@ impl Marin {
                         .text_color(theme::c(TEXT))
                         .cursor_pointer()
                         .hover(|d| d.bg(rgb(0x465570)))
-                        .on_click(cx.listener(move |this, _, window, _| this.guide_click(id, window)))
+                        .on_click(cx.listener(move |this, _, window, cx| this.guide_click(id, window, cx)))
                         .child(text)
                         .into_any_element(),
                 );
@@ -436,7 +434,7 @@ impl Marin {
                     .font_weight(if current { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                     .cursor_pointer()
                     .hover(|d| d.bg(theme::c(FILL_HOVER)))
-                    .on_click(cx.listener(move |this, _, window, _| this.watch(target.clone(), window)))
+                    .on_click(cx.listener(move |this, _, window, cx| this.watch(target.clone(), window, cx)))
                     .children(logo.map(|img| logo_box(img, 24., 15.)))
                     .child(div().flex_1().min_w_0().truncate().child(SharedString::from(service.name.clone())))
                     .into_any_element(),
@@ -500,7 +498,7 @@ impl Marin {
             .children(layer);
 
         let genre_bar_open = view.genre_bar_open;
-        let toolbar = self.guide_toolbar(cx);
+        let toolbar = self.guide_toolbar(window, cx);
         let genre_bar = genre_bar_open.then(|| self.guide_genre_bar(cx));
         let details = selected.map(|p| self.details(p, cx));
         let painted = match &self.mode {
@@ -554,7 +552,7 @@ impl Marin {
         m.since = Instant::now();
     }
 
-    fn guide_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn guide_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let band = self.guide_filter.band;
         let top = match &self.mode {
             Mode::Guide(v) => v.top,
@@ -596,15 +594,8 @@ impl Marin {
                 }
             }));
 
-        div()
+        let leading = div()
             .flex_none()
-            .h(px(TOOLBAR_H))
-            .pl(px(TRAFFIC_LIGHT_PAD))
-            .pr(px(14.))
-            .bg(theme::c(SURFACE))
-            .border_b_1()
-            .border_color(theme::c(BORDER))
-            .window_control_area(WindowControlArea::Drag)
             .flex()
             .flex_row()
             .items_center()
@@ -626,9 +617,20 @@ impl Marin {
                     this.open_search(window, cx);
                 })))
             })
-            .when(missed, |d| d.child(div().text_size(px(SMALL)).text_color(theme::c(WARN)).child("見つかりません")))
-            .child(div().flex_1())
-            .children(state.map(|s| div().text_size(px(SMALL)).text_color(theme::c(WARN)).truncate().child(s)))
+            .when(missed, |d| d.child(div().text_size(px(SMALL)).text_color(theme::c(WARN)).child("見つかりません")));
+        let content = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .justify_end()
+            .children(state.map(|s| div().min_w_0().text_size(px(SMALL)).text_color(theme::c(WARN)).truncate().child(s)));
+        let trailing = div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
             .child(
                 div()
                     .id("guide-now-btn")
@@ -645,7 +647,13 @@ impl Marin {
                     .on_click(cx.listener(|this, _, window, _| this.guide_scroll(Scroll::Now, window)))
                     .child(SharedString::from(format!("{} {}", jst::date(top), jst::hhmm(now_ms())))),
             )
-            .child(theme::icon_button("guide-close", Icon::Close, 30.).on_click(cx.listener(|this, _, _, _| this.close_guide())))
+            .child(theme::icon_button("guide-close", Icon::Close, 30.).on_click(cx.listener(|this, _, _, _| this.close_guide())));
+
+        theme::title_bar("guide-toolbar", window, Some(leading.into_any_element()), content, Some(trailing.into_any_element()))
+            .h(px(TOOLBAR_H))
+            .bg(theme::c(SURFACE))
+            .border_b_1()
+            .border_color(theme::c(BORDER))
     }
 
     fn guide_genre_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -699,7 +707,7 @@ impl Marin {
                 .child(div().text_size(px(BODY)).text_color(theme::c(TEXT)).child(SharedString::from(v.clone())))
         });
         let watch = service.clone().filter(|_| airing).map(|s| {
-            theme::button("watch", "視聴する", Some(Icon::Play), true).on_click(cx.listener(move |this, _, window, _| this.watch(s.clone(), window)))
+            theme::button("watch", "視聴する", Some(Icon::Play), true).on_click(cx.listener(move |this, _, window, cx| this.watch(s.clone(), window, cx)))
         });
         let accent: Hsla = rgb(genre_color(p)).into();
         div()

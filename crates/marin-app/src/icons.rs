@@ -37,6 +37,8 @@ icons! {
     Maximize => "maximize",
     Minimize => "minimize",
     Close => "x",
+    Minus => "minus",
+    Square => "square",
     ChevronDown => "chevron-down",
     Save => "save",
     Copy => "copy",
@@ -57,6 +59,11 @@ icons! {
     Download => "download",
     FilePlus => "file-plus",
     Paste => "clipboard-paste",
+    Sliders => "sliders-horizontal",
+    ChevronLeft => "chevron-left",
+    ChevronRight => "chevron-right",
+    ChevronsLeft => "chevrons-left",
+    ChevronsRight => "chevrons-right",
 }
 
 pub struct Assets;

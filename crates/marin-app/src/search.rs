@@ -57,6 +57,14 @@ impl SearchField {
         cx.notify();
     }
 
+    pub fn append(&mut self, suffix: &str, cx: &mut Context<Self>) {
+        if let Some(m) = self.marked.take() {
+            self.text.truncate(m.start);
+        }
+        self.text.push_str(suffix);
+        cx.notify();
+    }
+
     /// Appends the clipboard's text, on one line.
     pub fn paste(&mut self, cx: &mut Context<Self>) {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else { return };

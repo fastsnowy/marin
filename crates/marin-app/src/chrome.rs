@@ -5,31 +5,29 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, Bounds, Context, Corners, FontWeight, MouseButton, Pixels, RenderImage, SharedString, Window, WindowControlArea, canvas, div,
-    prelude::*, px,
+    AnyElement, Bounds, Context, Corners, FontWeight, MouseButton, Pixels, RenderImage, SharedString, Window, canvas, div, prelude::*, px,
 };
 use marin_guide::Band;
 
 use crate::icons::Icon;
 use crate::jst::{self, now_ms};
 use crate::model::Playback;
+use crate::prefs;
 use crate::theme::{self, ACCENT, BODY, BORDER, CAPTION, FILL, FILL_ACTIVE, FILL_HOVER, LIVE, R_MD, R_SM, SMALL, TEXT, TEXT_2, TEXT_3, TITLE};
 use crate::timeshift::{self, Goal, Timeline};
 use crate::{GuideState, Marin, Origin};
 
 const DRAWER_W: f32 = 310.;
-/// Left padding on macOS to clear the traffic-light window buttons in a frameless titlebar.
-const TRAFFIC_LIGHT_PAD: f32 = if cfg!(target_os = "macos") { 78. } else { 16. };
 
 impl Marin {
     /// Hover top and bottom bars, faded by `Chrome::opacity`.
-    pub fn render_chrome(&self, now: Instant, timeline: Option<Timeline>, fullscreen: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub fn render_chrome(&self, now: Instant, timeline: Option<Timeline>, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let opacity = self.chrome.opacity(now);
         if opacity <= 0.01 {
             return None;
         }
-        let top = self.render_top_bar(cx);
-        let bottom = self.render_bottom_bar(timeline, fullscreen, cx);
+        let top = self.render_top_bar(window, cx);
+        let bottom = self.render_bottom_bar(timeline, window.is_fullscreen(), cx);
         Some(
             div()
                 .absolute()
@@ -44,7 +42,7 @@ impl Marin {
         )
     }
 
-    fn render_top_bar(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn render_top_bar(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let now = now_ms();
         let (logo, title, subtitle) = match &self.origin {
             Origin::File(path) => (
@@ -71,19 +69,9 @@ impl Marin {
             }
         };
 
-        div()
-            .id("top-bar")
-            .flex_none()
-            .h(px(56.))
-            .pl(px(TRAFFIC_LIGHT_PAD))
-            .pr(px(16.))
-            .bg(theme::c(0x0B0C10CC))
-            .border_b_1()
-            .border_color(theme::c(0xFFFFFF0D))
-            .window_control_area(WindowControlArea::Drag)
-            .on_hover(cx.listener(|this, hovered, _, _| {
-                this.hover_controls = *hovered;
-            }))
+        let content = div()
+            .flex_1()
+            .min_w_0()
             .flex()
             .flex_row()
             .items_center()
@@ -113,7 +101,16 @@ impl Marin {
                         .text_color(theme::c(TEXT_2))
                         .child(s),
                 )
-            })
+            });
+        // The bar holds the caption buttons on Windows, so hovering them keeps the controls up.
+        theme::title_bar("top-bar", window, None, content, None)
+            .h(px(56.))
+            .bg(theme::c(0x0B0C10CC))
+            .border_b_1()
+            .border_color(theme::c(0xFFFFFF0D))
+            .on_hover(cx.listener(|this, hovered, _, _| {
+                this.hover_controls = *hovered;
+            }))
     }
 
     fn render_bottom_bar(&self, timeline: Option<Timeline>, fullscreen: bool, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -157,8 +154,10 @@ impl Marin {
             None
         };
 
-        let vol = if self.settings.muted { 0.0 } else { self.settings.volume };
-        let vol_icon = if self.settings.muted || vol <= 0.001 {
+        let settings = prefs::get(cx);
+        let vol = if settings.muted { 0.0 } else { settings.volume };
+        let has_panels = !settings.pipeline.panels.is_empty();
+        let vol_icon = if settings.muted || vol <= 0.001 {
             Icon::Muted
         } else if vol < 0.5 {
             Icon::VolumeLow
@@ -174,9 +173,9 @@ impl Marin {
             .flex()
             .items_center()
             .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &gpui::MouseDownEvent, _, _| {
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
                 this.dragging_volume = true;
-                this.set_volume_from_x(ev.position.x);
+                this.set_volume_from_x(ev.position.x, cx);
             }))
             .child(
                 div()
@@ -198,6 +197,7 @@ impl Marin {
                     ),
             );
 
+        let seek_step = i64::from(settings.clamped_seek_step_secs()) * timeshift::SECOND;
         let left_controls = div()
             .flex()
             .flex_row()
@@ -206,16 +206,16 @@ impl Marin {
             .child(theme::icon_button("btn-play", if paused { Icon::Play } else { Icon::Pause }, 34.).on_click(cx.listener(|this, _, _, _| {
                 this.toggle_pause();
             })))
-            .child(theme::icon_button("btn-back10", Icon::Back, 30.).on_click(cx.listener(|this, _, _, _| {
-                this.seek_relative(-10 * timeshift::SECOND);
+            .child(theme::icon_button("btn-back10", Icon::Back, 30.).on_click(cx.listener(move |this, _, _, _| {
+                this.seek_relative(-seek_step);
             })))
-            .child(theme::icon_button("btn-fwd10", Icon::Forward, 30.).on_click(cx.listener(|this, _, _, _| {
-                this.seek_relative(10 * timeshift::SECOND);
+            .child(theme::icon_button("btn-fwd10", Icon::Forward, 30.).on_click(cx.listener(move |this, _, _, _| {
+                this.seek_relative(seek_step);
             })))
             .children(live_pill)
             .child(div().w(px(6.)))
-            .child(theme::icon_button("btn-mute", vol_icon, 30.).on_click(cx.listener(|this, _, _, _| {
-                this.toggle_mute();
+            .child(theme::icon_button("btn-mute", vol_icon, 30.).on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_mute(cx);
             })))
             .child(volume_slider);
 
@@ -230,16 +230,13 @@ impl Marin {
                         .when(self.channels_open, |b| b.bg(theme::c(FILL_ACTIVE)))
                         .on_click(cx.listener(|this, _, _, _| {
                             this.channels_open = !this.channels_open;
-                            if this.channels_open {
-                                this.settings_panel = None;
-                            }
                         })),
                 )
                 .child(theme::icon_button("btn-guide", Icon::Guide, 32.).on_click(cx.listener(|this, _, window, _| {
                     this.open_guide(window);
                 })))
             })
-            .when(!self.settings.pipeline.panels.is_empty(), |d| {
+            .when(has_panels, |d| {
                 d.child(
                     theme::icon_button("btn-plugin-panel", Icon::Plugin, 32.)
                         .when(self.plugin_panel_open, |b| b.bg(theme::c(FILL_ACTIVE)))
@@ -247,13 +244,12 @@ impl Marin {
                             this.plugin_panel_open = !this.plugin_panel_open;
                             if this.plugin_panel_open {
                                 this.channels_open = false;
-                                this.settings_panel = None;
                             }
                         })),
                 )
             })
-            .child(theme::icon_button("btn-capture", Icon::Camera, 32.).on_click(cx.listener(|this, _, _, _| {
-                this.capture();
+            .child(theme::icon_button("btn-capture", Icon::Camera, 32.).on_click(cx.listener(|this, _, _, cx| {
+                this.capture(cx);
             })))
             .child(theme::icon_button("btn-settings", Icon::Settings, 32.).on_click(cx.listener(|this, _, _, cx| {
                 this.open_settings(cx);
@@ -401,8 +397,8 @@ impl Marin {
                     .cursor_pointer()
                     .when(selected, |d| d.bg(theme::c(theme::ACCENT_SOFT)).border_1().border_color(theme::c(0x3DB2FF66)))
                     .when(!selected, |d| d.hover(|d| d.bg(theme::c(FILL_HOVER))))
-                    .on_click(cx.listener(move |this, _, window, _| {
-                        this.select_service(target.clone(), window);
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_service(target.clone(), window, cx);
                     }))
                     .flex()
                     .flex_col()

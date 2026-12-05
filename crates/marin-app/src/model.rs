@@ -3,17 +3,19 @@
 
 use std::time::{Duration, Instant};
 
-/// How long the controls stay after the pointer stops moving.
+/// How long the controls stay after the pointer stops moving (default).
+#[cfg(test)]
 pub const IDLE_HIDE: Duration = Duration::from_millis(2500);
 /// How long the controls take to fade in or out.
 const FADE: Duration = Duration::from_millis(200);
 
 /// The hover controls (top and bottom bars, traffic lights, cursor). Pointer movement shows them;
-/// they hide [`IDLE_HIDE`] after the last movement unless something holds them up.
+/// they hide after `idle_hide` unless something holds them up.
 #[derive(Clone, Copy, Debug)]
 pub struct Chrome {
     state: Visibility,
     fade: Fade,
+    idle_hide: Duration,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,15 +26,24 @@ enum Visibility {
 }
 
 impl Chrome {
+    #[cfg(test)]
     pub fn hidden(now: Instant) -> Self {
-        Chrome { state: Visibility::Hidden, fade: Fade::at(0.0, now) }
+        Self::hidden_with(now, IDLE_HIDE)
+    }
+
+    pub fn hidden_with(now: Instant, idle_hide: Duration) -> Self {
+        Chrome { state: Visibility::Hidden, fade: Fade::at(0.0, now), idle_hide }
+    }
+
+    pub fn set_idle_hide(&mut self, idle_hide: Duration) {
+        self.idle_hide = idle_hide;
     }
 
     pub fn pointer_moved(&mut self, now: Instant) {
         if self.state == Visibility::Hidden {
             self.fade.to(1.0, now);
         }
-        self.state = Visibility::Shown { until: now + IDLE_HIDE };
+        self.state = Visibility::Shown { until: now + self.idle_hide };
     }
 
     pub fn hide(&mut self, now: Instant) {
@@ -48,7 +59,7 @@ impl Chrome {
     pub fn tick(&mut self, now: Instant, held: bool) -> bool {
         let Visibility::Shown { until } = self.state else { return false };
         if held {
-            self.state = Visibility::Shown { until: until.max(now + IDLE_HIDE) };
+            self.state = Visibility::Shown { until: until.max(now + self.idle_hide) };
             return false;
         }
         if now < until {
@@ -169,5 +180,15 @@ mod tests {
         d.hide(t0 + FADE / 2);
         assert!((d.opacity(t0 + FADE / 2) - half).abs() < 1e-6);
         assert_eq!(d.opacity(t0 + FADE / 2 + FADE), 0.0);
+    }
+
+    #[test]
+    fn custom_idle_hide_duration_controls_timeout() {
+        let t0 = Instant::now();
+        let hide = Duration::from_millis(800);
+        let mut c = Chrome::hidden_with(t0, hide);
+        c.pointer_moved(t0);
+        assert!(!c.tick(t0 + hide - MS, false));
+        assert!(c.tick(t0 + hide, false));
     }
 }

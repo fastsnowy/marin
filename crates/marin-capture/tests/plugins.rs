@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use marin_capture::{Format, Meta, Target, open_session, save, save_with};
+use marin_capture::{Format, Meta, SaveOptions, Target, open_session, save, save_with};
 use marin_core::VideoFrame;
 use marin_image::RenderOptions;
 use marin_plugin_host::{Host, HostConfig, PipelineConfig};
@@ -100,7 +100,17 @@ fn the_yuv_processor_runs_before_rgb_conversion_and_the_rgb_one_after() {
     };
 
     let plain = save(&frame, &meta, &root.join("plain")).unwrap();
-    let filtered = save_with(&frame, &meta, &root.join("filtered"), Format::Png, &pipeline).unwrap();
+    let filtered = save_with(
+        &frame,
+        &meta,
+        &root.join("filtered"),
+        &SaveOptions {
+            format: Format::Png,
+            ..SaveOptions::default()
+        },
+        &pipeline,
+    )
+    .unwrap();
     assert!(
         filtered.plugin_failures.is_empty(),
         "{:?}",
@@ -215,7 +225,17 @@ fn enrichers_name_the_capture_and_sinks_get_the_saved_file() {
         service: Some("マリンテレビ".into()),
         ..Meta::default()
     };
-    let saved = save_with(&frame, &meta, &root.join("out"), Format::Png, &pipeline).unwrap();
+    let saved = save_with(
+        &frame,
+        &meta,
+        &root.join("out"),
+        &SaveOptions {
+            format: Format::Png,
+            ..SaveOptions::default()
+        },
+        &pipeline,
+    )
+    .unwrap();
     assert!(
         saved.plugin_failures.is_empty(),
         "{:?}",

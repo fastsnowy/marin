@@ -31,8 +31,8 @@ Mirakurun のテレビを見ながら、放送ストリームからアニメの�
 1. [Releases](https://github.com/howamun-day/marin/releases) から環境に合ったアーカイブをダウンロードします。
    - **macOS:** `marin-macos-arm64.tar.gz` を展開し、`marin.app` を `/Applications` に移動します。Gatekeeper に止められたら、右クリック →「開く」か、`xattr -dr com.apple.quarantine /Applications/marin.app` を実行します。
    - **Windows:** `marin-windows-x86_64.zip` を展開し、`marin.exe` を起動します。
-2. 画面下部の歯車アイコンから設定を開き、**接続** タブに Mirakurun の URL（例: `http://192.168.1.10:40772`）を入れて「接続を適用」を押します。
-3. 必要なら **プラグイン** タブの URL 欄に `https://github.com/howamun-day/marin/releases` を貼り付け、「URL から追加」で同梱プラグインを入れます。
+2. 画面下部の歯車アイコンから設定ウィンドウを開き、**接続** に Mirakurun の URL（例: `http://192.168.1.10:40772`）を入れて「接続を適用」を押します。
+3. 必要なら **プラグイン** の URL 欄に `https://github.com/howamun-day/marin/releases` を貼り付け、「URL から追加」で同梱プラグインを入れます。
 
 ダウンロードしたファイルは `SHA256SUMS.txt` で検証できます。
 
@@ -58,7 +58,7 @@ marin path/to/recording.ts                    # ローカルの MPEG-TS を再�
 
 ## プラグイン
 
-設定の **プラグイン** タブから追加します。GitHub のリンク（`owner/repo`、`tree` / `blob` のリンク、`/releases`）か `.zip`・`.js`・`.ts` への直接リンクを貼る、ファイルを選ぶ、ウィンドウにドロップする、のどれかです。見つかったプラグインと要求する権限が一覧に出て、確定するまで何もインストールされません。同じ ID のプラグインは上書き更新され、設定は引き継がれます。
+設定ウィンドウの **プラグイン** から追加します。GitHub のリンク（`owner/repo`、`tree` / `blob` のリンク、`/releases`）か `.zip`・`.js`・`.ts` への直接リンクを貼る、ファイルを選ぶ、プレーヤーか設定ウィンドウにドロップする、のどれかです。見つかったプラグインと要求する権限が一覧に出て、確定するまで何もインストールされません。同じ ID のプラグインは上書き更新され、設定は引き継がれます。
 
 | プラグイン | 種別 | 内容 |
 |---|---|---|

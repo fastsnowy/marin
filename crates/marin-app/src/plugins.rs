@@ -4,14 +4,18 @@
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
+use gpui::{App, Global};
 use marin_plugin_host::install::Installer;
 use marin_plugin_host::{Host, HostConfig, Manifest, PipelineConfig, StepRef, World};
 
+/// An app global, shared by the player and the settings window.
 pub enum Plugins {
     Loading { dir: PathBuf, rx: mpsc::Receiver<Result<(Host, Vec<String>), String>> },
     Ready { dir: PathBuf, host: Arc<Host>, errors: Vec<String> },
     Failed { dir: PathBuf, error: String },
 }
+
+impl Global for Plugins {}
 
 /// `$MARIN_STATE_DIR/plugins` when the state folder is overridden, else the platform's
 /// application-support folder (`HostConfig::platform_default`).
@@ -44,22 +48,6 @@ impl Plugins {
         Plugins::Loading { dir, rx }
     }
 
-    pub fn poll(&mut self) {
-        let Plugins::Loading { dir, rx } = self else { return };
-        let Ok(loaded) = rx.try_recv() else { return };
-        let dir = std::mem::take(dir);
-        *self = match loaded {
-            Ok((host, errors)) => {
-                println!("plugins: loaded {} from {} ({} failed)", host.manifests().count(), dir.display(), errors.len());
-                for e in &errors {
-                    eprintln!("marin: plugin: {e}");
-                }
-                Plugins::Ready { dir, host: Arc::new(host), errors }
-            }
-            Err(error) => Plugins::Failed { dir, error },
-        };
-    }
-
     pub fn host(&self) -> Option<Arc<Host>> {
         match self {
             Plugins::Ready { host, .. } => Some(host.clone()),
@@ -72,6 +60,34 @@ impl Plugins {
             Plugins::Loading { dir, .. } | Plugins::Ready { dir, .. } | Plugins::Failed { dir, .. } => dir,
         }
     }
+}
+
+/// Takes in a finished load. Runs every frame, so it borrows the global mutably, which notifies
+/// its observers, only on the frame the load arrives.
+pub fn poll(cx: &mut App) {
+    let Plugins::Loading { dir, rx } = cx.global::<Plugins>() else { return };
+    let Ok(loaded) = rx.try_recv() else { return };
+    let dir = dir.clone();
+    let ready = match loaded {
+        Ok((host, errors)) => {
+            println!("plugins: loaded {} from {} ({} failed)", host.manifests().count(), dir.display(), errors.len());
+            for e in &errors {
+                eprintln!("marin: plugin: {e}");
+            }
+            Plugins::Ready { dir, host: Arc::new(host), errors }
+        }
+        Err(error) => Plugins::Failed { dir, error },
+    };
+    *cx.global_mut::<Plugins>() = ready;
+}
+
+/// Loads the plugins folder again, after an install or from the reload button.
+pub fn reload(cx: &mut App) {
+    cx.set_global(Plugins::load());
+}
+
+pub fn host(cx: &App) -> Option<Arc<Host>> {
+    cx.global::<Plugins>().host()
 }
 
 /// The config's list for a world.
