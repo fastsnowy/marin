@@ -595,7 +595,7 @@ impl Marin {
                 }
 
                 // Active pipeline order per world
-                for world in [World::Enricher, World::Processor, World::Sink] {
+                for world in [World::Enricher, World::Processor, World::Sink, World::Overlay, World::Panel] {
                     let list = plugins::steps(&self.settings.pipeline, world);
                     if list.len() > 1 {
                         body = body.child(self.render_stage_order(world, list, cx));
@@ -726,6 +726,8 @@ impl Marin {
             World::Processor => Icon::Processor,
             World::Enricher => Icon::Enricher,
             World::Sink => Icon::Sink,
+            World::Overlay => Icon::Plugin,
+            World::Panel => Icon::Plugin,
         };
         let perms = permission_badges(&manifest.permissions);
         let active_list = plugins::steps(&self.settings.pipeline, manifest.world);
@@ -923,6 +925,8 @@ impl Marin {
                 World::Enricher => 1000,
                 World::Processor => 2000,
                 World::Sink => 3000,
+                World::Overlay => 4000,
+                World::Panel => 5000,
             } + i * 2;
             div()
                 .flex()

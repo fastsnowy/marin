@@ -24,6 +24,7 @@ mod state;
 mod theme;
 mod timeshift;
 mod tune;
+mod ui_plugins;
 mod video;
 
 use std::cell::Cell;
@@ -55,6 +56,7 @@ use settings::SettingsPanel;
 use state::Settings;
 use timeshift::{Goal, Timeline};
 use tune::{Playhead, Source, Tuned};
+use ui_plugins::UiPlugins;
 use video::{Picture, fit};
 
 actions!(marin, [TogglePause, PrevChannel, NextChannel, Capture, PrevFrame, NextFrame, BackSecond, ForwardSecond, SaveFrame, CloseCapture]);
@@ -146,6 +148,8 @@ pub struct Marin {
     pub out_dir: PathBuf,
     pub settings: Settings,
     pub plugins: Plugins,
+    pub ui_plugins: UiPlugins,
+    pub plugin_panel_open: bool,
     pub logos: Logos,
     pub mode: Mode,
     pub tuned: Option<Tuned>,
@@ -243,6 +247,15 @@ impl Marin {
         let w = f32::from(bounds.size.width).max(1.0);
         let frac = ((f32::from(x) - f32::from(bounds.origin.x)) / w).clamp(0.0, 1.0);
         self.scrub_fraction = Some(frac);
+    }
+
+    fn current_program_info(&self) -> marin_plugin_host::wit::types::ProgramInfo {
+        let meta = self.origin.capture_meta();
+        marin_plugin_host::wit::types::ProgramInfo {
+            name: meta.program,
+            service: meta.service,
+            broadcast_time: None,
+        }
     }
 
     fn current_timeline(&self) -> Option<Timeline> {
@@ -419,10 +432,20 @@ impl Render for Marin {
         window.request_animation_frame();
 
         let paused = self.tuned.as_ref().is_some_and(|t| t.head.player.is_paused());
-        let held = self.hover_controls || self.dragging_seek || self.dragging_volume || self.channels_open || self.settings_panel.is_some() || paused;
+        let held = self.hover_controls
+            || self.dragging_seek
+            || self.dragging_volume
+            || self.channels_open
+            || self.plugin_panel_open
+            || self.settings_panel.is_some()
+            || paused;
         if self.chrome.tick(frame_start, held) && matches!(self.mode, Mode::Watching) {
             cursor::hide_until_mouse_moves();
         }
+
+        let program_info = self.current_program_info();
+        let elapsed_ms = self.launched.elapsed().as_millis() as u64;
+        self.ui_plugins.poll(self.plugins.host().as_ref(), &self.settings.pipeline, &program_info, elapsed_ms);
 
         self.tick_guide_meter();
         let guide = self.render_guide(frame_start, window, cx);
@@ -433,8 +456,12 @@ impl Render for Marin {
         let watching = !in_guide;
         let timeline = watching.then(|| self.current_timeline()).flatten();
         let fullscreen = window.is_fullscreen();
+        let overlay_layer = watching.then(|| self.ui_plugins.render_overlays()).flatten();
         let chrome_overlay = watching.then(|| self.render_chrome(frame_start, timeline, fullscreen, cx)).flatten();
         let drawer = watching.then(|| self.render_channel_drawer(cx)).flatten();
+        let plugin_drawer = (watching && self.plugin_panel_open)
+            .then(|| self.ui_plugins.render_plugin_panel(cx.listener(|this, _, _, _| this.plugin_panel_open = false)))
+            .flatten();
         let settings_modal = watching.then(|| self.render_settings(cx)).flatten();
         let capture_pill = (watching && self.opening_capture.is_some()).then(|| {
             div()
@@ -500,6 +527,8 @@ impl Render for Marin {
                     this.close_settings(window, cx);
                 } else if this.channels_open {
                     this.channels_open = false;
+                } else if this.plugin_panel_open {
+                    this.plugin_panel_open = false;
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenGuide, window, _| this.open_guide(window)))
@@ -527,6 +556,8 @@ impl Render for Marin {
                                 window.toggle_fullscreen();
                             } else if this.channels_open {
                                 this.channels_open = false;
+                            } else if this.plugin_panel_open {
+                                this.plugin_panel_open = false;
                             }
                         }))
                         .child(
@@ -546,9 +577,11 @@ impl Render for Marin {
                             .size_full(),
                         ),
                 )
+                .children(overlay_layer)
                 .children(chrome_overlay)
                 .children(capture_pill)
                 .children(drawer)
+                .children(plugin_drawer)
                 .children(settings_modal)
             })
     }
@@ -686,6 +719,8 @@ fn main() {
                     out_dir,
                     settings,
                     plugins,
+                    ui_plugins: UiPlugins::new(),
+                    plugin_panel_open: false,
                     logos,
                     mode: Mode::Watching,
                     tuned: None,

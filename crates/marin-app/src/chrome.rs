@@ -239,6 +239,19 @@ impl Marin {
                     this.open_guide(window);
                 })))
             })
+            .when(!self.settings.pipeline.panels.is_empty(), |d| {
+                d.child(
+                    theme::icon_button("btn-plugin-panel", Icon::Plugin, 32.)
+                        .when(self.plugin_panel_open, |b| b.bg(theme::c(FILL_ACTIVE)))
+                        .on_click(cx.listener(|this, _, _, _| {
+                            this.plugin_panel_open = !this.plugin_panel_open;
+                            if this.plugin_panel_open {
+                                this.channels_open = false;
+                                this.settings_panel = None;
+                            }
+                        })),
+                )
+            })
             .child(theme::icon_button("btn-capture", Icon::Camera, 32.).on_click(cx.listener(|this, _, _, _| {
                 this.capture();
             })))

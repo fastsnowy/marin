@@ -44,6 +44,7 @@ icons! {
     Search => "search",
     ArrowUp => "arrow-up",
     ArrowDown => "arrow-down",
+    Plugin => "puzzle",
     Network => "globe",
     Storage => "hard-drive",
     Image => "image",
