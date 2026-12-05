@@ -824,15 +824,15 @@ mod tests {
         let base = "https://github.com/o/r/releases/download/v1";
         let release = serde_json::json!({
             "assets": [
-                { "browser_download_url": format!("{base}/app-macos.tar.gz") },
-                { "browser_download_url": format!("{base}/app-windows.zip") },
-                { "browser_download_url": format!("{base}/marin-plugins.zip") },
+                { "browser_download_url": format!("{base}/marin-v0.1.0-beta.2-macos-arm64.dmg") },
+                { "browser_download_url": format!("{base}/marin-v0.1.0-beta.2-windows-x86_64.zip") },
+                { "browser_download_url": format!("{base}/marin-v0.1.0-beta.2-plugins.zip") },
             ],
             "zipball_url": "https://api.github.com/repos/o/r/zipball/v1",
         });
         assert_eq!(
             pick_release_zip(&release).as_deref(),
-            Some(format!("{base}/marin-plugins.zip").as_str())
+            Some(format!("{base}/marin-v0.1.0-beta.2-plugins.zip").as_str())
         );
         let one = serde_json::json!({
             "assets": [{ "browser_download_url": format!("{base}/hud.zip") }],

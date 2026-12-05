@@ -147,6 +147,10 @@ impl Pipeline {
         !self.yuv.is_empty()
     }
 
+    pub fn has_sinks(&self) -> bool {
+        !self.sinks.is_empty()
+    }
+
     /// Runs the yuv420p processors in order on the decoded frame, before RGB conversion.
     pub fn process_yuv(&self, frame: &mut VideoFrame) -> Vec<Failure> {
         let mut failures = Vec::new();

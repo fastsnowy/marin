@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use marin_buffer::{RingBuffer, Writer};
 use marin_capture::{
-    Error, Format, Meta, NameTemplate, SaveOptions, Session, Target, decode_frame, file_name,
-    open_preview_session, open_session, save, save_with,
+    Error, Format, Meta, NameTemplate, SaveOptions, Session, Target, decode_frame,
+    decode_keyframe_preview, file_name, open_preview_session, open_preview_session_immediate,
+    open_session, save, save_with,
 };
 use marin_plugin_host::Pipeline;
 use marin_core::{Pts90k, VideoFrame};
@@ -408,4 +409,71 @@ fn decode_frame_is_byte_for_byte_identical_to_open_session() {
             "frame index {idx} must be byte-for-byte identical"
         );
     }
+}
+
+#[test]
+fn open_preview_session_immediate_does_not_sleep_at_live_edge_and_supports_cancel() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+
+    let (_w, buf, len) = buffer("immediate-seek", 1);
+    let last_frame = buf.with_index(|idx| *idx.frames().next_back().unwrap());
+    let target = Target {
+        pts: last_frame.pts,
+        read_before: len,
+    };
+
+    // With a 3 s window, `open_preview_session` would sleep up to 6 s in `wait_for_window`.
+    // `open_preview_session_immediate` must decode what is already buffered right away.
+    let started = Instant::now();
+    let session = open_preview_session_immediate(
+        &buf,
+        target,
+        Duration::from_secs(3),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("immediate session near live edge should succeed");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "immediate session waited too long at live edge: {:?}",
+        started.elapsed()
+    );
+    assert!(!session.frames.is_empty());
+    assert!(
+        session.frames[session.selected]
+            .pts
+            .since(target.pts)
+            .abs()
+            <= 9000,
+        "selected frame should be at or immediately adjacent to target PTS"
+    );
+
+    // Pre-cancelled token aborts immediately with Error::Cancelled.
+    let cancelled = open_preview_session_immediate(
+        &buf,
+        target,
+        Duration::from_secs(1),
+        Arc::new(AtomicBool::new(true)),
+    );
+    assert!(matches!(cancelled, Err(Error::Cancelled)));
+}
+
+#[test]
+fn decode_keyframe_preview_returns_half_res_frame_for_keyframe_offset() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    let (_w, buf, _) = buffer("keyframe-preview", 1);
+    let kf = buf.with_index(|idx| *idx.frames().filter(|f| f.keyframe).nth(5).unwrap());
+    let frame = decode_keyframe_preview(&buf, kf.offset, Arc::new(AtomicBool::new(false)))
+        .expect("keyframe preview should decode");
+    assert_eq!(frame.pts, kf.pts);
+    assert_eq!((frame.width, frame.height), (720, 540));
+    assert_eq!(frame.planes[0].data.len(), 720 * 540);
+    assert_eq!(frame.planes[1].data.len(), 360 * 270);
+    assert_eq!(frame.planes[2].data.len(), 360 * 270);
+
+    let cancelled = decode_keyframe_preview(&buf, kf.offset, Arc::new(AtomicBool::new(true)));
+    assert!(matches!(cancelled, Err(Error::Cancelled)));
 }

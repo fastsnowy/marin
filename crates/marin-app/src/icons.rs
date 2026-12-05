@@ -37,6 +37,7 @@ icons! {
     Settings => "settings",
     Maximize => "maximize",
     Minimize => "minimize",
+    Pin => "pin",
     Close => "x",
     Minus => "minus",
     Square => "square",

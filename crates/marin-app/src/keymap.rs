@@ -20,7 +20,7 @@ use crate::state::Settings;
 use crate::{
     BackSecond, Capture, CloseCapture, CloseGuide, ClosePanel, CloseSearch, CopyFrame, ForwardSecond, GuideDown, GuideLeft, GuideNow, GuidePageDown,
     GuidePageUp, GuideRight, GuideUp, NextBand, NextChannel, NextFrame, OpenGuide, OpenSearch, PrevChannel, PrevFrame, SaveFrame, SearchNext,
-    SendToSink, ToggleAnime, TogglePause, TogglePluginStep, ToggleRecording, search, settings, setup,
+    SendToSink, ToggleAlwaysOnTop, ToggleAnime, TogglePause, TogglePluginStep, ToggleRecording, search, settings, setup,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -31,6 +31,7 @@ pub enum Command {
     NextChannel,
     Capture,
     ToggleRecording,
+    ToggleAlwaysOnTop,
     OpenGuide,
     ClosePanel,
     CloseGuide,
@@ -91,6 +92,7 @@ pub const COMMANDS: &[Spec] = &[
     Spec { command: Command::NextChannel, context: "Player", group: "再生", label: "次のチャンネル", defaults: &["down"], action: || Box::new(NextChannel) },
     Spec { command: Command::Capture, context: "Player", group: "再生", label: "キャプチャを開く", defaults: &["c"], action: || Box::new(Capture) },
     Spec { command: Command::ToggleRecording, context: "Player", group: "再生", label: "録画を開始/停止", defaults: &["r"], action: || Box::new(ToggleRecording) },
+    Spec { command: Command::ToggleAlwaysOnTop, context: "Player", group: "再生", label: "最前面に固定", defaults: &["t"], action: || Box::new(ToggleAlwaysOnTop) },
     Spec { command: Command::OpenGuide, context: "Player", group: "再生", label: "番組表を開く", defaults: &["g"], action: || Box::new(OpenGuide) },
     Spec { command: Command::ClosePanel, context: "Player", group: "再生", label: "パネルを閉じる", defaults: &["escape"], action: || Box::new(ClosePanel) },
     // 番組表
@@ -267,15 +269,41 @@ pub fn conflicts(
 
 /// Fixed non-rebindable bindings for text editing, search navigation, and dialog controls.
 fn fixed_bindings() -> Vec<KeyBinding> {
-    let paste = if cfg!(target_os = "macos") { "cmd-v" } else { "ctrl-v" };
-    vec![
+    let is_mac = cfg!(target_os = "macos");
+    let (select_all, copy, cut, paste) = if is_mac {
+        ("cmd-a", "cmd-c", "cmd-x", "cmd-v")
+    } else {
+        ("ctrl-a", "ctrl-c", "ctrl-x", "ctrl-v")
+    };
+    let mut bindings = vec![
         KeyBinding::new("escape", settings::CloseSettings, Some("SettingsWindow")),
         KeyBinding::new("enter", setup::Start, Some("Setup")),
         KeyBinding::new("enter", SearchNext, Some("Guide && Search")),
         KeyBinding::new("escape", CloseSearch, Some("Guide && Search")),
         KeyBinding::new("backspace", search::Backspace, Some("Search")),
+        KeyBinding::new("delete", search::Delete, Some("Search")),
+        KeyBinding::new("left", search::Left, Some("Search")),
+        KeyBinding::new("right", search::Right, Some("Search")),
+        KeyBinding::new("home", search::Home, Some("Search")),
+        KeyBinding::new("end", search::End, Some("Search")),
+        KeyBinding::new("shift-left", search::SelectLeft, Some("Search")),
+        KeyBinding::new("shift-right", search::SelectRight, Some("Search")),
+        KeyBinding::new("shift-home", search::SelectHome, Some("Search")),
+        KeyBinding::new("shift-end", search::SelectEnd, Some("Search")),
+        KeyBinding::new(select_all, search::SelectAll, Some("Search")),
+        KeyBinding::new(copy, search::Copy, Some("Search")),
+        KeyBinding::new(cut, search::Cut, Some("Search")),
         KeyBinding::new(paste, search::Paste, Some("Search")),
-    ]
+    ];
+    if is_mac {
+        bindings.extend([
+            KeyBinding::new("cmd-left", search::Home, Some("Search")),
+            KeyBinding::new("cmd-right", search::End, Some("Search")),
+            KeyBinding::new("shift-cmd-left", search::SelectHome, Some("Search")),
+            KeyBinding::new("shift-cmd-right", search::SelectEnd, Some("Search")),
+        ]);
+    }
+    bindings
 }
 
 /// Builds GPUI `KeyBinding`s from `settings` and installed `host` plugins, skipping any stored

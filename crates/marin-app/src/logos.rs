@@ -32,7 +32,7 @@ impl Logos {
         std::thread::Builder::new()
             .name("marin-logos".into())
             .spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
+                let runtime = crate::tokio_runtime();
                 let mut fetched = 0;
                 for key in order {
                     let ids = by_logo.remove(&key).unwrap_or_default();

@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use jiff::Timestamp;
 use jiff::tz::{Offset, TimeZone};
@@ -40,6 +41,15 @@ impl OutputSize {
         }
     }
 }
+
+/// Subdirectory under the OS temp folder that holds temporary files handed to sink plugins.
+const SINK_TEMP_DIR: &str = "marin-sink";
+/// How long temporary sink files stay on disk so async library sinks (such as Eagle's
+/// `/api/item/addFromPath`) finish copying before cleanup removes them.
+pub const DEFAULT_SINK_TEMP_TTL: Duration = Duration::from_secs(5 * 60);
+/// Maximum character length for a temporary sink file stem, leaving room for Windows' MAX_PATH
+/// (both in `%TEMP%` and in downstream libraries such as Eagle's `<id>.info/<name>_thumbnail.png`).
+const MAX_SINK_STEM_CHARS: usize = 80;
 
 /// Default JPEG quality. High enough that line art shows no ringing at 1:1.
 pub const DEFAULT_JPEG_QUALITY: u8 = 95;
@@ -245,9 +255,10 @@ pub fn save_with(
         std::fs::create_dir_all(parent).map_err(Error::Io)?;
     }
     std::fs::write(&path, &data).map_err(Error::Io)?;
+    let sink_path = normalize_host_path(&path);
 
     failures.extend(pipeline.send(&Capture {
-        path: path.to_string_lossy().into_owned(),
+        path: sink_path.to_string_lossy().into_owned(),
         mime: options.format.mime().into(),
         data,
         meta: CaptureMeta {
@@ -273,15 +284,22 @@ pub fn save_with(
 }
 
 /// Runs enrichers and processors, encodes the frame to a temporary file (named using
-/// `options.template`'s file name so sinks receive a clean item name), invokes the pipeline's
-/// sinks, and removes the temporary file before returning. Nothing is written to the user's
-/// capture directory, avoiding duplicate saves for library sinks such as Eagle.
+/// `options.template`'s file name so sinks receive a clean item name), and invokes the pipeline's
+/// sinks without writing to the user's capture directory (avoiding duplicate saves for library
+/// sinks such as Eagle).
+///
+/// The temporary file is intentionally retained briefly rather than deleted immediately on return:
+/// external sinks like Eagle's `/api/item/addFromPath` acknowledge the HTTP request before
+/// finishing their asynchronous file copy, so immediate deletion caused `ENOENT` on Windows.
+/// Expired temporary directories are pruned automatically via [`cleanup_stale_sink_files`].
 pub fn send_with(
     frame: &VideoFrame,
     meta: &Meta,
     options: &SaveOptions,
     pipeline: &Pipeline,
 ) -> Result<Sent, Error> {
+    cleanup_stale_sink_files(DEFAULT_SINK_TEMP_TTL);
+
     let mut failures = Vec::new();
     let mut meta = meta.clone();
     if !pipeline.is_empty() {
@@ -305,10 +323,7 @@ pub fn send_with(
 
     let captured = Timestamp::now();
     let rel = file_name(&meta, frame.pts, captured, options.format, &options.template);
-    let leaf = rel
-        .file_name()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(format!("capture.{}", options.format.extension())));
+    let leaf = clamp_sink_leaf(rel.file_name(), options.format.extension());
 
     let json = json!({
         "format": "marin-capture/1",
@@ -333,21 +348,15 @@ pub fn send_with(
     .map_err(Error::Image)?;
 
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-    let temp_dir = std::env::temp_dir().join(format!(
-        "marin-sink-{}-{}",
+    let temp_dir = std::env::temp_dir().join(SINK_TEMP_DIR).join(format!(
+        "{}-{}",
         std::process::id(),
         NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&temp_dir).map_err(Error::Io)?;
-    struct TempCleanup(PathBuf);
-    impl Drop for TempCleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = TempCleanup(temp_dir.clone());
-    let path = std::path::absolute(temp_dir.join(leaf)).map_err(Error::Io)?;
-    std::fs::write(&path, &data).map_err(Error::Io)?;
+    let raw_path = temp_dir.join(leaf);
+    std::fs::write(&raw_path, &data).map_err(Error::Io)?;
+    let path = normalize_host_path(&raw_path);
 
     failures.extend(pipeline.send(&Capture {
         path: path.to_string_lossy().into_owned(),
@@ -373,6 +382,94 @@ pub fn send_with(
         meta,
         plugin_failures: failures,
     })
+}
+
+/// Removes temporary directories created by [`send_with`] that are older than `max_age`.
+/// Best effort: I/O errors are ignored so a locked or missing entry never breaks capture.
+pub fn cleanup_stale_sink_files(max_age: Duration) {
+    cleanup_stale_sink_files_in(&std::env::temp_dir(), max_age);
+}
+
+pub(crate) fn cleanup_stale_sink_files_in(base_temp: &Path, max_age: Duration) {
+    let now = SystemTime::now();
+    let is_expired = |path: &Path| {
+        if max_age.is_zero() {
+            return true;
+        }
+        std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age >= max_age)
+    };
+
+    let root = base_temp.join(SINK_TEMP_DIR);
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if is_expired(&p) {
+                if p.is_dir() {
+                    let _ = std::fs::remove_dir_all(&p);
+                } else {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+    }
+
+    // Also prune legacy `marin-sink-<pid>-<n>` directories directly under `base_temp`.
+    if let Ok(entries) = std::fs::read_dir(base_temp) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("marin-sink-") {
+                let p = entry.path();
+                if p.is_dir() && is_expired(&p) {
+                    let _ = std::fs::remove_dir_all(&p);
+                }
+            }
+        }
+    }
+}
+
+/// Canonicalizes an existing path so Windows 8.3 short paths (such as `FASTSN~1` from
+/// `GetTempPath`) expand to full names, while stripping the `\\?\` verbatim prefix that
+/// Node.js/Electron apps such as Eagle can reject with `ENOENT`.
+fn normalize_host_path(path: &Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(path)
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf());
+    PathBuf::from(strip_windows_verbatim_prefix(&resolved.to_string_lossy()).into_owned())
+}
+
+fn strip_windows_verbatim_prefix(path: &str) -> Cow<'_, str> {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        Cow::Owned(format!(r"\\{unc}"))
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        Cow::Borrowed(rest)
+    } else {
+        Cow::Borrowed(path)
+    }
+}
+
+fn clamp_sink_leaf(file_name: Option<&std::ffi::OsStr>, ext: &str) -> PathBuf {
+    let fallback = format!("capture.{ext}");
+    let Some(name) = file_name.and_then(|n| n.to_str()) else {
+        return PathBuf::from(fallback);
+    };
+    let stem = name
+        .strip_suffix(&format!(".{ext}"))
+        .unwrap_or(name)
+        .trim()
+        .trim_end_matches('.');
+    if stem.is_empty() {
+        return PathBuf::from(fallback);
+    }
+    let clamped: String = stem.chars().take(MAX_SINK_STEM_CHARS).collect();
+    let clamped = clamped.trim_end_matches([' ', '.']);
+    if clamped.is_empty() {
+        return PathBuf::from(fallback);
+    }
+    PathBuf::from(format!("{clamped}.{ext}"))
 }
 
 /// Steps 2 to 4 of [`save_with`]: the image a save would write, for copying it
@@ -444,12 +541,47 @@ pub fn sanitize(name: &str) -> String {
             }
         })
         .collect();
-    cleaned
+    let trimmed: String = cleaned
         .trim()
         .trim_end_matches('.')
         .chars()
         .take(100)
-        .collect()
+        .collect();
+    let trimmed = trimmed.trim_end_matches([' ', '.']);
+    if is_windows_reserved_name(trimmed) {
+        format!("{trimmed}_")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or(name);
+    matches!(
+        base.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 #[cfg(test)]
@@ -506,5 +638,60 @@ mod tests {
             ),
             PathBuf::from("marin/marin_20261205_090000_0.jpg")
         );
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_drive_unc_and_plain_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\Users\alice\AppData\Local\Temp\a.png"),
+            r"C:\Users\alice\AppData\Local\Temp\a.png"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\fileserver\share\cap.png"),
+            r"\\fileserver\share\cap.png"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix("/tmp/marin/cap.png"),
+            "/tmp/marin/cap.png"
+        );
+    }
+
+    #[test]
+    fn sanitize_avoids_windows_reserved_device_names_and_clamp_bounds_sink_leaf() {
+        assert_eq!(sanitize("CON"), "CON_");
+        assert_eq!(sanitize("nul.txt"), "nul.txt_");
+        assert_eq!(sanitize("com9"), "com9_");
+        assert_eq!(sanitize("control"), "control");
+
+        let long_stem = "あ".repeat(120);
+        let long_name = format!("{long_stem}.png");
+        let clamped = clamp_sink_leaf(Some(std::ffi::OsStr::new(&long_name)), "png");
+        let stem = clamped.file_stem().unwrap().to_str().unwrap();
+        assert_eq!(stem.chars().count(), MAX_SINK_STEM_CHARS);
+        assert_eq!(clamped.extension().unwrap(), "png");
+    }
+
+    #[test]
+    fn cleanup_stale_sink_files_prunes_expired_entries_and_keeps_fresh_ones() {
+        let root = std::env::temp_dir().join(format!("marin-sink-prune-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let fresh_dir = root.join(SINK_TEMP_DIR).join("fresh");
+        let legacy_dir = root.join("marin-sink-legacy-1");
+        std::fs::create_dir_all(&fresh_dir).unwrap();
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        std::fs::write(fresh_dir.join("a.png"), b"png").unwrap();
+        std::fs::write(legacy_dir.join("b.png"), b"png").unwrap();
+
+        // With a long TTL, fresh entries remain so async sinks like Eagle can read them.
+        cleanup_stale_sink_files_in(&root, Duration::from_secs(600));
+        assert!(fresh_dir.exists());
+        assert!(legacy_dir.exists());
+
+        // With zero TTL, both current and legacy temp directories are removed.
+        cleanup_stale_sink_files_in(&root, Duration::ZERO);
+        assert!(!fresh_dir.exists());
+        assert!(!legacy_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

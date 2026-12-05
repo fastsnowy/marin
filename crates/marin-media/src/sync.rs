@@ -16,6 +16,20 @@ pub(crate) struct Stamp {
     pub pts: Pts90k,
 }
 
+impl Stamp {
+    /// How far `self` is behind `clock` in 90 kHz ticks:
+    /// - `None` if `self` is in a later epoch than `clock` (ahead).
+    /// - `Some(i64::MAX)` if `self` is in an earlier epoch than `clock`.
+    /// - `Some(clock.pts.since(self.pts))` in the same epoch (positive means behind `clock`).
+    pub fn lag_behind(self, clock: Stamp) -> Option<i64> {
+        match self.epoch.cmp(&clock.epoch) {
+            std::cmp::Ordering::Less => Some(i64::MAX),
+            std::cmp::Ordering::Equal => Some(clock.pts.since(self.pts)),
+            std::cmp::Ordering::Greater => None,
+        }
+    }
+}
+
 /// A jump back further than this between two timestamps of one stream starts a new epoch.
 /// Decode timestamps never go back, so anything beyond jitter is a discontinuity. Jumps forward
 /// need no epoch: the clock passes over the gap and the frames before it come due.
@@ -104,6 +118,16 @@ struct Frames<T> {
     late: u32,
 }
 
+/// Result of pushing a decoded frame into [`FrameQueue`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PushStatus {
+    Pushed,
+    /// The producer blocked on a full queue (e.g. minimized/occluded window) and the audio clock
+    /// moved far ahead before space opened up, so the stale frame was dropped instead of queued.
+    DroppedStale,
+    Stopped,
+}
+
 /// Bounded queue of presentation-ordered frames. The decoder blocks while it is full.
 pub(crate) struct FrameQueue<T> {
     frames: Mutex<Frames<T>>,
@@ -117,6 +141,7 @@ impl<T> FrameQueue<T> {
     }
 
     /// Blocks while the queue is full. Returns `false` if `stop` was set while waiting.
+    #[cfg(test)]
     pub fn push(&self, at: Stamp, frame: T, stop: &AtomicBool) -> bool {
         let mut f = self.frames.lock().unwrap();
         while f.queue.len() >= self.cap {
@@ -127,6 +152,30 @@ impl<T> FrameQueue<T> {
         }
         f.queue.push_back((at, frame));
         true
+    }
+
+    /// Blocks while the queue is full. If the call waited for space and the audio clock advanced
+    /// at least `stale_lag_ticks` past `at` meanwhile, drops `frame` instead of queuing a stale
+    /// picture and returns [`PushStatus::DroppedStale`].
+    pub fn push_checked(&self, at: Stamp, frame: T, stop: &AtomicBool, clock: &Clock, stale_lag_ticks: i64) -> PushStatus {
+        let mut f = self.frames.lock().unwrap();
+        let mut waited = false;
+        while f.queue.len() >= self.cap {
+            if stop.load(Ordering::Acquire) {
+                return PushStatus::Stopped;
+            }
+            waited = true;
+            f = self.space.wait(f).unwrap();
+        }
+        if waited
+            && let Some(now_clock) = clock.at(Instant::now())
+            && at.lag_behind(now_clock).is_some_and(|lag| lag >= stale_lag_ticks)
+        {
+            f.late += 1;
+            return PushStatus::DroppedStale;
+        }
+        f.queue.push_back((at, frame));
+        PushStatus::Pushed
     }
 
     /// Removes and returns the oldest frame due at `clock`, dropping it in favour of the next one
@@ -273,5 +322,38 @@ mod tests {
         let mut c = Continuity::default();
         assert!(!c.jumped_back(Pts90k::new(Pts90k::MASK - 1000)));
         assert!(!c.jumped_back(Pts90k::new(2003)));
+    }
+
+    #[test]
+    fn stamp_lag_behind_orders_same_earlier_and_later_epochs() {
+        let clock = at(1, 90_000);
+        assert_eq!(at(1, 45_000).lag_behind(clock), Some(45_000));
+        assert_eq!(at(1, 100_000).lag_behind(clock), Some(-10_000));
+        assert_eq!(at(0, 999_000).lag_behind(clock), Some(i64::MAX));
+        assert_eq!(at(2, 0).lag_behind(clock), None);
+    }
+
+    #[test]
+    fn push_checked_drops_stale_frame_only_after_blocking_on_full_queue() {
+        use std::sync::Arc;
+
+        let q = Arc::new(FrameQueue::new(1));
+        let stop = Arc::new(AtomicBool::new(false));
+        let clock = Arc::new(Clock::default());
+        let now = Instant::now();
+        clock.set(Anchor { start: at(0, 180_000), at: now, end: Pts90k::new(270_000) });
+
+        // Without blocking (queue has space), a late frame is still pushed so a slow CPU is never starved.
+        assert_eq!(q.push_checked(at(0, 10_000), 'a', &stop, &clock, 45_000), PushStatus::Pushed);
+
+        // With the queue full, the producer blocks until the consumer drains it; once awakened,
+        // a frame far behind the clock is dropped instead of queued.
+        let (q2, stop2, clock2) = (q.clone(), stop.clone(), clock.clone());
+        let handle = std::thread::spawn(move || q2.push_checked(at(0, 11_500), 'b', &stop2, &clock2, 45_000));
+        std::thread::sleep(Duration::from_millis(20));
+        let due = q.take_due(at(0, 180_000)).expect("first frame due");
+        assert_eq!(due.frame, 'a');
+        assert_eq!(handle.join().unwrap(), PushStatus::DroppedStale);
+        assert_eq!(q.len(), 0);
     }
 }

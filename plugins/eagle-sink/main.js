@@ -24,22 +24,57 @@ export function configure(raw) {
 
 export function send(_id, capture) {
   const body = buildItem(capture, settings.folder_id);
-  const url = settings.token ? `${settings.url}?token=${settings.token}` : settings.url;
+  const url = buildUrl(settings.url, settings.token);
   const response = marin.http.request({
     method: "POST",
     url,
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json; charset=utf-8" },
     body: JSON.stringify(body),
   });
+  const text = response.text();
   if (response.status !== 200) {
-    throw new Error(`Eagle answered ${response.status}: ${response.text()}`);
+    throw new Error(`Eagle answered ${response.status}: ${text}`);
   }
-  marin.log("info", `sent ${capture.path}`);
+  if (text.trim().length > 0) {
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = null;
+    }
+    if (parsed && typeof parsed === "object" && parsed.status === "error") {
+      const detail = parsed.message || parsed.data || text;
+      throw new Error(`Eagle error: ${typeof detail === "string" ? detail : JSON.stringify(detail)}`);
+    }
+  }
+  marin.log("info", `sent ${body.path}`);
+}
+
+function buildUrl(baseUrl, token) {
+  if (!token) return baseUrl;
+  const sep = baseUrl.includes("?") ? "&" : "?";
+  return `${baseUrl}${sep}token=${encodeURIComponent(token)}`;
+}
+
+function normalizePath(rawPath) {
+  let p = String(rawPath);
+  if (p.startsWith("\\\\?\\UNC\\")) {
+    p = "\\\\" + p.slice(8);
+  } else if (p.startsWith("\\\\?\\")) {
+    p = p.slice(4);
+  }
+  // Eagle's HTTP API on Windows works cleanly with forward slashes on drive paths (`C:/...`),
+  // avoiding backslash interpretation issues while keeping UNC (`\\server\share`) intact.
+  if (/^[A-Za-z]:\\/.test(p)) {
+    p = p.replace(/\\/g, "/");
+  }
+  return p;
 }
 
 function buildItem(capture, folderId) {
   const m = capture.meta;
-  const base = capture.path.split(/[\\/]/).pop() || capture.path;
+  const normalizedPath = normalizePath(capture.path);
+  const base = normalizedPath.split(/[\\/]/).pop() || normalizedPath;
   const dot = base.lastIndexOf(".");
   const name = dot > 0 ? base.slice(0, dot) : base;
 
@@ -56,7 +91,7 @@ function buildItem(capture, folderId) {
     .join("\n");
 
   const payload = {
-    path: capture.path,
+    path: normalizedPath,
     name,
     annotation,
     tags,

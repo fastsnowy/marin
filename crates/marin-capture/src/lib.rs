@@ -7,6 +7,8 @@ mod save;
 mod template;
 
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use jiff::SignedDuration;
@@ -16,9 +18,9 @@ use marin_ts::{IndexEntry, StreamIndex};
 
 pub use jiff::Timestamp;
 pub use save::{
-    DEFAULT_JPEG_QUALITY, Format, MAX_JPEG_QUALITY, MIN_JPEG_QUALITY, Meta, OutputSize,
-    SaveOptions, Saved, Sent, copy_to_clipboard, default_dir, file_name, render_with, sanitize,
-    save, save_with, send_with,
+    DEFAULT_JPEG_QUALITY, DEFAULT_SINK_TEMP_TTL, Format, MAX_JPEG_QUALITY, MIN_JPEG_QUALITY, Meta,
+    OutputSize, SaveOptions, Saved, Sent, cleanup_stale_sink_files, copy_to_clipboard, default_dir,
+    file_name, render_with, sanitize, save, save_with, send_with,
 };
 pub use template::{DEFAULT_TEMPLATE, DEFAULT_TIME_FMT, NameTemplate, TemplateError};
 
@@ -78,6 +80,8 @@ pub enum Error {
     NoKeyframe(Pts90k),
     /// Decoding ran but produced no frame with the PTS.
     FrameMissing(Pts90k),
+    /// The operation was cancelled because a newer request superseded it.
+    Cancelled,
     Read(ReadError),
     Decode(marin_media::Error),
     Image(marin_image::Error),
@@ -97,6 +101,7 @@ impl fmt::Display for Error {
             Error::FrameMissing(pts) => {
                 write!(f, "decoding produced no frame at PTS {}", pts.ticks())
             }
+            Error::Cancelled => write!(f, "cancelled"),
             Error::Read(e) => write!(f, "buffer: {e}"),
             Error::Decode(e) => write!(f, "decode: {e}"),
             Error::Image(e) => write!(f, "image: {e}"),
@@ -136,7 +141,7 @@ pub fn open_session(
     target: Target,
     window: Duration,
 ) -> Result<Session, Error> {
-    open_session_with(buffer, target, window, |frame| frame)
+    open_session_with(buffer, target, window, true, false, Arc::default(), |frame| frame)
 }
 
 /// Like [`open_session`], but downsamples each decoded frame to half width and half height as it
@@ -147,7 +152,37 @@ pub fn open_preview_session(
     target: Target,
     window: Duration,
 ) -> Result<Session, Error> {
-    open_session_with(buffer, target, window, downsample_half)
+    open_session_with(buffer, target, window, true, false, Arc::default(), downsample_half)
+}
+
+/// Like [`open_preview_session`], but never waits for future live frames to arrive and aborts
+/// immediately when `stop` is set. Used for responsive timeshift seeking inside the capture window.
+pub fn open_preview_session_immediate(
+    buffer: &RingBuffer,
+    target: Target,
+    window: Duration,
+    stop: Arc<AtomicBool>,
+) -> Result<Session, Error> {
+    open_session_with(buffer, target, window, false, true, stop, downsample_half)
+}
+
+/// Decodes a single half-resolution progressive preview directly from `keyframe_offset` without
+/// running bwdif, for real-time scrubbing over the ring buffer.
+pub fn decode_keyframe_preview(
+    buffer: &RingBuffer,
+    keyframe_offset: u64,
+    stop: Arc<AtomicBool>,
+) -> Result<VideoFrame, Error> {
+    if stop.load(Ordering::Acquire) {
+        return Err(Error::Cancelled);
+    }
+    let stream = buffer.stream(keyframe_offset, AtEnd::Stop)?;
+    let frame = marin_media::decode_first_frame(stream, stop.clone())?;
+    if stop.load(Ordering::Acquire) {
+        return Err(Error::Cancelled);
+    }
+    let frame = frame.ok_or(Error::FrameMissing(Pts90k::new(0)))?;
+    Ok(downsample_half_field(frame))
 }
 
 /// Decodes only the GOP containing `target.pts` at full resolution, returning the exact
@@ -179,10 +214,21 @@ fn open_session_with(
     buffer: &RingBuffer,
     target: Target,
     window: Duration,
+    wait_after: bool,
+    allow_nearest_target: bool,
+    stop: Arc<AtomicBool>,
     mut transform: impl FnMut(VideoFrame) -> VideoFrame,
 ) -> Result<Session, Error> {
+    if stop.load(Ordering::Acquire) {
+        return Err(Error::Cancelled);
+    }
     let window_ticks = (window.as_secs_f64() * Pts90k::HZ as f64) as i64;
-    wait_for_window(buffer, target.pts, window_ticks, window * 2);
+    if wait_after {
+        wait_for_window(buffer, target.pts, window_ticks, window * 2);
+    }
+    if stop.load(Ordering::Acquire) {
+        return Err(Error::Cancelled);
+    }
     let (start, target_time) = buffer.with_index(|index| {
         Ok::<_, Error>((
             start_point(index, &target, window_ticks)?,
@@ -192,26 +238,40 @@ fn open_session_with(
     let cap = (window.as_secs_f64() * 2.0 * MAX_FIELDS_PER_SEC) as usize
         + 2 * MAX_FIELDS_PER_SEC as usize;
     let mut frames: Vec<VideoFrame> = Vec::new();
-    marin_media::decode_video(buffer.stream(start.offset, AtEnd::Stop)?, |frame| {
-        // Pictures before the keyframe (an open GOP's leading B pictures) cannot be decoded.
-        if frame.pts.since(start.pts) < 0 {
-            return true;
-        }
-        // One frame past the window, so a step of `window` from the target stays inside.
-        if frame.pts.since(target.pts) > window_ticks + MAX_FRAME_TICKS
-            || frames
-                .last()
-                .is_some_and(|last| frame.pts.since(last.pts).abs() > MAX_STEP_TICKS)
-        {
-            return false;
-        }
-        frames.push(transform(frame));
-        frames.len() < cap
-    })?;
-    let selected = frames
-        .iter()
-        .position(|f| f.pts == target.pts)
-        .ok_or(Error::FrameMissing(target.pts))?;
+    let decode_stop = stop.clone();
+    marin_media::decode_video_cancelable(
+        buffer.stream(start.offset, AtEnd::Stop)?,
+        decode_stop,
+        |frame| {
+            if stop.load(Ordering::Acquire) {
+                return false;
+            }
+            // Pictures before the keyframe (an open GOP's leading B pictures) cannot be decoded.
+            if frame.pts.since(start.pts) < 0 {
+                return true;
+            }
+            // One frame past the window, so a step of `window` from the target stays inside.
+            if frame.pts.since(target.pts) > window_ticks + MAX_FRAME_TICKS
+                || frames
+                    .last()
+                    .is_some_and(|last| frame.pts.since(last.pts).abs() > MAX_STEP_TICKS)
+            {
+                return false;
+            }
+            frames.push(transform(frame));
+            frames.len() < cap
+        },
+    )?;
+    if stop.load(Ordering::Acquire) {
+        return Err(Error::Cancelled);
+    }
+    let selected = match frames.iter().position(|f| f.pts == target.pts) {
+        Some(idx) => idx,
+        None if allow_nearest_target && !frames.is_empty() => (0..frames.len())
+            .min_by_key(|&i| target.pts.since(frames[i].pts).unsigned_abs())
+            .expect("non-empty"),
+        None => return Err(Error::FrameMissing(target.pts)),
+    };
     let last_pts = frames.last().expect("selected is in bounds").pts;
     let read_before = buffer.with_index(|index| {
         let mut prev_pts = start.pts;
@@ -271,6 +331,48 @@ fn downsample_plane_half(plane: &Plane, out_w: usize, out_h: usize) -> Plane {
                 + row1[sx] as u16
                 + row1[sx + 1] as u16;
             data.push(((sum + 2) >> 2) as u8);
+        }
+    }
+    Plane {
+        data,
+        stride: out_w,
+    }
+}
+
+/// Downsamples a raw (possibly interlaced) video frame to half resolution by taking only even rows
+/// (top field) and averaging horizontal pairs. Produces a sharp progressive preview without bwdif
+/// or interlacing comb artifacts.
+fn downsample_half_field(frame: VideoFrame) -> VideoFrame {
+    let out_w = (frame.width as usize / 2) & !1;
+    let out_h = (frame.height as usize / 2) & !1;
+    if out_w == 0 || out_h == 0 {
+        return frame;
+    }
+    let [y, u, v] = &frame.planes;
+    VideoFrame {
+        pts: frame.pts,
+        width: out_w as u32,
+        height: out_h as u32,
+        sar: frame.sar,
+        color: frame.color,
+        planes: [
+            downsample_plane_even_rows(y, out_w, out_h),
+            downsample_plane_even_rows(u, out_w / 2, out_h / 2),
+            downsample_plane_even_rows(v, out_w / 2, out_h / 2),
+        ],
+    }
+}
+
+fn downsample_plane_even_rows(plane: &Plane, out_w: usize, out_h: usize) -> Plane {
+    let mut data = Vec::with_capacity(out_w * out_h);
+    let stride = plane.stride;
+    let src = &plane.data;
+    for y in 0..out_h {
+        let row = &src[(y * 2) * stride..];
+        for x in 0..out_w {
+            let sx = x * 2;
+            let avg = (row[sx] as u16 + row[sx + 1] as u16 + 1) >> 1;
+            data.push(avg as u8);
         }
     }
     Plane {
