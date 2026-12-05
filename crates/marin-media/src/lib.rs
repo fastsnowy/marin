@@ -341,9 +341,32 @@ fn discover_initial_tracks(
 /// decoder and bwdif setup, one frame per field, a restart at each jump back. `each` gets every
 /// frame in presentation order and returns `false` to stop. Plays nothing and decodes no audio.
 pub fn decode_video(input: impl Read + Send + 'static, each: impl FnMut(VideoFrame) -> bool) -> Result<(), Error> {
+    decode_video_cancelable(input, Arc::default(), each)
+}
+
+/// Like [`decode_video`], but stops reading and decoding as soon as `stop` becomes `true`.
+pub fn decode_video_cancelable(
+    input: impl Read + Send + 'static,
+    stop: Arc<AtomicBool>,
+    each: impl FnMut(VideoFrame) -> bool,
+) -> Result<(), Error> {
     ffmpeg::init()?;
-    let input = open_input(input, Arc::default(), None, None)?;
-    Ok(pipeline::decode_video(input, each)?)
+    if stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let input = open_input(input, stop.clone(), None, None)?;
+    Ok(pipeline::decode_video(input, &stop, each)?)
+}
+
+/// Decodes only the first complete video picture from `input` without running bwdif deinterlacing.
+/// Intended for instant scrubbing previews starting from a keyframe offset.
+pub fn decode_first_frame(input: impl Read + Send + 'static, stop: Arc<AtomicBool>) -> Result<Option<VideoFrame>, Error> {
+    ffmpeg::init()?;
+    if stop.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let input = open_input(input, stop.clone(), None, None)?;
+    Ok(pipeline::decode_first_frame(input, &stop)?)
 }
 
 /// Opens the container, which reads up to the PMT. Reads end once `stop` is set.

@@ -5,7 +5,8 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
 use gpui::{
@@ -73,6 +74,18 @@ impl Picker {
     pub fn new(session: Session) -> Self {
         let selected = session.selected;
         Self { session, selected, preview: None, thumbs: Vec::new(), saving: None, note: None }
+    }
+
+    fn from_loaded(loaded: LoadedSession) -> Self {
+        let selected = loaded.session.selected;
+        Self {
+            session: loaded.session,
+            selected,
+            preview: Some((selected, loaded.preview)),
+            thumbs: loaded.thumbs,
+            saving: None,
+            note: None,
+        }
     }
 
     pub fn step(&mut self, by: Move) {
@@ -282,10 +295,160 @@ impl Picker {
     }
 }
 
+struct LoadedSession {
+    session: Session,
+    preview: Picture,
+    thumbs: Vec<(usize, Picture)>,
+}
+
 struct PendingReload {
     meta: Meta,
     buffer: RingBuffer,
-    rx: mpsc::Receiver<Result<Session, marin_capture::Error>>,
+    cancel: Arc<AtomicBool>,
+    rx: mpsc::Receiver<Result<LoadedSession, marin_capture::Error>>,
+}
+
+struct ScrubReq {
+    generation: u64,
+    buffer: RingBuffer,
+    offset: u64,
+    cancel: Arc<AtomicBool>,
+}
+
+struct ScrubResult {
+    generation: u64,
+    picture: Picture,
+}
+
+#[derive(Default)]
+struct ScrubState {
+    pending: Option<ScrubReq>,
+    active_cancel: Option<Arc<AtomicBool>>,
+    closed: bool,
+}
+
+/// Single persistent background worker that decodes the latest requested keyframe into a
+/// ready-to-paint [`Picture`] for real-time timeshift bar scrubbing.
+struct ScrubWorker {
+    shared: Arc<(Mutex<ScrubState>, Condvar)>,
+    rx: mpsc::Receiver<ScrubResult>,
+    next_gen: u64,
+    min_valid_gen: u64,
+    in_flight_gen: u64,
+    last_offset: Option<u64>,
+}
+
+impl ScrubWorker {
+    fn spawn() -> Self {
+        let shared = Arc::new((Mutex::new(ScrubState::default()), Condvar::new()));
+        let (tx, rx) = mpsc::channel();
+        let bg = shared.clone();
+        std::thread::Builder::new()
+            .name("marin-capture-scrub".into())
+            .spawn(move || {
+                let (lock, cv) = &*bg;
+                loop {
+                    let req = {
+                        let mut st = lock.lock().unwrap();
+                        while st.pending.is_none() && !st.closed {
+                            st = cv.wait(st).unwrap();
+                        }
+                        if st.closed {
+                            break;
+                        }
+                        let req = st.pending.take().expect("checked above");
+                        st.active_cancel = Some(req.cancel.clone());
+                        req
+                    };
+                    if let Ok(frame) = marin_capture::decode_keyframe_preview(&req.buffer, req.offset, req.cancel.clone())
+                        && !req.cancel.load(Ordering::Acquire)
+                    {
+                        let picture = picture_of(&frame);
+                        if !req.cancel.load(Ordering::Acquire) {
+                            let _ = tx.send(ScrubResult { generation: req.generation, picture });
+                        }
+                    }
+                    let mut st = lock.lock().unwrap();
+                    st.active_cancel = None;
+                }
+            })
+            .expect("spawn capture scrub worker");
+        Self { shared, rx, next_gen: 0, min_valid_gen: 1, in_flight_gen: 0, last_offset: None }
+    }
+
+    fn request(&mut self, buffer: RingBuffer, offset: u64) {
+        if self.last_offset == Some(offset) {
+            return;
+        }
+        self.last_offset = Some(offset);
+        self.next_gen += 1;
+        let generation = self.next_gen;
+        self.in_flight_gen = generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap();
+        if let Some(prev) = st.pending.take() {
+            prev.cancel.store(true, Ordering::Release);
+        }
+        if let Some(active) = &st.active_cancel {
+            active.store(true, Ordering::Release);
+        }
+        st.pending = Some(ScrubReq { generation, buffer, offset, cancel });
+        drop(st);
+        cv.notify_one();
+    }
+
+    fn cancel_and_reset(&mut self) {
+        self.last_offset = None;
+        self.next_gen += 1;
+        self.min_valid_gen = self.next_gen;
+        self.in_flight_gen = 0;
+        let (lock, _) = &*self.shared;
+        let mut st = lock.lock().unwrap();
+        if let Some(prev) = st.pending.take() {
+            prev.cancel.store(true, Ordering::Release);
+        }
+        if let Some(active) = &st.active_cancel {
+            active.store(true, Ordering::Release);
+        }
+    }
+
+    fn poll(&mut self) -> Option<Picture> {
+        let mut latest: Option<Picture> = None;
+        for res in self.rx.try_iter() {
+            if res.generation >= self.in_flight_gen {
+                self.in_flight_gen = 0;
+            }
+            if res.generation >= self.min_valid_gen {
+                latest = Some(res.picture);
+            }
+        }
+        latest
+    }
+
+    fn is_busy(&self) -> bool {
+        self.in_flight_gen > 0
+    }
+
+    fn shutdown(&self) {
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap();
+        st.closed = true;
+        if let Some(prev) = st.pending.take() {
+            prev.cancel.store(true, Ordering::Release);
+        }
+        if let Some(active) = &st.active_cancel {
+            active.store(true, Ordering::Release);
+        }
+        drop(st);
+        cv.notify_all();
+    }
+}
+
+impl Drop for ScrubWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 /// Separate GPUI window hosting the capture picker so live TV playback continues uninterrupted.
@@ -300,6 +463,11 @@ pub struct CaptureWindow {
     dragging_buffer: bool,
     buffer_scrub_fraction: Option<f32>,
     buffer_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pending_elapsed: Option<i64>,
+    scrub_worker: ScrubWorker,
+    scrub_preview: Option<Picture>,
+    /// GPU images retired outside `render()` that must be dropped on the next paint.
+    retired_images: Vec<Arc<gpui::RenderImage>>,
     loading: Option<PendingReload>,
     settings_open: bool,
     capture_fields: CaptureFields,
@@ -357,6 +525,10 @@ impl CaptureWindow {
                     dragging_buffer: false,
                     buffer_scrub_fraction: None,
                     buffer_bounds: Rc::default(),
+                    pending_elapsed: None,
+                    scrub_worker: ScrubWorker::spawn(),
+                    scrub_preview: None,
+                    retired_images: Vec::new(),
                     loading: None,
                     settings_open: false,
                     capture_fields: CaptureFields::new(cx),
@@ -389,20 +561,53 @@ impl CaptureWindow {
     }
 
     fn replace_session(&mut self, session: Session, config: CaptureConfig, window: &mut Window, cx: &mut Context<Self>) {
+        self.replace_picker(Picker::new(session), config, window, cx);
+    }
+
+    fn replace_picker(&mut self, picker: Picker, config: CaptureConfig, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(old) = self.picker.take() {
             old.close(window);
         }
-        self.loading = None;
+        self.cancel_loading();
+        self.scrub_worker.cancel_and_reset();
+        if let Some(old) = self.scrub_preview.take() {
+            let _ = window.drop_image(old.image);
+        }
+        self.drain_retired_images(window);
         self.dragging_timeline = false;
         self.dragging_buffer = false;
         self.buffer_scrub_fraction = None;
+        self.pending_elapsed = None;
         self.config = config;
-        self.picker = Some(Picker::new(session));
+        self.picker = Some(picker);
         cx.notify();
     }
 
+    fn drain_retired_images(&mut self, window: &mut Window) {
+        for image in self.retired_images.drain(..) {
+            let _ = window.drop_image(image);
+        }
+    }
+
+    fn clear_scrub_preview(&mut self) {
+        if let Some(old) = self.scrub_preview.take() {
+            self.retired_images.push(old.image);
+        }
+    }
+
+    fn cancel_loading(&mut self) {
+        if let Some(old) = self.loading.take() {
+            old.cancel.store(true, Ordering::Release);
+        }
+    }
+
     fn release(&mut self, window: &mut Window) {
-        self.loading = None;
+        self.cancel_loading();
+        self.scrub_worker.shutdown();
+        if let Some(old) = self.scrub_preview.take() {
+            let _ = window.drop_image(old.image);
+        }
+        self.drain_retired_images(window);
         if let Some(picker) = self.picker.take() {
             picker.close(window);
             println!("capture: closed");
@@ -420,14 +625,37 @@ impl CaptureWindow {
         Timeline::read(buffer, shown)
     }
 
-    fn load_target(&mut self, buffer: RingBuffer, meta: Meta, target: Target, cx: &mut Context<Self>) {
+    fn request_scrub_preview_for_elapsed(&mut self, buffer: &RingBuffer, target_elapsed: i64) {
+        if let Some((offset, _, _)) = timeshift::resolve_scrub_keyframe(buffer, target_elapsed) {
+            self.scrub_worker.request(buffer.clone(), offset);
+        }
+    }
+
+    fn load_target(&mut self, buffer: RingBuffer, meta: Meta, target: Target, target_elapsed: Option<i64>, cx: &mut Context<Self>) {
+        self.cancel_loading();
+        self.pending_elapsed = target_elapsed;
+        if let Some(elapsed) = target_elapsed {
+            self.request_scrub_preview_for_elapsed(&buffer, elapsed);
+        }
         let capture_window = Duration::from_millis(u64::from(prefs::get(cx).clamped_capture_window_ms()));
         let bg_buffer = buffer.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let bg_cancel = cancel.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(marin_capture::open_preview_session(&bg_buffer, target, capture_window));
+            let result = marin_capture::open_preview_session_immediate(&bg_buffer, target, capture_window, bg_cancel.clone()).map(|session| {
+                let preview = picture_of(&session.frames[session.selected]);
+                let thumbs = sample_indices(session.frames.len(), FILMSTRIP_COUNT)
+                    .into_iter()
+                    .map(|i| (i, picture_of(&thumbnail(&session.frames[i]))))
+                    .collect();
+                LoadedSession { session, preview, thumbs }
+            });
+            if !bg_cancel.load(Ordering::Acquire) {
+                let _ = tx.send(result);
+            }
         });
-        self.loading = Some(PendingReload { meta, buffer, rx });
+        self.loading = Some(PendingReload { meta, buffer, cancel, rx });
         cx.notify();
     }
 
@@ -435,19 +663,29 @@ impl CaptureWindow {
         let Some(buffer) = self.config.buffer.clone() else { return };
         let Some(target) = timeshift::resolve_capture_target(&buffer, target_elapsed) else { return };
         let meta = self.config.meta.clone();
-        self.load_target(buffer, meta, target, cx);
+        self.load_target(buffer, meta, target, Some(target_elapsed), cx);
     }
 
     fn jump_relative_ticks(&mut self, delta_ticks: i64, cx: &mut Context<Self>) {
         let Some(t) = self.current_buffer_timeline() else { return };
-        let target_elapsed = (t.at + delta_ticks).clamp(t.oldest, t.live);
+        let base = self.pending_elapsed.unwrap_or(t.at);
+        let target_elapsed = (base + delta_ticks).clamp(t.oldest, t.live);
         self.jump_elapsed(target_elapsed, cx);
     }
 
     fn jump_to_player(&mut self, cx: &mut Context<Self>) {
         let snapshot = self.config.marin.upgrade().and_then(|m| m.read(cx).current_capture_snapshot());
         let Some((meta, buffer, target)) = snapshot else { return };
-        self.load_target(buffer, meta, target, cx);
+        let elapsed = Timeline::read(&buffer, Some((target.pts, target.read_before))).map(|t| t.at);
+        self.load_target(buffer, meta, target, elapsed, cx);
+    }
+
+    fn poll_scrub_preview(&mut self, window: &mut Window) {
+        if let Some(picture) = self.scrub_worker.poll()
+            && let Some(old) = self.scrub_preview.replace(picture)
+        {
+            let _ = window.drop_image(old.image);
+        }
     }
 
     fn poll_loading(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -457,31 +695,36 @@ impl CaptureWindow {
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.loading = None;
+                self.pending_elapsed = None;
                 return;
             }
         };
         let PendingReload { meta, buffer, .. } = self.loading.take().expect("checked above");
         match result {
-            Ok(session) => {
-                let f = &session.frames;
+            Ok(loaded) => {
+                let f = &loaded.session.frames;
                 println!(
                     "capture: session frames={} first={} last={} selected={} pts={}",
                     f.len(),
                     f[0].pts.ticks(),
                     f[f.len() - 1].pts.ticks(),
-                    session.selected,
-                    f[session.selected].pts.ticks()
+                    loaded.session.selected,
+                    f[loaded.session.selected].pts.ticks()
                 );
                 let config = CaptureConfig {
                     meta,
                     buffer: Some(buffer),
-                    read_before: session.read_before(),
+                    read_before: loaded.session.read_before(),
                     marin: self.config.marin.clone(),
                 };
-                self.replace_session(session, config, window, cx);
+                self.replace_picker(Picker::from_loaded(loaded), config, window, cx);
             }
+            Err(marin_capture::Error::Cancelled) => {}
             Err(e) => {
                 eprintln!("marin: capture timeshift: {e}");
+                self.pending_elapsed = None;
+                self.scrub_worker.cancel_and_reset();
+                self.clear_scrub_preview();
                 if let Some(picker) = &mut self.picker {
                     picker.note = Some(format!("シーン移動失敗: {e}"));
                 }
@@ -494,6 +737,10 @@ impl CaptureWindow {
         let Some(bounds) = self.buffer_bounds.get() else { return };
         let frac = x_to_fraction(f32::from(x), f32::from(bounds.origin.x), f32::from(bounds.size.width));
         self.buffer_scrub_fraction = Some(frac);
+        if let (Some(buffer), Some(t)) = (self.config.buffer.clone(), self.current_buffer_timeline()) {
+            let target_elapsed = t.at_fraction(frac);
+            self.request_scrub_preview_for_elapsed(&buffer, target_elapsed);
+        }
     }
 
     fn commit_buffer_scrub(&mut self, cx: &mut Context<Self>) {
@@ -504,6 +751,10 @@ impl CaptureWindow {
     }
 
     fn step(&mut self, by: Move, cx: &mut Context<Self>) {
+        self.cancel_loading();
+        self.pending_elapsed = None;
+        self.scrub_worker.cancel_and_reset();
+        self.clear_scrub_preview();
         if let Some(picker) = &mut self.picker {
             picker.step(by);
             cx.notify();
@@ -511,6 +762,10 @@ impl CaptureWindow {
     }
 
     fn scrub_from_x(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        self.cancel_loading();
+        self.pending_elapsed = None;
+        self.scrub_worker.cancel_and_reset();
+        self.clear_scrub_preview();
         let Some(bounds) = self.timeline_bounds.get() else { return };
         let Some(picker) = &mut self.picker else { return };
         let frac = x_to_fraction(f32::from(x), f32::from(bounds.origin.x), f32::from(bounds.size.width));
@@ -541,13 +796,17 @@ impl CaptureWindow {
                 n.clamp(-1, 1)
             }
         };
-        if step != 0
-            && let Some(picker) = &mut self.picker
-        {
-            let last = picker.session.frames.len().saturating_sub(1);
-            let next = picker.selected.saturating_add_signed(step).min(last);
-            if picker.scrub_to(next) {
-                cx.notify();
+        if step != 0 {
+            self.cancel_loading();
+            self.pending_elapsed = None;
+            self.scrub_worker.cancel_and_reset();
+            self.clear_scrub_preview();
+            if let Some(picker) = &mut self.picker {
+                let last = picker.session.frames.len().saturating_sub(1);
+                let next = picker.selected.saturating_add_signed(step).min(last);
+                if picker.scrub_to(next) {
+                    cx.notify();
+                }
             }
         }
     }
@@ -620,10 +879,14 @@ impl CaptureWindow {
         let seek_step_secs = i64::from(settings.clamped_seek_step_secs());
         let window_step_ticks = i64::from(settings.clamped_capture_window_ms()) * (timeshift::SECOND / 1000) * 2;
         let oldest_frac = timeline.fraction(timeline.oldest);
-        let at_frac = self.buffer_scrub_fraction.unwrap_or_else(|| timeline.fraction(timeline.at));
-        let behind = match self.buffer_scrub_fraction {
-            Some(frac) => timeline.live - timeline.at_fraction(frac),
-            None => timeline.behind(),
+        let at_frac = self
+            .buffer_scrub_fraction
+            .or_else(|| self.pending_elapsed.map(|e| timeline.fraction(e)))
+            .unwrap_or_else(|| timeline.fraction(timeline.at));
+        let behind = match (self.buffer_scrub_fraction, self.pending_elapsed) {
+            (Some(frac), _) => timeline.live - timeline.at_fraction(frac),
+            (None, Some(elapsed)) => (timeline.live - elapsed).max(0),
+            (None, None) => timeline.behind(),
         };
         let behind_text: SharedString = if behind < 2 * timeshift::SECOND {
             "LIVE付近".into()
@@ -667,6 +930,8 @@ impl CaptureWindow {
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                         window.focus(&this.focus, cx);
+                        this.cancel_loading();
+                        this.pending_elapsed = None;
                         this.dragging_buffer = true;
                         this.update_buffer_scrub_from_x(ev.position.x);
                         cx.notify();
@@ -906,9 +1171,11 @@ impl CaptureWindow {
 
 impl Render for CaptureWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drain_retired_images(window);
+        self.poll_scrub_preview(window);
         self.poll_loading(window, cx);
         let loading = self.loading.is_some();
-        if loading {
+        if loading || self.scrub_worker.is_busy() {
             window.request_animation_frame();
         }
         let buffer_timeline = self.current_buffer_timeline();
@@ -933,7 +1200,11 @@ impl Render for CaptureWindow {
             window.request_animation_frame();
         }
 
-        let preview = picker.preview.as_ref().map(|(_, p)| (p.image.clone(), p.aspect));
+        let preview = self
+            .scrub_preview
+            .as_ref()
+            .or_else(|| picker.preview.as_ref().map(|(_, p)| p))
+            .map(|p| (p.image.clone(), p.aspect));
         let selected = picker.selected;
         let origin_index = picker.session.selected;
         let total = picker.session.frames.len();

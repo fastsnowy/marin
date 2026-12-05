@@ -824,20 +824,26 @@ fn deliver<T>(
     }
 }
 
-/// Decodes the video of `input` through a [`FieldDecoder`], restarting it at each jump back.
-pub(crate) fn decode_video(mut input: format::context::Input, mut out: impl FnMut(VideoFrame) -> bool) -> Result<(), ffmpeg::Error> {
+/// Finds the first video stream in `input`, reading ahead if PAT/PMT arrives late.
+fn select_video_with_prefetch(
+    input: &mut format::context::Input,
+    stop: &AtomicBool,
+) -> Result<(VideoInput, VecDeque<Packet>), ffmpeg::Error> {
     let mut prefetched = VecDeque::new();
-    let video = match select_video(&input) {
+    let video = match select_video(input) {
         Ok(v) => v,
         Err(ffmpeg::Error::StreamNotFound) => {
             let mut found = None;
             for _ in 0..crate::MAX_INITIAL_TRACK_PACKETS {
-                let Some(packet) = read_packet(&mut input) else { break };
+                if stop.load(Ordering::Acquire) {
+                    return Err(ffmpeg::Error::Exit);
+                }
+                let Some(packet) = read_packet(input) else { break };
                 if prefetched.len() == crate::MAX_PREFETCHED_PACKETS {
                     prefetched.pop_front();
                 }
                 prefetched.push_back(packet);
-                if let Ok(v) = select_video(&input) {
+                if let Ok(v) = select_video(input) {
                     found = Some(v);
                     break;
                 }
@@ -846,10 +852,25 @@ pub(crate) fn decode_video(mut input: format::context::Input, mut out: impl FnMu
         }
         Err(e) => return Err(e),
     };
+    Ok((video, prefetched))
+}
+
+/// Decodes the video of `input` through a [`FieldDecoder`], restarting it at each jump back.
+pub(crate) fn decode_video(
+    mut input: format::context::Input,
+    stop: &AtomicBool,
+    mut out: impl FnMut(VideoFrame) -> bool,
+) -> Result<(), ffmpeg::Error> {
+    let (video, mut prefetched) = match select_video_with_prefetch(&mut input, stop) {
+        Ok(v) => v,
+        Err(ffmpeg::Error::Exit) if stop.load(Ordering::Acquire) => return Ok(()),
+        Err(e) => return Err(e),
+    };
     let (index, time_base) = (video.index, video.time_base);
     let mut fields = FieldDecoder::new(video);
     let mut continuity = Continuity::default();
-    while let Some(packet) = prefetched.pop_front().or_else(|| read_packet(&mut input)) {
+    while !stop.load(Ordering::Acquire) {
+        let Some(packet) = prefetched.pop_front().or_else(|| read_packet(&mut input)) else { break };
         if packet.stream() != index {
             continue;
         }
@@ -860,8 +881,83 @@ pub(crate) fn decode_video(mut input: format::context::Input, mut out: impl FnMu
             return Ok(());
         }
     }
-    fields.finish(&mut out);
+    if !stop.load(Ordering::Acquire) {
+        fields.finish(&mut out);
+    }
     Ok(())
+}
+
+/// Decodes only the first complete picture from `input` without running bwdif, for instant scrub
+/// previews starting from a keyframe offset.
+pub(crate) fn decode_first_frame(
+    mut input: format::context::Input,
+    stop: &AtomicBool,
+) -> Result<Option<VideoFrame>, ffmpeg::Error> {
+    const MAX_VIDEO_PACKETS: usize = 256;
+    let (mut video, mut prefetched) = match select_video_with_prefetch(&mut input, stop) {
+        Ok(v) => v,
+        Err(ffmpeg::Error::Exit) if stop.load(Ordering::Acquire) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut decoded = frame::Video::empty();
+    let mut seen_video = 0usize;
+    while !stop.load(Ordering::Acquire) && seen_video < MAX_VIDEO_PACKETS {
+        let Some(packet) = prefetched.pop_front().or_else(|| read_packet(&mut input)) else { break };
+        if packet.stream() != video.index {
+            continue;
+        }
+        seen_video += 1;
+        let _ = video.decoder.send_packet(&packet);
+        if let Some(frame) = receive_first_yuv420p(&mut video.decoder, &mut decoded, video.time_base) {
+            return Ok(Some(frame));
+        }
+    }
+    if stop.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let _ = video.decoder.send_eof();
+    Ok(receive_first_yuv420p(&mut video.decoder, &mut decoded, video.time_base))
+}
+
+fn receive_first_yuv420p(
+    decoder: &mut decoder::Video,
+    decoded: &mut frame::Video,
+    time_base: Rational,
+) -> Option<VideoFrame> {
+    while decoder.receive_frame(decoded).is_ok() {
+        let ts = decoded.timestamp();
+        decoded.set_pts(ts);
+        if decoded.format() == format::Pixel::YUV420P {
+            if let Some(frame) = to_video_frame(decoded, time_base) {
+                return Some(frame);
+            }
+            continue;
+        }
+        if let Ok(mut scaler) = ffmpeg::software::scaling::Context::get(
+            decoded.format(),
+            decoded.width(),
+            decoded.height(),
+            format::Pixel::YUV420P,
+            decoded.width(),
+            decoded.height(),
+            ffmpeg::software::scaling::Flags::FAST_BILINEAR,
+        ) {
+            let mut yuv = frame::Video::empty();
+            if scaler.run(decoded, &mut yuv).is_ok() {
+                yuv.set_pts(ts);
+                yuv.set_color_space(decoded.color_space());
+                yuv.set_color_range(decoded.color_range());
+                if let Some(mut frame) = to_video_frame(&yuv, time_base) {
+                    let sar = decoded.aspect_ratio();
+                    if sar.numerator() > 0 && sar.denominator() > 0 {
+                        frame.sar = (sar.numerator() as u32, sar.denominator() as u32);
+                    }
+                    return Some(frame);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn to_video_frame(f: &frame::Video, time_base: Rational) -> Option<VideoFrame> {
