@@ -116,8 +116,7 @@ pub struct Player<T> {
 
 impl<T: Send + 'static> Player<T> {
     /// Starts playing an MPEG-TS byte stream. `present` runs on the video thread for every
-    /// deinterlaced frame, in presentation order. Probing the stream blocks until enough of it
-    /// has been read.
+    /// deinterlaced frame, in presentation order. Blocks until the PMT has been read.
     pub fn open(input: impl Read + Send + 'static, startup: Startup, present: impl FnMut(VideoFrame) -> T + Send + 'static) -> Result<Self, Error> {
         ffmpeg::init()?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -193,14 +192,18 @@ impl<T> Player<T> {
 /// Decodes the video of an MPEG-TS byte stream to the frames playback would show: the same
 /// decoder and bwdif setup, one frame per field, a restart at each jump back. `each` gets every
 /// frame in presentation order and returns `false` to stop. Plays nothing and decodes no audio.
-/// Probing the stream reads ahead before the first frame comes out.
 pub fn decode_video(input: impl Read + Send + 'static, each: impl FnMut(VideoFrame) -> bool) -> Result<(), Error> {
     ffmpeg::init()?;
     let input = open_input(input, Arc::default(), None)?;
     Ok(pipeline::decode_video(input, each)?)
 }
 
-/// Opens the container and probes its streams. Reads end once `stop` is set.
+/// Opens the container, which reads up to the PMT. Reads end once `stop` is set.
+///
+/// There is no `avformat_find_stream_info`: the PMT already gives each stream's codec, the
+/// decoders take sizes and sample rates from the bitstream, and on ISDB the probe never finishes
+/// early because the DSM-CC data streams (type 0x0D) have no codec. It read 5 MB of payload,
+/// about three seconds of broadcast, before every tune.
 fn open_input(input: impl Read + Send + 'static, stop: Arc<AtomicBool>, startup: Option<&Startup>) -> Result<ffmpeg::format::context::Input, ffmpeg::Error> {
     let read = Arc::new(AtomicU64::new(0));
     let mut io = ffmpeg::format::context::StreamIo::from_read(Counted { input, stop, read: read.clone() })?;
@@ -218,18 +221,16 @@ fn open_input(input: impl Read + Send + 'static, stop: Arc<AtomicBool>, startup:
         }
         (*ctx).pb = io.as_mut_ptr();
         (*ctx).flags |= ffmpeg::ffi::AVFMT_FLAG_CUSTOM_IO;
+        // Streams the PMT leaves without a codec (ARIB captions, data carousels) are probed from
+        // their packets, and every packet read meanwhile is held back until 5 MB have queued:
+        // about three seconds of broadcast with no picture. Nothing here plays them.
+        (*ctx).max_probe_packets = 0;
         let r = ffmpeg::ffi::avformat_open_input(&mut ctx, ptr::null(), ptr::null(), ptr::null_mut());
         if r < 0 {
             return Err(r.into());
         }
-        let mut input = ffmpeg::format::context::Input::wrap_with_custom_io(ctx, io);
         mark(Mark::Opened);
-        let r = ffmpeg::ffi::avformat_find_stream_info(input.as_mut_ptr(), ptr::null_mut());
-        if r < 0 {
-            return Err(r.into());
-        }
-        mark(Mark::StreamInfo);
-        Ok(input)
+        Ok(ffmpeg::format::context::Input::wrap_with_custom_io(ctx, io))
     }
 }
 

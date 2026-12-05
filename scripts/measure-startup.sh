@@ -13,7 +13,7 @@ cargo build -q --release -p marin-app
 bin=target/release/marin
 . scripts/drive.sh
 
-marks="response_headers first_bytes opened stream_info first_video_packet first_keyframe first_decoded first_deinterlaced first_audio audio_device clock_started first_shown"
+marks="response_headers first_bytes opened first_video_packet first_keyframe first_decoded first_deinterlaced first_audio audio_device clock_started first_shown"
 app_pid=
 cleanup() { [ -n "$app_pid" ] && kill "$app_pid" 2>/dev/null || true; }
 trap cleanup EXIT

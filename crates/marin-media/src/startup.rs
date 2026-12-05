@@ -12,8 +12,6 @@ pub enum Mark {
     FirstBytes,
     /// `avformat_open_input` returned: the container is recognised and the PMT read.
     Opened,
-    /// `avformat_find_stream_info` returned.
-    StreamInfo,
     FirstVideoPacket,
     FirstKeyframe,
     FirstDecoded,
@@ -35,7 +33,6 @@ impl Mark {
             Mark::ResponseHeaders => "response_headers",
             Mark::FirstBytes => "first_bytes",
             Mark::Opened => "opened",
-            Mark::StreamInfo => "stream_info",
             Mark::FirstVideoPacket => "first_video_packet",
             Mark::FirstKeyframe => "first_keyframe",
             Mark::FirstDecoded => "first_decoded",

@@ -45,8 +45,8 @@ pub struct Tuned {
 }
 
 impl Tuned {
-    /// Creates the buffer, starts receiving into it, and opens the player on it. Blocks while the
-    /// player probes the stream, about a second of live data.
+    /// Creates the buffer, starts receiving into it, and opens the player on it. Blocks until the
+    /// player has read the stream's PMT.
     pub fn start(source: Source) -> Result<Self, String> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let started = Instant::now();

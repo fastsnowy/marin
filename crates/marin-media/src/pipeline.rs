@@ -33,10 +33,18 @@ pub(crate) struct AudioInput {
     pub index: usize,
     pub decoder: decoder::Audio,
     pub time_base: Rational,
+    /// PTS just past the last decoded frame, for frames that come without one.
+    pub next: Option<Pts90k>,
+}
+
+/// The first stream of `kind` in the PMT, which is the main one on ISDB. Not
+/// `av_find_best_stream`: it skips audio whose sample rate is not known, and nothing probes it.
+fn first_stream(input: &format::context::Input, kind: media::Type) -> Result<format::stream::Stream<'_>, ffmpeg::Error> {
+    input.streams().find(|s| s.parameters().medium() == kind).ok_or(ffmpeg::Error::StreamNotFound)
 }
 
 pub(crate) fn select_video(input: &format::context::Input) -> Result<VideoInput, ffmpeg::Error> {
-    let v = input.streams().best(media::Type::Video).ok_or(ffmpeg::Error::StreamNotFound)?;
+    let v = first_stream(input, media::Type::Video)?;
     Ok(VideoInput {
         index: v.index(),
         decoder: ffmpeg::codec::Context::from_parameters(v.parameters())?.decoder().video()?,
@@ -46,11 +54,12 @@ pub(crate) fn select_video(input: &format::context::Input) -> Result<VideoInput,
 }
 
 pub(crate) fn select_audio(input: &format::context::Input) -> Result<AudioInput, ffmpeg::Error> {
-    let a = input.streams().best(media::Type::Audio).ok_or(ffmpeg::Error::StreamNotFound)?;
+    let a = first_stream(input, media::Type::Audio)?;
     Ok(AudioInput {
         index: a.index(),
         decoder: ffmpeg::codec::Context::from_parameters(a.parameters())?.decoder().audio()?,
         time_base: a.time_base(),
+        next: None,
     })
 }
 
@@ -183,6 +192,7 @@ pub(crate) fn run_demux<T>(mut input: format::context::Input, video: (usize, Rat
         } else if packet.stream() == audio.index {
             if packet_time(&packet, audio.time_base).is_some_and(|t| audio_continuity.jumped_back(t)) {
                 audio.decoder.flush();
+                audio.next = None;
                 audio_epoch += 1;
             }
             decode_audio(&mut audio, audio_epoch, &packet, &mut resampler, &shared);
@@ -200,7 +210,9 @@ fn decode_audio<T>(audio: &mut AudioInput, epoch: u32, packet: &Packet, resample
     let out_format = format::Sample::F32(format::sample::Type::Packed);
     let mut decoded = frame::Audio::empty();
     while audio.decoder.receive_frame(&mut decoded).is_ok() {
-        let Some(ts) = decoded.timestamp() else { continue };
+        // A PES that carries several AAC frames stamps only the first; the rest follow it.
+        let Some(pts) = decoded.timestamp().map(|ts| to_pts90k(ts, audio.time_base)).or(audio.next) else { continue };
+        audio.next = Some(pts.add_ticks(decoded.samples() as i64 * Pts90k::HZ as i64 / decoded.rate().max(1) as i64));
         if resampler.is_none() {
             let layout = if decoded.channel_layout().is_empty() { ChannelLayout::default(decoded.channels() as i32) } else { decoded.channel_layout() };
             match ffmpeg::software::resampling::Context::get(decoded.format(), layout, decoded.rate(), out_format, out_layout, out.rate) {
@@ -219,7 +231,6 @@ fn decode_audio<T>(audio: &mut AudioInput, epoch: u32, packet: &Packet, resample
         }
         let bytes = &resampled.data(0)[..resampled.samples() * out.channels * 4];
         let samples = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_ne_bytes(*b)).collect();
-        let pts = to_pts90k(ts, audio.time_base);
         shared.startup.mark_with(Mark::FirstAudio, format_args!("pts={}", pts.ticks()));
         out.push(Stamp { epoch, pts }, samples);
     }
