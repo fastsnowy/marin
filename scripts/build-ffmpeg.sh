@@ -12,9 +12,10 @@
 # lib/pkgconfig/, and share/ffmpeg-license/ with the license texts, the configure line and the
 # source tarball's URL and SHA-256 for the release archives.
 #
-# marin demuxes MPEG-TS, decodes MPEG-2, H.264 and AAC, deinterlaces with bwdif and converts with
-# swscale and swresample. All of that is native LGPL code. Decoders, demuxers, parsers and
-# filters stay enabled as a whole, so a stream the probe meets for the first time still opens.
+# marin demuxes MPEG-TS, decodes ISDB video/audio (MPEG-2, H.264, HEVC, AAC/LATM, and common
+# broadcast audio fallbacks), deinterlaces with bwdif and converts with swscale and swresample.
+# All of that is native LGPL code. Everything else is disabled so cold builds stay fast and the
+# bundled shared libraries stay small.
 set -euo pipefail
 
 VERSION=9.1
@@ -31,10 +32,16 @@ common=(
   --enable-shared --disable-static
   --disable-gpl --disable-nonfree --disable-version3
   --disable-autodetect
-  --disable-programs --disable-doc
+  --disable-programs --disable-doc --disable-debug
   --disable-avdevice
-  --disable-encoders --disable-muxers --disable-devices
   --disable-network
+  --disable-everything
+  # mpegts probes late or un-PMT'd elementary streams via raw ES demuxers (aac, loas, ...).
+  --enable-demuxer=mpegts,mpegtsraw,aac,loas,mpegvideo,h264,hevc,mp3,ac3,eac3
+  --enable-decoder=mpeg2video,mpeg1video,h264,hevc,aac,aac_latm,mp2,mp3,ac3,eac3
+  --enable-parser=mpegvideo,h264,hevc,aac,aac_latm,mpegaudio,ac3
+  --enable-filter=buffer,buffersink,bwdif,format,scale,null
+  --enable-protocol=file
 )
 
 case "$target" in
@@ -80,6 +87,16 @@ grep -q '^#define FFMPEG_LICENSE "LGPL version 2.1 or later"' "$src/config.h" ||
 }
 make -C "$src" -j"$jobs"
 make -C "$src" install
+
+# Make pkg-config files relocatable so a prebuilt archive works when extracted to any path.
+for pc in "$prefix"/lib/pkgconfig/*.pc; do
+  [[ -f "$pc" ]] || continue
+  sed -e 's|^prefix=.*|prefix=${pcfiledir}/../..|' \
+      -e 's|^libdir=.*|libdir=${prefix}/lib|' \
+      -e 's|^includedir=.*|includedir=${prefix}/include|' \
+      "$pc" > "$pc.tmp"
+  mv "$pc.tmp" "$pc"
+done
 
 notice="$prefix/share/ffmpeg-license"
 mkdir -p "$notice"

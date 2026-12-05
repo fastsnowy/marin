@@ -447,13 +447,15 @@ impl Installer {
 }
 
 /// The newest stable release in a GitHub release list (newest first), else the newest
-/// pre-release. GitHub's own `releases/latest` skips pre-releases, so a project with only
-/// pre-releases would have nothing to install.
+/// pre-release, ignoring internal dependency releases (`ffmpeg-*`). GitHub's own
+/// `releases/latest` skips pre-releases, so a project with only pre-releases would have nothing
+/// to install.
 fn newest_release(list: &serde_json::Value) -> Option<&serde_json::Value> {
     let published: Vec<&serde_json::Value> = list
         .as_array()?
         .iter()
         .filter(|r| !r["draft"].as_bool().unwrap_or(false))
+        .filter(|r| !r["tag_name"].as_str().is_some_and(|t| t.starts_with("ffmpeg-")))
         .collect();
     published
         .iter()
@@ -806,10 +808,13 @@ mod tests {
             { "tag_name": "v1", "draft": false, "prerelease": false },
         ]);
         assert_eq!(newest_release(&list).unwrap()["tag_name"], "v1");
-        let only_pre = serde_json::json!([{ "tag_name": "v0.1.0-alpha", "prerelease": true }]);
+        let only_pre = serde_json::json!([
+            { "tag_name": "ffmpeg-9.1", "prerelease": true },
+            { "tag_name": "v0.1.0-beta.2", "prerelease": true },
+        ]);
         assert_eq!(
             newest_release(&only_pre).unwrap()["tag_name"],
-            "v0.1.0-alpha"
+            "v0.1.0-beta.2"
         );
         assert!(newest_release(&serde_json::json!([])).is_none());
     }

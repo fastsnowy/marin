@@ -17,9 +17,7 @@ on:
         default: true
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 jobs:
   notices:
@@ -68,7 +66,25 @@ jobs:
       - name: Install pkg-config and dylibbundler
         run: brew install pkg-config dylibbundler
 
-      - name: Restore FFmpeg build
+      - name: Check prebuilt FFmpeg release
+        id: ffmpeg-prebuilt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if scripts/fetch-ffmpeg.sh has macos; then
+            echo "prebuilt=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prebuilt=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download prebuilt FFmpeg (LGPL)
+        if: steps.ffmpeg-prebuilt.outputs.prebuilt == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/fetch-ffmpeg.sh download macos "$RUNNER_TEMP/ffmpeg"
+
+      - name: Restore FFmpeg build cache
+        if: steps.ffmpeg-prebuilt.outputs.prebuilt != 'true'
         id: ffmpeg-cache
         uses: actions/cache@v6.1.0
         with:
@@ -76,7 +92,7 @@ jobs:
           key: ffmpeg-macos-arm64-${{ hashFiles('scripts/build-ffmpeg.sh') }}
 
       - name: Build FFmpeg (LGPL)
-        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        if: steps.ffmpeg-prebuilt.outputs.prebuilt != 'true' && steps.ffmpeg-cache.outputs.cache-hit != 'true'
         run: scripts/build-ffmpeg.sh macos "$RUNNER_TEMP/ffmpeg"
 
       - name: Use the LGPL FFmpeg
@@ -175,7 +191,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7.0.1
 
-      - name: Download FFmpeg (LGPL)
+      - name: Download FFmpeg artifact (fallback)
+        if: needs.ffmpeg-windows.outputs.prebuilt != 'true'
         uses: actions/download-artifact@v8.0.2
         with:
           name: ffmpeg-windows-x86_64
@@ -187,7 +204,18 @@ jobs:
           name: third-party-notices
           path: ${{ runner.temp }}/notices
 
-      - name: Install FFmpeg and LLVM
+      - name: Install FFmpeg (LGPL)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "${{ needs.ffmpeg-windows.outputs.prebuilt }}" == "true" ]]; then
+            scripts/fetch-ffmpeg.sh download windows /c/ffmpeg
+          else
+            scripts/fetch-ffmpeg.sh extract windows "$(cygpath -u "$RUNNER_TEMP")/ffmpeg-windows-x86_64.tar.gz" /c/ffmpeg
+          fi
+
+      - name: Configure FFmpeg and LLVM
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -195,11 +223,6 @@ jobs:
           if (-not (Test-Path "C:\Program Files\LLVM\bin\libclang.dll")) {
             choco install llvm --no-progress -y
           }
-
-          # Windows' own bsdtar: Git's GNU tar reads "C:" in a path as a remote host.
-          New-Item -ItemType Directory -Force -Path "C:\ffmpeg" | Out-Null
-          & "$env:SystemRoot\System32\tar.exe" -xzf "$env:RUNNER_TEMP\ffmpeg-windows-x86_64.tar.gz" -C "C:\ffmpeg"
-          if ($LASTEXITCODE -ne 0) { throw "extracting FFmpeg failed" }
 
           "FFMPEG_DIR=C:\ffmpeg" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
@@ -272,6 +295,10 @@ jobs:
   release:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     needs:
       - build-macos
       - build-windows

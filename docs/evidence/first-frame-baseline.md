@@ -1,7 +1,7 @@
 # Time to first frame
 
 Timings only, no broadcast content. Every number is milliseconds, median of n tunes with the
-range in brackets. Measured with `scripts/measure-startup.sh http://whatmoon:40772 <runs> <dir>
+range in brackets. Measured with `scripts/measure-startup.sh http://mirakurun:40772 <runs> <dir>
 3273601024 400141` against the real Mirakurun 4.3.0, release build on an Apple M2 (8 cores;
 load average 3-12 from other work during the runs, which ran one stream at a time). Each run launches marin on
 the service (launch), waits for the first frame, presses Down once (switch), and waits for the
