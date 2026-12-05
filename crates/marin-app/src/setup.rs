@@ -161,7 +161,7 @@ impl Render for SetupWindow {
             .child(theme::icon(Icon::Channels, 15., theme::ACCENT))
             .child("marin 初期設定");
 
-        div()
+        theme::apply_ui_font(div(), prefs::get(cx))
             .id("setup-window")
             .key_context("Setup")
             .track_focus(&self.focus)

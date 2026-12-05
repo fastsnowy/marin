@@ -400,23 +400,9 @@ pub fn manifests_for_world(world: World, cx: &App) -> Vec<Manifest> {
     host.manifests().filter(|m| m.world == world).cloned().collect()
 }
 
-/// Renders compact cards for all installed plugins of `world`, with extension toggle switches
-/// and expandable inline settings forms. With none installed it renders nothing: `empty_hint`
-/// is kept for callers written against the old empty box and is no longer shown.
-pub fn render_world_cards<V: 'static>(
-    scope: &'static str,
-    world: World,
-    _empty_hint: &'static str,
-    get_forms_ref: fn(&V) -> &PluginForms,
-    get_forms_mut: fn(&mut V) -> &mut PluginForms,
-    view: &V,
-    cx: &mut Context<V>,
-) -> Div {
-    render_world_cards_if_any(scope, world, get_forms_ref, get_forms_mut, view, cx).unwrap_or_else(div)
-}
-
-/// `render_world_cards`, or `None` when no plugin of `world` is installed, so the caller can
-/// drop the whole section.
+/// Compact cards for all installed plugins of `world`, with extension toggle switches and
+/// expandable inline settings forms, or `None` when no plugin of `world` is installed, so the
+/// caller can drop the whole section.
 pub fn render_world_cards_if_any<V: 'static>(
     scope: &'static str,
     world: World,

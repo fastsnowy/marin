@@ -240,7 +240,6 @@ pub fn file_name(start: Millis, service: Option<&str>, program: Option<&str>) ->
 /// Builds the output path for a recording. When `by_series` is true, places the file in
 /// `<dir>/<series>/`, choosing `series_hint` (e.g. enriched work), else `extract_series_title(program)`,
 /// else `service`. A series name that sanitizes to nothing leaves the file directly in `dir`.
-#[allow(dead_code, reason = "main.rs switches from file_name to file_path in Wave 3")]
 pub fn file_path(dir: &Path, by_series: bool, series_hint: Option<&str>, start: Millis, service: Option<&str>, program: Option<&str>) -> PathBuf {
     let name = file_name(start, service, program);
     let folder = by_series.then(|| series_folder(series_hint, service, program)).flatten();

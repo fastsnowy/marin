@@ -33,7 +33,7 @@ use crate::search::SearchField;
 use crate::theme::{self, ACCENT, BODY, BORDER, CAPTION, FILL, FILL_HOVER, LIVE, R_SM, SMALL, SURFACE, TEXT, TEXT_2, TEXT_3, TITLE, WARN};
 use crate::{
     CloseGuide, CloseSearch, GuideDown, GuideLeft, GuideNow, GuidePageDown, GuidePageUp, GuideRight, GuideState, GuideUp, Live, Marin, NextBand,
-    OpenSearch, Origin, SearchNext, ToggleAnime,
+    OpenSearch, SearchNext, ToggleAnime,
 };
 
 /// Row 1: title, band tabs, a wide drag region, and the "now" button.
@@ -417,8 +417,6 @@ pub struct GuideWindow {
 
 impl GuideWindow {
     /// Opens the programme guide window, or activates the existing one if already open.
-    // Wired into the player by the next wave.
-    #[allow(dead_code)]
     pub fn open(marin: WeakEntity<Marin>, cx: &mut App) -> Option<WindowHandle<Self>> {
         if let Some(open) = cx.windows().into_iter().find_map(|w| w.downcast::<GuideWindow>()) {
             let _ = open.update(cx, |_, window, _| window.activate_window());
@@ -495,7 +493,7 @@ impl GuideWindow {
         if let Some(marin) = self.marin.upgrade() {
             marin.update(cx, |m, _| {
                 m.logos.poll();
-                if let Origin::Mirakurun(live) = &mut m.origin {
+                if let Some(live) = &mut m.mirakurun {
                     live.poll_feed();
                 }
             });

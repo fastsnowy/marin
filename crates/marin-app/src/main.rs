@@ -8,14 +8,14 @@
 //!
 //! Mouse-first controls appear on hover; keyboard shortcuts remain available: Space pauses,
 //! Up/Down switch channels, C opens the capture picker, R starts or stops recording, G opens the
-//! programme guide, Esc closes panels or the picker.
+//! programme guide, L the library, I the programme details, Cmd/Ctrl+O a `.ts` file, `[` and `]`
+//! jump between chapters, Esc closes panels or the picker.
 
 mod captions;
 mod chrome;
 mod cursor;
 mod enrich;
 mod feed;
-mod grid;
 mod guide_window;
 mod icons;
 mod jst;
@@ -25,11 +25,13 @@ mod logos;
 mod meter;
 mod model;
 mod picker;
+mod playback;
 mod plugin_install;
 mod plugin_ui;
 mod plugins;
 mod prefs;
 mod prefs_ui;
+mod program_info;
 mod record;
 mod search;
 mod settings;
@@ -51,23 +53,25 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Bounds, Context, Corners, ExternalPaths, FocusHandle, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Render, Subscription,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, actions, canvas, div, point, prelude::*, px, size,
+    App, Bounds, Context, Corners, ExternalPaths, FocusHandle, MouseButton, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Render,
+    Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, canvas, div, point, prelude::*, px, size,
 };
 use marin_buffer::RingBuffer;
 use marin_capture::{Meta, Session, Target};
-use marin_guide::{Band, Filter, Guide};
+use marin_guide::{Band, Guide};
 use marin_media::{Selection, Startup};
-use marin_source::{BaseUrl, Client, Service};
+use marin_source::{BaseUrl, Client, HttpRangeReader, RecordedProgram, Service};
 
 use captions::CaptionCache;
 use enrich::EnrichTracker;
 use feed::Feed;
-use grid::{GuideView, Scroll};
+use guide_window::GuideWindow;
 use jst::now_ms;
+use library::LibraryWindow;
 use logos::Logos;
 use meter::Meter;
 use model::{Chrome, HoverZones, Playback};
+use playback::PlaybackOrigin;
 use picker::{CaptureConfig, CaptureWindow};
 use plugin_ui::PluginForms;
 use plugins::Plugins;
@@ -81,11 +85,34 @@ use tune::{Playhead, Source, Tuned};
 use ui_plugins::UiPlugins;
 use video::{Picture, fit};
 
-actions!(marin, [TogglePause, PrevChannel, NextChannel, Capture, ToggleRecording, ToggleAlwaysOnTop, ClosePanel, PrevFrame, NextFrame, BackSecond, ForwardSecond, SaveFrame, CopyFrame, CloseCapture]);
+actions!(
+    marin,
+    [
+        TogglePause,
+        PrevChannel,
+        NextChannel,
+        Capture,
+        ToggleRecording,
+        ToggleAlwaysOnTop,
+        ClosePanel,
+        PrevFrame,
+        NextFrame,
+        BackSecond,
+        ForwardSecond,
+        SaveFrame,
+        CopyFrame,
+        CloseCapture,
+        OpenFile,
+        OpenLibrary,
+        ToggleProgramInfo,
+        PrevChapter,
+        NextChapter
+    ]
+);
 actions!(guide, [OpenGuide, CloseGuide, GuideUp, GuideDown, GuidePageUp, GuidePageDown, GuideLeft, GuideRight, GuideNow, NextBand, ToggleAnime, OpenSearch, SearchNext, CloseSearch]);
 
 /// Dispatched by a user-assigned shortcut in the capture window to send the selected frame to a
-/// specific sink plugin (e.g. Send to Eagle) without writing a duplicate local file.
+/// specific sink plugin without writing a duplicate local file.
 #[derive(Clone, Debug, PartialEq, Eq, gpui::Action)]
 #[action(namespace = marin, no_json)]
 pub struct SendToSink {
@@ -103,7 +130,7 @@ pub struct TogglePluginStep {
 /// How long a notice stays over the video.
 const NOTICE_FOR: Duration = Duration::from_secs(6);
 
-/// What the window plays from. Only a Mirakurun has channels to switch between.
+/// What the player window opens on.
 pub enum Origin {
     File(PathBuf),
     Mirakurun(Box<Live>),
@@ -151,56 +178,20 @@ impl Live {
     }
 }
 
-impl Origin {
-    /// Service, program, and EPG broadcast start time (used as fallback when a stream has no TOT)
-    /// for capture metadata. A file has none of these; its name stands in for the program.
-    fn capture_meta(&self) -> Meta {
-        let (service, program, broadcast_time) = match self {
-            Origin::File(path) => (None, path.file_stem().map(|s| s.to_string_lossy().into_owned()), None),
-            Origin::Mirakurun(live) => {
-                let on = live.on_air_program(&live.service);
-                let prog = on.and_then(|p| p.name.clone());
-                let time = on.and_then(|p| marin_capture::Timestamp::from_millisecond(p.start_at).ok());
-                (Some(live.service.name.clone()), prog, time)
-            }
-        };
-        Meta {
-            service,
-            program,
-            broadcast_time,
-            source: self.source().describe(),
-            ..Meta::default()
-        }
-    }
-
-    fn source(&self) -> Source {
-        match self {
-            Origin::File(path) => Source::File(path.clone()),
-            Origin::Mirakurun(live) => Source::Mirakurun { client: live.client.clone(), service: live.service.clone() },
-        }
-    }
-
-    /// Title shown by the OS window switcher / taskbar for the main player window.
-    fn window_title(&self) -> String {
-        match self {
-            Origin::File(path) => match path.file_name().map(|n| n.to_string_lossy()) {
-                Some(name) if !name.is_empty() => format!("{name} - marin"),
-                _ => "marin".into(),
-            },
-            Origin::Mirakurun(live) => match live.on_air_program(&live.service).and_then(|p| p.name.as_deref()).filter(|s| !s.is_empty()) {
-                Some(prog) => format!("{prog} · {} - marin", live.service.name),
-                None if !live.service.name.is_empty() => format!("{} - marin", live.service.name),
-                None => "marin".into(),
-            },
-        }
+/// Title shown by the OS window switcher for a file.
+fn file_window_title(path: &std::path::Path) -> String {
+    match path.file_name().map(|n| n.to_string_lossy()) {
+        Some(name) if !name.is_empty() => format!("{name} - marin"),
+        _ => "marin".into(),
     }
 }
 
-/// What the video area is doing.
-pub enum Mode {
-    Watching,
-    /// The programme guide fills the window; playback goes on behind it.
-    Guide(GuideView),
+/// What to open again on 再試行.
+#[derive(Clone)]
+enum OpenRequest {
+    Live,
+    File(PathBuf),
+    Recorded(Box<RecordedProgram>),
 }
 
 /// A capture session currently decoding on a background thread.
@@ -211,21 +202,34 @@ struct PendingCapture {
 }
 
 pub struct Marin {
-    pub origin: Origin,
+    /// The connected Mirakurun. It stays while a recording plays, so the guide, the channel
+    /// drawer and returning to live TV keep working.
+    pub mirakurun: Option<Box<Live>>,
+    /// What plays: the Mirakurun service, a local file, or a recorder's recording.
+    pub playback: PlaybackOrigin,
     pub ui_plugins: UiPlugins,
     pub enrich: EnrichTracker,
     pub plugin_panel_open: bool,
     pub overlay_menu_open: bool,
+    pub program_info_open: bool,
     pub overlay_forms: PluginForms,
     pub logos: Logos,
-    pub mode: Mode,
     pub tuned: Option<Tuned>,
     /// A Mirakurun reconnect in progress on a background thread.
     reconnecting: Option<mpsc::Receiver<Result<(Live, Logos), String>>>,
-    /// A tune in progress on a background thread.
-    tuning: Option<mpsc::Receiver<Result<Tuned, String>>>,
+    /// A tune of a service, or the opening of a recording, in progress on a background thread.
+    tuning: Option<mpsc::Receiver<Result<(PlaybackOrigin, Tuned), String>>>,
+    /// What the last tune or open asked for, for 再試行.
+    last_request: Option<OpenRequest>,
     /// A timeshift seek opening a new playhead on the existing buffer.
     seeking: Option<mpsc::Receiver<Result<Playhead, String>>>,
+    /// A seek in a recording outside the buffer: a new buffer filled from the keyframe found.
+    relocating: Option<mpsc::Receiver<Result<Tuned, String>>>,
+    /// The start of the CM chapter last skipped automatically (see `playback::auto_cm_skip`).
+    last_auto_skipped_cm_ms: Option<u64>,
+    /// The position a recording seek went to, reported until the new player shows a frame: the
+    /// picture on screen until then is from before the seek.
+    seek_hold_ms: Option<u64>,
     /// A capture session decoding on a background thread; playback continues uninterrupted.
     opening_capture: Option<PendingCapture>,
     /// Copies the tuned buffer to a file. It outlives a tune and ends when the buffer closes.
@@ -238,7 +242,6 @@ pub struct Marin {
     meter: Meter,
     launched: Instant,
     first_shown: bool,
-    pub guide_filter: Filter,
     pub chrome: Chrome,
     pub hover: HoverZones,
     pub unhovered_since: Option<Instant>,
@@ -262,54 +265,156 @@ pub struct Marin {
 }
 
 impl Marin {
-    pub fn retry_tune(&mut self, window: &mut Window, cx: &App) {
-        if self.tuning.is_some() || self.reconnecting.is_some() {
+    pub fn live(&self) -> Option<&Live> {
+        self.mirakurun.as_deref()
+    }
+
+    pub fn retry_tune(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_busy_tuning() {
             return;
         }
-        self.tune(window, cx);
+        match self.last_request.clone() {
+            Some(OpenRequest::File(path)) => self.open_local_ts(path, window, cx),
+            Some(OpenRequest::Recorded(program)) => self.open_recorded(*program, window, cx),
+            Some(OpenRequest::Live) | None => self.tune(window, cx),
+        }
     }
 
     pub fn is_busy_tuning(&self) -> bool {
         self.tuning.is_some() || self.reconnecting.is_some()
     }
 
-    fn tune(&mut self, window: &mut Window, cx: &App) {
-        let requested = Instant::now();
+    /// Stops what plays: the tune, seeks, the capture being prepared and the picture.
+    fn stop_playback(&mut self, window: &mut Window) {
         self.opening_capture = None;
         self.tuned = None;
+        self.tuning = None;
         self.seeking = None;
+        self.relocating = None;
+        self.last_auto_skipped_cm_ms = None;
+        self.seek_hold_ms = None;
         self.tracks_open = false;
         self.selection = Selection::default();
         self.caption_cache.clear(window);
         if let Some(old) = self.current.take() {
             let _ = window.drop_image(old.image);
         }
-        if let Origin::Mirakurun(live) = &self.origin {
-            state::save_last_service(live.client.base(), live.service.id);
-        }
-        let source = self.origin.source();
+    }
+
+    fn buffer_config(cx: &App) -> (u64, PathBuf, Selection) {
         let settings = prefs::get(cx);
         let buffer_bytes = u64::from(settings.clamped_timeshift_buffer_mb()) * (1 << 20);
-        let buffer_dir = settings.resolved_buffer_dir();
-        let selection = self.selection;
+        (buffer_bytes, settings.resolved_buffer_dir(), Selection::default())
+    }
+
+    /// Tunes the Mirakurun's service: live playback.
+    fn tune(&mut self, window: &mut Window, cx: &App) {
+        let requested = Instant::now();
+        self.stop_playback(window);
+        self.last_request = Some(OpenRequest::Live);
+        let Some(live) = &self.mirakurun else { return };
+        state::save_last_service(live.client.base(), live.service.id);
+        let source = Source::Mirakurun { client: live.client.clone(), service: live.service.clone() };
+        let (buffer_bytes, buffer_dir, selection) = Self::buffer_config(cx);
         println!("tune: start {} at {} ms after launch, {} ms after the request", source.describe(), self.launched.elapsed().as_millis(), requested.elapsed().as_millis());
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(Tuned::start(source, buffer_bytes, buffer_dir, selection));
+            let _ = tx.send(Tuned::start(source, buffer_bytes, buffer_dir, selection).map(|t| (PlaybackOrigin::Live, t)));
         });
         self.tuning = Some(rx);
         self.status = Some("選局中...".into());
     }
 
-    fn start_reconnect_mirakurun(&mut self, url: String, window: &mut Window) {
-        self.opening_capture = None;
-        self.tuned = None;
-        self.tuning = None;
+    /// Opens a recording on a background thread: `open` probes it, then a buffer starts filling
+    /// from its start. What plays now goes on until it is ready.
+    fn open_seekable(&mut self, request: OpenRequest, open: impl FnOnce() -> Result<PlaybackOrigin, String> + Send + 'static, cx: &App) {
+        self.last_request = Some(request);
+        self.relocating = None;
         self.seeking = None;
-        self.tracks_open = false;
-        self.caption_cache.clear(window);
-        if let Some(old) = self.current.take() {
-            let _ = window.drop_image(old.image);
+        let (buffer_bytes, buffer_dir, selection) = Self::buffer_config(cx);
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("marin-open".into())
+            .spawn(move || {
+                let result = open().and_then(|origin| {
+                    let source = origin.seekable_source(0, Vec::new(), 0).ok_or("not seekable")?;
+                    let tuned = Tuned::start(source, buffer_bytes, buffer_dir, selection)?;
+                    Ok((origin, tuned))
+                });
+                let _ = tx.send(result);
+            })
+            .expect("spawn open thread");
+        self.tuning = Some(rx);
+        self.status = Some("読み込み中...".into());
+    }
+
+    pub fn open_local_ts(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        println!("open: file {}", path.display());
+        if self.current.is_none() {
+            self.stop_playback(window);
+        }
+        let opened = path.clone();
+        self.open_seekable(
+            OpenRequest::File(path),
+            move || playback::open_file(&opened).map(|f| PlaybackOrigin::File(std::sync::Arc::new(f))),
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn open_recorded(&mut self, program: RecordedProgram, window: &mut Window, cx: &mut Context<Self>) {
+        println!("open: recorded {} {}", program.id, program.stream_url);
+        if self.current.is_none() {
+            self.stop_playback(window);
+        }
+        let http = prefs::recorder_client(cx).map(|c| c.http_client().clone());
+        let request = OpenRequest::Recorded(Box::new(program.clone()));
+        self.open_seekable(
+            request,
+            move || {
+                let reader = match http {
+                    Some(http) => HttpRangeReader::open(http, tokio_runtime().handle().clone(), program.stream_url.clone()).map_err(|e| e.to_string()),
+                    None => Err("録画サーバーが設定されていません".into()),
+                };
+                playback::open_recorded(program, reader).map(|r| PlaybackOrigin::Recorded(std::sync::Arc::new(r)))
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Asks for a `.ts` file and plays it.
+    pub fn prompt_open_file(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("MPEG-TS ファイルを選択".into()) });
+        cx.spawn(async move |_, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            cx.update(|cx| open_local_ts_in_player(path, cx));
+        })
+        .detach();
+    }
+
+    pub fn open_guide(&mut self, cx: &mut Context<Self>) {
+        if self.mirakurun.is_none() {
+            return;
+        }
+        self.channels_open = false;
+        let marin = cx.weak_entity();
+        cx.defer(move |cx| {
+            GuideWindow::open(marin, cx);
+        });
+    }
+
+    pub fn open_library(&mut self, cx: &mut Context<Self>) {
+        cx.defer(|cx| {
+            LibraryWindow::open(cx);
+        });
+    }
+
+    fn start_reconnect_mirakurun(&mut self, url: String, window: &mut Window) {
+        let playing_live = self.playback.is_live();
+        if playing_live {
+            self.stop_playback(window);
         }
         let launched = self.launched;
         let (tx, rx) = mpsc::channel();
@@ -320,7 +425,9 @@ impl Marin {
             })
             .expect("spawn reconnect thread");
         self.reconnecting = Some(rx);
-        self.status = Some("接続中...".into());
+        if playing_live {
+            self.status = Some("接続中...".into());
+        }
     }
 
     fn poll_reconnecting(&mut self, window: &mut Window, cx: &App) {
@@ -329,14 +436,18 @@ impl Marin {
             Ok(Ok((live, logos))) => {
                 self.reconnecting = None;
                 self.channel_band = Band::of(&live.service);
-                self.origin = Origin::Mirakurun(Box::new(live));
+                self.mirakurun = Some(Box::new(live));
                 self.logos = logos;
-                self.tune(window, cx);
+                if self.playback.is_live() {
+                    self.tune(window, cx);
+                }
             }
             Ok(Err(e)) => {
                 self.reconnecting = None;
                 eprintln!("marin: {e}");
-                self.status = Some(format!("接続エラー: {e}"));
+                if self.playback.is_live() {
+                    self.status = Some(format!("接続エラー: {e}"));
+                }
             }
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -373,7 +484,7 @@ impl Marin {
     }
 
     pub fn toggle_pause(&mut self) {
-        if let (Mode::Watching, Some(t)) = (&self.mode, &mut self.tuned) {
+        if let Some(t) = &mut self.tuned {
             let paused = !t.head.player.is_paused();
             t.head.player.set_paused(paused);
             if paused && t.live {
@@ -388,6 +499,32 @@ impl Marin {
 
     pub fn toggle_always_on_top(&mut self, cx: &mut App) {
         prefs::edit(cx, |s| s.always_on_top = !s.always_on_top);
+    }
+
+    pub fn toggle_program_info(&mut self) {
+        self.program_info_open = !self.program_info_open;
+        if self.program_info_open {
+            self.close_drawers_except_info();
+        }
+    }
+
+    /// Closes the drawers and popovers that share the right side with the programme details.
+    fn close_drawers_except_info(&mut self) {
+        self.tracks_open = false;
+        self.channels_open = false;
+        self.overlay_menu_open = false;
+        self.plugin_panel_open = false;
+    }
+
+    /// Closes the topmost open panel. Returns whether one was open.
+    fn close_top_panel(&mut self) -> bool {
+        for open in [&mut self.tracks_open, &mut self.overlay_menu_open, &mut self.channels_open, &mut self.plugin_panel_open, &mut self.program_info_open] {
+            if *open {
+                *open = false;
+                return true;
+            }
+        }
+        false
     }
 
     /// Saved when the drag ends.
@@ -419,6 +556,7 @@ impl Marin {
                 self.tracks_open = false;
                 self.channels_open = false;
                 self.overlay_menu_open = false;
+                self.program_info_open = false;
             }
         }
     }
@@ -437,8 +575,67 @@ impl Marin {
         self.scrub_fraction = Some(frac);
     }
 
+    /// Ends a seek-bar drag at the fraction it reached.
+    fn finish_scrub(&mut self, cx: &App) {
+        let Some(frac) = self.scrub_fraction.take() else { return };
+        match self.playback.duration_ms() {
+            Some(duration) => self.seek_playback_ms((f64::from(frac) * duration as f64) as u64, cx),
+            None => {
+                if let Some(t) = self.current_timeline() {
+                    self.seek_timeshift(Goal::At(t.at_fraction(frac)));
+                }
+            }
+        }
+    }
+
+    /// Service, programme and broadcast time (the fallback for a stream without TOT) for capture
+    /// metadata. A file has none of these; its name stands in for the programme.
+    pub fn capture_meta(&self) -> Meta {
+        let (service, program, broadcast_time) = match &self.playback {
+            PlaybackOrigin::File(f) => (None, f.path.file_stem().map(|s| s.to_string_lossy().into_owned()), None),
+            PlaybackOrigin::Recorded(r) => {
+                let p = &r.program;
+                (p.channel_name.clone(), Some(p.title.clone()), marin_capture::Timestamp::from_millisecond(p.start_at).ok())
+            }
+            PlaybackOrigin::Live => match self.live() {
+                Some(live) => {
+                    let on = live.on_air_program(&live.service);
+                    let prog = on.and_then(|p| p.name.clone());
+                    let time = on.and_then(|p| marin_capture::Timestamp::from_millisecond(p.start_at).ok());
+                    (Some(live.service.name.clone()), prog, time)
+                }
+                None => (None, None, None),
+            },
+        };
+        let source = match (&self.playback, self.live()) {
+            (PlaybackOrigin::Live, Some(live)) => Source::Mirakurun { client: live.client.clone(), service: live.service.clone() }.describe(),
+            (playback, _) => playback.describe().unwrap_or_default(),
+        };
+        Meta { service, program, broadcast_time, source, ..Meta::default() }
+    }
+
+    /// Title shown by the OS window switcher / taskbar for the main player window.
+    fn window_title(&self) -> String {
+        match &self.playback {
+            PlaybackOrigin::File(f) => file_window_title(&f.path),
+            PlaybackOrigin::Recorded(r) if !r.program.title.is_empty() => format!("{} - marin", r.program.title),
+            PlaybackOrigin::Recorded(_) => "marin".into(),
+            PlaybackOrigin::Live => match self.live() {
+                Some(live) => match live.on_air_program(&live.service).and_then(|p| p.name.as_deref()).filter(|s| !s.is_empty()) {
+                    Some(prog) => format!("{prog} · {} - marin", live.service.name),
+                    None if !live.service.name.is_empty() => format!("{} - marin", live.service.name),
+                    None => "marin".into(),
+                },
+                None => match &self.last_request {
+                    Some(OpenRequest::File(path)) => file_window_title(path),
+                    _ => "marin".into(),
+                },
+            },
+        }
+    }
+
     pub fn current_program_info(&self) -> marin_plugin_host::types::ProgramInfo {
-        let meta = self.origin.capture_meta();
+        let meta = self.capture_meta();
         marin_plugin_host::types::ProgramInfo {
             name: meta.program,
             service: meta.service,
@@ -456,6 +653,17 @@ impl Marin {
         Timeline::read(&tuned.buffer, self.shown(tuned))
     }
 
+    /// The position in the recording playing and its duration, in ms. `None` for live TV.
+    pub fn playback_position_ms(&self) -> Option<(u64, u64)> {
+        let duration = self.playback.duration_ms()?;
+        if let Some(held) = self.seek_hold_ms {
+            return Some((held.min(duration), duration));
+        }
+        let base = self.tuned.as_ref()?.base_elapsed_ms;
+        let at = self.current_timeline().map_or(0, |t| playback::ticks_to_ms(t.at));
+        Some(((base + at).min(duration), duration))
+    }
+
     /// Starts recording a live channel from the frame on screen, or stops the recording.
     pub fn toggle_recording(&mut self, cx: &App) {
         if let Some(recording) = &self.recording {
@@ -464,10 +672,18 @@ impl Marin {
         }
         let Some(tuned) = self.tuned.as_ref().filter(|t| t.live) else { return };
         let start = record::start_point(&tuned.buffer, self.shown(tuned));
-        let meta = self.origin.capture_meta();
+        let meta = self.capture_meta();
         let program = self.live().and_then(|live| live.on_air_program(&live.service)).map(|p| p.id);
-        let name = record::file_name(start.broadcast_ms.unwrap_or_else(now_ms), meta.service.as_deref(), meta.program.as_deref());
-        match Recording::start(&tuned.buffer, start.offset, prefs::record_dir(cx).join(name)) {
+        let series_hint = self.enrich.enrichment().and_then(|e| e.work.as_deref());
+        let path = record::file_path(
+            &prefs::record_dir(cx),
+            prefs::get(cx).record_by_series,
+            series_hint,
+            start.broadcast_ms.unwrap_or_else(now_ms),
+            meta.service.as_deref(),
+            meta.program.as_deref(),
+        );
+        match Recording::start(&tuned.buffer, start.offset, path) {
             Ok(mut recording) => {
                 recording.program = program;
                 self.recording = Some(recording);
@@ -513,10 +729,117 @@ impl Marin {
         cx.notify();
     }
 
-    pub fn seek_relative(&mut self, delta: i64) {
+    /// Skips `delta_secs` back or forward: in the timeshift buffer for live TV, anywhere in a
+    /// recording.
+    pub fn seek_relative(&mut self, delta_secs: i64, cx: &App) {
+        if let Some((pos, duration)) = self.playback_position_ms() {
+            self.last_auto_skipped_cm_ms = None;
+            self.seek_playback_ms(playback::relative_target(pos, delta_secs, duration), cx);
+            return;
+        }
         let Some(t) = self.current_timeline() else { return };
-        let target = (t.at + delta).clamp(t.oldest, t.live);
+        let target = (t.at + delta_secs * timeshift::SECOND).clamp(t.oldest, t.live);
         self.seek_timeshift(Goal::At(target));
+    }
+
+    /// Seeks a recording to `target_ms`: on the buffer when it holds that time, else from the
+    /// keyframe found in the source with a new buffer.
+    pub fn seek_playback_ms(&mut self, target_ms: u64, cx: &App) {
+        let (Some(tuned), Some(duration)) = (&self.tuned, self.playback.duration_ms()) else { return };
+        let target_ms = target_ms.min(duration);
+        self.seek_hold_ms = Some(target_ms);
+        let base = tuned.base_elapsed_ms;
+        let span = tuned.buffer.with_index(|index| index.elapsed_span());
+        if let Some((oldest, newest)) = span
+            && target_ms >= base
+            && playback::in_buffer(target_ms, base + playback::ticks_to_ms(oldest), base + playback::ticks_to_ms(newest))
+            && let Some(offset) = timeshift::keyframe_at_or_before(&tuned.buffer, playback::ms_to_ticks(target_ms - base))
+        {
+            println!("seek: {target_ms} ms in the buffer at {offset}");
+            let buffer = tuned.buffer.clone();
+            let selection = self.selection;
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(Playhead::open(&buffer, offset, Playback::Live, Startup::new(Instant::now()), selection));
+            });
+            self.relocating = None;
+            self.seeking = Some(rx);
+            self.status = Some("シーク中...".into());
+            return;
+        }
+        let (Some(source), Some(probe), Some(describe)) = (self.playback.source().cloned(), self.playback.probe().cloned(), self.playback.describe()) else { return };
+        println!("seek: {target_ms} ms from the source");
+        let (buffer_bytes, buffer_dir, _) = Self::buffer_config(cx);
+        let selection = self.selection;
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("marin-seek".into())
+            .spawn(move || {
+                let result = marin_ts::seek::seek_keyframe(&*source, &probe, target_ms).map_err(|e| e.to_string()).and_then(|target| {
+                    println!("seek: keyframe at {} ms, offset {}", target.actual_ms, target.byte_offset);
+                    let source = Source::Seekable { source, describe, start_offset: target.byte_offset, start_psi: target.psi_packets, start_ms: target.actual_ms };
+                    Tuned::start(source, buffer_bytes, buffer_dir, selection)
+                });
+                let _ = tx.send(result);
+            })
+            .expect("spawn seek thread");
+        self.seeking = None;
+        self.relocating = Some(rx);
+        self.status = Some("シーク中...".into());
+    }
+
+    fn poll_relocating(&mut self, cx: &App) {
+        let Some(rx) = &self.relocating else { return };
+        match rx.try_recv() {
+            Ok(Ok(tuned)) => {
+                let paused = self.tuned.as_ref().is_some_and(|t| t.head.player.is_paused());
+                tuned.head.player.set_paused(paused);
+                self.tuned = Some(tuned);
+                self.apply_volume(cx);
+                self.apply_selection();
+                self.status = None;
+            }
+            Ok(Err(e)) => {
+                eprintln!("marin: seek: {e}");
+                self.status = Some(format!("シーク失敗: {e}"));
+                self.seek_hold_ms = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => self.seek_hold_ms = None,
+        }
+        self.relocating = None;
+    }
+
+    /// Jumps to the previous or next chapter of the recording.
+    pub fn jump_chapter(&mut self, forward: bool, cx: &App) {
+        let Some((pos, _)) = self.playback_position_ms() else { return };
+        let Some(chapter) = playback::chapter_jump(self.playback.chapters(), pos, forward).cloned() else { return };
+        self.seek_to_chapter(&chapter, cx);
+    }
+
+    pub fn seek_to_chapter(&mut self, chapter: &marin_core::chapter::Chapter, cx: &App) {
+        self.last_auto_skipped_cm_ms = None;
+        self.seek_playback_ms(chapter.start_ms, cx);
+        self.notice = Some((format!("チャプター: {}", chapter.title), Instant::now()));
+    }
+
+    /// Jumps over the CM playing when automatic CM skip is on.
+    fn poll_auto_cm_skip(&mut self, cx: &App) {
+        if !prefs::get(cx).auto_skip_cm || self.seeking.is_some() || self.relocating.is_some() || self.seek_hold_ms.is_some() || self.tuning.is_some() || self.current.is_none() {
+            return;
+        }
+        if self.tuned.as_ref().is_none_or(|t| t.head.player.is_paused()) {
+            return;
+        }
+        let Some((pos, _)) = self.playback_position_ms() else { return };
+        let mut skipped = self.last_auto_skipped_cm_ms;
+        let target = playback::auto_cm_skip(self.playback.chapters(), pos, &mut skipped);
+        self.last_auto_skipped_cm_ms = skipped;
+        if let Some(end) = target {
+            println!("seek: auto CM skip {pos} -> {end} ms");
+            self.seek_playback_ms(end, cx);
+            self.notice = Some(("CMをスキップしました".into(), Instant::now()));
+        }
     }
 
     pub fn seek_timeshift(&mut self, goal: Goal) {
@@ -537,6 +860,10 @@ impl Marin {
         match rx.try_recv() {
             Ok(Ok(head)) => {
                 if let Some(tuned) = &mut self.tuned {
+                    let paused = tuned.head.player.is_paused();
+                    if !tuned.live {
+                        head.player.set_paused(paused);
+                    }
                     tuned.replace_head(head);
                     self.apply_volume(cx);
                     self.apply_selection();
@@ -546,15 +873,19 @@ impl Marin {
             Ok(Err(e)) => {
                 eprintln!("marin: seek: {e}");
                 self.status = Some(format!("シーク失敗: {e}"));
+                self.seek_hold_ms = None;
             }
             Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => {}
+            Err(mpsc::TryRecvError::Disconnected) => self.seek_hold_ms = None,
         }
         self.seeking = None;
     }
 
     fn step_channel(&mut self, delta: isize, window: &mut Window, cx: &App) {
-        let Origin::Mirakurun(live) = &self.origin else { return };
+        if !self.playback.is_live() {
+            return;
+        }
+        let Some(live) = &self.mirakurun else { return };
         let services = live.guide.services();
         if services.is_empty() {
             return;
@@ -564,10 +895,12 @@ impl Marin {
         self.select_service(next, window, cx);
     }
 
+    /// Tunes `service` on the connected Mirakurun, returning to live TV from a recording.
     pub fn select_service(&mut self, service: Service, window: &mut Window, cx: &App) {
-        let Origin::Mirakurun(live) = &mut self.origin else { return };
+        let Some(live) = &mut self.mirakurun else { return };
         live.service = service;
         self.channel_band = Band::of(&live.service);
+        self.playback = PlaybackOrigin::Live;
         self.tune(window, cx);
     }
 
@@ -575,7 +908,7 @@ impl Marin {
     /// updating the capture window.
     pub fn current_capture_snapshot(&self) -> Option<(Meta, RingBuffer, Target)> {
         let (Some(tuned), Some(current)) = (&self.tuned, &self.current) else { return None };
-        let meta = self.origin.capture_meta();
+        let meta = self.capture_meta();
         let target = Target { pts: current.pts, read_before: tuned.head.read_position.load(Ordering::Acquire) };
         Some((meta, tuned.buffer.clone(), target))
     }
@@ -584,9 +917,6 @@ impl Marin {
     /// playback, then opens or updates the capture window when ready.
     pub fn capture(&mut self, cx: &App) {
         if self.opening_capture.is_some() {
-            return;
-        }
-        if !matches!(self.mode, Mode::Watching) {
             return;
         }
         let Some((meta, buffer, target)) = self.current_capture_snapshot() else { return };
@@ -639,10 +969,16 @@ impl Marin {
         }
     }
 
-    fn poll_tuning(&mut self, cx: &App) {
+    fn poll_tuning(&mut self, window: &mut Window, cx: &App) {
         let Some(rx) = &self.tuning else { return };
         match rx.try_recv() {
-            Ok(Ok(tuned)) => {
+            Ok(Ok((origin, tuned))) => {
+                if !origin.is_live() {
+                    // A recording opened while something else played: the old picture and tracks
+                    // belong to that.
+                    self.stop_playback(window);
+                }
+                self.playback = origin;
                 self.tuned = Some(tuned);
                 self.apply_volume(cx);
                 self.apply_selection();
@@ -657,22 +993,40 @@ impl Marin {
         }
         self.tuning = None;
     }
+
+    /// Plays dropped `.ts` files; a dropped plugin archive opens the settings to install it.
+    fn handle_drop(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = paths.iter().find(|p| playback::is_ts_path(p)) {
+            self.open_local_ts(path.clone(), window, cx);
+            return;
+        }
+        if paths.first().is_some_and(|p| marin_plugin_host::install::looks_like_plugin(p)) {
+            let (marin, paths) = (cx.weak_entity(), paths.to_vec());
+            cx.defer(move |cx| {
+                if let Some(settings) = SettingsWindow::open(marin, cx) {
+                    let _ = settings.update(cx, |settings, _, cx| settings.install_dropped(&paths, cx));
+                }
+            });
+        }
+    }
 }
 
 impl Render for Marin {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let frame_start = Instant::now();
         self.poll_reconnecting(window, cx);
-        self.poll_tuning(cx);
+        self.poll_tuning(window, cx);
         self.poll_seeking(cx);
+        self.poll_relocating(cx);
         self.poll_capture(cx);
         self.poll_recording(cx);
+        self.poll_auto_cm_skip(cx);
         plugins::poll(cx);
         self.logos.poll();
-        if let Origin::Mirakurun(live) = &mut self.origin {
+        if let Some(live) = &mut self.mirakurun {
             live.poll_feed();
         }
-        let title = self.origin.window_title();
+        let title = self.window_title();
         if title != self.window_title {
             self.window_title = title;
             window.set_window_title(&self.window_title);
@@ -696,6 +1050,9 @@ impl Render for Marin {
                 if let Some(old) = self.current.replace(due.frame) {
                     let _ = window.drop_image(old.image);
                 }
+                if self.seeking.is_none() && self.relocating.is_none() {
+                    self.seek_hold_ms = None;
+                }
             }
             self.meter.tick(&tuned.head.player);
         }
@@ -718,6 +1075,9 @@ impl Render for Marin {
         if !self.plugin_panel_open {
             self.hover.plugin_panel = false;
         }
+        if !self.program_info_open {
+            self.hover.program_info = false;
+        }
         // On Windows and Linux, GPUI updates `is_window_hovered()` on WM_MOUSELEAVE / pointer
         // leave without dispatching a MouseExitEvent, so element `on_hover` callbacks never
         // observe `false` when the cursor exits the window directly from a hover bar.
@@ -735,11 +1095,11 @@ impl Render for Marin {
             || self.tracks_open
             || self.overlay_menu_open
             || self.plugin_panel_open
+            || self.program_info_open
             || paused;
         let held = self.hover.any() || modal_held;
         if !self.chrome.tick_leave(frame_start, self.unhovered_since, modal_held)
             && self.chrome.tick(frame_start, held)
-            && matches!(self.mode, Mode::Watching)
             && self.unhovered_since.is_none()
             && window.is_window_hovered()
         {
@@ -756,31 +1116,29 @@ impl Render for Marin {
         self.enrich
             .poll(host.as_ref(), &pipeline_cfg.enrichers, &program_info, settings_gen);
 
-        self.tick_guide_meter();
-        let guide = self.render_guide(frame_start, window, cx);
-        let in_guide = guide.is_some();
-
         let picture = self.current.as_ref().map(|p| (p.image.clone(), p.aspect));
         let upload = self.meter.upload.clone();
-        let watching = !in_guide;
-        let caption_layer = if watching && prefs::get(cx).captions {
+        let caption_layer = if prefs::get(cx).captions {
             let aspect = picture.as_ref().map(|(_, a)| *a).unwrap_or(16.0 / 9.0);
             let viewport = Bounds { origin: point(px(0.), px(0.)), size: window.viewport_size() };
             let target = fit(viewport, aspect);
+            let font = prefs::effective_caption_font(prefs::get(cx)).map(str::to_owned);
             self.tuned
                 .as_ref()
                 .and_then(|t| t.head.player.caption())
-                .and_then(|screen| captions::render_caption(&screen, target, &mut self.caption_cache, window))
+                .and_then(|screen| captions::render_caption_with_font(&screen, target, &mut self.caption_cache, font.as_deref(), window))
         } else {
             None
         };
-        let timeline = watching.then(|| self.current_timeline()).flatten();
-        let overlay_layer = watching.then(|| self.ui_plugins.render_overlays()).flatten();
-        let chrome_overlay = watching.then(|| self.render_chrome(frame_start, timeline, window, cx)).flatten();
-        let track_menu = watching.then(|| self.render_track_menu(cx)).flatten();
-        let overlay_menu = watching.then(|| self.render_overlay_menu(cx)).flatten();
-        let drawer = watching.then(|| self.render_channel_drawer(cx)).flatten();
-        let plugin_drawer = (watching && self.plugin_panel_open)
+        let timeline = self.current_timeline();
+        let overlay_layer = self.ui_plugins.render_overlays();
+        let chrome_overlay = self.render_chrome(frame_start, timeline, window, cx);
+        let track_menu = self.render_track_menu(cx);
+        let overlay_menu = self.render_overlay_menu(cx);
+        let drawer = self.render_channel_drawer(cx);
+        let info_panel = self.program_info_open.then(|| self.render_program_info_panel(cx));
+        let plugin_drawer = self
+            .plugin_panel_open
             .then(|| {
                 self.ui_plugins.render_plugin_panel(
                     cx.listener(|this, _, _, _| this.plugin_panel_open = false),
@@ -791,28 +1149,17 @@ impl Render for Marin {
         if self.notice.as_ref().is_some_and(|(_, at)| at.elapsed() > NOTICE_FOR) {
             self.notice = None;
         }
-        let empty_status = (watching && self.current.is_none()).then(|| self.render_empty_status(cx)).flatten();
-        let corner = watching.then(|| self.render_corner()).flatten();
+        let empty_status = self.current.is_none().then(|| self.render_empty_status(cx)).flatten();
+        let corner = self.render_corner();
 
-        let key_ctx = if in_guide { "Guide" } else { "Player" };
-
-        div()
+        theme::apply_ui_font(div(), prefs::get(cx))
             .id("marin-root")
             .size_full()
             .relative()
             .bg(gpui::black())
             .track_focus(&self.focus)
-            .key_context(key_ctx)
-            .on_drop(cx.listener(|_, paths: &ExternalPaths, _, cx| {
-                if paths.paths().first().is_some_and(|p| marin_plugin_host::install::looks_like_plugin(p)) {
-                    let (marin, paths) = (cx.weak_entity(), paths.paths().to_vec());
-                    cx.defer(move |cx| {
-                        if let Some(settings) = SettingsWindow::open(marin, cx) {
-                            let _ = settings.update(cx, |settings, _, cx| settings.install_dropped(&paths, cx));
-                        }
-                    });
-                }
-            }))
+            .key_context("Player")
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| this.handle_drop(paths.paths(), window, cx)))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 this.unhovered_since = None;
                 this.chrome.pointer_moved(Instant::now());
@@ -830,9 +1177,8 @@ impl Render for Marin {
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| {
                 if this.dragging_seek {
                     this.dragging_seek = false;
-                    if let (Some(frac), Some(t)) = (this.scrub_fraction.take(), this.current_timeline()) {
-                        this.seek_timeshift(Goal::At(t.at_fraction(frac)));
-                    }
+                    this.last_auto_skipped_cm_ms = None;
+                    this.finish_scrub(cx);
                 }
                 if this.dragging_volume {
                     this.dragging_volume = false;
@@ -847,77 +1193,53 @@ impl Render for Marin {
             .on_action(cx.listener(|this, _: &ToggleAlwaysOnTop, _, cx| this.toggle_always_on_top(cx)))
             .on_action(cx.listener(|this, ev: &TogglePluginStep, _, cx| this.handle_toggle_plugin_step(&ev.step, cx)))
             .on_action(cx.listener(|this, _: &ClosePanel, _, _| {
-                if this.tracks_open {
-                    this.tracks_open = false;
-                } else if this.overlay_menu_open {
-                    this.overlay_menu_open = false;
-                } else if this.channels_open {
-                    this.channels_open = false;
-                } else if this.plugin_panel_open {
-                    this.plugin_panel_open = false;
-                }
+                this.close_top_panel();
             }))
-            .on_action(cx.listener(|this, _: &OpenGuide, window, _| this.open_guide(window)))
-            .on_action(cx.listener(|this, _: &CloseGuide, _, _| this.close_guide()))
-            .on_action(cx.listener(|this, _: &GuideUp, window, _| this.guide_scroll(Scroll::Minutes(-30.), window)))
-            .on_action(cx.listener(|this, _: &GuideDown, window, _| this.guide_scroll(Scroll::Minutes(30.), window)))
-            .on_action(cx.listener(|this, _: &GuidePageUp, window, _| this.guide_scroll(Scroll::Page(-1.), window)))
-            .on_action(cx.listener(|this, _: &GuidePageDown, window, _| this.guide_scroll(Scroll::Page(1.), window)))
-            .on_action(cx.listener(|this, _: &GuideLeft, window, _| this.guide_scroll(Scroll::Columns(-1.), window)))
-            .on_action(cx.listener(|this, _: &GuideRight, window, _| this.guide_scroll(Scroll::Columns(1.), window)))
-            .on_action(cx.listener(|this, _: &GuideNow, window, _| this.guide_scroll(Scroll::Now, window)))
-            .on_action(cx.listener(|this, _: &NextBand, _, _| this.next_band()))
-            .on_action(cx.listener(|this, _: &ToggleAnime, _, _| this.toggle_anime()))
-            .on_action(cx.listener(|this, _: &OpenSearch, window, cx| this.open_search(window, cx)))
-            .on_action(cx.listener(|this, _: &SearchNext, window, cx| this.search_next(window, cx)))
-            .on_action(cx.listener(|this, _: &CloseSearch, window, cx| this.close_search(window, cx)))
-            .children(guide)
-            .when(watching, |d| {
-                d.child(
-                    div()
-                        .id("video-surface")
-                        .relative()
-                        .size_full()
-                        .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &gpui::MouseDownEvent, window, _| {
-                            if ev.click_count >= 2 {
-                                window.toggle_fullscreen();
-                            } else if this.tracks_open {
-                                this.tracks_open = false;
-                            } else if this.overlay_menu_open {
-                                this.overlay_menu_open = false;
-                            } else if this.channels_open {
-                                this.channels_open = false;
-                            } else if this.plugin_panel_open {
-                                this.plugin_panel_open = false;
-                            }
-                        }))
-                        .child(
-                            canvas(
-                                |_, _, _| {},
-                                move |bounds, (), window, _| {
-                                    if let Some((image, aspect)) = picture {
-                                        let target = fit(bounds, aspect);
-                                        let start = Instant::now();
-                                        let _ = window.paint_image(target, target, Corners::default(), image, 0, false);
-                                        if fresh {
-                                            upload.set(upload.get() + start.elapsed());
-                                        }
+            .on_action(cx.listener(|this, _: &OpenGuide, _, cx| this.open_guide(cx)))
+            .on_action(cx.listener(|this, _: &OpenLibrary, _, cx| this.open_library(cx)))
+            .on_action(cx.listener(|this, _: &OpenFile, _, cx| this.prompt_open_file(cx)))
+            .on_action(cx.listener(|this, _: &ToggleProgramInfo, _, _| this.toggle_program_info()))
+            .on_action(cx.listener(|this, _: &PrevChapter, _, cx| this.jump_chapter(false, cx)))
+            .on_action(cx.listener(|this, _: &NextChapter, _, cx| this.jump_chapter(true, cx)))
+            .child(
+                div()
+                    .id("video-surface")
+                    .relative()
+                    .size_full()
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &gpui::MouseDownEvent, window, _| {
+                        if ev.click_count >= 2 {
+                            window.toggle_fullscreen();
+                        } else {
+                            this.close_top_panel();
+                        }
+                    }))
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, (), window, _| {
+                                if let Some((image, aspect)) = picture {
+                                    let target = fit(bounds, aspect);
+                                    let start = Instant::now();
+                                    let _ = window.paint_image(target, target, Corners::default(), image, 0, false);
+                                    if fresh {
+                                        upload.set(upload.get() + start.elapsed());
                                     }
-                                },
-                            )
-                            .size_full(),
+                                }
+                            },
                         )
-                        .children(caption_layer),
-                )
-                .children(overlay_layer)
-                .children(empty_status)
-                .children(chrome_overlay)
-                .children(corner)
-                .children(track_menu)
-                .children(overlay_menu)
-                .children(drawer)
-                .children(plugin_drawer)
-            })
+                        .size_full(),
+                    )
+                    .children(caption_layer),
+            )
+            .children(overlay_layer)
+            .children(empty_status)
+            .children(chrome_overlay)
+            .children(corner)
+            .children(track_menu)
+            .children(overlay_menu)
+            .children(drawer)
+            .children(info_panel)
+            .children(plugin_drawer)
     }
 }
 
@@ -957,17 +1279,16 @@ pub fn watch_service_in_player(service: Service, cx: &mut App) {
 pub fn open_local_ts_in_player(path: PathBuf, cx: &mut App) {
     if let Some(handle) = cx.windows().into_iter().find_map(|w| w.downcast::<Marin>()) {
         let _ = handle.update(cx, |marin, window, cx| {
-            marin.origin = Origin::File(path);
-            marin.tune(window, cx);
+            marin.open_local_ts(path, window, cx);
             window.activate_window();
         });
     }
 }
 
-pub fn open_recorded_in_player(program: marin_source::RecordedProgram, cx: &mut App) {
+pub fn open_recorded_in_player(program: RecordedProgram, cx: &mut App) {
     if let Some(handle) = cx.windows().into_iter().find_map(|w| w.downcast::<Marin>()) {
-        let _ = handle.update(cx, |marin, window, _cx| {
-            marin.notice = Some((format!("録画再生を準備中: {}", program.title), Instant::now()));
+        let _ = handle.update(cx, |marin, window, cx| {
+            marin.open_recorded(program, window, cx);
             window.activate_window();
         });
     }
@@ -1051,11 +1372,16 @@ fn start(args: &Args, settings: &Settings, launched: Instant) -> Result<Start, S
 
 /// Opens the player window on `origin` and starts tuning.
 pub fn open_player(origin: Origin, logos: Logos, launched: Instant, cx: &mut App) {
-    let channel_band = match &origin {
-        Origin::Mirakurun(live) => Band::of(&live.service),
-        Origin::File(_) => Band::GR,
+    let (mirakurun, file) = match origin {
+        Origin::Mirakurun(live) => (Some(live), None),
+        Origin::File(path) => (None, Some(path)),
     };
-    let initial_title = origin.window_title();
+    let channel_band = mirakurun.as_ref().map_or(Band::GR, |live| Band::of(&live.service));
+    let initial_title = match (&mirakurun, &file) {
+        (_, Some(path)) => file_window_title(path),
+        (Some(live), None) if !live.service.name.is_empty() => format!("{} - marin", live.service.name),
+        _ => "marin".into(),
+    };
     let bounds = Bounds::centered(None, size(px(1120.), px(630.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -1079,18 +1405,23 @@ pub fn open_player(origin: Origin, logos: Logos, launched: Instant, cx: &mut App
             }
             let now = Instant::now();
             let mut marin = Marin {
-                origin,
+                mirakurun,
+                playback: PlaybackOrigin::Live,
                 ui_plugins: UiPlugins::new(),
                 enrich: EnrichTracker::new(),
                 plugin_panel_open: false,
                 overlay_menu_open: false,
+                program_info_open: false,
                 overlay_forms: PluginForms::new(),
                 logos,
-                mode: Mode::Watching,
                 tuned: None,
                 reconnecting: None,
                 tuning: None,
+                last_request: None,
                 seeking: None,
+                relocating: None,
+                last_auto_skipped_cm_ms: None,
+                seek_hold_ms: None,
                 opening_capture: None,
                 recording: None,
                 status: None,
@@ -1100,7 +1431,6 @@ pub fn open_player(origin: Origin, logos: Logos, launched: Instant, cx: &mut App
                 meter: Meter::new(),
                 launched,
                 first_shown: false,
-                guide_filter: Filter::default(),
                 chrome: Chrome::hidden_with(now, Duration::from_millis(u64::from(prefs::get(cx).clamped_controls_hide_ms()))),
                 hover: HoverZones::default(),
                 unhovered_since: None,
@@ -1126,7 +1456,10 @@ pub fn open_player(origin: Origin, logos: Logos, launched: Instant, cx: &mut App
                     }),
                 ],
             };
-            marin.tune(window, cx);
+            match file {
+                Some(path) => marin.open_local_ts(path, window, cx),
+                None => marin.tune(window, cx),
+            }
             cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(Duration::from_secs(1)).await;
@@ -1199,10 +1532,8 @@ mod tests {
     }
 
     #[test]
-    fn origin_window_title_includes_source_and_app_name() {
-        let file = Origin::File(PathBuf::from("/tmp/recording.ts"));
-        assert_eq!(file.window_title(), "recording.ts - marin");
-        let empty = Origin::File(PathBuf::from(""));
-        assert_eq!(empty.window_title(), "marin");
+    fn file_window_title_includes_file_name_and_app_name() {
+        assert_eq!(file_window_title(std::path::Path::new("/tmp/recording.ts")), "recording.ts - marin");
+        assert_eq!(file_window_title(std::path::Path::new("")), "marin");
     }
 }

@@ -5,8 +5,6 @@
 //! and draws what came back. Capture thumbnails decode lazily, only for the rows on screen, into a
 //! bounded cache of small GPU images that the window releases when it closes.
 
-#![allow(dead_code, reason = "main.rs opens LibraryWindow from Wave 3 on")]
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -433,7 +431,7 @@ fn parse_marin_itxt(data: &[u8]) -> Option<CaptureMeta> {
 }
 
 /// The image at `path`, scaled down to fit `max_w`×`max_h`, as the BGRA image GPUI draws, and its
-/// aspect ratio. Only PNG decodes: marin-app's `image` has no JPEG decoder.
+/// aspect ratio. PNG and JPEG decode.
 fn decode_fit(path: &Path, max_w: u32, max_h: u32) -> Option<(Arc<RenderImage>, f32)> {
     let bytes = std::fs::read(path).ok()?;
     let rgba = image::load_from_memory(&bytes).ok()?.into_rgba8();
@@ -456,7 +454,7 @@ fn decode_fit(path: &Path, max_w: u32, max_h: u32) -> Option<(Arc<RenderImage>, 
 
 enum ThumbSlot {
     Ready { image: Arc<RenderImage>, aspect: f32, last_used: u64 },
-    /// Not decodable (a JPEG, a broken file): drawn as a placeholder and not retried until 更新.
+    /// Not decodable (a broken file): drawn as a placeholder and not retried until 更新.
     Failed,
 }
 

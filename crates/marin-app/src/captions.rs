@@ -61,12 +61,8 @@ fn hsla_of(c: Rgba) -> Hsla {
     rgba(hex).into()
 }
 
-/// Renders `screen` into `target` (the fitted video bounds inside the window) in the inherited font.
-pub fn render_caption(screen: &Screen, target: Bounds<Pixels>, cache: &mut CaptionCache, window: &mut Window) -> Option<AnyElement> {
-    render_caption_with_font(screen, target, cache, None, window)
-}
-
-/// `render_caption` with character glyphs drawn in `font_family`; `None` inherits the window's font.
+/// Renders `screen` into `target` (the fitted video bounds inside the window), with character
+/// glyphs drawn in `font_family`; `None` inherits the window's font.
 pub fn render_caption_with_font(
     screen: &Screen,
     target: Bounds<Pixels>,

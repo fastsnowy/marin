@@ -770,7 +770,7 @@ impl SettingsWindow {
 
     fn preview_meta(&self, cx: &App) -> Meta {
         if let Some(marin) = self.marin.upgrade() {
-            let meta = marin.read(cx).origin.capture_meta();
+            let meta = marin.read(cx).capture_meta();
             if meta.program.is_some() || meta.service.is_some() {
                 let enriched = self.enrich.enrichment();
                 return Meta {

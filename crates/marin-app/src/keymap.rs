@@ -19,8 +19,9 @@ use crate::prefs::{self, Prefs};
 use crate::state::Settings;
 use crate::{
     BackSecond, Capture, CloseCapture, CloseGuide, ClosePanel, CloseSearch, CopyFrame, ForwardSecond, GuideDown, GuideLeft, GuideNow, GuidePageDown,
-    GuidePageUp, GuideRight, GuideUp, NextBand, NextChannel, NextFrame, OpenGuide, OpenSearch, PrevChannel, PrevFrame, SaveFrame, SearchNext,
-    SendToSink, ToggleAlwaysOnTop, ToggleAnime, TogglePause, TogglePluginStep, ToggleRecording, search, settings, setup,
+    GuidePageUp, GuideRight, GuideUp, NextBand, NextChannel, NextChapter, NextFrame, OpenFile, OpenGuide, OpenLibrary, OpenSearch, PrevChannel,
+    PrevChapter, PrevFrame, SaveFrame, SearchNext, SendToSink, ToggleAlwaysOnTop, ToggleAnime, TogglePause, TogglePluginStep, ToggleProgramInfo,
+    ToggleRecording, search, settings, setup,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -33,6 +34,11 @@ pub enum Command {
     ToggleRecording,
     ToggleAlwaysOnTop,
     OpenGuide,
+    OpenLibrary,
+    OpenFile,
+    ToggleProgramInfo,
+    PrevChapter,
+    NextChapter,
     ClosePanel,
     CloseGuide,
     GuideUp,
@@ -94,6 +100,11 @@ pub const COMMANDS: &[Spec] = &[
     Spec { command: Command::ToggleRecording, context: "Player", group: "再生", label: "録画を開始/停止", defaults: &["r"], action: || Box::new(ToggleRecording) },
     Spec { command: Command::ToggleAlwaysOnTop, context: "Player", group: "再生", label: "最前面に固定", defaults: &["t"], action: || Box::new(ToggleAlwaysOnTop) },
     Spec { command: Command::OpenGuide, context: "Player", group: "再生", label: "番組表を開く", defaults: &["g"], action: || Box::new(OpenGuide) },
+    Spec { command: Command::OpenLibrary, context: "Player", group: "再生", label: "ライブラリを開く", defaults: &["l"], action: || Box::new(OpenLibrary) },
+    Spec { command: Command::OpenFile, context: "Player", group: "再生", label: "TS ファイルを開く", defaults: &["secondary-o"], action: || Box::new(OpenFile) },
+    Spec { command: Command::ToggleProgramInfo, context: "Player", group: "再生", label: "番組情報を表示", defaults: &["i"], action: || Box::new(ToggleProgramInfo) },
+    Spec { command: Command::PrevChapter, context: "Player", group: "再生", label: "前のチャプター", defaults: &["["], action: || Box::new(PrevChapter) },
+    Spec { command: Command::NextChapter, context: "Player", group: "再生", label: "次のチャプター", defaults: &["]"], action: || Box::new(NextChapter) },
     Spec { command: Command::ClosePanel, context: "Player", group: "再生", label: "パネルを閉じる", defaults: &["escape"], action: || Box::new(ClosePanel) },
     // 番組表
     Spec { command: Command::CloseGuide, context: "Guide && !Search", group: "番組表", label: "番組表を閉じる", defaults: &["g", "escape"], action: || Box::new(CloseGuide) },
@@ -407,6 +418,25 @@ mod tests {
         assert_eq!(effective_keys(&settings, Command::CloseGuide), vec!["g", "escape"]);
         assert_eq!(effective_keys(&settings, Command::ClosePanel), vec!["escape"]);
         assert_eq!(effective_keys(&settings, Command::CloseCapture), vec!["escape"]);
+    }
+
+    #[test]
+    fn player_defaults_for_files_library_info_and_chapters_do_not_conflict() {
+        let settings = Settings::default();
+        for os in [OperatingSystem::Mac, OperatingSystem::Windows, OperatingSystem::Linux] {
+            assert!(conflicts(&settings, None, os).is_empty(), "{os:?}");
+            let player: Vec<_> = valid_entries(&settings, os).into_iter().filter(|(_, ctx, _)| *ctx == "Player").collect();
+            for command in [Command::OpenFile, Command::OpenLibrary, Command::ToggleProgramInfo, Command::PrevChapter, Command::NextChapter] {
+                assert!(player.iter().any(|(c, _, _)| *c == command), "{command:?} has a valid Player binding on {os:?}");
+            }
+        }
+        assert_eq!(effective_keys(&settings, Command::OpenFile), vec!["secondary-o"]);
+        assert_eq!(normalize_key("secondary-o", OperatingSystem::Mac), normalize_key("cmd-o", OperatingSystem::Mac));
+        assert_eq!(normalize_key("secondary-o", OperatingSystem::Windows), normalize_key("ctrl-o", OperatingSystem::Windows));
+        assert_eq!(effective_keys(&settings, Command::OpenLibrary), vec!["l"]);
+        assert_eq!(effective_keys(&settings, Command::ToggleProgramInfo), vec!["i"]);
+        assert_eq!(effective_keys(&settings, Command::PrevChapter), vec!["["]);
+        assert_eq!(effective_keys(&settings, Command::NextChapter), vec!["]"]);
     }
 
     #[test]

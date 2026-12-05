@@ -115,7 +115,7 @@ impl Picker {
     }
 
     /// Renders, runs enrichers & processors, saves locally, and optionally copies to clipboard.
-    /// Sink plugins (such as Send to Eagle) are intentionally skipped here to avoid duplicate saves;
+    /// Sink plugins are skipped here to avoid duplicate saves;
     /// use [`Self::send_to_sink`] from the dedicated sink button instead.
     pub fn save(&mut self, config: &CaptureConfig, cx: &App) {
         if self.saving.is_some() {
@@ -162,7 +162,7 @@ impl Picker {
     }
 
     /// Renders with enrichers & processors and sends to a single sink via a temporary file,
-    /// without writing to the local capture directory (prevents duplicate saves in Eagle, etc.).
+    /// without writing to the local capture directory, so the image is not saved twice.
     pub fn send_to_sink(&mut self, step: StepRef, label: String, config: &CaptureConfig, cx: &App) {
         if self.saving.is_some() {
             return;
@@ -1040,34 +1040,32 @@ impl CaptureWindow {
 
     fn render_settings_drawer(&self, program: &ProgramInfo, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let marin = self.config.marin.clone();
-        let processors = plugin_ui::render_world_cards(
+        let processors = plugin_ui::render_world_cards_if_any(
             "cap-proc",
             World::Processor,
-            "画像処理プラグイン（透過ロゴ除去・色味調整など）がインストールされていません。",
             |this: &Self| &this.plugin_forms,
             |this: &mut Self| &mut this.plugin_forms,
             self,
             cx,
         );
-        let sinks = plugin_ui::render_world_cards(
+        let sinks = plugin_ui::render_world_cards_if_any(
             "cap-sink",
             World::Sink,
-            "送信プラグイン（Send to Eagle など）がインストールされていません。",
             |this: &Self| &this.plugin_forms,
             |this: &mut Self| &mut this.plugin_forms,
             self,
             cx,
         );
-        let enrichers = plugin_ui::render_world_cards(
+        let enrichers = plugin_ui::render_world_cards_if_any(
             "cap-enrich",
             World::Enricher,
-            "番組情報プラグイン（しょぼいカレンダーなど）がインストールされていません。",
             |this: &Self| &this.plugin_forms,
             |this: &mut Self| &mut this.plugin_forms,
             self,
             cx,
         );
-        let enrich_card = self.enrich.render_card(
+        let enrich_card = self.enrich.render_card_if_installed(
+            enrichers.is_some(),
             "cap-enrich-refresh",
             program,
             cx.listener(|this, _, _, cx| {
@@ -1075,6 +1073,14 @@ impl CaptureWindow {
                 cx.notify();
             }),
         );
+        let section = |label: &'static str| div().pt(px(12.)).border_t_1().border_color(theme::c(BORDER)).flex().flex_col().gap(px(8.)).child(theme::section_label(label));
+        let processors = processors.map(|cards| section("画像処理").child(cards));
+        let sinks = sinks.map(|cards| {
+            section("送信先")
+                .child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).child("有効にすると下部に送信ボタンが表示されます。一時ファイル経由で送るため、ローカルの保存先と二重に保存されません。"))
+                .child(cards)
+        });
+        let enrichers = enrichers.map(|cards| section("番組情報").children(enrich_card).child(cards));
 
         div()
             .id("capture-settings-drawer")
@@ -1116,46 +1122,9 @@ impl CaptureWindow {
                     .flex_col()
                     .gap(px(18.))
                     .child(prefs_ui::capture_section(&self.capture_fields, cx))
-                    .child(
-                        div()
-                            .pt(px(12.))
-                            .border_t_1()
-                            .border_color(theme::c(BORDER))
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.))
-                            .child(theme::section_label("画像処理（色味・透過ロゴ）"))
-                            .child(processors),
-                    )
-                    .child(
-                        div()
-                            .pt(px(12.))
-                            .border_t_1()
-                            .border_color(theme::c(BORDER))
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.))
-                            .child(theme::section_label("送信先（Send to Eagle 等）"))
-                            .child(
-                                div()
-                                    .text_size(px(CAPTION))
-                                    .text_color(theme::c(TEXT_3))
-                                    .child("有効にすると下部に専用ボタンが表示されます。一時ファイル経由で送信するためローカル保存先と二重保存になりません。"),
-                            )
-                            .child(sinks),
-                    )
-                    .child(
-                        div()
-                            .pt(px(12.))
-                            .border_t_1()
-                            .border_color(theme::c(BORDER))
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.))
-                            .child(theme::section_label("番組情報・作品名補完（しょぼかる等）"))
-                            .child(enrich_card)
-                            .child(enrichers),
-                    )
+                    .children(processors)
+                    .children(sinks)
+                    .children(enrichers)
                     .child(
                         div().pt(px(8.)).border_t_1().border_color(theme::c(BORDER)).child(
                             theme::button("capture-open-full-settings", "ファイル名・プラグイン管理を開く", Some(Icon::Settings), false)
@@ -1533,7 +1502,7 @@ impl Render for CaptureWindow {
             .child(div().flex().flex_col().gap(px(4.)).child(time_ruler).child(filmstrip_track))
             .child(bottom_bar);
 
-        div()
+        theme::apply_ui_font(div(), prefs::get(cx))
             .id("capture-root")
             .size_full()
             .bg(theme::c(0x090A0EFF))

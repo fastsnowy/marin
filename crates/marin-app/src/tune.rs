@@ -1,10 +1,10 @@
-//! A tuned source: a receive thread fills a ring buffer, and a playhead plays from it. Files go
-//! through the buffer too, so capture and timeshift read the same way for both.
+//! A tuned source: a receive thread fills a ring buffer, and a playhead plays from it. Recordings
+//! (local files and recorder streams read with HTTP ranges) go through the buffer too, so capture
+//! and timeshift read the same way for every source.
 //!
 //! Timeshift replaces the playhead: a new player opens on the buffer at a keyframe, while the
 //! receive thread keeps writing. The old player plays on until the new one has opened.
 
-use std::io::Read;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -15,24 +15,41 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use marin_buffer::{AtEnd, RingBuffer, Writer};
 use marin_media::{Mark, Player, Selection, Startup};
-use marin_source::{Client, Service};
+use marin_source::{Client, HttpRangeReader, Service};
+use marin_ts::seek::TsSource;
 
 use crate::model::Playback;
 use crate::video::{Picture, picture_of};
 
+/// A recorder's TS file read with HTTP `Range` requests, as a [`TsSource`].
+pub struct HttpRangeTsSource(pub Arc<HttpRangeReader>);
+
+impl TsSource for HttpRangeTsSource {
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read_at(offset, buf)
+    }
+}
+
 /// Where the stream comes from. Every tune of a Mirakurun service opens a new stream.
 #[derive(Clone)]
 pub enum Source {
-    File(PathBuf),
     Mirakurun { client: Client, service: Service },
+    /// A whole recording read from `start_offset` on. Past offset 0 the buffer starts with
+    /// `start_psi` (the PAT and PMT in effect there), and `start_ms` is the time of the first
+    /// frame in the recording.
+    Seekable { source: Arc<dyn TsSource>, describe: String, start_offset: u64, start_psi: Vec<u8>, start_ms: u64 },
 }
 
 impl Source {
     /// Recorded in capture metadata.
     pub fn describe(&self) -> String {
         match self {
-            Source::File(path) => path.display().to_string(),
             Source::Mirakurun { client, service } => format!("{}services/{}/stream", client.base(), service.id),
+            Source::Seekable { describe, .. } => describe.clone(),
         }
     }
 }
@@ -59,8 +76,11 @@ impl Playhead {
 pub struct Tuned {
     pub buffer: RingBuffer,
     pub head: Playhead,
-    /// Whether the source has a live edge to return to. A file is pumped in as it is read.
+    /// Whether the source has a live edge to return to. A recording is pumped in as it is read.
     pub live: bool,
+    /// The recording time of the buffer's first frame, in ms: 0 for a live stream or a recording
+    /// opened at its start, the seek target's time for one opened past it.
+    pub base_elapsed_ms: u64,
     /// The read position the file pump paces itself by: the current playhead's.
     pace: Arc<Mutex<Arc<AtomicU64>>>,
     _receiver: Receiver,
@@ -76,7 +96,12 @@ impl Tuned {
         let name = format!("marin-{}-{}.buf", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
         let packets = NonZeroU64::new((buffer_bytes / 188).max(1024)).expect("nonzero");
         std::fs::create_dir_all(&buffer_dir).map_err(|e| format!("buffer dir: {e}"))?;
-        let (writer, buffer) = marin_buffer::create(&buffer_dir.join(name), packets).map_err(|e| format!("buffer: {e}"))?;
+        let buf_path = buffer_dir.join(name);
+        let (writer, buffer) = match &source {
+            Source::Seekable { start_psi, .. } if !start_psi.is_empty() => marin_buffer::create_with_psi(&buf_path, packets, start_psi),
+            _ => marin_buffer::create(&buf_path, packets),
+        }
+        .map_err(|e| format!("buffer: {e}"))?;
         let stream = buffer.stream(0, AtEnd::Follow).map_err(|e| format!("buffer: {e}"))?;
         let read_position = stream.position();
         let pace = Arc::new(Mutex::new(read_position.clone()));
@@ -84,13 +109,17 @@ impl Tuned {
         let receive_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let describe = source.describe();
         let live = matches!(source, Source::Mirakurun { .. });
+        let base_elapsed_ms = match &source {
+            Source::Seekable { start_ms, .. } => *start_ms,
+            Source::Mirakurun { .. } => 0,
+        };
         let thread = {
             let (stop, pace, startup, receive_error) = (stop.clone(), pace.clone(), startup.clone(), receive_error.clone());
             std::thread::Builder::new()
                 .name("marin-receive".into())
                 .spawn(move || {
                     let result = match &source {
-                        Source::File(path) => pump_file(path, writer, &stop, &pace),
+                        Source::Seekable { source, start_offset, .. } => pump_seekable(&**source, *start_offset, writer, &stop, &pace),
                         Source::Mirakurun { client, service } => receive_stream(client, service, writer, &stop, &startup),
                     };
                     if let Err(e) = result {
@@ -115,7 +144,7 @@ impl Tuned {
             }
         };
         println!("tune: {describe} opened in {} ms", started.elapsed().as_millis());
-        Ok(Tuned { buffer, head: Playhead { player, read_position, mode: Playback::Live }, live, pace, _receiver: receiver })
+        Ok(Tuned { buffer, head: Playhead { player, read_position, mode: Playback::Live }, live, base_elapsed_ms, pace, _receiver: receiver })
     }
 
     /// Swaps in a playhead opened on this buffer; the old player stops as it drops.
@@ -141,21 +170,24 @@ impl Drop for Receiver {
     }
 }
 
-/// Copies the file into the buffer as the player reads it, at most half the buffer ahead, so the
-/// half behind the player stays available for capture and rewinding.
-fn pump_file(path: &std::path::Path, mut writer: Writer, stop: &AtomicBool, pace: &Mutex<Arc<AtomicU64>>) -> Result<(), String> {
-    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+/// Copies the recording from `start` into the buffer as the player reads it, at most half the
+/// buffer ahead, so the half behind the player stays available for capture and rewinding.
+fn pump_seekable(source: &dyn TsSource, start: u64, mut writer: Writer, stop: &AtomicBool, pace: &Mutex<Arc<AtomicU64>>) -> Result<(), String> {
     let buffer = writer.buffer();
     let mut chunk = vec![0; 188 * 1024];
+    let mut pos = start;
     while !stop.load(Ordering::Acquire) {
         let read = pace.lock().unwrap_or_else(PoisonError::into_inner).load(Ordering::Acquire);
         if buffer.retained().end.saturating_sub(read) > buffer.capacity() / 2 {
             std::thread::sleep(Duration::from_millis(10));
             continue;
         }
-        match file.read(&mut chunk).map_err(|e| e.to_string())? {
+        match source.read_at(pos, &mut chunk).map_err(|e| e.to_string())? {
             0 => return Ok(()),
-            n => writer.append(&chunk[..n]).map_err(|e| e.to_string())?,
+            n => {
+                writer.append(&chunk[..n]).map_err(|e| e.to_string())?;
+                pos += n as u64;
+            }
         }
     }
     Ok(())
