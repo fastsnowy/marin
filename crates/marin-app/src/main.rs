@@ -16,9 +16,11 @@ mod cursor;
 mod enrich;
 mod feed;
 mod grid;
+mod guide_window;
 mod icons;
 mod jst;
 mod keymap;
+mod library;
 mod logos;
 mod meter;
 mod model;
@@ -941,6 +943,34 @@ fn parse_args() -> Result<Args, String> {
         }
     }
     Ok(args)
+}
+
+pub fn watch_service_in_player(service: Service, cx: &mut App) {
+    if let Some(handle) = cx.windows().into_iter().find_map(|w| w.downcast::<Marin>()) {
+        let _ = handle.update(cx, |marin, window, cx| {
+            marin.select_service(service, window, cx);
+            window.activate_window();
+        });
+    }
+}
+
+pub fn open_local_ts_in_player(path: PathBuf, cx: &mut App) {
+    if let Some(handle) = cx.windows().into_iter().find_map(|w| w.downcast::<Marin>()) {
+        let _ = handle.update(cx, |marin, window, cx| {
+            marin.origin = Origin::File(path);
+            marin.tune(window, cx);
+            window.activate_window();
+        });
+    }
+}
+
+pub fn open_recorded_in_player(program: marin_source::RecordedProgram, cx: &mut App) {
+    if let Some(handle) = cx.windows().into_iter().find_map(|w| w.downcast::<Marin>()) {
+        let _ = handle.update(cx, |marin, window, _cx| {
+            marin.notice = Some((format!("録画再生を準備中: {}", program.title), Instant::now()));
+            window.activate_window();
+        });
+    }
 }
 
 /// Process-wide Tokio runtime shared by Mirakurun REST, logo, guide feed, and stream tasks.
