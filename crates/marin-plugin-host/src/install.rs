@@ -178,8 +178,9 @@ impl Installer {
 
     /// Stages from a URL: a GitHub repository (`https://github.com/owner/repo`, also
     /// `owner/repo`), a folder in one (`.../tree/<branch>/<path>`), a file in one
-    /// (`.../blob/<branch>/<file>.js`), its releases (`.../releases`, `.../releases/tag/<tag>`:
-    /// see [`pick_release_zip`]), or any direct link to a `.zip`, `.js` or `.ts`.
+    /// (`.../blob/<branch>/<file>.js`), its releases (`.../releases` for the newest,
+    /// `.../releases/tag/<tag>`; see [`pick_release_zip`]), or any direct link to a `.zip`,
+    /// `.js` or `.ts`.
     pub fn stage_url(&self, input: &str) -> Result<Staged, InstallError> {
         let plan = resolve(input)?;
         let (url, subdir) = match plan {
@@ -342,11 +343,20 @@ impl Installer {
         Ok(bytes)
     }
 
+    /// `api` names one release, or lists them (then see [`newest_release`]).
     fn release_asset(&self, api: &str) -> Result<String, InstallError> {
         let bytes = self.download(api)?;
-        let release: serde_json::Value =
+        let body: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|e| InstallError(format!("{api}: {e}")))?;
-        match pick_release_zip(&release) {
+        let release = if body.is_array() {
+            match newest_release(&body) {
+                Some(r) => r,
+                None => return fail(format!("{api}: the repository has no releases")),
+            }
+        } else {
+            &body
+        };
+        match pick_release_zip(release) {
             Some(url) => Ok(url),
             None => fail(format!("{api}: the release has no zip")),
         }
@@ -421,6 +431,22 @@ impl Installer {
         }
         Ok(manifest)
     }
+}
+
+/// The newest stable release in a GitHub release list (newest first), else the newest
+/// pre-release. GitHub's own `releases/latest` skips pre-releases, so a project with only
+/// pre-releases would have nothing to install.
+fn newest_release(list: &serde_json::Value) -> Option<&serde_json::Value> {
+    let published: Vec<&serde_json::Value> = list
+        .as_array()?
+        .iter()
+        .filter(|r| !r["draft"].as_bool().unwrap_or(false))
+        .collect();
+    published
+        .iter()
+        .find(|r| !r["prerelease"].as_bool().unwrap_or(false))
+        .or(published.first())
+        .copied()
 }
 
 /// A release's `.zip` asset, preferring one named like `*plugin*` (a release can also ship
@@ -666,8 +692,12 @@ fn resolve(input: &str) -> Result<Fetch, InstallError> {
     };
     let repo = repo.trim_end_matches(".git");
     let codeload = |r: &str| format!("https://codeload.github.com/{owner}/{repo}/zip/{r}");
+    // An empty tail lists the releases.
     let api = |tail: &str| Fetch::GithubRelease {
-        api: format!("https://api.github.com/repos/{owner}/{repo}/releases/{tail}"),
+        api: match tail {
+            "" => format!("https://api.github.com/repos/{owner}/{repo}/releases?per_page=20"),
+            t => format!("https://api.github.com/repos/{owner}/{repo}/releases/{t}"),
+        },
     };
     match rest {
         [] => direct(codeload("HEAD")),
@@ -689,7 +719,7 @@ fn resolve(input: &str) -> Result<Fetch, InstallError> {
             "https://raw.githubusercontent.com/{owner}/{repo}/{r}/{}",
             file.join("/")
         )),
-        ["releases"] | ["releases", "latest"] => Ok(api("latest")),
+        ["releases"] | ["releases", "latest"] => Ok(api("")),
         ["releases", "tag", tag] => Ok(api(&format!("tags/{tag}"))),
         ["releases", "download", ..] | ["archive", ..] => direct(url.to_string()),
         _ => fail(format!(
@@ -738,7 +768,7 @@ mod tests {
         assert_eq!(
             r("https://github.com/o/r/releases"),
             Fetch::GithubRelease {
-                api: "https://api.github.com/repos/o/r/releases/latest".into()
+                api: "https://api.github.com/repos/o/r/releases?per_page=20".into()
             }
         );
         assert_eq!(
@@ -751,6 +781,22 @@ mod tests {
         assert_eq!(r(asset), direct(asset, None));
         let other = "https://example.com/p.js";
         assert_eq!(r(other), direct(other, None));
+    }
+
+    #[test]
+    fn the_newest_stable_release_wins_and_a_prerelease_is_the_fallback() {
+        let list = serde_json::json!([
+            { "tag_name": "v3", "draft": true, "prerelease": false },
+            { "tag_name": "v2-beta", "draft": false, "prerelease": true },
+            { "tag_name": "v1", "draft": false, "prerelease": false },
+        ]);
+        assert_eq!(newest_release(&list).unwrap()["tag_name"], "v1");
+        let only_pre = serde_json::json!([{ "tag_name": "v0.1.0-alpha", "prerelease": true }]);
+        assert_eq!(
+            newest_release(&only_pre).unwrap()["tag_name"],
+            "v0.1.0-alpha"
+        );
+        assert!(newest_release(&serde_json::json!([])).is_none());
     }
 
     #[test]

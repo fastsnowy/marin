@@ -286,7 +286,7 @@ In marin, open **設定 → プラグイン**. There are three ways in:
   - a GitHub repository, `https://github.com/owner/repo` or just `owner/repo` (its default branch);
   - a folder in one, `https://github.com/owner/repo/tree/<branch>/<path>` (branch names with `/` do not work here);
   - a file in one, `https://github.com/owner/repo/blob/<branch>/<file>.ts`;
-  - its releases, `https://github.com/owner/repo/releases` (latest) or `.../releases/tag/<tag>`: a `.zip` asset, preferring one with `plugin` in its name, else the source;
+  - its releases, `https://github.com/owner/repo/releases` (the newest stable release, else the newest pre-release) or `.../releases/tag/<tag>`: a `.zip` asset, preferring one with `plugin` in its name, else the source;
   - any direct link to a `.zip`, `.js` or `.ts`.
 - **ファイルから追加...** takes a `.zip`, a `.js` / `.ts` file, or a folder.
 - **Dragging** one of those onto the marin window does the same.
