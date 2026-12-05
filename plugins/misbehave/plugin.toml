@@ -2,7 +2,7 @@ id = "dev.marin.test.misbehave"
 name = "Misbehave (test fixture)"
 version = "0.1.0"
 app_min_version = "0.1.0"
-wasm = "misbehave.wasm"
+entry = "main.js"
 world = "processor"
 
 [[extension]]

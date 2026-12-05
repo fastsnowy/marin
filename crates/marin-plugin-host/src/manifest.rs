@@ -60,7 +60,7 @@ macro_rules! id_type {
 id_type!(PluginId);
 id_type!(ExtensionId);
 
-/// The WIT world the component implements. One plugin is one component, so one world.
+/// The extension world the plugin implements. One plugin implements one world.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum World {
@@ -144,6 +144,21 @@ impl HostPattern {
     }
 }
 
+/// Written the way a manifest spells it, lower case.
+impl fmt::Display for HostPattern {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.host {
+            HostMatch::Any => f.write_str("*")?,
+            HostMatch::Exact(h) => f.write_str(h)?,
+            HostMatch::Subdomains(suffix) => write!(f, "*{suffix}")?,
+        }
+        if let Some(p) = self.port {
+            write!(f, ":{p}")?;
+        }
+        Ok(())
+    }
+}
+
 /// `[permissions]`. Everything defaults to off.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Permissions {
@@ -170,8 +185,8 @@ pub struct Manifest {
     pub name: String,
     pub version: semver::Version,
     pub app_min_version: semver::Version,
-    /// Absolute path of the component.
-    pub wasm: PathBuf,
+    /// Absolute path of the plugin JavaScript entry file.
+    pub entry: PathBuf,
     pub world: World,
     /// At least one, ids unique.
     pub extensions: Vec<Extension>,
@@ -204,13 +219,18 @@ struct RawManifest {
     name: String,
     version: semver::Version,
     app_min_version: semver::Version,
-    wasm: PathBuf,
+    #[serde(default = "default_entry")]
+    entry: PathBuf,
     world: World,
     #[serde(default)]
     permissions: RawPermissions,
     #[serde(default, rename = "extension")]
     extensions: Vec<Extension>,
     settings_schema: Option<PathBuf>,
+}
+
+fn default_entry() -> PathBuf {
+    PathBuf::from("main.js")
 }
 
 #[derive(Default, Deserialize)]
@@ -292,7 +312,7 @@ pub fn parse(
         }
         _ => {}
     }
-    let wasm = inside(dir, &raw.wasm, "wasm")?;
+    let entry = inside(dir, &raw.entry, "entry")?;
     let settings_schema = match raw.settings_schema {
         None => None,
         Some(rel) => {
@@ -312,12 +332,47 @@ pub fn parse(
         name: raw.name,
         version: raw.version,
         app_min_version: raw.app_min_version,
-        wasm,
+        entry,
         world: raw.world,
         extensions: raw.extensions,
         permissions,
         settings_schema,
     })
+}
+
+/// Extracts and parses a `/* @marin-plugin ... */` TOML manifest block from a standalone `.js`
+/// file so users can drop a single `.js` file directly into the plugins directory.
+pub fn parse_single_file(
+    source: &str,
+    file_path: &Path,
+    app_version: &semver::Version,
+) -> Result<Manifest, ManifestError> {
+    let toml_text = extract_manifest_block(source).ok_or_else(|| {
+        ManifestError(
+            "single-file plugin must start with a /* @marin-plugin ... */ TOML block".into(),
+        )
+    })?;
+    let dir = file_path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = file_path
+        .file_name()
+        .ok_or_else(|| ManifestError("plugin path has no file name".into()))?;
+    let mut manifest = parse(toml_text, dir, app_version)?;
+    manifest.entry = dir.join(file_name);
+    Ok(manifest)
+}
+
+pub(crate) fn extract_manifest_block(source: &str) -> Option<&str> {
+    let trimmed = source.trim_start_matches('\u{feff}').trim_start();
+    let rest = trimmed
+        .strip_prefix("/*")?
+        .trim_start_matches('*')
+        .trim_start();
+    let rest = rest.strip_prefix("@marin-plugin")?;
+    if !rest.starts_with(['\n', '\r', ' ', '\t']) {
+        return None;
+    }
+    let end = rest.find("*/")?;
+    Some(rest[..end].trim())
 }
 
 #[cfg(test)]
@@ -329,7 +384,7 @@ mod tests {
         name = "Example"
         version = "0.1.0"
         app_min_version = "0.1.0"
-        wasm = "sink.wasm"
+        entry = "sink.js"
         world = "sink"
         [[extension]]
         id = "send"
@@ -373,6 +428,8 @@ mod tests {
         )
         .unwrap();
         assert!(v6.permissions.allows_host("[::1]", Some(8080)));
+        let shown: Vec<String> = p.hosts.iter().map(|h| h.to_string()).collect();
+        assert_eq!(shown, ["localhost:41595", "*.example.com", "api.test"]);
         assert!(!v6.permissions.allows_host("[::1]", Some(80)));
         assert!(
             parse_with(
@@ -385,10 +442,39 @@ mod tests {
 
     #[test]
     fn paths_must_stay_in_the_plugin_folder() {
-        let text = BASE.replace("sink.wasm", "../evil.wasm");
+        let text = BASE.replace("sink.js", "../evil.js");
         let text = format!("{text}\n[permissions]\ncapture = true");
         let e = parse(&text, Path::new("/p"), &semver::Version::new(0, 1, 0)).unwrap_err();
         assert!(e.0.contains("inside the plugin folder"), "{e}");
+    }
+
+    #[test]
+    fn single_file_js_plugin_parses_frontmatter() {
+        let src = r#"/* @marin-plugin
+id = "dev.user.quick"
+name = "Quick Enricher"
+version = "0.1.0"
+app_min_version = "0.1.0"
+world = "enricher"
+
+[permissions]
+program = true
+
+[[extension]]
+id = "quick"
+label = "Quick"
+*/
+export function enrich(id, program) { return {}; }
+"#;
+        let m = parse_single_file(
+            src,
+            Path::new("/plugins/quick.js"),
+            &semver::Version::new(0, 1, 0),
+        )
+        .unwrap();
+        assert_eq!(m.id.as_str(), "dev.user.quick");
+        assert_eq!(m.entry, PathBuf::from("/plugins/quick.js"));
+        assert_eq!(m.world, World::Enricher);
     }
 
     #[test]

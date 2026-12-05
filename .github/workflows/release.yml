@@ -155,24 +155,13 @@ jobs:
           if-no-files-found: error
 
   build-plugins:
-    name: Build Plugins (wasm32-wasip2)
+    name: Package Plugins
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
 
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.1
-          targets: wasm32-wasip2
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2.9.3
-        with:
-          workspaces: plugins -> plugins/target
-
-      - name: Build plugins
+      - name: Package plugins
         run: scripts/build-plugins.sh
 
       - name: Package plugins

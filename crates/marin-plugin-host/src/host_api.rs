@@ -1,13 +1,12 @@
-//! `marin:plugin/host`: the only way a sink or enricher reaches outside its sandbox. Every
-//! function checks the manifest's permissions before doing anything.
+//! Host services exposed to JS plugins as `marin.{log, storage, http}`.
+//! Every function checks the manifest's `[permissions]` before doing anything.
 
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use crate::runtime::State;
-use crate::wit::sink::marin::plugin::host::{
-    Host, HttpError, LogLevel, Method, Request, Response, StorageError,
-};
+use crate::manifest::Manifest;
+use crate::types::{HttpError, LogLevel, Request, Response, StorageError};
 
 /// Largest stored value, and largest log line kept.
 const MAX_VALUE: usize = 1 << 20;
@@ -15,7 +14,29 @@ const MAX_LOG: usize = 4096;
 /// Largest HTTP response body handed to the plugin.
 const MAX_RESPONSE: u64 = 16 << 20;
 
-impl State {
+/// What host functions need to know about the calling plugin.
+pub(crate) struct PluginInfo {
+    pub(crate) manifest: Manifest,
+    /// `<data dir>/<plugin id>`.
+    pub(crate) data_dir: PathBuf,
+    pub(crate) http: ureq::Agent,
+}
+
+/// Per-instance mutable state shared with JS host callbacks.
+pub(crate) struct HostState {
+    pub(crate) plugin: Arc<PluginInfo>,
+    /// What the plugin last tried and was refused during the current call.
+    pub(crate) denied: Option<String>,
+}
+
+impl HostState {
+    pub(crate) fn new(plugin: Arc<PluginInfo>) -> Self {
+        Self {
+            plugin,
+            denied: None,
+        }
+    }
+
     fn storage_path(&mut self, key: &str) -> Result<PathBuf, StorageError> {
         if !self.plugin.manifest.permissions.storage {
             self.denied = Some("storage (permissions.storage is not set)".into());
@@ -33,10 +54,8 @@ impl State {
         }
         Ok(self.plugin.data_dir.join("storage").join(key))
     }
-}
 
-impl Host for State {
-    fn log(&mut self, level: LogLevel, mut message: String) {
+    pub(crate) fn log(&self, level: LogLevel, mut message: String) {
         if message.len() > MAX_LOG {
             let end = message.floor_char_boundary(MAX_LOG);
             message.truncate(end);
@@ -50,8 +69,8 @@ impl Host for State {
         eprintln!("plugin {} {level}: {message}", self.plugin.manifest.id);
     }
 
-    fn storage_get(&mut self, key: String) -> Result<Option<Vec<u8>>, StorageError> {
-        let path = self.storage_path(&key)?;
+    pub(crate) fn storage_get(&mut self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        let path = self.storage_path(key)?;
         match std::fs::read(path) {
             Ok(v) => Ok(Some(v)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -59,8 +78,8 @@ impl Host for State {
         }
     }
 
-    fn storage_set(&mut self, key: String, value: Vec<u8>) -> Result<(), StorageError> {
-        let path = self.storage_path(&key)?;
+    pub(crate) fn storage_set(&mut self, key: &str, value: &[u8]) -> Result<(), StorageError> {
+        let path = self.storage_path(key)?;
         if value.len() > MAX_VALUE {
             return Err(StorageError::Invalid(format!(
                 "value is {} bytes, the limit is {MAX_VALUE}",
@@ -71,11 +90,11 @@ impl Host for State {
         std::fs::create_dir_all(path.parent().expect("storage_path has a parent")).map_err(io)?;
         // Write then rename, so a crash never leaves half a value.
         let tmp = path.with_extension("tmp~");
-        std::fs::write(&tmp, &value).map_err(io)?;
+        std::fs::write(&tmp, value).map_err(io)?;
         std::fs::rename(&tmp, &path).map_err(io)
     }
 
-    fn http_request(&mut self, req: Request) -> Result<Response, HttpError> {
+    pub(crate) fn http_request(&mut self, req: Request) -> Result<Response, HttpError> {
         let url = url::Url::parse(&req.url)
             .map_err(|e| HttpError::InvalidRequest(format!("{}: {e}", req.url)))?;
         if !matches!(url.scheme(), "http" | "https") {
@@ -97,17 +116,9 @@ impl Host for State {
             return Err(HttpError::Denied(what));
         }
 
-        let method = match req.method {
-            Method::Get => "GET",
-            Method::Head => "HEAD",
-            Method::Post => "POST",
-            Method::Put => "PUT",
-            Method::Patch => "PATCH",
-            Method::Delete => "DELETE",
-        };
         let invalid = |e: &dyn std::fmt::Display| HttpError::InvalidRequest(e.to_string());
         let mut builder = ureq::http::Request::builder()
-            .method(method)
+            .method(req.method.as_str())
             .uri(url.as_str());
         for (name, value) in &req.headers {
             // The Host header must name the host the allowlist checked.
@@ -165,9 +176,9 @@ pub(crate) fn http_agent(timeout: std::time::Duration) -> ureq::Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::PluginInfo;
+    use crate::types::Method;
 
-    fn state(test: &str, permissions: &str) -> State {
+    fn state(test: &str, permissions: &str) -> HostState {
         let dir =
             std::env::temp_dir().join(format!("marin-host-api-{test}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -176,7 +187,7 @@ mod tests {
             name = "T"
             version = "0.1.0"
             app_min_version = "0.1.0"
-            wasm = "t.wasm"
+            entry = "t.js"
             world = "enricher"
             [[extension]]
             id = "e"
@@ -186,21 +197,18 @@ mod tests {
             {permissions}"#
         );
         let manifest = crate::manifest::parse(&text, &dir, &semver::Version::new(0, 1, 0)).unwrap();
-        State::for_test(PluginInfo {
+        HostState::new(Arc::new(PluginInfo {
             manifest,
             data_dir: dir,
             http: http_agent(std::time::Duration::from_secs(1)),
-        })
+        }))
     }
 
     #[test]
     fn storage_is_denied_without_the_permission() {
         let mut s = state("storage-denied", "");
-        assert_eq!(
-            s.storage_set("k".into(), b"v".to_vec()),
-            Err(StorageError::Denied)
-        );
-        assert_eq!(s.storage_get("k".into()), Err(StorageError::Denied));
+        assert_eq!(s.storage_set("k", b"v"), Err(StorageError::Denied));
+        assert_eq!(s.storage_get("k"), Err(StorageError::Denied));
         assert!(s.denied.is_some());
         assert!(!s.plugin.data_dir.exists(), "nothing was written");
     }
@@ -208,21 +216,18 @@ mod tests {
     #[test]
     fn storage_round_trips_and_checks_keys_and_sizes() {
         let mut s = state("storage-ok", "storage = true");
-        assert_eq!(s.storage_get("count".into()), Ok(None));
-        assert_eq!(s.storage_set("count".into(), b"3".to_vec()), Ok(()));
-        assert_eq!(s.storage_get("count".into()), Ok(Some(b"3".to_vec())));
+        assert_eq!(s.storage_get("count"), Ok(None));
+        assert_eq!(s.storage_set("count", b"3"), Ok(()));
+        assert_eq!(s.storage_get("count"), Ok(Some(b"3".to_vec())));
         for bad in ["", "../escape", ".hidden", "a/b"] {
             assert!(
-                matches!(
-                    s.storage_set(bad.into(), vec![]),
-                    Err(StorageError::Invalid(_))
-                ),
+                matches!(s.storage_set(bad, &[]), Err(StorageError::Invalid(_))),
                 "{bad:?}"
             );
         }
         let big = vec![0; MAX_VALUE + 1];
         assert!(matches!(
-            s.storage_set("big".into(), big),
+            s.storage_set("big", &big),
             Err(StorageError::Invalid(_))
         ));
     }

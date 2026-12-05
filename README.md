@@ -6,14 +6,14 @@
 [![Rust](https://img.shields.io/badge/rust-1.100.1-orange?style=flat-square)](rust-toolchain.toml)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-lightgrey?style=flat-square)](#)
 
-macOS / Windows 対応の Mirakurun TV 視聴・アニメフレームキャプチャアプリです。Rust・GPUI・FFmpeg・Wasmtime (WebAssembly Component Model) で実装しています。
+macOS / Windows 対応の Mirakurun TV 視聴・アニメフレームキャプチャアプリです。Rust・GPUI・FFmpeg で実装し、プラグインは組み込みの QuickJS で動かしています。
 
 ## 主な機能
 
 - **59.94p ライブ視聴 & タイムシフト**: FFmpeg (`bwdif`) デインターレース、音声クロック同期、リングバッファによる追っかけ再生（バッファ容量は 512 MB〜4 GB で設定可能）。
 - **別ウィンドウ＆タイムラインキャプチャ**: TV 再生を止めずに専用ウィンドウでフレーム選択。フィルムストリップ上のマウスドラッグ／ホイールで 1 フィールド単位の微調整ができ、BT.709 / Lanczos 1920×1080 PNG（iTXt メタデータ付き）・JPEG 保存およびクリップボードコピーに対応。
 - **番組表 (EPG)**: 地デジ / BS / CS 切替、SSE リアルタイム更新、プリセット（放送中・アニメ・新番組）、ジャンル絞り込み、IME 対応検索。
-- **WASM プラグイン**: macOS / Windows 共通の `.wasm` プラグインで、透過ロゴ除去・番組情報補完・外部保存先連携・映像オーバーレイ／サイドパネルを追加可能。
+- **JavaScript / TypeScript プラグイン**: macOS / Windows 共通の `.js` / `.ts` ファイル 1 つで、透過ロゴ除去・番組情報補完・外部保存先連携・映像オーバーレイ／サイドパネルを追加できます。ビルドは不要です。
 
 ---
 
@@ -63,11 +63,12 @@ macOS / Windows 対応の Mirakurun TV 視聴・アニメフレームキャプ�
 
 ## プラグインの追加手順
 
-1. [Releases](https://github.com/howamun-day/marin/releases) から `marin-plugins.zip` をダウンロードして展開します。
-2. 使いたいプラグインのフォルダ（`plugin.toml` と `.wasm` が入ったフォルダごと）を以下のディレクトリにコピーします。
-   - **macOS**: `~/Library/Application Support/marin/plugins/`
-   - **Windows**: `%APPDATA%\marin\plugins\`
-3. アプリの **設定 →「プラグイン」タブ** で「再読み込み」を押し、使いたい拡張のスイッチを ON にします。
+1. アプリの **設定 →「プラグイン」タブ** を開きます。
+2. 次のどれかで追加します。追加前に、見つかったプラグインと要求する権限（通信先など）が一覧表示されます。
+   - **URL から追加**: GitHub のリポジトリ（`owner/repo` でも可）、フォルダ（tree）、ファイル（blob）、Releases の URL、または `.zip` / `.js` / `.ts` への直接リンク。同梱プラグイン一式なら `https://github.com/howamun-day/marin/releases` を貼り付けます。
+   - **ファイルから追加**: `.zip`・`.js`・`.ts`・フォルダを選択。ウィンドウへのドラッグ＆ドロップでも追加できます。
+   - **フォルダを開く**: プラグインフォルダを開き、手でコピー・削除します（macOS: `~/Library/Application Support/marin/plugins/`、Windows: `%APPDATA%\marin\plugins\`）。
+3. 一覧で「インストール」を押し、使いたい拡張のスイッチを ON にします。同じ ID のプラグインは上書き更新され、設定は引き継がれます。
    - 個別設定があるプラグインはカード内の「設定」から編集できます（`lgd-delogo` はファイルダイアログから `.lgd` / `.lgd2` を選択可能）。
 
 ### 同梱プラグイン
@@ -81,7 +82,7 @@ macOS / Windows 対応の Mirakurun TV 視聴・アニメフレームキャプ�
 | `episode-enricher` | 番組情報 | 番組タイトル文字列から話数を抽出（オフライン動作） |
 | `frame-filters` | 画像処理 | サンプル画像フィルタ（反転・矩形マスク） |
 
-自作プラグインの仕様と作成方法は [docs/plugins.md](docs/plugins.md) を参照してください。
+自作プラグインは `.js` か `.ts` のファイルを 1 つ書けば動きます。仕様と作成方法は [docs/plugins.md](docs/plugins.md) を参照してください。
 
 ---
 
@@ -91,6 +92,6 @@ macOS / Windows 対応の Mirakurun TV 視聴・アニメフレームキャプ�
 # アプリ本体（macOS は事前に `brew install ffmpeg pkg-config` が必要）
 cargo build --release -p marin-app
 
-# 同梱 WASM プラグイン一式（要 `rustup target add wasm32-wasip2`）
+# 同梱プラグインをインストール用フォルダにまとめる（plugins/dist/ に出力）
 scripts/build-plugins.sh
 ```

@@ -1,21 +1,31 @@
-//! marin's plugin host. Plugins are WebAssembly components (wasm32-wasip2) that implement one
-//! world of `wit/marin-plugin.wit`. The host finds them in a plugins folder, checks each
-//! `plugin.toml`, compiles and instantiates a plugin on first use, and runs it under limits:
-//! a memory cap, a wall-clock deadline per call, no filesystem, no sockets, and host functions
-//! that only do what the manifest's `[permissions]` allow. A trap fails that one call; the
-//! host and every other plugin carry on.
+//! marin's plugin host. Plugins are JavaScript ES modules executed inside an isolated QuickJS
+//! runtime. A plugin can be either:
+//! - a folder containing `plugin.toml` + its entry file (default `main.js`) + optional
+//!   `settings.schema.json`, or
+//! - a standalone `.js` / `.ts` file starting with a `/* @marin-plugin ... */` TOML manifest block.
+//!
+//! TypeScript entries have their types stripped at load (Sucrase in QuickJS). [`install`] adds
+//! plugins from zips, files, folders and URLs.
+//!
+//! The host discovers manifests without running plugin code, evaluates and configures a plugin on
+//! first use, and runs it under limits: a memory cap, a wall-clock deadline per call, no
+//! filesystem, no sockets, and host functions (`marin.{log, storage, http}`) that only do what
+//! the manifest's `[permissions]` allow. A crash, timeout, or OOM fails that one call and resets
+//! the plugin instance; the host and every other plugin carry on.
 //!
 //! The data shapes:
-//! - [`Manifest`]: a parsed `plugin.toml`.
-//! - [`wit::types`]: what crosses the boundary (frame, capture meta, program info), generated
-//!   from the WIT so host and plugins share one definition.
+//! - [`Manifest`]: a parsed `plugin.toml` (or single-file frontmatter).
+//! - [`types`]: what crosses the boundary (frame, capture meta, program info, overlay/panel views).
 //! - [`Host`]: the registry of loaded plugins, keyed by [`PluginId`].
 //! - [`Pipeline`]: the steps that run on a capture, resolved from a [`PipelineConfig`].
 
 mod host_api;
+pub mod install;
 mod manifest;
 mod pipeline;
 mod runtime;
+pub mod types;
+mod typescript;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -26,74 +36,21 @@ use std::time::Duration;
 pub use manifest::{Extension, ExtensionId, Manifest, ManifestError, Permissions, PluginId, World};
 pub use pipeline::{Failure, Pipeline, PipelineConfig, ResolveError, StepRef};
 
+use host_api::PluginInfo;
 use pipeline::Step;
-use runtime::{Plugin, PluginInfo, Runtime};
-
-/// Bindings generated from `wit/marin-plugin.wit`.
-pub mod wit {
-    pub mod processor {
-        wasmtime::component::bindgen!({
-            world: "processor-plugin",
-            path: "../../wit",
-            additional_derives: [PartialEq, Eq],
-        });
-    }
-    pub mod sink {
-        wasmtime::component::bindgen!({
-            world: "sink-plugin",
-            path: "../../wit",
-            with: { "marin:plugin/types": super::processor::marin::plugin::types },
-            additional_derives: [PartialEq, Eq],
-        });
-    }
-    pub mod enricher {
-        wasmtime::component::bindgen!({
-            world: "enricher-plugin",
-            path: "../../wit",
-            with: {
-                "marin:plugin/types": super::processor::marin::plugin::types,
-                "marin:plugin/host": super::sink::marin::plugin::host,
-            },
-        });
-    }
-    pub mod overlay {
-        wasmtime::component::bindgen!({
-            world: "overlay-plugin",
-            path: "../../wit",
-            with: {
-                "marin:plugin/types": super::processor::marin::plugin::types,
-                "marin:plugin/host": super::sink::marin::plugin::host,
-            },
-            additional_derives: [PartialEq, Eq],
-        });
-        pub use exports::marin::plugin::overlay::{Corner, OverlayItem};
-    }
-    pub mod panel {
-        wasmtime::component::bindgen!({
-            world: "panel-plugin",
-            path: "../../wit",
-            with: {
-                "marin:plugin/types": super::processor::marin::plugin::types,
-                "marin:plugin/host": super::sink::marin::plugin::host,
-            },
-            additional_derives: [PartialEq, Eq],
-        });
-        pub use exports::marin::plugin::panel::{PanelRow, PanelView};
-    }
-    /// The records shared by every world.
-    pub use processor::marin::plugin::types;
-}
+use runtime::{Plugin, Runtime};
+use types::{OverlayItem, PanelView, PixelFormat, ProgramInfo};
 
 /// Per-instance and per-call limits.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    /// Largest linear memory a plugin may grow to.
+    /// Largest JS heap memory a plugin may grow to.
     pub memory_bytes: usize,
-    /// Deadline for instantiate + configure, and for each processor and enricher call.
+    /// Deadline for load + configure, and for each processor, enricher, overlay, and panel call.
     pub call_time: Duration,
     /// Deadline for each sink call, HTTP time included.
     pub sink_time: Duration,
-    /// Deadline for one `http-request`.
+    /// Deadline for one `marin.http.request`.
     pub http_timeout: Duration,
 }
 
@@ -110,7 +67,7 @@ impl Default for Limits {
 
 #[derive(Clone, Debug)]
 pub struct HostConfig {
-    /// One folder per plugin, each holding `plugin.toml` and its component.
+    /// Holds plugin folders (`<dir>/plugin.toml`) and standalone single-file `.js` plugins.
     pub plugins_dir: PathBuf,
     /// `<data_dir>/<plugin id>/` holds the plugin's `settings.json` and `storage/`.
     pub data_dir: PathBuf,
@@ -150,7 +107,7 @@ impl HostConfig {
 /// Why one call into a plugin failed.
 #[derive(Debug)]
 pub enum CallError {
-    /// Compiling, instantiating or configuring the component failed.
+    /// Loading, parsing, or configuring the plugin failed.
     Load(String),
     /// The plugin tried something its manifest does not allow, then failed.
     Denied(String),
@@ -158,11 +115,11 @@ pub enum CallError {
     Timeout,
     /// The plugin tried to grow its memory past the cap.
     OutOfMemory,
-    /// The plugin trapped, for example by panicking.
+    /// The plugin threw an uncaught exception.
     Trap(String),
     /// The plugin returned an error.
     Plugin(String),
-    /// The plugin returned a frame that breaks the processor contract.
+    /// The plugin returned data that breaks the host contract.
     BadOutput(String),
 }
 
@@ -182,7 +139,7 @@ impl fmt::Display for CallError {
 
 impl std::error::Error for CallError {}
 
-/// A plugin folder that did not load.
+/// A plugin folder or file that did not load.
 #[derive(Debug)]
 pub struct LoadError {
     pub dir: PathBuf,
@@ -204,10 +161,11 @@ pub struct Host {
 }
 
 impl Host {
-    /// Reads every `<plugins_dir>/*/plugin.toml`. Folders that fail come back as errors;
-    /// the rest load. A missing plugins folder means no plugins. Nothing is compiled yet.
-    pub fn load(config: HostConfig) -> wasmtime::Result<(Host, Vec<LoadError>)> {
-        let runtime = Runtime::new(config.limits)?;
+    /// Discovers every `<plugins_dir>/*/plugin.toml` folder and `<plugins_dir>/*.{js,ts}` single-file
+    /// plugin. Entries that fail come back as errors; the rest load. A missing plugins folder
+    /// means no plugins. No plugin JavaScript runs yet.
+    pub fn load(config: HostConfig) -> Result<(Host, Vec<LoadError>), String> {
+        let runtime = Runtime::new(config.limits);
         let http = host_api::http_agent(config.limits.http_timeout);
         let mut host = Host {
             runtime,
@@ -215,10 +173,10 @@ impl Host {
             plugins: BTreeMap::new(),
         };
         let mut errors = Vec::new();
-        let mut dirs: Vec<PathBuf> = match std::fs::read_dir(&config.plugins_dir) {
-            Ok(entries) => entries
+        let mut entries: Vec<PathBuf> = match std::fs::read_dir(&config.plugins_dir) {
+            Ok(rd) => rd
                 .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.is_dir())
+                .filter(|p| p.is_dir() || (p.is_file() && install::is_single_file_name(p)))
                 .collect(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => {
@@ -229,17 +187,21 @@ impl Host {
                 Vec::new()
             }
         };
-        dirs.sort();
-        for dir in dirs {
-            match host.load_one(&dir, &config, http.clone()) {
-                Ok(()) => {}
-                Err(reason) => errors.push(LoadError { dir, reason }),
+        entries.sort();
+        for path in entries {
+            let res = if path.is_dir() {
+                host.load_dir(&path, &config, http.clone())
+            } else {
+                host.load_single_file(&path, &config, http.clone())
+            };
+            if let Err(reason) = res {
+                errors.push(LoadError { dir: path, reason });
             }
         }
         Ok((host, errors))
     }
 
-    fn load_one(
+    fn load_dir(
         &mut self,
         dir: &Path,
         config: &HostConfig,
@@ -249,12 +211,29 @@ impl Host {
         let text = std::fs::read_to_string(&path).map_err(|e| format!("plugin.toml: {e}"))?;
         let manifest =
             manifest::parse(&text, dir, &config.app_version).map_err(|e| e.to_string())?;
-        if !manifest.wasm.is_file() {
-            return Err(format!("{} is missing", manifest.wasm.display()));
+        self.register(manifest, http)
+    }
+
+    fn load_single_file(
+        &mut self,
+        file: &Path,
+        config: &HostConfig,
+        http: ureq::Agent,
+    ) -> Result<(), String> {
+        let source =
+            std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let manifest = manifest::parse_single_file(&source, file, &config.app_version)
+            .map_err(|e| e.to_string())?;
+        self.register(manifest, http)
+    }
+
+    fn register(&mut self, manifest: Manifest, http: ureq::Agent) -> Result<(), String> {
+        if !manifest.entry.is_file() {
+            return Err(format!("{} is missing", manifest.entry.display()));
         }
         if self.plugins.contains_key(&manifest.id) {
             return Err(format!(
-                "{} is already loaded from another folder",
+                "{} is already loaded from another folder or file",
                 manifest.id
             ));
         }
@@ -288,7 +267,7 @@ impl Host {
         self.plugins.get(id).map(|p| p.manifest())
     }
 
-    /// Compiles and instantiates a plugin now, so its first real call is not the slow one.
+    /// Evaluates and configures a plugin now, so its first real call is not the slow one.
     pub fn warm(&self, id: &PluginId) -> Result<(), CallError> {
         self.plugin(id)?.warm()
     }
@@ -316,7 +295,6 @@ impl Host {
     /// take (which instantiates them) and placed at the earliest stage they accept. Entries
     /// that fail are skipped and returned; the rest form the pipeline.
     pub fn pipeline(&self, config: &PipelineConfig) -> (Pipeline, Vec<ResolveError>) {
-        use wit::types::PixelFormat;
         let mut pipeline = Pipeline::default();
         let mut errors = Vec::new();
         let lists = [
@@ -358,9 +336,9 @@ impl Host {
     pub fn render_overlays(
         &self,
         steps: &[StepRef],
-        program: &wit::types::ProgramInfo,
+        program: &ProgramInfo,
         elapsed_ms: u64,
-    ) -> (Vec<wit::overlay::OverlayItem>, Vec<Failure>) {
+    ) -> (Vec<OverlayItem>, Vec<Failure>) {
         let mut items = Vec::new();
         let mut failures = Vec::new();
         for step in steps {
@@ -390,8 +368,8 @@ impl Host {
     pub fn render_panels(
         &self,
         steps: &[StepRef],
-        program: &wit::types::ProgramInfo,
-    ) -> (Vec<wit::panel::PanelView>, Vec<Failure>) {
+        program: &ProgramInfo,
+    ) -> (Vec<PanelView>, Vec<Failure>) {
         let mut views = Vec::new();
         let mut failures = Vec::new();
         for step in steps {

@@ -2,7 +2,7 @@ id = "dev.marin.episode-enricher"
 name = "Episode from program name"
 version = "0.1.0"
 app_min_version = "0.1.0"
-wasm = "episode_enricher.wasm"
+entry = "main.js"
 world = "enricher"
 
 [permissions]

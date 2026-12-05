@@ -17,6 +17,7 @@ mod logos;
 mod meter;
 mod model;
 mod picker;
+mod plugin_install;
 mod plugins;
 mod search;
 mod settings;
@@ -35,7 +36,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyWindowHandle, App, Bounds, Context, Corners, FocusHandle, KeyBinding, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Render,
+    AnyWindowHandle, App, Bounds, Context, Corners, ExternalPaths, FocusHandle, KeyBinding, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Render,
     TitlebarOptions, Window, WindowBounds, WindowOptions, actions, canvas, div, point, prelude::*, px, size,
 };
 use marin_buffer::RingBuffer;
@@ -249,9 +250,9 @@ impl Marin {
         self.scrub_fraction = Some(frac);
     }
 
-    fn current_program_info(&self) -> marin_plugin_host::wit::types::ProgramInfo {
+    fn current_program_info(&self) -> marin_plugin_host::types::ProgramInfo {
         let meta = self.origin.capture_meta();
-        marin_plugin_host::wit::types::ProgramInfo {
+        marin_plugin_host::types::ProgramInfo {
             name: meta.program,
             service: meta.service,
             broadcast_time: None,
@@ -497,6 +498,11 @@ impl Render for Marin {
             .bg(gpui::black())
             .track_focus(&self.focus)
             .key_context(key_ctx)
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                if paths.paths().first().is_some_and(|p| marin_plugin_host::install::looks_like_plugin(p)) {
+                    this.install_dropped(paths.paths(), cx);
+                }
+            }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, _| {
                 this.chrome.pointer_moved(Instant::now());
                 if this.dragging_seek {
@@ -698,6 +704,7 @@ fn main() {
             KeyBinding::new("enter", SearchNext, search),
             KeyBinding::new("escape", CloseSearch, search),
             KeyBinding::new("backspace", search::Backspace, search),
+            KeyBinding::new(if cfg!(target_os = "macos") { "cmd-v" } else { "ctrl-v" }, search::Paste, search),
         ]);
         let bounds = Bounds::centered(None, size(px(1120.), px(630.)), cx);
         let options = WindowOptions {

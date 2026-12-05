@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
+use marin_plugin_host::install::Installer;
 use marin_plugin_host::{Host, HostConfig, Manifest, PipelineConfig, StepRef, World};
 
 pub enum Plugins {
@@ -22,6 +23,11 @@ fn config() -> Option<HostConfig> {
         }
         None => HostConfig::platform_default(),
     }
+}
+
+/// Installs into the same plugins folder the host loads from.
+pub fn installer() -> Option<Installer> {
+    config().map(|c| Installer::new(&c))
 }
 
 impl Plugins {

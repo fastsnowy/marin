@@ -1,7 +1,7 @@
 //! Non-blocking background poller and GPUI render helpers for UI extension plugins
 //! (`overlay-plugin` and `panel-plugin`).
 //!
-//! Calls into WASM plugins run on a worker thread at most once per second (and only when
+//! Calls into JS plugins run on a worker thread at most once per second (and only when
 //! at least one overlay or panel extension is enabled in `PipelineConfig`), so the 60fps
 //! player UI thread never blocks.
 
@@ -10,9 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{AnyElement, App, ClickEvent, Div, FontWeight, Window, div, prelude::*, px};
-use marin_plugin_host::wit::overlay::{Corner, OverlayItem};
-use marin_plugin_host::wit::panel::PanelView;
-use marin_plugin_host::wit::types::ProgramInfo;
+use marin_plugin_host::types::{Corner, OverlayItem, PanelView, ProgramInfo};
 use marin_plugin_host::{Host, PipelineConfig};
 
 use crate::icons::Icon;

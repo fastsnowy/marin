@@ -1,6 +1,6 @@
 //! Plugin costs, release build:
 //!   scripts/build-plugins.sh --fixtures target/measure-plugins
-//!   cargo run --release -p marin-plugin-host --example measure -- target/measure-plugins
+//!   cargo run --release -p marin-plugin-host --example measure-plugins -- target/measure-plugins
 //!
 //! Prints median and range over several runs, and checks every output so a number never
 //! stands for work that did not happen.
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use marin_core::{ColorInfo, Plane, Pts90k, VideoFrame};
 use marin_image::{RenderOptions, RgbImage};
-use marin_plugin_host::wit::types::ProgramInfo;
+use marin_plugin_host::types::ProgramInfo;
 use marin_plugin_host::{Host, HostConfig, Limits, Pipeline, PipelineConfig};
 
 const RUNS: usize = 7;

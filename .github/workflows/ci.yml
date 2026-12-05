@@ -43,14 +43,9 @@ jobs:
         with:
           toolchain: 1.100.1
           components: clippy, rustfmt
-          targets: wasm32-wasip2
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2.9.3
-        with:
-          workspaces: |
-            . -> target
-            plugins -> plugins/target
 
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
@@ -106,27 +101,23 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
-  plugins-wasm:
-    name: Plugins (wasm32-wasip2)
+  plugins-js:
+    name: Plugins (JavaScript)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
 
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.1
-          components: clippy, rustfmt
-          targets: wasm32-wasip2
+      # Node from the runner image, used only as a syntax checker. marin runs plugins in its
+      # embedded QuickJS, and their behaviour is tested by the Rust jobs. The .mjs copy makes
+      # every Node version parse the file as an ES module.
+      - name: Syntax check
+        run: |
+          set -euo pipefail
+          for f in plugins/*/main.js; do
+            cp "$f" "$RUNNER_TEMP/check.mjs"
+            node --check "$RUNNER_TEMP/check.mjs" || { echo "::error file=$f::syntax error"; exit 1; }
+          done
 
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2.9.3
-        with:
-          workspaces: plugins -> plugins/target
-
-      - name: Build plugins
+      - name: Package plugins
         run: scripts/build-plugins.sh
-
-      - name: Test plugins
-        run: cargo test --manifest-path plugins/Cargo.toml

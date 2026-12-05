@@ -80,6 +80,11 @@ pub struct Client {
 
 impl Client {
     pub fn new(base: BaseUrl) -> Self {
+        // ring instead of rustls' default aws-lc-rs: aws-lc-rs needs CMake and NASM and was the
+        // slowest crate in the Windows build. ring has no post-quantum key exchange, hence the
+        // deprecation; Mirakurun is reached over plain HTTP on the LAN anyway.
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let http = reqwest::Client::builder()
             .user_agent(concat!("marin/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(5))
