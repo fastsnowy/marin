@@ -29,9 +29,9 @@ A desktop app for watching TV from a Mirakurun server and capturing anime frames
 
 ## Quickstart
 
-1. Download the archive for your platform from [Releases](https://github.com/howamun-day/marin/releases).
-   - **macOS:** unpack `marin-macos-arm64.tar.gz` and move `marin.app` to `/Applications`. If Gatekeeper blocks it, right-click → Open, or run `xattr -dr com.apple.quarantine /Applications/marin.app`.
-   - **Windows:** unpack `marin-windows-x86_64.zip` and run `marin.exe`.
+1. Download the package for your platform from [Releases](https://github.com/howamun-day/marin/releases).
+   - **macOS:** open `marin-v<version>-macos-arm64.dmg` and drag `marin.app` into `Applications`. If Gatekeeper blocks it, right-click → Open, or run `xattr -dr com.apple.quarantine /Applications/marin.app`.
+   - **Windows:** unpack `marin-v<version>-windows-x86_64.zip` and run `marin.exe`.
 2. Open the settings window (gear icon in the bottom bar) → **接続** (Connection), enter your Mirakurun URL such as `http://192.168.1.10:40772`, and press 接続を適用 (Apply).
 3. Optional: **プラグイン** (Plugins) → paste `https://github.com/howamun-day/marin/releases` into the URL field and press URL から追加 (Add from URL) to get the bundled plugins.
 

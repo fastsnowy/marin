@@ -29,9 +29,9 @@ Mirakurun のテレビを見ながら、放送ストリームからアニメの�
 
 ## クイックスタート
 
-1. [Releases](https://github.com/howamun-day/marin/releases) から環境に合ったアーカイブをダウンロードします。
-   - **macOS:** `marin-macos-arm64.tar.gz` を展開し、`marin.app` を `/Applications` に移動します。Gatekeeper に止められたら、右クリック →「開く」か、`xattr -dr com.apple.quarantine /Applications/marin.app` を実行します。
-   - **Windows:** `marin-windows-x86_64.zip` を展開し、`marin.exe` を起動します。
+1. [Releases](https://github.com/howamun-day/marin/releases) から環境に合ったパッケージをダウンロードします。
+   - **macOS:** `marin-v<version>-macos-arm64.dmg` を開き、`marin.app` を `Applications` フォルダにドラッグします。Gatekeeper に止められたら、右クリック →「開く」か、`xattr -dr com.apple.quarantine /Applications/marin.app` を実行します。
+   - **Windows:** `marin-v<version>-windows-x86_64.zip` を展開し、`marin.exe` を起動します。
 2. 画面下部の歯車アイコンから設定ウィンドウを開き、**接続** に Mirakurun の URL（例: `http://192.168.1.10:40772`）を入れて「接続を適用」を押します。
 3. 必要なら **プラグイン** の URL 欄に `https://github.com/howamun-day/marin/releases` を貼り付け、「URL から追加」で同梱プラグインを入れます。
 
