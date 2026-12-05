@@ -267,16 +267,14 @@ One that touches every pixel works, but adds a visible pause to each capture.
 
 The `plugins/` folder holds working plugins.
 
-- `frame-filters`: `invert` (rgb8) and `blank-rect` (yuv420p).
 - `lgd-delogo`: removes a translucent station logo using an `.lgd` / `.lgd2` logo file.
-- `episode-enricher`: reads work and episode from names such as `#9` and `第9話`.
 - `syobocal-enricher`: looks up work and episode on しょぼいカレンダー.
 - `eagle-sink`: posts each capture to Eagle's `/api/item/addFromPath`.
-- `program-hud`: an overlay badge with the program name and elapsed time.
 - `misbehave`: a test fixture that throws, loops, or eats memory. Do not install it.
 
 `scripts/build-plugins.sh` copies each one into an installable folder in `plugins/dist/`.
 Their behaviour is tested from Rust in `crates/marin-plugin-host/tests/examples.rs`.
+The processor, offline enricher and overlay used in those tests are test-only plugins in `crates/marin-plugin-host/tests/support/fixtures.rs`.
 
 ## Install a plugin
 
@@ -308,6 +306,20 @@ Downloads are limited to 64 MiB and archives to 256 MiB unpacked; only public Gi
 
 Installed plugins are stored as `<id>/` folders or `<id>.js` / `<id>.ts` files.
 Plugin data goes in the sibling folder `plugin-data/`.
+
+### Updates
+
+A plugin installed from a GitHub link gets `plugin-data/<id>/source.json`, which records the link, its kind (`github_release`, `github_repo`, `github_tree`, `github_blob` or `direct`), the owner, repository, ref, path, release tag and the installed version.
+The update check reads that file and compares the installed version with the `version` in the manifest the link offers now:
+
+- A repository, folder or file link is downloaded again from the same branch or ref.
+- A releases link, including `.../releases/tag/<tag>`, is checked against the newest release. If its tag is the one installed, nothing is downloaded.
+- An update is offered only when the remote version is higher by semver. A new release that keeps the version is not offered.
+- Plugins installed from the same link share one check.
+- Plugins installed from a local file, placed by hand, or from a fixed `.../releases/download/...` or `.../archive/...` link are not checked.
+
+Installing the update keeps settings and storage and rewrites `source.json`.
+Installing the same id from a local file removes `source.json`.
 
 ## Share a plugin
 

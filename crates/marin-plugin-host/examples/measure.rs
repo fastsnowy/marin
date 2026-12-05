@@ -2,6 +2,9 @@
 //!   scripts/build-plugins.sh --fixtures target/measure-plugins
 //!   cargo run --release -p marin-plugin-host --example measure-plugins -- target/measure-plugins
 //!
+//! The processor and enricher measured here are the test-only plugins in
+//! tests/support/fixtures.rs, written next to a copy of the built plugins.
+//!
 //! Prints median and range over several runs, and checks every output so a number never
 //! stands for work that did not happen.
 
@@ -13,7 +16,32 @@ use marin_image::{RenderOptions, RgbImage};
 use marin_plugin_host::types::ProgramInfo;
 use marin_plugin_host::{Host, HostConfig, Limits, Pipeline, PipelineConfig};
 
+#[path = "../tests/support/fixtures.rs"]
+mod fixtures;
+
 const RUNS: usize = 7;
+
+/// A plugins folder holding a copy of `built` plus the fixture plugins.
+fn plugins_folder(built: &Path) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("marin-measure-plugins-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for plugin in std::fs::read_dir(built).unwrap() {
+        let from = plugin.unwrap().path();
+        if !from.is_dir() {
+            continue;
+        }
+        let to = dir.join(from.file_name().unwrap());
+        std::fs::create_dir_all(&to).unwrap();
+        for file in std::fs::read_dir(&from).unwrap() {
+            let file = file.unwrap().path();
+            std::fs::copy(&file, to.join(file.file_name().unwrap())).unwrap();
+        }
+    }
+    for fixture in fixtures::ALL {
+        fixture.write(&dir);
+    }
+    dir
+}
 
 fn host(built: &Path, limits: Limits) -> Host {
     let data = std::env::temp_dir().join(format!("marin-measure-{}", std::process::id()));
@@ -44,14 +72,16 @@ fn report(what: &str, mut samples: Vec<Duration>) {
 }
 
 fn main() {
-    let built = PathBuf::from(std::env::args().nth(1).expect("built plugins folder"));
+    let built = plugins_folder(Path::new(
+        &std::env::args().nth(1).expect("built plugins folder"),
+    ));
     let limits = Limits::default();
 
     // Cold start: a fresh host each run, so compile + instantiate + configure all count.
     for id in [
-        "dev.marin.frame-filters",
+        "dev.marin.test.frame-filters",
         "dev.marin.eagle-sink",
-        "dev.marin.episode-enricher",
+        "dev.marin.test.episode",
     ] {
         let id = id.to_string().try_into().unwrap();
         let samples = (0..RUNS)
@@ -79,7 +109,10 @@ fn main() {
     }
 
     let h = host(&built, limits);
-    let invert = pipeline(&h, r#"processors = ["dev.marin.frame-filters/invert"]"#);
+    let invert = pipeline(
+        &h,
+        r#"processors = ["dev.marin.test.frame-filters/invert"]"#,
+    );
 
     // Per-call overhead: a 1x1 frame, so the plugin does almost nothing.
     let calls = 10_000;
@@ -105,7 +138,7 @@ fn main() {
         .collect();
     report("per call, 1x1 rgb8 invert", samples);
 
-    let enricher = pipeline(&h, r#"enrichers = ["dev.marin.episode-enricher/episode"]"#);
+    let enricher = pipeline(&h, r#"enrichers = ["dev.marin.test.episode/episode"]"#);
     let program = ProgramInfo {
         name: Some("灯台守のマリン #7「霧の夜に」".into()),
         service: None,
