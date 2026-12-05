@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use marin_buffer::{RingBuffer, Writer};
 use marin_capture::{
-    Error, Format, Meta, Session, Target, decode_frame, file_name, open_preview_session,
-    open_session, save, save_with,
+    Error, Format, Meta, NameTemplate, SaveOptions, Session, Target, decode_frame, file_name,
+    open_preview_session, open_session, save, save_with,
 };
 use marin_plugin_host::Pipeline;
 use marin_core::{Pts90k, VideoFrame};
@@ -228,7 +228,10 @@ fn saving_writes_ffmpegs_1920_render_of_the_field_with_its_metadata() {
         &s.frames[s.selected],
         &saved.meta,
         &dir,
-        Format::Jpeg,
+        &SaveOptions {
+            format: Format::Jpeg,
+            ..SaveOptions::default()
+        },
         &Pipeline::default(),
     )
     .unwrap();
@@ -312,7 +315,13 @@ fn a_stream_with_a_tot_dates_the_field_and_names_the_file_by_it() {
         broadcast_time: Some(time),
         ..Meta::default()
     };
-    let name = file_name(&meta, target, jiff::Timestamp::UNIX_EPOCH, marin_capture::Format::Png);
+    let name = file_name(
+        &meta,
+        target,
+        jiff::Timestamp::UNIX_EPOCH,
+        marin_capture::Format::Png,
+        &NameTemplate::default(),
+    );
     let want = format!("マリンテレビ_20261205_210005_{}.png", target.ticks() / 90);
     assert_eq!(name.file_name().unwrap().to_str().unwrap(), want);
 }

@@ -12,7 +12,7 @@ use gpui::{
     ScrollEvent, SharedString, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, canvas, div, point, prelude::*, px, size,
 };
 use marin_buffer::RingBuffer;
-use marin_capture::{Format, Meta, Session, Target};
+use marin_capture::{Format, Meta, SaveOptions, Session, Target};
 use marin_core::{Plane, VideoFrame};
 use marin_plugin_host::{Host, Pipeline, PipelineConfig};
 
@@ -107,7 +107,8 @@ impl Picker {
         std::thread::spawn(move || {
             let frame = decode_full_res(preview, buffer.as_ref(), read_before);
             let pipeline = resolve_pipeline(host.as_deref(), &pipeline_cfg);
-            let result = marin_capture::save_with(&frame, &meta, &dir, format, &pipeline).and_then(|saved| {
+            let options = SaveOptions { format, ..SaveOptions::default() };
+            let result = marin_capture::save_with(&frame, &meta, &dir, &options, &pipeline).and_then(|saved| {
                 println!("capture: saved path={} pts={}", saved.path.display(), frame.pts.ticks());
                 for f in &saved.plugin_failures {
                     eprintln!("marin: plugin step {} failed: {}", f.step, f.error);
@@ -142,7 +143,8 @@ impl Picker {
         std::thread::spawn(move || {
             let frame = decode_full_res(preview, buffer.as_ref(), read_before);
             let pipeline = resolve_pipeline(host.as_deref(), &pipeline_cfg);
-            let result = marin_capture::render_with(&frame, &pipeline).and_then(|(image, failures)| {
+            let options = SaveOptions::default();
+            let result = marin_capture::render_with(&frame, &options, &pipeline).and_then(|(image, failures)| {
                 for f in &failures {
                     eprintln!("marin: plugin step {} failed: {}", f.step, f.error);
                 }
