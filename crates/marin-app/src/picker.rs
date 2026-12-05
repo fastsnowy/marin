@@ -1,15 +1,20 @@
-//! The capture picker: a big preview of the selected field, a strip of its neighbours, and
-//! saving on a background thread.
+//! The capture picker: a large preview of the selected field, a clickable strip of neighbours,
+//! mouse buttons for stepping / saving / copying, and plugin pipeline execution on a background
+//! thread.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 
-use gpui::{Corners, Window, canvas, div, prelude::*, px, rgb};
-use marin_capture::{Meta, Session};
+use gpui::{AnyElement, Context, Corners, FontWeight, SharedString, Window, canvas, div, prelude::*, px};
+use marin_capture::{Format, Meta, Session};
 use marin_core::{Plane, VideoFrame};
+use marin_plugin_host::{Host, Pipeline, PipelineConfig};
 
+use crate::icons::Icon;
+use crate::theme::{self, ACCENT, BODY, BORDER, CAPTION, FILL, FILL_HOVER, R_MD, R_SM, SMALL, TEXT, TEXT_2, WARN};
 use crate::video::{Picture, fit, picture_of};
+use crate::Marin;
 
 /// Neighbours shown each side of the selection in the strip.
 const STRIP_SIDE: usize = 3;
@@ -25,13 +30,14 @@ pub struct Picker {
     /// behind must go through `Window::drop_image`, or the atlas keeps it.
     preview: Option<(usize, Picture)>,
     thumbs: HashMap<usize, Picture>,
-    saving: Option<mpsc::Receiver<Result<PathBuf, String>>>,
+    saving: Option<mpsc::Receiver<Result<String, String>>>,
     note: Option<String>,
 }
 
 pub enum Move {
     Frame(isize),
     Second(i64),
+    Index(usize),
 }
 
 impl Picker {
@@ -45,12 +51,13 @@ impl Picker {
         self.selected = match by {
             Move::Frame(n) => self.selected.saturating_add_signed(n).min(last),
             Move::Second(n) => self.session.step_by_time(self.selected, n * SECOND_TICKS),
+            Move::Index(i) => i.min(last),
         };
         println!("capture: select index={} pts={}", self.selected, self.session.frames[self.selected].pts.ticks());
     }
 
-    /// Renders, saves and copies the selected field on a background thread.
-    pub fn save(&mut self, mut meta: Meta, dir: PathBuf) {
+    /// Renders, runs plugins, saves and copies the selected field on a background thread.
+    pub fn save(&mut self, mut meta: Meta, dir: PathBuf, format: Format, host: Option<Arc<Host>>, pipeline_cfg: PipelineConfig) {
         if self.saving.is_some() {
             return;
         }
@@ -58,16 +65,49 @@ impl Picker {
         meta.broadcast_time = self.session.broadcast_time(self.selected);
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let result = marin_capture::save(&frame, &meta, &dir).and_then(|saved| {
+            let pipeline = resolve_pipeline(host.as_deref(), &pipeline_cfg);
+            let result = marin_capture::save_with(&frame, &meta, &dir, format, &pipeline).and_then(|saved| {
                 println!("capture: saved path={} pts={}", saved.path.display(), frame.pts.ticks());
+                for f in &saved.plugin_failures {
+                    eprintln!("marin: plugin step {} failed: {}", f.step, f.error);
+                }
                 marin_capture::copy_to_clipboard(&saved.image)?;
                 println!("capture: copied to clipboard");
-                Ok(saved.path)
+                let name = saved.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let warn = if saved.plugin_failures.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (プラグイン失敗 {}件)", saved.plugin_failures.len())
+                };
+                Ok(format!("保存＆コピー完了: {name}{warn}"))
             });
             let _ = tx.send(result.map_err(|e| e.to_string()));
         });
         self.saving = Some(rx);
-        self.note = Some("saving".into());
+        self.note = Some("保存中...".into());
+    }
+
+    /// Renders with plugins and copies to clipboard without saving a file.
+    pub fn copy_only(&mut self, host: Option<Arc<Host>>, pipeline_cfg: PipelineConfig) {
+        if self.saving.is_some() {
+            return;
+        }
+        let frame = self.session.frames[self.selected].clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let pipeline = resolve_pipeline(host.as_deref(), &pipeline_cfg);
+            let result = marin_capture::render_with(&frame, &pipeline).and_then(|(image, failures)| {
+                for f in &failures {
+                    eprintln!("marin: plugin step {} failed: {}", f.step, f.error);
+                }
+                marin_capture::copy_to_clipboard(&image)?;
+                println!("capture: copied to clipboard");
+                Ok("クリップボードにコピーしました".to_owned())
+            });
+            let _ = tx.send(result.map_err(|e| e.to_string()));
+        });
+        self.saving = Some(rx);
+        self.note = Some("コピー中...".into());
     }
 
     /// Releases every GPU image the picker holds.
@@ -101,49 +141,177 @@ impl Picker {
         }
         if let Some(Ok(result)) = self.saving.as_ref().map(|rx| rx.try_recv()) {
             self.note = Some(match result {
-                Ok(path) => format!("saved and copied {}", path.file_name().unwrap_or_default().to_string_lossy()),
+                Ok(msg) => msg,
                 Err(e) => {
                     eprintln!("marin: capture: {e}");
-                    format!("save failed: {e}")
+                    format!("保存失敗: {e}")
                 }
             });
             self.saving = None;
         }
     }
 
-    pub fn render(&mut self, window: &mut Window) -> impl IntoElement + use<> {
+    pub fn render(&mut self, format: Format, window: &mut Window, cx: &mut Context<Marin>) -> AnyElement {
         self.sync(window);
         let preview = self.preview.as_ref().map(|(_, p)| (p.image.clone(), p.aspect));
+        let selected = self.selected;
+        let total = self.session.frames.len();
+        let pts = self.session.frames[selected].pts.ticks();
+        let busy = self.saving.is_some();
+
         let thumbs = self.strip_range().map(|i| {
             let picture = &self.thumbs[&i];
             let image = (picture.image.clone(), picture.aspect);
+            let is_sel = i == selected;
             div()
-                .w(px(128.))
-                .h(px(72.))
+                .id(("thumb", i))
+                .w(px(124.))
+                .h(px(70.))
                 .flex_none()
+                .rounded(px(R_SM))
+                .overflow_hidden()
+                .cursor_pointer()
                 .border_2()
-                .border_color(if i == self.selected { rgb(0x4a90e2) } else { rgb(0x202020) })
+                .border_color(theme::c(if is_sel { ACCENT } else { BORDER }))
+                .when(!is_sel, |d| d.opacity(0.7).hover(|d| d.opacity(1.0).border_color(theme::c(FILL_HOVER))))
+                .on_click(cx.listener(move |this, _, _, _| this.step_picker(Move::Index(i))))
                 .child(image_canvas(Some(image)))
         });
-        let frame = &self.session.frames[self.selected];
-        let status = format!(
-            "field {}/{}  pts {}  ←/→ 1 field  PgUp/PgDn 1 s  Enter save + copy  Esc back{}",
-            self.selected + 1,
-            self.session.frames.len(),
-            frame.pts.ticks(),
-            self.note.as_ref().map(|n| format!("  ·  {n}")).unwrap_or_default(),
-        );
-        div()
-            .flex_1()
-            .min_w_0()
-            .overflow_hidden()
-            .h_full()
+
+        let top_bar = div()
+            .flex_none()
+            .h(px(48.))
+            .px(px(16.))
+            .pl(px(if cfg!(target_os = "macos") { 78. } else { 16. }))
+            .bg(theme::c(0x0B0C10E6))
+            .border_b_1()
+            .border_color(theme::c(BORDER))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(theme::icon(Icon::Camera, 16., ACCENT))
+                    .child(div().text_size(px(BODY)).font_weight(FontWeight::SEMIBOLD).text_color(theme::c(TEXT)).child("キャプチャ"))
+                    .child(
+                        div()
+                            .px(px(8.))
+                            .py(px(2.))
+                            .rounded_full()
+                            .bg(theme::c(FILL))
+                            .text_size(px(CAPTION))
+                            .text_color(theme::c(TEXT_2))
+                            .child(format!("{} / {}  ·  PTS {}", selected + 1, total, pts)),
+                    )
+                    .child(
+                        div()
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded_full()
+                            .bg(theme::c(FILL))
+                            .text_size(px(CAPTION))
+                            .text_color(theme::c(TEXT_2))
+                            .child(format.extension().to_uppercase()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .children(self.note.clone().map(|n| {
+                        let color = if n.contains("失敗") { WARN } else { ACCENT };
+                        div().text_size(px(SMALL)).text_color(theme::c(color)).child(SharedString::from(n))
+                    }))
+                    .child(theme::icon_button("picker-close", Icon::Close, 30.).on_click(cx.listener(|this, _, window, _| {
+                        this.close_capture(window);
+                    }))),
+            );
+
+        let controls = div()
+            .flex_none()
+            .px(px(16.))
+            .py(px(10.))
+            .bg(theme::c(0x0B0C10F2))
+            .border_t_1()
+            .border_color(theme::c(BORDER))
             .flex()
             .flex_col()
-            .child(div().flex_1().min_h_0().child(image_canvas(preview)))
-            .child(div().h(px(84.)).flex_none().overflow_hidden().flex().flex_row().justify_center().items_center().gap_1().bg(rgb(0x101010)).children(thumbs))
-            .child(div().px_2().py_1().bg(rgb(0x101010)).text_color(rgb(0xd0d0d0)).text_xs().child(status))
+            .gap(px(10.))
+            .child(div().h(px(76.)).overflow_hidden().flex().flex_row().justify_center().items_center().gap(px(6.)).children(thumbs))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(theme::button("step-back-s", "-1秒", Some(Icon::ChevronsLeft), false).on_click(cx.listener(|this, _, _, _| {
+                                this.step_picker(Move::Second(-1));
+                            })))
+                            .child(theme::button("step-back-f", "-1F", Some(Icon::ChevronLeft), false).on_click(cx.listener(|this, _, _, _| {
+                                this.step_picker(Move::Frame(-1));
+                            })))
+                            .child(theme::button("step-fwd-f", "+1F", Some(Icon::ChevronRight), false).on_click(cx.listener(|this, _, _, _| {
+                                this.step_picker(Move::Frame(1));
+                            })))
+                            .child(theme::button("step-fwd-s", "+1秒", Some(Icon::ChevronsRight), false).on_click(cx.listener(|this, _, _, _| {
+                                this.step_picker(Move::Second(1));
+                            }))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                theme::button("picker-copy", "コピーのみ", Some(Icon::Copy), false)
+                                    .when(busy, |d| d.opacity(0.5))
+                                    .on_click(cx.listener(|this, _, _, _| this.copy_capture())),
+                            )
+                            .child(
+                                theme::button("picker-save", "保存してコピー", Some(Icon::Save), true)
+                                    .when(busy, |d| d.opacity(0.5))
+                                    .on_click(cx.listener(|this, _, _, _| this.save_capture())),
+                            ),
+                    ),
+            );
+
+        div()
+            .absolute()
+            .inset_0()
+            .bg(theme::c(0x090A0EFF))
+            .flex()
+            .flex_col()
+            .child(top_bar)
+            .child(div().flex_1().min_h_0().p(px(8.)).rounded(px(R_MD)).child(image_canvas(preview)))
+            .child(controls)
+            .into_any_element()
     }
+}
+
+fn resolve_pipeline(host: Option<&Host>, cfg: &PipelineConfig) -> Pipeline {
+    let Some(host) = host else { return Pipeline::default() };
+    if cfg.processors.is_empty() && cfg.enrichers.is_empty() && cfg.sinks.is_empty() {
+        return Pipeline::default();
+    }
+    let (pipeline, errors) = host.pipeline(cfg);
+    for e in errors {
+        eprintln!("marin: plugin pipeline resolve failed: {e}");
+    }
+    pipeline
 }
 
 fn image_canvas(image: Option<(std::sync::Arc<gpui::RenderImage>, f32)>) -> impl IntoElement {
