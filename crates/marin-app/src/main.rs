@@ -96,6 +96,9 @@ struct Marin {
     current: Option<Picture>,
     focus: FocusHandle,
     meter: Meter,
+    /// Process start. Startup log lines say how long after it they happened.
+    launched: Instant,
+    first_shown: bool,
 }
 
 impl Marin {
@@ -106,7 +109,7 @@ impl Marin {
             let _ = window.drop_image(old.image);
         }
         let source = self.origin.source();
-        println!("tune: start {}", source.describe());
+        println!("tune: start {} at {} ms after launch", source.describe(), self.launched.elapsed().as_millis());
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(Tuned::start(source));
@@ -243,6 +246,10 @@ impl Render for Marin {
         if let Some(tuned) = &self.tuned {
             if let Some(due) = tuned.player.frame_for_display() {
                 fresh = true;
+                if !self.first_shown {
+                    self.first_shown = true;
+                    println!("frame: first shown {} ms after launch", self.launched.elapsed().as_millis());
+                }
                 self.meter.frame(due.pts, due.clock, due.epoch, due.dropped);
                 if let Some(old) = self.current.replace(due.frame) {
                     // Every frame is a new atlas texture; without this the atlas keeps them all.
@@ -368,6 +375,7 @@ fn open_origin(args: &Args) -> Result<Origin, String> {
 }
 
 fn main() {
+    let launched = Instant::now();
     let (origin, out_dir) = parse_args().and_then(|args| Ok((open_origin(&args)?, args.out))).unwrap_or_else(|e| {
         eprintln!("marin: {e}");
         std::process::exit(1);
@@ -397,7 +405,7 @@ fn main() {
             cx.new(|cx| {
                 let focus = cx.focus_handle();
                 window.focus(&focus, cx);
-                let mut marin = Marin { origin, out_dir, mode: Mode::Watching, tuned: None, tuning: None, status: None, current: None, focus, meter: Meter::new() };
+                let mut marin = Marin { origin, out_dir, mode: Mode::Watching, tuned: None, tuning: None, status: None, current: None, focus, meter: Meter::new(), launched, first_shown: false };
                 marin.tune(window);
                 marin
             })
