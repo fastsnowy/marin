@@ -98,6 +98,8 @@ pub struct Settings {
     pub mirakurun: Option<String>,
     /// Where captures go; `None` is `~/Pictures/marin` unless `--out` says otherwise.
     pub capture_dir: Option<PathBuf>,
+    /// Where recordings go; `None` is `~/Movies/marin` (macOS) or `~/Videos/marin`.
+    pub record_dir: Option<PathBuf>,
     /// Relative path template for saved captures, parsed where used.
     pub file_name_template: String,
     pub format: Format,
@@ -176,6 +178,7 @@ impl Default for Settings {
         Settings {
             mirakurun: None,
             capture_dir: None,
+            record_dir: None,
             file_name_template: marin_capture::DEFAULT_TEMPLATE.to_owned(),
             format: Format::Png,
             jpeg_quality: DEFAULT_JPEG_QUALITY,
@@ -267,6 +270,7 @@ mod tests {
         assert_eq!(partial.capture_size, CaptureSize::Fhd);
         assert!(partial.copy_on_save);
         assert_eq!(partial.buffer_dir, None);
+        assert_eq!(partial.record_dir, None);
         assert_eq!(partial.seek_step_secs, DEFAULT_SEEK_STEP_SECS);
         assert_eq!(partial.controls_hide_ms, DEFAULT_CONTROLS_HIDE_MS);
     }

@@ -32,6 +32,11 @@ pub fn capture_dir(cx: &App) -> PathBuf {
     resolve_capture_dir(prefs.out_override.as_ref(), prefs.settings.capture_dir.as_ref())
 }
 
+/// Where recordings go: the saved folder, else `record::default_dir`.
+pub fn record_dir(cx: &App) -> PathBuf {
+    get(cx).record_dir.clone().unwrap_or_else(crate::record::default_dir)
+}
+
 /// Whether `--out` decides the capture folder for this run.
 pub fn capture_dir_overridden(cx: &App) -> bool {
     cx.global::<Prefs>().out_override.is_some()

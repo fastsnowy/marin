@@ -25,6 +25,7 @@ use crate::plugin_ui::{self, PluginForms};
 use crate::plugins::{self, Plugins};
 use crate::prefs::{self, Prefs};
 use crate::prefs_ui::{self, CaptureFields, Probe};
+use crate::record;
 use crate::search::SearchField;
 use crate::theme::{self, ACCENT, BODY, BORDER, CAPTION, FILL, FILL_ACTIVE, FILL_HOVER, R_MD, R_SM, SMALL, TEXT, TEXT_2, TEXT_3, TITLE, WARN};
 use crate::timeshift;
@@ -83,6 +84,7 @@ pub struct SettingsWindow {
     marin: WeakEntity<Marin>,
     mirakurun_field: Entity<SearchField>,
     buffer_dir_field: Entity<SearchField>,
+    record_dir_field: Entity<SearchField>,
     template_field: Entity<SearchField>,
     connection: Probe,
     capture: CaptureFields,
@@ -169,9 +171,11 @@ impl SettingsWindow {
         let settings = prefs::get(cx);
         let mirakurun = settings.mirakurun.clone().or(playing).unwrap_or_default();
         let buffer_dir = settings.buffer_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+        let record_dir = settings.record_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
         let template_initial = settings.file_name_template.clone();
         let mirakurun_field = cx.new(|cx| SearchField::with_initial(mirakurun, "http://localhost:40772", cx));
         let buffer_dir_field = cx.new(|cx| SearchField::with_initial(buffer_dir, std::env::temp_dir().display().to_string(), cx));
+        let record_dir_field = cx.new(|cx| SearchField::with_initial(record_dir, record::default_dir().display().to_string(), cx));
         let template_field = cx.new(|cx| SearchField::with_initial(template_initial, DEFAULT_TEMPLATE, cx));
         let template_obs = cx.observe(&template_field, |this, field, cx| {
             let raw = field.read(cx).query().to_owned();
@@ -200,6 +204,7 @@ impl SettingsWindow {
             marin,
             mirakurun_field,
             buffer_dir_field,
+            record_dir_field,
             template_field,
             connection: Probe::Idle,
             capture: CaptureFields::new(cx),
@@ -526,12 +531,31 @@ impl SettingsWindow {
             })
     }
 
+    fn apply_record_dir(&self, cx: &mut App) {
+        let raw = self.record_dir_field.read(cx).query().trim().to_owned();
+        prefs::edit(cx, |s| s.record_dir = (!raw.is_empty()).then(|| PathBuf::from(raw)));
+    }
+
     fn render_capture_page(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let record_in_use = format!("使用中: {}", prefs::record_dir(cx).display());
         div()
             .flex()
             .flex_col()
             .gap(px(18.))
             .child(prefs_ui::capture_section(&self.capture, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(prefs_ui::label("録画保存先"))
+                    .child(
+                        prefs_ui::folder_row(&self.record_dir_field, "record-dir-browse", "録画保存先フォルダを選択", |s, path| s.record_dir = Some(path)).child(
+                            theme::button("record-dir-apply", "適用", Some(Icon::Check), true).on_click(cx.listener(|this, _, _, cx| this.apply_record_dir(cx))),
+                        ),
+                    )
+                    .child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).truncate().child(record_in_use)),
+            )
             .child(
                 div()
                     .pt(px(12.))
