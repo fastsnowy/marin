@@ -9,3 +9,7 @@ marin-source = { path = "../marin-source" }
 
 [dev-dependencies]
 serde_json = "1.0.154"
+
+[[example]]
+name = "measure-guide"
+path = "examples/measure.rs"

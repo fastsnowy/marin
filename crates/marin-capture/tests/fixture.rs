@@ -7,7 +7,10 @@ use std::process::Command;
 use std::time::Duration;
 
 use marin_buffer::{RingBuffer, Writer};
-use marin_capture::{Error, Format, Meta, Session, Target, file_name, open_session, save, save_with};
+use marin_capture::{
+    Error, Format, Meta, Session, Target, decode_frame, file_name, open_preview_session,
+    open_session, save, save_with,
+};
 use marin_plugin_host::Pipeline;
 use marin_core::{Pts90k, VideoFrame};
 use marin_ts::PACKET_LEN;
@@ -312,4 +315,88 @@ fn a_stream_with_a_tot_dates_the_field_and_names_the_file_by_it() {
     let name = file_name(&meta, target, jiff::Timestamp::UNIX_EPOCH, marin_capture::Format::Png);
     let want = format!("マリンテレビ_20261205_210005_{}.png", target.ticks() / 90);
     assert_eq!(name.file_name().unwrap().to_str().unwrap(), want);
+}
+
+fn plane_bytes(f: &VideoFrame) -> usize {
+    f.planes.iter().map(|p| p.data.len()).sum()
+}
+
+#[test]
+fn preview_session_matches_full_session_metadata_at_quarter_byte_size() {
+    let raw = fixture();
+    let pts0 = first_pts(&buffer("preview-plain", 1).1);
+    let start: jiff::Timestamp = "2026-12-05T21:00:00+09:00".parse().unwrap();
+    let ts = marin_ts::fixture::inject_tot(&raw, pts0, start).unwrap();
+    let (_w, buf, len) = buffer_of("preview", &ts, 1);
+
+    let target = Target {
+        pts: field_pts(pts0, 301),
+        read_before: len,
+    };
+    let full = open_session(&buf, target, WINDOW).unwrap();
+    let preview = open_preview_session(&buf, target, WINDOW).unwrap();
+
+    assert_eq!(preview.frames.len(), full.frames.len());
+    assert_eq!(preview.selected, full.selected);
+    assert_eq!(
+        preview.broadcast_time(preview.selected),
+        full.broadcast_time(full.selected)
+    );
+    assert_eq!(preview.broadcast_time(0), full.broadcast_time(0));
+    assert_eq!(
+        preview.broadcast_time(preview.frames.len() - 1),
+        full.broadcast_time(full.frames.len() - 1)
+    );
+
+    let mut full_bytes = 0usize;
+    let mut preview_bytes = 0usize;
+    for (p, f) in preview.frames.iter().zip(&full.frames) {
+        assert_eq!(p.pts, f.pts);
+        assert_eq!(p.sar, f.sar);
+        assert_eq!(p.color, f.color);
+        assert_eq!(p.width, (f.width / 2) & !1);
+        assert_eq!(p.height, (f.height / 2) & !1);
+        assert_eq!(p.width % 2, 0);
+        assert_eq!(p.height % 2, 0);
+        full_bytes += packed_yuv(f).len();
+        preview_bytes += plane_bytes(p);
+    }
+    assert_eq!(preview_bytes * 4, full_bytes);
+}
+
+#[test]
+fn decode_frame_is_byte_for_byte_identical_to_open_session() {
+    let (_w, buf, len) = buffer("decode-frame", 1);
+    let pts0 = first_pts(&buf);
+    let target = Target {
+        pts: field_pts(pts0, 301),
+        read_before: len,
+    };
+    let full = open_session(&buf, target, WINDOW).unwrap();
+    let preview = open_preview_session(&buf, target, WINDOW).unwrap();
+
+    // Check selected, neighbours, and frames across the session (including after the original
+    // target PTS). Index 0 sits on open_session's own start keyframe (no prior bwdif frame),
+    // whereas decode_frame steps back one GOP when on a keyframe boundary for full bwdif context.
+    for idx in [
+        2,
+        full.selected - 1,
+        full.selected,
+        full.selected + 1,
+        full.frames.len() - 1,
+    ] {
+        let expected = &full.frames[idx];
+        let decoded = decode_frame(
+            &buf,
+            Target {
+                pts: expected.pts,
+                read_before: preview.read_before(),
+            },
+        )
+        .unwrap();
+        assert!(
+            decoded == *expected,
+            "frame index {idx} must be byte-for-byte identical"
+        );
+    }
 }

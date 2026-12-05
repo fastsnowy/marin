@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use jiff::{SignedDuration, Timestamp};
 use marin_buffer::{AtEnd, ReadError, RingBuffer};
-use marin_core::{Pts90k, VideoFrame};
+use marin_core::{Plane, Pts90k, VideoFrame};
 use marin_ts::{IndexEntry, StreamIndex};
 
 pub use save::{
@@ -35,9 +35,17 @@ pub struct Session {
     pub selected: usize,
     /// Broadcast time of the target, when the stream carries a TOT.
     target_time: Option<Timestamp>,
+    /// Upper buffer offset bound covering every frame in `frames`, suitable as `Target::read_before`
+    /// when re-decoding a selected frame at full resolution via [`decode_frame`].
+    read_before: u64,
 }
 
 impl Session {
+    /// Upper buffer offset bound covering every frame in this session, for [`decode_frame`].
+    pub fn read_before(&self) -> u64 {
+        self.read_before
+    }
+
     /// Broadcast time of `frames[i]`, from the stream's TOT.
     pub fn broadcast_time(&self, i: usize) -> Option<Timestamp> {
         let ticks = self.frames[i].pts.since(self.frames[self.selected].pts);
@@ -123,6 +131,51 @@ pub fn open_session(
     target: Target,
     window: Duration,
 ) -> Result<Session, Error> {
+    open_session_with(buffer, target, window, |frame| frame)
+}
+
+/// Like [`open_session`], but downsamples each decoded frame to half width and half height as it
+/// arrives, reducing session memory by ~75% for interactive scrubbing. Use [`decode_frame`] to
+/// decode the chosen field at full resolution when saving or copying.
+pub fn open_preview_session(
+    buffer: &RingBuffer,
+    target: Target,
+    window: Duration,
+) -> Result<Session, Error> {
+    open_session_with(buffer, target, window, downsample_half)
+}
+
+/// Decodes only the GOP containing `target.pts` at full resolution, returning the exact
+/// [`VideoFrame`] for `target.pts`.
+pub fn decode_frame(buffer: &RingBuffer, target: Target) -> Result<VideoFrame, Error> {
+    // Step back at least one coded frame so bwdif has temporal context even when `target.pts`
+    // sits directly on a keyframe boundary.
+    let start = buffer.with_index(|index| start_point(index, &target, MAX_FRAME_TICKS))?;
+    let mut found: Option<VideoFrame> = None;
+    let mut prev_pts: Option<Pts90k> = None;
+    marin_media::decode_video(buffer.stream(start.offset, AtEnd::Stop)?, |frame| {
+        if frame.pts.since(start.pts) < 0 {
+            return true;
+        }
+        if prev_pts.is_some_and(|last| frame.pts.since(last).abs() > MAX_STEP_TICKS) {
+            return false;
+        }
+        prev_pts = Some(frame.pts);
+        if frame.pts == target.pts {
+            found = Some(frame);
+            return false;
+        }
+        frame.pts.since(target.pts) <= MAX_FRAME_TICKS
+    })?;
+    found.ok_or(Error::FrameMissing(target.pts))
+}
+
+fn open_session_with(
+    buffer: &RingBuffer,
+    target: Target,
+    window: Duration,
+    mut transform: impl FnMut(VideoFrame) -> VideoFrame,
+) -> Result<Session, Error> {
     let window_ticks = (window.as_secs_f64() * Pts90k::HZ as f64) as i64;
     wait_for_window(buffer, target.pts, window_ticks, window * 2);
     let (start, target_time) = buffer.with_index(|index| {
@@ -147,18 +200,78 @@ pub fn open_session(
         {
             return false;
         }
-        frames.push(frame);
+        frames.push(transform(frame));
         frames.len() < cap
     })?;
     let selected = frames
         .iter()
         .position(|f| f.pts == target.pts)
         .ok_or(Error::FrameMissing(target.pts))?;
+    let last_pts = frames.last().expect("selected is in bounds").pts;
+    let read_before = buffer.with_index(|index| {
+        let mut prev_pts = start.pts;
+        let mut end_offset = start.offset.saturating_add(1);
+        for f in index.frames().skip_while(|f| f.offset < start.offset) {
+            if f.pts.since(prev_pts).abs() > MAX_STEP_TICKS {
+                break;
+            }
+            prev_pts = f.pts;
+            if f.pts.since(last_pts) > MAX_FRAME_TICKS {
+                break;
+            }
+            end_offset = end_offset.max(f.offset.saturating_add(1));
+        }
+        end_offset
+    });
     Ok(Session {
         frames,
         selected,
         target_time,
+        read_before,
     })
+}
+
+fn downsample_half(frame: VideoFrame) -> VideoFrame {
+    let out_w = (frame.width as usize / 2) & !1;
+    let out_h = (frame.height as usize / 2) & !1;
+    if out_w == 0 || out_h == 0 {
+        return frame;
+    }
+    let [y, u, v] = &frame.planes;
+    VideoFrame {
+        pts: frame.pts,
+        width: out_w as u32,
+        height: out_h as u32,
+        sar: frame.sar,
+        color: frame.color,
+        planes: [
+            downsample_plane_half(y, out_w, out_h),
+            downsample_plane_half(u, out_w / 2, out_h / 2),
+            downsample_plane_half(v, out_w / 2, out_h / 2),
+        ],
+    }
+}
+
+fn downsample_plane_half(plane: &Plane, out_w: usize, out_h: usize) -> Plane {
+    let mut data = Vec::with_capacity(out_w * out_h);
+    let stride = plane.stride;
+    let src = &plane.data;
+    for y in 0..out_h {
+        let row0 = &src[(y * 2) * stride..];
+        let row1 = &src[(y * 2 + 1) * stride..];
+        for x in 0..out_w {
+            let sx = x * 2;
+            let sum = row0[sx] as u16
+                + row0[sx + 1] as u16
+                + row1[sx] as u16
+                + row1[sx + 1] as u16;
+            data.push(((sum + 2) >> 2) as u8);
+        }
+    }
+    Plane {
+        data,
+        stride: out_w,
+    }
 }
 
 /// Live playback shows pictures soon after they arrive, so the window after the target may still be
