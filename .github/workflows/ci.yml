@@ -54,6 +54,7 @@ jobs:
         run: |
           scripts/make-fixture.sh fixtures/sample.ts
           scripts/make-tot-fixture.sh fixtures/sample.ts fixtures/sample_tot.ts
+          scripts/make-tracks-fixture.sh fixtures/tracks.ts
 
       - name: Run tests
         run: cargo test

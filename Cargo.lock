@@ -3376,7 +3376,9 @@ version = "0.1.0"
 dependencies = [
  "cpal",
  "ffmpeg-next",
+ "marin-caption",
  "marin-core",
+ "marin-ts",
 ]
 
 [[package]]

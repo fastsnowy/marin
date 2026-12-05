@@ -2,17 +2,19 @@
 //! thread (decodes MPEG-2, deinterlaces with bwdif, converts to `VideoFrame`), and the field
 //! decoder they share with one-shot decoding.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use ffmpeg_next::{self as ffmpeg, ChannelLayout, Packet, Rational, Rescale, decoder, filter, format, frame, media};
 use marin_core::{ColorInfo, ColorMatrix, ColorRange, Plane, Pts90k, VideoFrame};
+use marin_ts::Pid;
 
-use crate::Shared;
 use crate::startup::Mark;
 use crate::sync::{Continuity, Stamp};
+use crate::tracks::{DualMono, Known, Selection, Tracks, adts_dual_mono};
+use crate::{PmtWatch, Shared};
 
 /// Demux reads ahead until audio has this much queued and video this many packets.
 const AUDIO_AHEAD_MS: u32 = 300;
@@ -43,8 +45,8 @@ fn first_stream(input: &format::context::Input, kind: media::Type) -> Result<for
     input.streams().find(|s| s.parameters().medium() == kind).ok_or(ffmpeg::Error::StreamNotFound)
 }
 
-pub(crate) fn select_video(input: &format::context::Input) -> Result<VideoInput, ffmpeg::Error> {
-    let v = first_stream(input, media::Type::Video)?;
+pub(crate) fn open_video(input: &format::context::Input, index: usize) -> Result<VideoInput, ffmpeg::Error> {
+    let v = input.stream(index).ok_or(ffmpeg::Error::StreamNotFound)?;
     Ok(VideoInput {
         index: v.index(),
         decoder: ffmpeg::codec::Context::from_parameters(v.parameters())?.decoder().video()?,
@@ -53,14 +55,28 @@ pub(crate) fn select_video(input: &format::context::Input) -> Result<VideoInput,
     })
 }
 
-pub(crate) fn select_audio(input: &format::context::Input) -> Result<AudioInput, ffmpeg::Error> {
-    let a = first_stream(input, media::Type::Audio)?;
+pub(crate) fn open_audio(input: &format::context::Input, index: usize, dual_mono: DualMono) -> Result<AudioInput, ffmpeg::Error> {
+    let a = input.stream(index).ok_or(ffmpeg::Error::StreamNotFound)?;
+    let params = a.parameters();
+    let decoder = if matches!(params.id(), ffmpeg::codec::Id::AAC | ffmpeg::codec::Id::AAC_LATM) {
+        let codec = ffmpeg::decoder::find(params.id()).ok_or(ffmpeg::Error::DecoderNotFound)?;
+        let mut opts = ffmpeg::Dictionary::new();
+        opts.set("dual_mono_mode", dual_mono.option());
+        ffmpeg::codec::Context::from_parameters(params)?.decoder().open_as_with(codec, opts)?.audio()?
+    } else {
+        ffmpeg::codec::Context::from_parameters(params)?.decoder().audio()?
+    };
     Ok(AudioInput {
         index: a.index(),
-        decoder: ffmpeg::codec::Context::from_parameters(a.parameters())?.decoder().audio()?,
+        decoder,
         time_base: a.time_base(),
         next: None,
     })
+}
+
+pub(crate) fn select_video(input: &format::context::Input) -> Result<VideoInput, ffmpeg::Error> {
+    let index = first_stream(input, media::Type::Video)?.index();
+    open_video(input, index)
 }
 
 fn to_pts90k(ts: i64, time_base: Rational) -> Pts90k {
@@ -94,6 +110,8 @@ pub(crate) enum VideoItem {
     Packet(Packet),
     /// The stream's timestamps jumped back: finish the frames before it and start a new epoch.
     Discontinuity,
+    /// Switch to another video track; the next item is its keyframe.
+    Switch(VideoInput),
 }
 
 /// Compressed video from the demux thread to the video thread.
@@ -170,32 +188,198 @@ impl PacketQueue {
     }
 }
 
+struct DemuxState {
+    tracks: Tracks,
+    known: Known,
+    pmt_version: u64,
+    stream_count: usize,
+    selection: Selection,
+    selection_gen: u64,
+    active_video: (usize, Rational),
+    pending_video: Option<usize>,
+    active_dual_mono: DualMono,
+    captions: HashMap<usize, (Pid, Rational, marin_caption::Decoder)>,
+}
+
+impl DemuxState {
+    fn sync_captions(&mut self, input: &format::context::Input) {
+        for c in &self.tracks.captions {
+            if let Some(stream) = input.stream(c.index) {
+                self.captions.entry(c.index).or_insert_with(|| (c.pid, stream.time_base(), marin_caption::Decoder::new()));
+            }
+        }
+    }
+
+    fn refresh_tracks<T>(&mut self, input: &format::context::Input, pmt: &PmtWatch, shared: &Shared<T>, force: bool) -> bool {
+        let pmt_version = pmt.version();
+        let stream_count = input.streams().len();
+        if !force && pmt_version == self.pmt_version && stream_count == self.stream_count {
+            return false;
+        }
+        self.pmt_version = pmt_version;
+        self.stream_count = stream_count;
+        let latest_pmt = pmt.latest();
+        let next = Tracks::read(input, latest_pmt.as_ref(), &self.known);
+        if next == self.tracks {
+            return false;
+        }
+        self.tracks = next.clone();
+        *shared.tracks.lock().unwrap() = next;
+        self.sync_captions(input);
+        true
+    }
+
+    fn apply_selection(
+        &mut self,
+        input: &format::context::Input,
+        audio: &mut AudioInput,
+        resampler: &mut Option<ffmpeg::software::resampling::Context>,
+        audio_continuity: &mut Continuity,
+    ) {
+        if let Some(v) = self.tracks.video_for(self.selection.video) {
+            if v.index == self.active_video.0 {
+                self.pending_video = None;
+            } else {
+                self.pending_video = Some(v.index);
+            }
+        }
+        if let Some(a) = self.tracks.audio_for(self.selection.audio)
+            && (a.index != audio.index || self.selection.dual_mono != self.active_dual_mono)
+        {
+            match open_audio(input, a.index, self.selection.dual_mono) {
+                Ok(next) => {
+                    *audio = next;
+                    self.active_dual_mono = self.selection.dual_mono;
+                    *resampler = None;
+                    *audio_continuity = Continuity::default();
+                }
+                Err(e) => eprintln!("marin-media: audio switch: {e}"),
+            }
+        }
+    }
+}
+
+/// Places a caption PTS in the epoch matching the audio stream's position: if a splice or loop
+/// jumped back on one stream before the other, adjusts by one epoch so the caption lands on the
+/// side of the jump its PTS belongs to.
+pub(crate) fn caption_epoch(audio_epoch: u32, last_audio: Option<Pts90k>, pts: Pts90k) -> u32 {
+    const SPLICE_THRESHOLD: i64 = 3 * Pts90k::HZ as i64;
+    let Some(last) = last_audio else { return audio_epoch };
+    let diff = pts.since(last);
+    if diff < -SPLICE_THRESHOLD {
+        audio_epoch + 1
+    } else if diff > SPLICE_THRESHOLD {
+        audio_epoch.saturating_sub(1)
+    } else {
+        audio_epoch
+    }
+}
+
 /// Audio and video jump back at different packets, so each stream counts its own epochs. A jump
 /// shifts every stream of a program, so the counts agree once both have crossed it.
-pub(crate) fn run_demux<T>(mut input: format::context::Input, video: (usize, Rational), mut audio: AudioInput, shared: Arc<Shared<T>>) {
+pub(crate) fn run_demux<T>(
+    mut input: format::context::Input,
+    pmt: Arc<PmtWatch>,
+    initial_tracks: Tracks,
+    initial_selection: Selection,
+    video: (usize, Rational),
+    mut audio: AudioInput,
+    shared: Arc<Shared<T>>,
+) {
+    let mut state = DemuxState {
+        pmt_version: pmt.version(),
+        stream_count: input.streams().len(),
+        tracks: initial_tracks,
+        known: Known::default(),
+        selection: initial_selection,
+        selection_gen: shared.selection_gen.load(Ordering::Acquire),
+        active_video: video,
+        pending_video: None,
+        active_dual_mono: initial_selection.dual_mono,
+        captions: HashMap::new(),
+    };
+    state.sync_captions(&input);
+
     let mut resampler = None;
     let (mut video_continuity, mut audio_continuity) = (Continuity::default(), Continuity::default());
     let mut audio_epoch = 0;
     let audio_low = || shared.audio.queued_ms() < AUDIO_AHEAD_MS;
     while shared.packets.wait_for_room(&shared.stop, audio_low) {
+        let mut need_apply = state.refresh_tracks(&input, &pmt, &shared, false);
+        let sel_gen = shared.selection_gen.load(Ordering::Acquire);
+        if sel_gen != state.selection_gen {
+            state.selection_gen = sel_gen;
+            state.selection = *shared.selection.lock().unwrap();
+            need_apply = true;
+        }
+        if need_apply {
+            state.apply_selection(&input, &mut audio, &mut resampler, &mut audio_continuity);
+        }
+
         let Some(packet) = read_packet(&mut input) else { break };
-        if packet.stream() == video.0 {
-            let pts = packet.pts().map_or(0, |t| to_pts90k(t, video.1).ticks());
+
+        if state.refresh_tracks(&input, &pmt, &shared, false) {
+            state.apply_selection(&input, &mut audio, &mut resampler, &mut audio_continuity);
+        }
+
+        let stream_index = packet.stream();
+        if state.pending_video == Some(stream_index) && packet.is_key() {
+            match open_video(&input, stream_index) {
+                Ok(v) => {
+                    state.active_video = (v.index, v.time_base);
+                    state.pending_video = None;
+                    video_continuity = Continuity::default();
+                    if let Some(t) = packet_time(&packet, v.time_base) {
+                        video_continuity.jumped_back(t);
+                    }
+                    shared.packets.push(VideoItem::Switch(v));
+                    shared.packets.push(VideoItem::Packet(packet));
+                }
+                Err(e) => eprintln!("marin-media: video switch: {e}"),
+            }
+            continue;
+        }
+
+        if stream_index == state.active_video.0 {
+            let pts = packet.pts().map_or(0, |t| to_pts90k(t, state.active_video.1).ticks());
             shared.startup.mark_with(Mark::FirstVideoPacket, format_args!("pts={pts}"));
             if packet.is_key() {
                 shared.startup.mark_with(Mark::FirstKeyframe, format_args!("pts={pts}"));
             }
-            if packet_time(&packet, video.1).is_some_and(|t| video_continuity.jumped_back(t)) {
+            if packet_time(&packet, state.active_video.1).is_some_and(|t| video_continuity.jumped_back(t)) {
                 shared.packets.push(VideoItem::Discontinuity);
             }
             shared.packets.push(VideoItem::Packet(packet));
-        } else if packet.stream() == audio.index {
-            if packet_time(&packet, audio.time_base).is_some_and(|t| audio_continuity.jumped_back(t)) {
-                audio.decoder.flush();
-                audio.next = None;
-                audio_epoch += 1;
+        } else if state.tracks.audio.iter().any(|a| a.index == stream_index) {
+            if let Some(dm) = packet.data().and_then(adts_dual_mono)
+                && state.known.set_dual_mono(stream_index, dm)
+            {
+                state.refresh_tracks(&input, &pmt, &shared, true);
             }
-            decode_audio(&mut audio, audio_epoch, &packet, &mut resampler, &shared);
+            if stream_index == audio.index {
+                if packet_time(&packet, audio.time_base).is_some_and(|t| audio_continuity.jumped_back(t)) {
+                    audio.decoder.flush();
+                    audio.next = None;
+                    audio_epoch += 1;
+                }
+                decode_audio(&mut audio, audio_epoch, &packet, &mut resampler, &shared);
+            }
+        } else if let Some((pid, tb, dec)) = state.captions.get_mut(&stream_index) {
+            let Some(data) = packet.data() else { continue };
+            let (pid, tb) = (*pid, *tb);
+            let decoded = dec.decode(data);
+            let langs_changed = state.known.set_languages(stream_index, dec.languages());
+            if !decoded.is_empty()
+                && let Some(pts) = packet.pts().or(packet.dts()).map(|ts| to_pts90k(ts, tb)).or(audio_continuity.last())
+            {
+                let epoch = caption_epoch(audio_epoch, audio_continuity.last(), pts);
+                for cap in decoded {
+                    shared.captions.push(pid, cap.language, Stamp { epoch, pts }, cap.screen);
+                }
+            }
+            if langs_changed {
+                state.refresh_tracks(&input, &pmt, &shared, true);
+            }
         }
     }
     shared.packets.finish();
@@ -317,6 +501,13 @@ impl FieldDecoder {
         self.receive(out)
     }
 
+    /// Switches to another video stream's decoder and resets the deinterlacer so the next
+    /// keyframe rebuilds it for the new stream's size and aspect ratio.
+    pub fn switch(&mut self, input: VideoInput) {
+        self.input = input;
+        self.deint = None;
+    }
+
     /// Drains the decoder and the deinterlacer, then resets both, so decoding can carry on after a
     /// discontinuity without the deinterlacer pairing fields from either side of it.
     pub fn finish(&mut self, out: &mut impl FnMut(VideoFrame) -> bool) -> bool {
@@ -368,9 +559,17 @@ impl<T, F: FnMut(VideoFrame) -> T> VideoThread<T, F> {
             // Time spent presenting and waiting for queue space, which is not decoding.
             let mut excluded = Duration::ZERO;
             let mut out = |frame| deliver(&mut present, &shared, epoch, frame, &mut excluded);
-            let more = match &item {
-                VideoItem::Packet(packet) => fields.decode(packet, &mut out),
-                VideoItem::Discontinuity => fields.finish(&mut out),
+            let mut bumped_epoch = false;
+            let more = match item {
+                VideoItem::Packet(packet) => fields.decode(&packet, &mut out),
+                VideoItem::Discontinuity => {
+                    bumped_epoch = true;
+                    fields.finish(&mut out)
+                }
+                VideoItem::Switch(input) => {
+                    fields.switch(input);
+                    true
+                }
             };
             if fields.decoded > 0 {
                 shared.startup.mark(Mark::FirstDecoded);
@@ -380,7 +579,7 @@ impl<T, F: FnMut(VideoFrame) -> T> VideoThread<T, F> {
             if !more {
                 return;
             }
-            if let VideoItem::Discontinuity = item {
+            if bumped_epoch {
                 epoch += 1;
             }
         }
@@ -452,4 +651,23 @@ fn color_info(f: &frame::Video) -> ColorInfo {
     };
     let range = if f.color_range() == Range::JPEG { ColorRange::Full } else { ColorRange::Limited };
     ColorInfo { matrix, range }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caption_epoch_follows_audio_across_splices() {
+        let hz = Pts90k::HZ;
+        // Normal playback: caption slightly ahead or behind audio stays in the same epoch.
+        assert_eq!(caption_epoch(0, Some(Pts90k::new(5 * hz)), Pts90k::new(6 * hz)), 0);
+        assert_eq!(caption_epoch(0, Some(Pts90k::new(5 * hz)), Pts90k::new(4 * hz)), 0);
+        // Caption jumped back to the start of a loop before audio did.
+        assert_eq!(caption_epoch(0, Some(Pts90k::new(11 * hz)), Pts90k::new(2 * hz)), 1);
+        // Audio already jumped back to epoch 1 while a trailing caption from epoch 0 arrived.
+        assert_eq!(caption_epoch(1, Some(Pts90k::new(hz)), Pts90k::new(11 * hz)), 0);
+        // First caption arrives only after audio already looped to epoch 1.
+        assert_eq!(caption_epoch(1, Some(Pts90k::new(2 * hz)), Pts90k::new(2 * hz)), 1);
+    }
 }

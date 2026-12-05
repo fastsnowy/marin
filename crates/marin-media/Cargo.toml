@@ -7,4 +7,6 @@ license.workspace = true
 [dependencies]
 cpal = "0.18"
 ffmpeg-next.workspace = true
+marin-caption = { path = "../marin-caption" }
 marin-core = { path = "../marin-core" }
+marin-ts = { path = "../marin-ts" }
