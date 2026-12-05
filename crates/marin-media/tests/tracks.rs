@@ -173,3 +173,85 @@ fn opens_stream_when_pat_and_pmt_arrive_after_leading_padding() {
     }
     assert_eq!(first_size, Some((1440, 1080)));
 }
+
+/// Simulates minimizing or hiding the player window for ~2 seconds while audio keeps playing, then
+/// restoring the window. Playback must jump straight to the current audio clock instead of fast-
+/// forwarding through the queued video backlog.
+#[test]
+fn resuming_display_after_hidden_window_skips_stale_backlog_without_fast_forward() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let present_calls = Arc::new(AtomicUsize::new(0));
+    let counter = present_calls.clone();
+    let file = File::open(fixture("sample.ts")).expect("fixtures/sample.ts missing; run scripts/make-fixture.sh");
+    let player = match Player::open(file, Startup::new(Instant::now()), Selection::default(), move |frame| {
+        counter.fetch_add(1, Ordering::Relaxed);
+        frame.pts
+    }) {
+        Ok(player) => {
+            player.set_volume(0.0);
+            player
+        }
+        Err(marin_media::Error::Audio(msg)) => {
+            eprintln!("skipping playback test (no audio device: {msg})");
+            return;
+        }
+        Err(e) => panic!("Player::open failed: {e}"),
+    };
+
+    // Start playback and confirm the audio clock is ticking.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut started_due = 0;
+    while Instant::now() < deadline && started_due < 3 {
+        if let Some(due) = player.frame_for_display()
+            && due.clock.is_some()
+        {
+            started_due += 1;
+        }
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    assert!(started_due >= 3, "playback never started advancing");
+    let clock_at_hide = player.clock().expect("clock running");
+    let presents_at_hide = present_calls.load(Ordering::Relaxed);
+
+    // Simulate a minimized/occluded window: UI stops calling frame_for_display() while audio runs.
+    std::thread::sleep(Duration::from_secs(2));
+    let clock_at_restore = player.clock().expect("clock still running");
+    let advanced_ms = clock_at_restore.since(clock_at_hide) / 90;
+    assert!(advanced_ms >= 1500, "audio clock should keep advancing while hidden, advanced only {advanced_ms} ms");
+
+    // Simulate restoring the window: poll at ~60 Hz and measure how many stale frames appear before
+    // playback resynchronizes to the audio clock.
+    let mut stale_frames = 0usize;
+    let mut first_synced_tick = None;
+    let mut lag_trace_ms = Vec::new();
+    for tick in 0..45 {
+        if let Some(due) = player.frame_for_display()
+            && let Some(clock) = due.clock
+        {
+            let lag_ms = clock.since(due.pts) / 90;
+            lag_trace_ms.push((tick, lag_ms));
+            if lag_ms > 350 {
+                stale_frames += 1;
+            } else if first_synced_tick.is_none() {
+                first_synced_tick = Some(tick);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    let presents_during_hide_and_restore = present_calls.load(Ordering::Relaxed) - presents_at_hide;
+
+    assert!(
+        stale_frames <= 1,
+        "expected at most 1 pre-hide frame on restore, got {stale_frames} stale frames (fast-forward backlog): {lag_trace_ms:?}"
+    );
+    assert!(
+        first_synced_tick.is_some_and(|t| t <= 15),
+        "expected video to resync within 15 display ticks (~240ms), first_synced_tick={first_synced_tick:?}, trace={lag_trace_ms:?}"
+    );
+    assert!(
+        presents_during_hide_and_restore < 80,
+        "expected hidden frames to be skipped instead of presenting every frame (presented {presents_during_hide_and_restore} frames)"
+    );
+}
