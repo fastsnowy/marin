@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "url": {
+      "type": "string",
+      "title": "Eagle API endpoint",
+      "default": "http://localhost:41595/api/item/addFromPath"
+    },
+    "token": { "type": "string", "title": "API token" },
+    "folder_id": { "type": "string", "title": "Folder ID" }
+  }
+}
