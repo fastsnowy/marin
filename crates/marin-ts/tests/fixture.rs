@@ -5,7 +5,8 @@ use std::process::Command;
 
 use jiff::{SignedDuration, Timestamp};
 use marin_core::Pts90k;
-use marin_ts::{PACKET_LEN, Pes, Pid, StreamIndex, TsEvent, TsParser, fixture::inject_tot};
+use marin_ts::fixture::{arib_pmt, first_pmt, inject_tot, insert_pes, private_pes, replace_pmt};
+use marin_ts::{PACKET_LEN, Packet, Pes, Pid, Pmt, StreamIndex, StreamKind, TsEvent, TsParser};
 
 const FRAME_TICKS: i64 = 3003;
 
@@ -36,10 +37,14 @@ fn ffprobe_value<T: std::str::FromStr>(args: &[&str]) -> T {
 }
 
 fn ffprobe(args: &[&str]) -> String {
+    ffprobe_at(&fixture_path(), args)
+}
+
+fn ffprobe_at(path: &std::path::Path, args: &[&str]) -> String {
     let out = Command::new("ffprobe")
         .args(["-v", "error"])
         .args(args)
-        .arg(fixture_path())
+        .arg(path)
         .output()
         .expect("ffprobe must be on PATH");
     assert!(
@@ -295,4 +300,182 @@ fn psi_packets_let_a_parser_started_mid_stream_follow_the_program_at_once() {
     mid.feed(&ts[key.offset as usize..], &mut seen);
     let first = video_pes(&seen)[0];
     assert_eq!((first.pts, first.random_access), (key.pts, true));
+}
+
+const CAPTION: Pid = Pid::new(0x130);
+
+fn pmts(events: &[TsEvent]) -> Vec<&Pmt> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            TsEvent::Pmt(p) => Some(p),
+            _ => None,
+        })
+        .collect()
+}
+
+/// (PID, component tag, kind) of each stream.
+fn streams(pmt: &Pmt) -> Vec<(u16, Option<u8>, StreamKind)> {
+    pmt.streams
+        .iter()
+        .map(|s| (s.pid.value(), s.component_tag, s.kind))
+        .collect()
+}
+
+fn first_video_pts(ts: &[u8]) -> Pts90k {
+    video_pes(&parse(ts))[0].pts.unwrap()
+}
+
+/// A caption PES payload long enough to span two packets.
+fn caption_pes(pts: Pts90k, n: u8) -> Vec<u8> {
+    let payload: Vec<u8> = [0x80, 0xFF, 0xF0, n].into_iter().chain(0..=255).collect();
+    private_pes(pts, &payload)
+}
+
+#[test]
+fn arib_pmt_tags_the_streams_and_adds_a_caption_stream_ffmpeg_recognizes() {
+    let ts = fixture();
+    let pts0 = first_video_pts(&ts);
+    let (pmt_pid, section) = first_pmt(&ts).unwrap();
+    let pmt = arib_pmt(&section, CAPTION, &[], 1).unwrap();
+    let ts = replace_pmt(&ts, pmt_pid, &[(pts0, pmt)]).unwrap();
+    let ts = insert_pes(
+        &ts,
+        CAPTION,
+        &[(pts0.add_ticks(90_000), caption_pes(pts0, 0))],
+    )
+    .unwrap();
+
+    let events = parse(&ts);
+    let pmts = pmts(&events);
+    assert_eq!(pmts.len(), 1);
+    assert_eq!(
+        streams(pmts[0]),
+        [
+            (
+                0x100,
+                Some(0x00),
+                StreamKind::Video(marin_ts::VideoCodec::Mpeg2)
+            ),
+            (0x101, Some(0x10), StreamKind::Audio),
+            (0x130, Some(0x30), StreamKind::Caption),
+        ]
+    );
+
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("arib_pmt.ts");
+    std::fs::write(&path, &ts).unwrap();
+    let probe = ffprobe_at(
+        &path,
+        &[
+            "-show_entries",
+            "stream=id,codec_type,codec_name",
+            "-of",
+            "csv=p=0",
+        ],
+    );
+    assert!(
+        probe.lines().any(|l| l == "arib_caption,subtitle,0x130"),
+        "ffprobe sees the caption stream: {probe}"
+    );
+}
+
+#[test]
+fn replace_pmt_switches_to_the_later_version_at_its_time() {
+    let ts = fixture();
+    let pts0 = first_video_pts(&ts);
+    let (pmt_pid, section) = first_pmt(&ts).unwrap();
+    let audio = Pid::new(0x101);
+    let switch = pts0.add_ticks(4 * 90_000);
+    let versions = [
+        (pts0, arib_pmt(&section, CAPTION, &[audio], 0).unwrap()),
+        (switch, arib_pmt(&section, CAPTION, &[], 1).unwrap()),
+    ];
+    let events = parse(&replace_pmt(&ts, pmt_pid, &versions).unwrap());
+
+    let pmts = pmts(&events);
+    assert_eq!(pmts.len(), 2);
+    assert_eq!(pmts[0].audio_pids(), []);
+    assert_eq!(pmts[1].audio_pids(), [audio]);
+    assert_eq!(streams(pmts[1])[1], (0x101, Some(0x10), StreamKind::Audio));
+    // The parser reports audio only once the PMT lists it, so the first audio PES it reports
+    // arrived just after the switch; its PTS leads arrival by less than ffmpeg's mux delay.
+    let first_audio = events
+        .iter()
+        .find_map(|e| match e {
+            TsEvent::Pes(p) if p.pid == audio => p.pts,
+            _ => None,
+        })
+        .unwrap();
+    let lead = first_audio.since(switch);
+    assert!(
+        (0..90_000).contains(&lead),
+        "first audio PES {lead} ticks after the switch"
+    );
+}
+
+#[test]
+fn insert_pes_puts_each_pes_between_the_pcrs_around_its_time() {
+    let ts = fixture();
+    let pts0 = first_video_pts(&ts);
+    let (pmt_pid, section) = first_pmt(&ts).unwrap();
+    let ts = replace_pmt(
+        &ts,
+        pmt_pid,
+        &[(pts0, arib_pmt(&section, CAPTION, &[], 0).unwrap())],
+    )
+    .unwrap();
+    let pes: Vec<(Pts90k, Vec<u8>)> = (1..=3)
+        .map(|n| {
+            let at = pts0.add_ticks(i64::from(n) * 90_000);
+            (at, caption_pes(at, n))
+        })
+        .collect();
+    let out = insert_pes(&ts, CAPTION, &pes).unwrap();
+    assert_eq!(out.len(), ts.len() + 3 * 2 * PACKET_LEN);
+
+    let starts: Vec<Pes> = parse(&out)
+        .into_iter()
+        .filter_map(|e| match e {
+            TsEvent::Pes(p) if p.pid == CAPTION => Some(p),
+            _ => None,
+        })
+        .collect();
+    let times: Vec<Pts90k> = pes.iter().map(|(at, _)| *at).collect();
+    assert_eq!(
+        starts.iter().map(|p| p.pts.unwrap()).collect::<Vec<_>>(),
+        times
+    );
+
+    let packets: Vec<Packet> = out
+        .as_chunks::<PACKET_LEN>()
+        .0
+        .iter()
+        .filter_map(Packet::parse)
+        .collect();
+    for (start, at) in starts.iter().zip(&times) {
+        let i = start.offset as usize / PACKET_LEN;
+        let before = packets[..i].iter().rev().find_map(|p| p.pcr).unwrap();
+        let after = packets[i..].iter().find_map(|p| p.pcr).unwrap();
+        assert!(
+            at.since(before) >= 0 && after.since(*at) >= 0,
+            "PES at {at:?} sits between PCRs {before:?} and {after:?}"
+        );
+    }
+
+    let caption: Vec<&[u8; PACKET_LEN]> = out
+        .as_chunks::<PACKET_LEN>()
+        .0
+        .iter()
+        .filter(|p| Packet::parse(p).is_some_and(|p| p.pid == CAPTION))
+        .collect();
+    let counters: Vec<u8> = caption.iter().map(|p| p[3] & 0x0F).collect();
+    assert_eq!(counters, (0..6).collect::<Vec<u8>>());
+    let carried: Vec<u8> = caption
+        .iter()
+        .flat_map(|p| Packet::parse(p).unwrap().payload.to_vec())
+        .collect();
+    assert_eq!(
+        carried,
+        pes.iter().flat_map(|(_, p)| p.clone()).collect::<Vec<u8>>()
+    );
 }

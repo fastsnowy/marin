@@ -21,5 +21,9 @@ debug = "line-tables-only"
 [profile.dev.package.yuvutils-rs]
 opt-level = 3
 
+# QuickJS runs pixel-loop frame processors; unoptimized (-O0) it can trip the 2 s plugin deadline in debug builds and CI.
+[profile.dev.package.rquickjs-sys]
+opt-level = 3
+
 [profile.release]
 strip = "symbols"

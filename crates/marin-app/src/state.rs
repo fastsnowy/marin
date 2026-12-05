@@ -109,6 +109,8 @@ pub struct Settings {
     pub copy_on_save: bool,
     pub volume: f32,
     pub muted: bool,
+    /// Whether ARIB closed captions are shown when the broadcast carries them.
+    pub captions: bool,
     /// Timeshift ring buffer size in MiB (clamped to `256..=8192`).
     pub timeshift_buffer_mb: u32,
     /// Directory for the timeshift ring buffer file; `None` uses the system temp dir.
@@ -179,6 +181,7 @@ impl Default for Settings {
             copy_on_save: true,
             volume: 1.0,
             muted: false,
+            captions: false,
             timeshift_buffer_mb: DEFAULT_TIMESHIFT_BUFFER_MB,
             buffer_dir: None,
             seek_step_secs: DEFAULT_SEEK_STEP_SECS,
@@ -243,6 +246,7 @@ mod tests {
         let mut s = Settings {
             format: Format::Jpeg,
             volume: 0.4,
+            captions: true,
             timeshift_buffer_mb: 2048,
             capture_window_ms: 2000,
             ..Settings::default()
@@ -252,6 +256,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<Settings>(&text).unwrap(), s);
         let partial: Settings = serde_json::from_str(r#"{"format":"jpeg"}"#).unwrap();
         assert_eq!(partial, Settings { format: Format::Jpeg, ..Settings::default() });
+        assert!(!partial.captions);
         assert_eq!(partial.timeshift_buffer_mb, DEFAULT_TIMESHIFT_BUFFER_MB);
         assert_eq!(partial.capture_window_ms, DEFAULT_CAPTURE_WINDOW_MS);
         assert_eq!(partial.file_name_template, marin_capture::DEFAULT_TEMPLATE);

@@ -8,6 +8,7 @@
 //! Up/Down switch channels, C opens the capture picker, G opens the programme guide, Esc closes
 //! panels or the picker.
 
+mod captions;
 mod chrome;
 mod cursor;
 mod feed;
@@ -29,6 +30,7 @@ mod setup;
 mod state;
 mod theme;
 mod timeshift;
+mod tracks;
 mod tune;
 mod ui_plugins;
 mod video;
@@ -47,9 +49,10 @@ use gpui::{
 use marin_buffer::RingBuffer;
 use marin_capture::{Meta, Session, Target};
 use marin_guide::{Band, Filter, Guide};
-use marin_media::Startup;
+use marin_media::{Selection, Startup};
 use marin_source::{BaseUrl, Client, Service};
 
+use captions::CaptionCache;
 use feed::Feed;
 use grid::{GuideView, Scroll};
 use jst::now_ms;
@@ -174,6 +177,9 @@ pub struct Marin {
     pub chrome: Chrome,
     pub hover_controls: bool,
     pub channels_open: bool,
+    pub tracks_open: bool,
+    pub selection: Selection,
+    caption_cache: CaptionCache,
     pub channel_band: Band,
     pub dragging_seek: bool,
     pub scrub_fraction: Option<f32>,
@@ -191,6 +197,9 @@ impl Marin {
         self.opening_capture = None;
         self.tuned = None;
         self.seeking = None;
+        self.tracks_open = false;
+        self.selection = Selection::default();
+        self.caption_cache.clear(window);
         if let Some(old) = self.current.take() {
             let _ = window.drop_image(old.image);
         }
@@ -201,10 +210,11 @@ impl Marin {
         let settings = prefs::get(cx);
         let buffer_bytes = u64::from(settings.clamped_timeshift_buffer_mb()) * (1 << 20);
         let buffer_dir = settings.resolved_buffer_dir();
+        let selection = self.selection;
         println!("tune: start {} at {} ms after launch, {} ms after the request", source.describe(), self.launched.elapsed().as_millis(), requested.elapsed().as_millis());
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(Tuned::start(source, buffer_bytes, buffer_dir));
+            let _ = tx.send(Tuned::start(source, buffer_bytes, buffer_dir, selection));
         });
         self.tuning = Some(rx);
         self.status = Some("選局中...".into());
@@ -312,9 +322,10 @@ impl Marin {
         let Some(tuned) = &self.tuned else { return };
         let Some((offset, _, mode)) = timeshift::resolve(&tuned.buffer, goal) else { return };
         let buffer = tuned.buffer.clone();
+        let selection = self.selection;
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(Playhead::open(&buffer, offset, mode, Startup::new(Instant::now())));
+            let _ = tx.send(Playhead::open(&buffer, offset, mode, Startup::new(Instant::now()), selection));
         });
         self.seeking = Some(rx);
         self.status = Some("シーク中...".into());
@@ -327,6 +338,7 @@ impl Marin {
                 if let Some(tuned) = &mut self.tuned {
                     tuned.replace_head(head);
                     self.apply_volume(cx);
+                    self.apply_selection();
                 }
                 self.status = None;
             }
@@ -432,6 +444,7 @@ impl Marin {
             Ok(Ok(tuned)) => {
                 self.tuned = Some(tuned);
                 self.apply_volume(cx);
+                self.apply_selection();
                 self.status = None;
             }
             Ok(Err(e)) => {
@@ -480,6 +493,7 @@ impl Render for Marin {
             || self.dragging_seek
             || self.dragging_volume
             || self.channels_open
+            || self.tracks_open
             || self.plugin_panel_open
             || paused;
         if self.chrome.tick(frame_start, held) && matches!(self.mode, Mode::Watching) {
@@ -497,9 +511,21 @@ impl Render for Marin {
         let picture = self.current.as_ref().map(|p| (p.image.clone(), p.aspect));
         let upload = self.meter.upload.clone();
         let watching = !in_guide;
+        let caption_layer = if watching && prefs::get(cx).captions {
+            let aspect = picture.as_ref().map(|(_, a)| *a).unwrap_or(16.0 / 9.0);
+            let viewport = Bounds { origin: point(px(0.), px(0.)), size: window.viewport_size() };
+            let target = fit(viewport, aspect);
+            self.tuned
+                .as_ref()
+                .and_then(|t| t.head.player.caption())
+                .and_then(|screen| captions::render_caption(&screen, target, &mut self.caption_cache, window))
+        } else {
+            None
+        };
         let timeline = watching.then(|| self.current_timeline()).flatten();
         let overlay_layer = watching.then(|| self.ui_plugins.render_overlays()).flatten();
         let chrome_overlay = watching.then(|| self.render_chrome(frame_start, timeline, window, cx)).flatten();
+        let track_menu = watching.then(|| self.render_track_menu(cx)).flatten();
         let drawer = watching.then(|| self.render_channel_drawer(cx)).flatten();
         let plugin_drawer = (watching && self.plugin_panel_open)
             .then(|| self.ui_plugins.render_plugin_panel(cx.listener(|this, _, _, _| this.plugin_panel_open = false)))
@@ -568,7 +594,9 @@ impl Render for Marin {
             .on_action(cx.listener(|this, _: &NextChannel, window, cx| this.step_channel(1, window, cx)))
             .on_action(cx.listener(|this, _: &Capture, _, cx| this.capture(cx)))
             .on_action(cx.listener(|this, _: &ClosePanel, _, _| {
-                if this.channels_open {
+                if this.tracks_open {
+                    this.tracks_open = false;
+                } else if this.channels_open {
                     this.channels_open = false;
                 } else if this.plugin_panel_open {
                     this.plugin_panel_open = false;
@@ -593,10 +621,13 @@ impl Render for Marin {
                 d.child(
                     div()
                         .id("video-surface")
+                        .relative()
                         .size_full()
                         .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &gpui::MouseDownEvent, window, _| {
                             if ev.click_count >= 2 {
                                 window.toggle_fullscreen();
+                            } else if this.tracks_open {
+                                this.tracks_open = false;
                             } else if this.channels_open {
                                 this.channels_open = false;
                             } else if this.plugin_panel_open {
@@ -618,11 +649,13 @@ impl Render for Marin {
                                 },
                             )
                             .size_full(),
-                        ),
+                        )
+                        .children(caption_layer),
                 )
                 .children(overlay_layer)
                 .children(chrome_overlay)
                 .children(capture_pill)
+                .children(track_menu)
                 .children(drawer)
                 .children(plugin_drawer)
             })
@@ -757,6 +790,9 @@ pub fn open_player(origin: Origin, logos: Logos, launched: Instant, cx: &mut App
                 chrome: Chrome::hidden_with(now, Duration::from_millis(u64::from(prefs::get(cx).clamped_controls_hide_ms()))),
                 hover_controls: false,
                 channels_open: false,
+                tracks_open: false,
+                selection: Selection::default(),
+                caption_cache: CaptionCache::default(),
                 channel_band,
                 dragging_seek: false,
                 scrub_fraction: None,

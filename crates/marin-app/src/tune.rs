@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use marin_buffer::{AtEnd, RingBuffer, Writer};
-use marin_media::{Mark, Player, Startup};
+use marin_media::{Mark, Player, Selection, Startup};
 use marin_source::{Client, Service};
 
 use crate::model::Playback;
@@ -48,10 +48,10 @@ pub struct Playhead {
 impl Playhead {
     /// Opens a player on the buffer at `at`, which should be a keyframe. Blocks until the player
     /// has read the PMT, which the buffer prepends to a stream opened past offset 0.
-    pub fn open(buffer: &RingBuffer, at: u64, mode: Playback, startup: Startup) -> Result<Self, String> {
+    pub fn open(buffer: &RingBuffer, at: u64, mode: Playback, startup: Startup, selection: Selection) -> Result<Self, String> {
         let stream = buffer.stream(at, AtEnd::Follow).map_err(|e| format!("buffer: {e}"))?;
         let read_position = stream.position();
-        let player = Player::open(stream, startup, |frame| picture_of(&frame)).map_err(|e| format!("player: {e}"))?;
+        let player = Player::open(stream, startup, selection, |frame| picture_of(&frame)).map_err(|e| format!("player: {e}"))?;
         Ok(Playhead { player, read_position, mode })
     }
 }
@@ -69,7 +69,7 @@ pub struct Tuned {
 impl Tuned {
     /// Creates the buffer, starts receiving into it, and opens the player on it. Blocks until the
     /// player has read the stream's PMT.
-    pub fn start(source: Source, buffer_bytes: u64, buffer_dir: PathBuf) -> Result<Self, String> {
+    pub fn start(source: Source, buffer_bytes: u64, buffer_dir: PathBuf, selection: Selection) -> Result<Self, String> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let started = Instant::now();
         let startup = Startup::new(started);
@@ -100,7 +100,7 @@ impl Tuned {
         };
         // If the player fails to open, dropping the receiver stops the thread.
         let receiver = Receiver { stop, thread: Some(thread) };
-        let player = Player::open(stream, startup, |frame| picture_of(&frame)).map_err(|e| format!("player: {e}"))?;
+        let player = Player::open(stream, startup, selection, |frame| picture_of(&frame)).map_err(|e| format!("player: {e}"))?;
         println!("tune: {describe} opened in {} ms", started.elapsed().as_millis());
         Ok(Tuned { buffer, head: Playhead { player, read_position, mode: Playback::Live }, live, pace, _receiver: receiver })
     }

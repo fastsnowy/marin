@@ -219,17 +219,36 @@ impl Marin {
             })))
             .child(volume_slider);
 
+        let has_track_choices = self.has_track_choices();
+
         let right_controls = div()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(4.))
+            .when(has_track_choices, |d| {
+                d.child(
+                    theme::icon_button("btn-tracks", Icon::Sliders, 32.)
+                        .when(self.tracks_open, |b| b.bg(theme::c(FILL_ACTIVE)))
+                        .on_click(cx.listener(|this, _, _, _| {
+                            this.tracks_open = !this.tracks_open;
+                            if this.tracks_open {
+                                this.channels_open = false;
+                                this.plugin_panel_open = false;
+                            }
+                        })),
+                )
+            })
             .when(has_mirakurun, |d| {
                 d.child(
                     theme::icon_button("btn-channels", Icon::Channels, 32.)
                         .when(self.channels_open, |b| b.bg(theme::c(FILL_ACTIVE)))
                         .on_click(cx.listener(|this, _, _, _| {
                             this.channels_open = !this.channels_open;
+                            if this.channels_open {
+                                this.tracks_open = false;
+                                this.plugin_panel_open = false;
+                            }
                         })),
                 )
                 .child(theme::icon_button("btn-guide", Icon::Guide, 32.).on_click(cx.listener(|this, _, window, _| {
@@ -243,6 +262,7 @@ impl Marin {
                         .on_click(cx.listener(|this, _, _, _| {
                             this.plugin_panel_open = !this.plugin_panel_open;
                             if this.plugin_panel_open {
+                                this.tracks_open = false;
                                 this.channels_open = false;
                             }
                         })),

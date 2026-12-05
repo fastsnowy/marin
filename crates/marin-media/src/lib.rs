@@ -13,27 +13,35 @@
 //!
 //! [`decode_video`] decodes a byte stream to the same frames without playing it, for capture.
 
+mod captions;
 mod output;
 mod pipeline;
 mod startup;
 mod sync;
+mod tracks;
 
 use std::fmt;
 use std::io::{self, Read};
 use std::ptr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
 use ffmpeg_next as ffmpeg;
+pub use marin_caption::{Drcs, Glyph, Language, Rgba, Run, Screen};
 pub use marin_core::{Pts90k, VideoFrame};
+pub use marin_ts::Pid;
+use marin_ts::{Pmt, TsEvent, TsParser};
 pub use startup::{Mark, Startup};
 pub use sync::Due;
+pub use tracks::{AudioTrack, CaptionTrack, DualMono, Selection, Tracks, VideoTrack};
 
+use captions::CaptionQueue;
 use output::{AudioQueue, Output};
 use pipeline::{FieldDecoder, PacketQueue, VideoThread};
 use sync::{Clock, FrameQueue};
+use tracks::Known;
 
 /// Deinterlaced frames held ahead of the clock (133 ms at 59.94p).
 const FRAME_QUEUE: usize = 8;
@@ -92,6 +100,28 @@ struct Counters {
     latency_us: AtomicU64,
 }
 
+/// Latest PMT seen in the byte stream read by FFmpeg, with a monotonic version counter.
+#[derive(Default)]
+pub(crate) struct PmtWatch {
+    version: AtomicU64,
+    pmt: Mutex<Option<Pmt>>,
+}
+
+impl PmtWatch {
+    fn update(&self, pmt: Pmt) {
+        *self.pmt.lock().unwrap() = Some(pmt);
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    pub fn latest(&self) -> Option<Pmt> {
+        self.pmt.lock().unwrap().clone()
+    }
+}
+
 /// State the threads share. Each field has its own lock or is atomic, so no thread waits on
 /// another's unrelated work.
 pub(crate) struct Shared<T> {
@@ -108,6 +138,10 @@ pub(crate) struct Shared<T> {
     audio: AudioQueue,
     clock: Clock,
     stats: Counters,
+    tracks: Mutex<Tracks>,
+    selection: Mutex<Selection>,
+    selection_gen: AtomicU64,
+    captions: CaptionQueue,
 }
 
 pub struct Player<T> {
@@ -117,14 +151,24 @@ pub struct Player<T> {
 }
 
 impl<T: Send + 'static> Player<T> {
-    /// Starts playing an MPEG-TS byte stream. `present` runs on the video thread for every
-    /// deinterlaced frame, in presentation order. Blocks until the PMT has been read.
-    pub fn open(input: impl Read + Send + 'static, startup: Startup, present: impl FnMut(VideoFrame) -> T + Send + 'static) -> Result<Self, Error> {
+    /// Starts playing an MPEG-TS byte stream with `selection` applied from the start. `present`
+    /// runs on the video thread for every deinterlaced frame, in presentation order. Blocks until
+    /// the PMT has been read.
+    pub fn open(
+        input: impl Read + Send + 'static,
+        startup: Startup,
+        selection: Selection,
+        present: impl FnMut(VideoFrame) -> T + Send + 'static,
+    ) -> Result<Self, Error> {
         ffmpeg::init()?;
         let stop = Arc::new(AtomicBool::new(false));
-        let input = open_input(input, stop.clone(), Some(&startup))?;
-        let video = pipeline::select_video(&input)?;
-        let audio = pipeline::select_audio(&input)?;
+        let pmt = Arc::new(PmtWatch::default());
+        let input = open_input(input, stop.clone(), Some(&startup), Some(pmt.clone()))?;
+        let tracks = Tracks::read(&input, pmt.latest().as_ref(), &Known::default());
+        let video_idx = tracks.video_for(selection.video).map(|t| t.index).ok_or(ffmpeg::Error::StreamNotFound)?;
+        let audio_idx = tracks.audio_for(selection.audio).map(|t| t.index).ok_or(ffmpeg::Error::StreamNotFound)?;
+        let video = pipeline::open_video(&input, video_idx)?;
+        let audio = pipeline::open_audio(&input, audio_idx, selection.dual_mono)?;
         let out = Output::open_default()?;
         let shared = Arc::new(Shared {
             stop,
@@ -137,12 +181,18 @@ impl<T: Send + 'static> Player<T> {
             audio: out.queue(),
             clock: Clock::default(),
             stats: Counters::default(),
+            tracks: Mutex::new(tracks.clone()),
+            selection: Mutex::new(selection),
+            selection_gen: AtomicU64::new(0),
+            captions: CaptionQueue::default(),
         });
         let stream = out.start(shared.clone())?;
         let video_stream = (video.index, video.time_base);
         let demux = {
             let shared = shared.clone();
-            std::thread::Builder::new().name("marin-demux".into()).spawn(move || pipeline::run_demux(input, video_stream, audio, shared))?
+            std::thread::Builder::new()
+                .name("marin-demux".into())
+                .spawn(move || pipeline::run_demux(input, pmt, tracks, selection, video_stream, audio, shared))?
         };
         let decode = {
             let thread = VideoThread { fields: FieldDecoder::new(video), present, shared: shared.clone() };
@@ -164,6 +214,36 @@ impl<T> Player<T> {
     /// Output gain, clamped to 0..=1. Takes effect on the next audio callback.
     pub fn set_volume(&self, volume: f32) {
         self.shared.volume.store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
+    /// Tracks currently listed by the stream's PMT (plus dual-mono and caption-language discoveries).
+    pub fn tracks(&self) -> Tracks {
+        self.shared.tracks.lock().unwrap().clone()
+    }
+
+    pub fn selection(&self) -> Selection {
+        *self.shared.selection.lock().unwrap()
+    }
+
+    /// Updates the active track selection. Takes effect on the demux thread without restarting
+    /// playback: video switches at the next keyframe, audio switches immediately, captions switch
+    /// lanes on the next display read.
+    pub fn select(&self, selection: Selection) {
+        *self.shared.selection.lock().unwrap() = selection;
+        self.shared.selection_gen.fetch_add(1, Ordering::Release);
+    }
+
+    /// Caption screen due now for the selected caption track and language, or `None` when none is
+    /// showing or playback has not started.
+    pub fn caption(&self) -> Option<Arc<Screen>> {
+        let clock = self.shared.clock.at(Instant::now())?;
+        let selection = *self.shared.selection.lock().unwrap();
+        let (pid, lang) = {
+            let tracks = self.shared.tracks.lock().unwrap();
+            let track = tracks.caption_for(selection.caption)?;
+            (track.pid, track.language_for(selection.caption_language))
+        };
+        self.shared.captions.at(clock, pid, lang)
     }
 
     /// PTS of the audio sample being heard now. `None` until playback starts.
@@ -207,7 +287,7 @@ impl<T> Player<T> {
 /// frame in presentation order and returns `false` to stop. Plays nothing and decodes no audio.
 pub fn decode_video(input: impl Read + Send + 'static, each: impl FnMut(VideoFrame) -> bool) -> Result<(), Error> {
     ffmpeg::init()?;
-    let input = open_input(input, Arc::default(), None)?;
+    let input = open_input(input, Arc::default(), None, None)?;
     Ok(pipeline::decode_video(input, each)?)
 }
 
@@ -217,9 +297,20 @@ pub fn decode_video(input: impl Read + Send + 'static, each: impl FnMut(VideoFra
 /// decoders take sizes and sample rates from the bitstream, and on ISDB the probe never finishes
 /// early because the DSM-CC data streams (type 0x0D) have no codec. It read 5 MB of payload,
 /// about three seconds of broadcast, before every tune.
-fn open_input(input: impl Read + Send + 'static, stop: Arc<AtomicBool>, startup: Option<&Startup>) -> Result<ffmpeg::format::context::Input, ffmpeg::Error> {
+fn open_input(
+    input: impl Read + Send + 'static,
+    stop: Arc<AtomicBool>,
+    startup: Option<&Startup>,
+    pmt: Option<Arc<PmtWatch>>,
+) -> Result<ffmpeg::format::context::Input, ffmpeg::Error> {
     let read = Arc::new(AtomicU64::new(0));
-    let mut io = ffmpeg::format::context::StreamIo::from_read(Counted { input, stop, read: read.clone() })?;
+    let counted = Counted {
+        input,
+        stop,
+        read: read.clone(),
+        parser: pmt.map(|watch| (TsParser::new(), Vec::new(), watch)),
+    };
+    let mut io = ffmpeg::format::context::StreamIo::from_read(counted)?;
     let mark = |m| {
         if let Some(s) = startup {
             s.mark_with(m, format_args!("bytes={}", read.load(Ordering::Relaxed)));
@@ -247,12 +338,13 @@ fn open_input(input: impl Read + Send + 'static, stop: Arc<AtomicBool>, startup:
     }
 }
 
-/// The player's input: counts the bytes read and ends once `stop` is set, so a demuxer waiting on
-/// a live stream returns.
+/// The player's input: counts the bytes read, watches the PMT through `marin-ts`, and ends once
+/// `stop` is set, so a demuxer waiting on a live stream returns.
 struct Counted<R> {
     input: R,
     stop: Arc<AtomicBool>,
     read: Arc<AtomicU64>,
+    parser: Option<(TsParser, Vec<TsEvent>, Arc<PmtWatch>)>,
 }
 
 impl<R: Read> Read for Counted<R> {
@@ -262,6 +354,16 @@ impl<R: Read> Read for Counted<R> {
         }
         let n = self.input.read(buf)?;
         self.read.fetch_add(n as u64, Ordering::Relaxed);
+        if n > 0
+            && let Some((parser, events, watch)) = &mut self.parser
+        {
+            parser.feed(&buf[..n], events);
+            for ev in events.drain(..) {
+                if let TsEvent::Pmt(pmt) = ev {
+                    watch.update(pmt);
+                }
+            }
+        }
         Ok(n)
     }
 }

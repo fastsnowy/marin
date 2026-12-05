@@ -34,6 +34,10 @@ impl Continuity {
         self.last = Some(ts);
         jumped
     }
+
+    pub fn last(&self) -> Option<Pts90k> {
+        self.last
+    }
 }
 
 /// Where audio playback stood at the last device callback that played queued samples.

@@ -491,6 +491,12 @@ impl SettingsWindow {
             )
             .child(prefs_ui::setting_row("シーク移動幅（戻る・進む）", seek_control))
             .child(prefs_ui::setting_row("操作バー自動非表示", hide_control))
+            .child(prefs_ui::setting_row(
+                "字幕を表示",
+                theme::switch("settings-captions-toggle", prefs::get(cx).captions).on_click(cx.listener(|_, _, _, cx| {
+                    prefs::edit(cx, |s| s.captions = !s.captions);
+                })),
+            ))
     }
 
     fn preview_meta(&self, cx: &App) -> Meta {
