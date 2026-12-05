@@ -1,7 +1,8 @@
 //! The wasmtime side: one engine, one store per live plugin instance, limits on every call,
 //! and trap isolation (a trapped instance is dropped and rebuilt on the next call).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -19,6 +20,10 @@ use crate::{CallError, Limits};
 const TICK: Duration = Duration::from_millis(5);
 /// Bytes of a plugin's stderr kept to explain a trap (a Rust panic message lands there).
 const STDERR_KEEP: usize = 16 * 1024;
+/// On-disk compiled component cache inside each plugin's data directory.
+const CACHE_FILE: &str = "component.cwasm";
+const CACHE_MAGIC: [u8; 8] = *b"MARINCW1";
+const CACHE_HEADER_LEN: usize = 32;
 
 pub(crate) struct Runtime {
     engine: Engine,
@@ -187,6 +192,14 @@ impl Plugin {
         &self.info.manifest
     }
 
+    pub(crate) fn settings(&self) -> String {
+        self.slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .settings
+            .clone()
+    }
+
     /// The next call re-instantiates with these settings.
     pub(crate) fn set_settings(&self, settings: String) {
         let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
@@ -279,8 +292,7 @@ impl Plugin {
         let component = match &slot.component {
             Some(c) => c.clone(),
             None => {
-                let c = Component::from_file(&rt.engine, &manifest.wasm)
-                    .map_err(|e| CallError::Load(format!("{}: {e}", manifest.wasm.display())))?;
+                let c = self.load_component()?;
                 slot.component = Some(c.clone());
                 c
             }
@@ -328,6 +340,102 @@ impl Plugin {
             Ok(Err(message)) => Err(CallError::Load(format!("configure: {message}"))),
             Err(trap) => Err(classify(&trap, store.data())),
         }
+    }
+
+    fn load_component(&self) -> Result<Component, CallError> {
+        let rt = &self.runtime;
+        let wasm_path = &self.info.manifest.wasm;
+        let wasm_bytes = std::fs::read(wasm_path)
+            .map_err(|e| CallError::Load(format!("{}: {e}", wasm_path.display())))?;
+        let expected_header = cache_header(&rt.engine, &wasm_bytes);
+        let cache_path = self.info.data_dir.join(CACHE_FILE);
+
+        if let Ok(cached) = std::fs::read(&cache_path)
+            && cached.len() >= CACHE_HEADER_LEN
+            && cached[..CACHE_HEADER_LEN] == expected_header
+        {
+            // SAFETY: `cache_path` is inside the app's plugin data directory and its header
+            // matches both the `.wasm` bytes and `engine.precompile_compatibility_hash()`.
+            if let Ok(component) =
+                unsafe { Component::deserialize(&rt.engine, &cached[CACHE_HEADER_LEN..]) }
+            {
+                return Ok(component);
+            }
+        }
+
+        let component = Component::from_binary(&rt.engine, &wasm_bytes)
+            .map_err(|e| CallError::Load(format!("{}: {e}", wasm_path.display())))?;
+
+        if let Ok(serialized) = component.serialize() {
+            write_cache_atomic(
+                &self.info.data_dir,
+                &cache_path,
+                &expected_header,
+                &serialized,
+            );
+        }
+
+        Ok(component)
+    }
+}
+
+struct Fnv1a64(u64);
+
+impl std::hash::Hasher for Fnv1a64 {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+    }
+}
+
+fn cache_header(engine: &Engine, wasm_bytes: &[u8]) -> [u8; CACHE_HEADER_LEN] {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let compat = engine.precompile_compatibility_hash();
+
+    let mut h1 = DefaultHasher::new();
+    compat.hash(&mut h1);
+    h1.write(wasm_bytes);
+
+    let mut h2 = Fnv1a64(0xcbf2_9ce4_8422_2325);
+    compat.hash(&mut h2);
+    h2.write(wasm_bytes);
+
+    let mut header = [0u8; CACHE_HEADER_LEN];
+    header[0..8].copy_from_slice(&CACHE_MAGIC);
+    header[8..16].copy_from_slice(&(wasm_bytes.len() as u64).to_le_bytes());
+    header[16..24].copy_from_slice(&h1.finish().to_le_bytes());
+    header[24..32].copy_from_slice(&h2.finish().to_le_bytes());
+    header
+}
+
+fn write_cache_atomic(dir: &Path, cache_path: &Path, header: &[u8], serialized: &[u8]) {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!("{CACHE_FILE}.tmp.{}.{seq}", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp_path)?;
+        f.write_all(header)?;
+        f.write_all(serialized)?;
+        f.flush()
+    })();
+    if write_res.is_ok() {
+        if std::fs::rename(&tmp_path, cache_path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }
 
