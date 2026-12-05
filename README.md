@@ -1,6 +1,6 @@
 # marin
 
-English | [日本語](README.ja.md)
+日本語 | [English](README.en.md)
 
 ![Rust 1.100](https://img.shields.io/badge/Rust-1.100-000000?style=flat-square&logo=rust&logoColor=white)
 ![GPUI](https://img.shields.io/badge/UI-GPUI-084CCF?style=flat-square)
@@ -10,94 +10,96 @@ English | [日本語](README.ja.md)
 [![CI](https://img.shields.io/github/actions/workflow/status/howamun-day/marin/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/howamun-day/marin/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/howamun-day/marin?style=flat-square)](https://github.com/howamun-day/marin/releases)
 
-A desktop app for watching TV from a Mirakurun server and capturing anime frames straight from the broadcast stream, frame-exact and without stopping playback.
+Mirakurun サーバーにつないで地デジ・BS・CS を見る、デスクトップ向けの DTV アプリです。
 
-> [!NOTE]
-> marin is a viewer. It needs a Mirakurun server with a tuner on your network. It records only the channel you are watching, while you watch; there is no scheduled recording. The macOS build is ad-hoc signed, not notarized.
-
-| Area | Implementation |
+| 機能 | 内容 |
 |---|---|
-| Playback | FFmpeg decode, `bwdif` deinterlacing to 59.94p, audio-clock A/V sync via `cpal`, first frame about 0.2–0.6 s after the stream starts |
-| Source | Mirakurun REST, TS stream and SSE events (`reqwest`, rustls with ring) |
-| Timeshift | Disk ring buffer of 512 MB–4 GB with a PTS / TOT index; seek back while live |
-| Capture | Separate window over the buffer, one-field steps on a filmstrip, BT.709 limited-range to RGB, Lanczos to 1920×1080, PNG with iTXt metadata or JPEG, copy to clipboard |
-| Recording | The record button (or `R`) saves the channel's MPEG-TS to a `.ts` file, from the frame on screen until you stop or change channel. It copies the timeshift buffer, so it uses no second tuner stream. Files go to `~/Movies/marin` (macOS) or `~/Videos/marin`, named `YYYY-MM-DD HHMM <station> <program>.ts`. Optionally stops when the program on air at the start ends (settings → キャプチャ → 番組終了で録画を停止) |
-| Guide | GR / BS / CS, live updates over SSE, presets (on air, anime, new series), genre filter, IME-aware search |
-| UI | GPUI, frameless full-bleed video, hover controls, mouse first with keyboard shortcuts |
-| Plugins | One `.js` or `.ts` file run in embedded QuickJS; frame processors, metadata enrichers, sinks, overlays, panels; permission manifest; install from a URL, zip or drag and drop |
-| Platforms | macOS (Apple Silicon) and Windows (x86_64); FFmpeg libraries bundled |
+| 視聴 | ライブ放送の視聴。ローカルの `.ts` ファイルも再生できる |
+| タイムシフト | ライブ中に一時停止・巻き戻しができる |
+| 録画 | 録画ボタン（または `R`）で、視聴中のチャンネルを画面に映っている位置から `.ts` ファイルに保存。チューナーを追加で使わない。番組終了での自動停止も選べる。保存先は `~/Movies/marin`（macOS）か `~/Videos/marin`（Windows） |
+| キャプチャ | 再生を止めずに、巻き戻した映像から 1 コマ単位でフレームを選び、PNG / JPEG で保存してクリップボードにコピー |
+| 番組表 | 地デジ / BS / CS。放送中・アニメ・新番組のプリセット、ジャンル絞り込み、検索 |
+| 操作 | 映像だけのウィンドウで、マウスを乗せると操作バーが出る。マウスだけで操作でき、キーボードショートカットもある |
+| プラグイン | `.js` か `.ts` のファイル 1 つで機能を追加（キャプチャの加工、番組情報の補完、外部アプリへの送信、映像へのオーバーレイなど）。URL・zip・ドラッグ＆ドロップで追加 |
 
-## Quickstart
+## 必要なもの
 
-1. Download the package for your platform from [Releases](https://github.com/howamun-day/marin/releases).
-   - **macOS:** open `marin-v<version>-macos-arm64.dmg` and drag `marin.app` into `Applications`. If Gatekeeper blocks it, right-click → Open, or run `xattr -dr com.apple.quarantine /Applications/marin.app`.
-   - **Windows:** unpack `marin-v<version>-windows-x86_64.zip` and run `marin.exe`.
-2. Open the settings window (gear icon in the bottom bar) → **接続** (Connection), enter your Mirakurun URL such as `http://192.168.1.10:40772`, and press 接続を適用 (Apply).
-3. Optional: **プラグイン** (Plugins) → paste `https://github.com/howamun-day/marin/releases` into the URL field and press URL から追加 (Add from URL) to get the bundled plugins.
+- チューナー付きの [Mirakurun](https://github.com/Chinachu/Mirakurun) サーバー（同じネットワーク上）
+- macOS（Apple Silicon）または Windows（x86_64）
 
-Downloads can be checked against `SHA256SUMS.txt`.
+録画できるのは視聴中のチャンネルだけで、予約録画はありません。
 
-From the command line:
+## クイックスタート
+
+1. [Releases](https://github.com/howamun-day/marin/releases) から環境に合ったパッケージをダウンロードします。
+   - **macOS:** `marin-v<version>-macos-arm64.dmg` を開き、`marin.app` を `Applications` フォルダにドラッグします。Ad-hoc 署名のみで公証を受けていないため、Gatekeeper に止められたら、右クリック →「開く」か、`xattr -dr com.apple.quarantine /Applications/marin.app` を実行します。
+   - **Windows:** `marin-v<version>-windows-x86_64.zip` を展開し、`marin.exe` を起動します。
+2. 画面下部の歯車アイコンから設定ウィンドウを開き、**接続** に Mirakurun の URL（例: `http://192.168.1.10:40772`）を入れて「接続を適用」を押します。
+3. 必要なら **プラグイン** の URL 欄に `https://github.com/howamun-day/marin/releases` を貼り付け、「URL から追加」で同梱プラグインを入れます。
+
+ダウンロードしたファイルは `SHA256SUMS.txt` で検証できます。
+
+コマンドラインからも起動できます。
 
 ```bash
-marin --mirakurun http://192.168.1.10:40772   # connect to Mirakurun
-marin path/to/recording.ts                    # play a local MPEG-TS file
+marin --mirakurun http://192.168.1.10:40772   # Mirakurun に接続
+marin path/to/recording.ts                    # ローカルの MPEG-TS を再生
 ```
 
-### Keys
+### キー操作
 
-Everything works with the mouse. Moving it over the video shows the controls.
+操作はすべてマウスでできます。映像の上でマウスを動かすと操作バーが出ます。
 
-| Key | Action |
+| キー | 動作 |
 |---|---|
-| `Space` | Play / pause |
-| `↑` / `↓` | Previous / next channel |
-| `C` | Open the capture window (playback continues) |
-| `R` | Start / stop recording |
-| `G` | Open / close the guide (`/` search, `Tab` band, `Home` now) |
-| `←` / `→` | Capture: one field back / forward (`PgUp` / `PgDn` ±1 s, `Enter` save and copy) |
-| `Esc` | Close panels, settings, capture window |
+| `Space` | 再生 / 一時停止 |
+| `↑` / `↓` | チャンネル切替 |
+| `C` | キャプチャウィンドウを開く（再生は続く） |
+| `R` | 録画を開始 / 停止 |
+| `G` | 番組表を開く / 閉じる（`/` 検索、`Tab` 放送波切替、`Home` 現在時刻） |
+| `←` / `→` | キャプチャ時に 1 フィールド移動（`PgUp` / `PgDn` で ±1 秒、`Enter` で保存＆コピー） |
+| `Esc` | パネル・設定・キャプチャウィンドウを閉じる |
 
-## Plugins
+## プラグイン
 
-Add plugins from settings → **プラグイン**: paste a GitHub link (`owner/repo`, a `tree` or `blob` link, or `/releases`) or a direct link to a `.zip`, `.js` or `.ts`, pick a file, or drop one on the player or settings window. marin lists every plugin it found with the permissions it asks for, and installs nothing until you confirm. A plugin with an id that is already installed replaces it and keeps its settings.
+設定ウィンドウの **プラグイン** から追加します。GitHub のリンク（`owner/repo`、`tree` / `blob` のリンク、`/releases`）か `.zip`・`.js`・`.ts` への直接リンクを貼る、ファイルを選ぶ、プレーヤーか設定ウィンドウにドロップする、のどれかです。見つかったプラグインと要求する権限が一覧に出て、確定するまで何もインストールされません。同じ ID のプラグインは上書き更新され、設定は引き継がれます。
 
-| Plugin | Kind | What it does |
+| プラグイン | 種別 | 内容 |
 |---|---|---|
-| `syobocal-enricher` | Enricher | Work title, episode and tags from しょぼいカレンダー |
-| `episode-enricher` | Enricher | Episode number from the program name, offline |
-| `lgd-delogo` | Processor | Removes a translucent station logo with an AviUtl `.lgd` / `.lgd2` file |
-| `frame-filters` | Processor | Sample filters: invert, black rectangle |
-| `eagle-sink` | Sink | Sends each capture to Eagle |
-| `program-hud` | Overlay | Program, station and elapsed time in a corner of the video |
+| `syobocal-enricher` | 番組情報 | しょぼいカレンダーから作品名・話数・タグを補完 |
+| `episode-enricher` | 番組情報 | 番組名から話数を抽出（オフライン） |
+| `lgd-delogo` | 画像処理 | AviUtl の `.lgd` / `.lgd2` で半透明の局ロゴを除去 |
+| `frame-filters` | 画像処理 | サンプルのフィルタ（反転・黒い矩形） |
+| `eagle-sink` | 送信 | キャプチャを Eagle に登録 |
+| `program-hud` | オーバーレイ | 番組名・放送局・経過時間を映像の隅に表示 |
 
-Writing one takes a single file and no toolchain; see [docs/plugins.md](docs/plugins.md).
+自作するならファイルを 1 つ書くだけで、ツールチェーンは要りません。[docs/plugins.md](docs/plugins.md)（英語）を参照してください。
 
-## Build from source
+## ソースからのビルド
 
-Needs Rust 1.100.1 (pinned in `rust-toolchain.toml`) and FFmpeg 9.1. On macOS: `brew install ffmpeg pkg-config`. Homebrew's FFmpeg is fine for development; to build against the LGPL FFmpeg the release ships, run `scripts/build-ffmpeg.sh macos <prefix>` and set `PKG_CONFIG_PATH=<prefix>/lib/pkgconfig`.
+Rust 1.100.1（`rust-toolchain.toml` で固定）と FFmpeg 9.1 が必要です。macOS では `brew install ffmpeg pkg-config` を先に実行します。開発には Homebrew の FFmpeg で足ります。リリース版と同じ LGPL の FFmpeg でビルドするときは、`scripts/build-ffmpeg.sh macos <prefix>` を実行して `PKG_CONFIG_PATH=<prefix>/lib/pkgconfig` を設定します。
 
 ```bash
-cargo build --release -p marin-app   # the app
-scripts/build-plugins.sh             # bundled plugins into plugins/dist/
+cargo build --release -p marin-app   # アプリ本体
+scripts/build-plugins.sh             # 同梱プラグインを plugins/dist/ にまとめる
 scripts/make-fixture.sh fixtures/sample.ts
 scripts/make-tot-fixture.sh fixtures/sample.ts fixtures/sample_tot.ts
-cargo test --workspace               # tests read the fixtures above
+cargo test --workspace               # 上で作ったフィクスチャを使う
 ```
 
-## Documentation
+## ドキュメント
 
-| Guide | Covers |
+ドキュメントは英語で書かれています。
+
+| ガイド | 内容 |
 |---|---|
-| [Plugins](docs/plugins.md) | Extension points, host API, manifest and permissions, TypeScript, install and sharing |
-| [Plan](docs/plan.md) | What each slice set out to prove and how it is checked |
-| [Decisions](docs/decisions.tsv) | Dated log of design decisions with their evidence |
-| [Evidence](docs/evidence/) | Measurements and screenshots behind the decisions |
+| [Plugins](docs/plugins.md) | 拡張ポイント、ホスト API、マニフェストと権限、TypeScript、インストールと配布 |
+| [Plan](docs/plan.md) | 各スライスで確かめたことと、その確認方法 |
+| [Decisions](docs/decisions.tsv) | 設計判断とその根拠の記録（日付付き） |
+| [Evidence](docs/evidence/) | 判断の根拠になった計測とスクリーンショット |
 
-## License
+## ライセンス
 
-marin's source code is licensed under the [MIT License](LICENSE).
+marin のソースコードは [MIT License](LICENSE) で公開しています。
 
-The release archives also contain FFmpeg 9.1 as shared libraries, built by [`scripts/build-ffmpeg.sh`](scripts/build-ffmpeg.sh) with `--disable-gpl --disable-nonfree` and no external libraries, so FFmpeg in them is under the LGPL-2.1-or-later and you may replace the libraries with your own build. Each archive carries the license texts in `licenses/` (`marin.app/Contents/Resources/licenses` on macOS): marin's license, FFmpeg's license with the URL and SHA-256 of its source tarball, and the notices for the Rust crates and other third-party code compiled into marin.
-
-The Lucide icons in `crates/marin-app/assets/icons` are under the [ISC License](crates/marin-app/assets/icons/LICENSE), and the vendored sucrase bundle is described in [`crates/marin-plugin-host/vendor/README.md`](crates/marin-plugin-host/vendor/README.md).
+`crates/marin-app/assets/icons` の Lucide アイコンは [ISC License](crates/marin-app/assets/icons/LICENSE) です。同梱の sucrase については [`crates/marin-plugin-host/vendor/README.md`](crates/marin-plugin-host/vendor/README.md) を参照してください。
