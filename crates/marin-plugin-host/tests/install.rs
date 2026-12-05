@@ -1,10 +1,10 @@
-//! Installing plugins from zips, files, folders and URLs, then loading what landed.
+//! Installing and uninstalling plugins from local `.zip` archives and GitHub links, while
+//! keeping direct folder/file placement readable for local development.
 
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use marin_plugin_host::install::Installer;
+use marin_plugin_host::install::{Installer, looks_like_plugin};
 use marin_plugin_host::types::ProgramInfo;
 use marin_plugin_host::{Host, HostConfig, PipelineConfig};
 
@@ -171,13 +171,18 @@ fn installing_the_same_id_replaces_the_old_folder_and_keeps_settings() {
         .unwrap();
     drop(host);
 
-    let new = root.join("hud-0.2.0");
-    std::fs::create_dir_all(&new).unwrap();
-    std::fs::write(new.join("plugin.toml"), folder_manifest("0.2.0")).unwrap();
-    std::fs::write(new.join("main.ts"), FOLDER_MAIN).unwrap();
+    let new_zip = root.join("hud-0.2.0.zip");
+    std::fs::write(
+        &new_zip,
+        zip_of(&[
+            ("hud/plugin.toml", &folder_manifest("0.2.0")),
+            ("hud/main.ts", FOLDER_MAIN),
+        ]),
+    )
+    .unwrap();
 
     let installer = Installer::new(&config);
-    let staged = installer.stage_path(&new).unwrap();
+    let staged = installer.stage_path(&new_zip).unwrap();
     assert_eq!(staged.plugins.len(), 1);
     let replaces = staged.plugins[0].replaces.clone().expect("an update");
     assert_eq!(replaces.version, Some(semver::Version::new(0, 1, 0)));
@@ -210,83 +215,80 @@ fn a_zip_entry_that_climbs_out_is_refused() {
 }
 
 #[test]
-fn a_folder_without_plugins_says_so() {
-    let (root, config) = fresh("empty");
-    let dir = root.join("nothing");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("index.js"), "export const x = 1;").unwrap();
-    let e = Installer::new(&config)
-        .stage_path(&dir)
-        .err()
-        .expect("nothing found");
-    assert!(e.0.contains("no marin plugin found"), "{e}");
-}
+fn empty_zip_and_non_zip_or_non_github_sources_are_rejected() {
+    let (root, config) = fresh("reject");
+    let installer = Installer::new(&config);
 
-/// Serves each path once from a fixed table, over plain HTTP on localhost.
-fn serve(routes: Vec<(&'static str, Vec<u8>)>) -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let mut stream = stream.unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut line = String::new();
-            let _ = reader.read_line(&mut line);
-            loop {
-                let mut hdr = String::new();
-                if reader.read_line(&mut hdr).unwrap_or(0) == 0 || hdr == "\r\n" {
-                    break;
-                }
-            }
-            let path = line.split_whitespace().nth(1).unwrap_or("").to_owned();
-            let (status, body) = match routes.iter().find(|(p, _)| *p == path) {
-                Some((_, body)) => ("200 OK", body.clone()),
-                None => ("404 Not Found", Vec::new()),
-            };
-            let _ = write!(
-                stream,
-                "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = stream.write_all(&body);
-        }
-    });
-    port
+    // A zip without any plugin reports that clearly.
+    let empty_zip = root.join("nothing.zip");
+    std::fs::write(&empty_zip, zip_of(&[("index.js", "export const x = 1;")])).unwrap();
+    let e = installer.stage_path(&empty_zip).err().expect("nothing found");
+    assert!(e.0.contains("no marin plugin found"), "{e}");
+
+    // Local folders and standalone files are rejected by stage_path (direct placement is read by Host::load).
+    let dir = root.join("local-folder");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("plugin.toml"), folder_manifest("0.1.0")).unwrap();
+    std::fs::write(dir.join("main.ts"), FOLDER_MAIN).unwrap();
+    assert!(!looks_like_plugin(&dir));
+    assert!(installer.stage_path(&dir).is_err());
+
+    let single = root.join("tag.ts");
+    std::fs::write(&single, TS_ENRICHER).unwrap();
+    assert!(!looks_like_plugin(&single));
+    assert!(installer.stage_path(&single).is_err());
+    assert!(looks_like_plugin(&empty_zip));
+
+    // Non-GitHub URLs are rejected.
+    let e = installer
+        .stage_url("https://example.com/plugin.zip")
+        .err()
+        .expect("non-github rejected");
+    assert!(e.0.contains("GitHub"), "{e}");
 }
 
 #[test]
-fn urls_to_a_zip_and_to_a_ts_file_install() {
-    let (_root, config) = fresh("url");
+fn uninstall_removes_folder_and_single_file_plugins_and_optionally_data() {
+    let (root, config) = fresh("uninstall");
     let manifest = folder_manifest("0.1.0");
-    let zip = zip_of(&[
-        ("repo-main/hud/plugin.toml", &manifest),
-        ("repo-main/hud/main.ts", FOLDER_MAIN),
-    ]);
-    let port = serve(vec![
-        ("/p.zip", zip),
-        ("/tag.ts", TS_ENRICHER.as_bytes().to_vec()),
-    ]);
+    let zip_path = root.join("bundle.zip");
+    std::fs::write(
+        &zip_path,
+        zip_of(&[
+            ("bundle/hud/plugin.toml", &manifest),
+            ("bundle/hud/main.ts", FOLDER_MAIN),
+            ("bundle/tag.ts", TS_ENRICHER),
+        ]),
+    )
+    .unwrap();
+
     let installer = Installer::new(&config);
+    let staged = installer.stage_path(&zip_path).unwrap();
+    let all: Vec<_> = staged.plugins.iter().map(|p| p.manifest.id.clone()).collect();
+    installer.commit(staged, &all).unwrap();
 
-    let staged = installer
-        .stage_url(&format!("http://127.0.0.1:{port}/p.zip"))
+    let hud_id: marin_plugin_host::PluginId = "dev.test.hud".to_string().try_into().unwrap();
+    let tag_id: marin_plugin_host::PluginId = "dev.test.ts-tag".to_string().try_into().unwrap();
+    let host = load(config.clone());
+    host.set_settings(&hud_id, serde_json::json!({ "corner": "top-left" }))
         .unwrap();
-    assert_eq!(staged.plugins[0].manifest.id.as_str(), "dev.test.hud");
-    let ids = vec![staged.plugins[0].manifest.id.clone()];
-    installer.commit(staged, &ids).unwrap();
-
-    let staged = installer
-        .stage_url(&format!("http://127.0.0.1:{port}/tag.ts"))
+    host.set_settings(&tag_id, serde_json::json!({ "flag": true }))
         .unwrap();
-    let ids = vec![staged.plugins[0].manifest.id.clone()];
-    installer.commit(staged, &ids).unwrap();
+    drop(host);
 
-    let e = installer
-        .stage_url(&format!("http://127.0.0.1:{port}/missing.zip"))
-        .err()
-        .expect("404");
-    assert!(e.0.contains("HTTP 404"), "{e}");
+    // Uninstall folder plugin and delete its data.
+    assert!(installer.uninstall(&hud_id, true).unwrap());
+    assert!(!config.plugins_dir.join("dev.test.hud").exists());
+    assert!(!config.data_dir.join("dev.test.hud").exists());
+
+    // Uninstall single-file plugin while preserving data.
+    assert!(installer.uninstall(&tag_id, false).unwrap());
+    assert!(!config.plugins_dir.join("dev.test.ts-tag.ts").exists());
+    assert!(config.data_dir.join("dev.test.ts-tag/settings.json").is_file());
+
+    // Uninstalling an already-removed plugin is a clean no-op.
+    assert!(!installer.uninstall(&hud_id, true).unwrap());
 
     let host = load(config);
-    assert_eq!(host.manifests().count(), 2);
+    assert_eq!(host.manifests().count(), 0);
 }
