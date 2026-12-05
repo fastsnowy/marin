@@ -3,7 +3,7 @@
 # This is its own workspace so the app's `cargo build` and `cargo test` never build for wasm.
 [workspace]
 resolver = "3"
-members = ["frame-filters", "eagle-sink", "episode-enricher", "misbehave"]
+members = ["frame-filters", "eagle-sink", "episode-enricher", "lgd-delogo", "misbehave"]
 
 [workspace.package]
 edition = "2024"
