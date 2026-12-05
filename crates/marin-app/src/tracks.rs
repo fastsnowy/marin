@@ -1,12 +1,13 @@
 //! Track labels (from Mirakurun programme metadata when available, numbered fallback for files)
 //! and the floating track/caption popover anchored above the bottom bar.
 
-use gpui::{AnyElement, Context, FontWeight, MouseButton, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, FontWeight, MouseButton, SharedString, div, prelude::*, px};
 use marin_media::{DualMono, Language, Pid, Selection, Tracks};
 use marin_source::{Program, ProgramAudio};
 
 use crate::icons::Icon;
 use crate::jst::now_ms;
+use crate::prefs;
 use crate::theme::{self, ACCENT_SOFT, BORDER, FILL_HOVER, R_MD, SMALL, TEXT, TEXT_2};
 use crate::{Marin, Origin};
 
@@ -143,9 +144,8 @@ impl Marin {
         self.apply_selection();
     }
 
-    pub fn toggle_captions(&mut self) {
-        self.settings.captions = !self.settings.captions;
-        crate::state::save_settings(&self.settings);
+    pub fn toggle_captions(&mut self, cx: &mut App) {
+        prefs::edit(cx, |s| s.captions = !s.captions);
     }
 
     /// Floating popover anchored above the bottom bar showing only sections that have choices.
@@ -228,7 +228,7 @@ impl Marin {
 
         // 3. Captions (when at least 1 caption stream exists)
         if !tracks.captions.is_empty() {
-            let captions_on = self.settings.captions;
+            let captions_on = prefs::get(cx).captions;
             let active_cap = tracks.caption_for(selection.caption);
             let active_cap_pid = active_cap.map(|c| c.pid);
             let mut section = div()
@@ -242,8 +242,8 @@ impl Marin {
                         .items_center()
                         .justify_between()
                         .child(theme::section_label("字幕"))
-                        .child(theme::switch("track-caption-toggle", captions_on).on_click(cx.listener(|this, _, _, _| {
-                            this.toggle_captions();
+                        .child(theme::switch("track-caption-toggle", captions_on).on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_captions(cx);
                         }))),
                 );
             if tracks.captions.len() >= 2 {

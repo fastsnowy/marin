@@ -4,21 +4,30 @@
 //! thread.
 
 use std::cell::Cell;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 use gpui::{
     App, Bounds, Context, Corners, FocusHandle, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollDelta,
-    ScrollEvent, SharedString, TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowOptions, canvas, div, point, prelude::*, px, size,
+    ScrollEvent, SharedString, Subscription, Task, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, canvas, div, point, prelude::*,
+    px, size,
 };
 use marin_buffer::RingBuffer;
 use marin_capture::{Format, Meta, Session, Target};
 use marin_core::{Plane, VideoFrame};
 use marin_plugin_host::{Host, Pipeline, PipelineConfig};
 
+use crate::Marin;
 use crate::icons::Icon;
-use crate::theme::{self, ACCENT, BODY, BORDER, CAPTION, FILL, R_MD, R_SM, SMALL, TEXT, TEXT_2, TEXT_3, WARN};
+use crate::plugins;
+use crate::prefs::{self, Prefs};
+use crate::prefs_ui::{self, CaptureFields};
+use crate::settings::{Category, SettingsWindow};
+use crate::theme::{
+    self, ACCENT, ACCENT_SOFT, BODY, BORDER, CAPTION, FILL, FILL_ACTIVE, FILL_HOVER, LIVE, R_MD, R_SM, SMALL, SURFACE, TEXT, TEXT_2, TEXT_3, WARN,
+};
+use crate::timeshift::{self, Timeline};
 use crate::video::{Picture, fit, picture_of};
 use crate::{BackSecond, CloseCapture, ForwardSecond, NextFrame, PrevFrame, SaveFrame};
 
@@ -30,18 +39,14 @@ const THUMB_TARGET_WIDTH: usize = 360;
 const SECOND_TICKS: i64 = 90_000;
 /// Pixel threshold for smooth trackpad scroll to nudge by one frame.
 const SCROLL_STEP_PX: f32 = 18.0;
-/// Left padding on macOS to clear the traffic-light window buttons in a frameless titlebar.
-const TRAFFIC_LIGHT_PAD: f32 = if cfg!(target_os = "macos") { 78. } else { 16. };
 
-/// Configuration snapshotted from the main player when a capture window opens.
+/// What the player knew when the capture opened. The folder, format and plugins come from the
+/// globals when a frame is saved.
 pub struct CaptureConfig {
     pub meta: Meta,
-    pub out_dir: PathBuf,
-    pub format: Format,
-    pub host: Option<Arc<Host>>,
-    pub pipeline: PipelineConfig,
     pub buffer: Option<RingBuffer>,
     pub read_before: u64,
+    pub marin: WeakEntity<Marin>,
 }
 
 pub enum Move {
@@ -94,37 +99,42 @@ impl Picker {
     }
 
     /// Renders, runs plugins, saves and copies the selected field on a background thread.
-    pub fn save(&mut self, config: &CaptureConfig) {
+    pub fn save(&mut self, config: &CaptureConfig, cx: &App) {
         if self.saving.is_some() {
             return;
         }
         let preview = self.session.frames[self.selected].clone();
         let mut meta = config.meta.clone();
         meta.broadcast_time = self.session.broadcast_time(self.selected);
-        let dir = config.out_dir.clone();
-        let format = config.format;
-        let host = config.host.clone();
-        let pipeline_cfg = config.pipeline.clone();
+        let dir = prefs::capture_dir(cx);
+        let settings = prefs::get(cx);
+        let options = settings.save_options();
+        let copy_on_save = settings.copy_on_save;
+        let host = plugins::host(cx);
+        let pipeline_cfg = settings.pipeline.clone();
         let buffer = config.buffer.clone();
         let read_before = config.read_before;
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let frame = decode_full_res(preview, buffer.as_ref(), read_before);
             let pipeline = resolve_pipeline(host.as_deref(), &pipeline_cfg);
-            let result = marin_capture::save_with(&frame, &meta, &dir, format, &pipeline).and_then(|saved| {
+            let result = marin_capture::save_with(&frame, &meta, &dir, &options, &pipeline).and_then(|saved| {
                 println!("capture: saved path={} pts={}", saved.path.display(), frame.pts.ticks());
                 for f in &saved.plugin_failures {
                     eprintln!("marin: plugin step {} failed: {}", f.step, f.error);
                 }
-                marin_capture::copy_to_clipboard(&saved.image)?;
-                println!("capture: copied to clipboard");
+                if copy_on_save {
+                    marin_capture::copy_to_clipboard(&saved.image)?;
+                    println!("capture: copied to clipboard");
+                }
                 let name = saved.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 let warn = if saved.plugin_failures.is_empty() {
                     String::new()
                 } else {
                     format!(" (プラグイン失敗 {}件)", saved.plugin_failures.len())
                 };
-                Ok(format!("保存＆コピー完了: {name}{warn}"))
+                let prefix = if copy_on_save { "保存＆コピー完了" } else { "保存完了" };
+                Ok(format!("{prefix}: {name}{warn}"))
             });
             let _ = tx.send(result.map_err(|e| e.to_string()));
         });
@@ -133,20 +143,22 @@ impl Picker {
     }
 
     /// Renders with plugins and copies to clipboard without saving a file.
-    pub fn copy_only(&mut self, config: &CaptureConfig) {
+    pub fn copy_only(&mut self, config: &CaptureConfig, cx: &App) {
         if self.saving.is_some() {
             return;
         }
         let preview = self.session.frames[self.selected].clone();
-        let host = config.host.clone();
-        let pipeline_cfg = config.pipeline.clone();
+        let settings = prefs::get(cx);
+        let options = settings.save_options();
+        let host = plugins::host(cx);
+        let pipeline_cfg = settings.pipeline.clone();
         let buffer = config.buffer.clone();
         let read_before = config.read_before;
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let frame = decode_full_res(preview, buffer.as_ref(), read_before);
             let pipeline = resolve_pipeline(host.as_deref(), &pipeline_cfg);
-            let result = marin_capture::render_with(&frame, &pipeline).and_then(|(image, failures)| {
+            let result = marin_capture::render_with(&frame, &options, &pipeline).and_then(|(image, failures)| {
                 for f in &failures {
                     eprintln!("marin: plugin step {} failed: {}", f.step, f.error);
                 }
@@ -196,19 +208,47 @@ impl Picker {
     }
 }
 
+struct PendingReload {
+    meta: Meta,
+    buffer: RingBuffer,
+    rx: mpsc::Receiver<Result<Session, marin_capture::Error>>,
+}
+
 /// Separate GPUI window hosting the capture picker so live TV playback continues uninterrupted.
+/// Reused when capture is triggered again, with timeshift navigation over the ring buffer and an
+/// inline capture-settings drawer.
 pub struct CaptureWindow {
     picker: Option<Picker>,
     config: CaptureConfig,
     focus: FocusHandle,
     dragging_timeline: bool,
     timeline_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    dragging_buffer: bool,
+    buffer_scrub_fraction: Option<f32>,
+    buffer_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    loading: Option<PendingReload>,
+    settings_open: bool,
+    capture_fields: CaptureFields,
     scroll_accum: f32,
+    /// Redraws when settings change from any window.
+    _prefs: Subscription,
+    /// Refreshes the timeshift buffer bar once a second as broadcast data arrives.
+    _ticker: Task<()>,
 }
 
 impl CaptureWindow {
+    /// Opens the capture window, or updates and focuses the existing one with the new scene.
     pub fn open(session: Session, config: CaptureConfig, cx: &mut App) {
-        let bounds = Bounds::centered(None, size(px(1080.), px(700.)), cx);
+        if let Some(open) = cx.windows().into_iter().find_map(|w| w.downcast::<CaptureWindow>()) {
+            let _ = open.update(cx, |this, window, cx| {
+                this.replace_session(session, config, window, cx);
+                window.activate_window();
+                window.focus(&this.focus, cx);
+            });
+            cx.activate(true);
+            return;
+        }
+        let bounds = Bounds::centered(None, size(px(1140.), px(740.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
@@ -216,19 +256,37 @@ impl CaptureWindow {
                 appears_transparent: true,
                 traffic_light_position: Some(point(px(14.), px(16.))),
             }),
+            window_min_size: Some(size(px(760.), px(520.))),
             ..Default::default()
         };
         let opened = cx.open_window(options, |window, cx| {
             let entity = cx.new(|cx| {
                 let focus = cx.focus_handle();
                 window.focus(&focus, cx);
+                let ticker = cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor().timer(Duration::from_secs(1)).await;
+                        let alive = this.update(cx, |_, cx| cx.notify());
+                        if alive.is_err() {
+                            break;
+                        }
+                    }
+                });
                 CaptureWindow {
                     picker: Some(Picker::new(session)),
                     config,
                     focus,
                     dragging_timeline: false,
                     timeline_bounds: Rc::default(),
+                    dragging_buffer: false,
+                    buffer_scrub_fraction: None,
+                    buffer_bounds: Rc::default(),
+                    loading: None,
+                    settings_open: false,
+                    capture_fields: CaptureFields::new(cx),
                     scroll_accum: 0.0,
+                    _prefs: cx.observe_global::<Prefs>(|_, cx| cx.notify()),
+                    _ticker: ticker,
                 }
             });
             let weak = entity.downgrade();
@@ -246,7 +304,21 @@ impl CaptureWindow {
         }
     }
 
+    fn replace_session(&mut self, session: Session, config: CaptureConfig, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(old) = self.picker.take() {
+            old.close(window);
+        }
+        self.loading = None;
+        self.dragging_timeline = false;
+        self.dragging_buffer = false;
+        self.buffer_scrub_fraction = None;
+        self.config = config;
+        self.picker = Some(Picker::new(session));
+        cx.notify();
+    }
+
     fn release(&mut self, window: &mut Window) {
+        self.loading = None;
         if let Some(picker) = self.picker.take() {
             picker.close(window);
             println!("capture: closed");
@@ -256,6 +328,95 @@ impl CaptureWindow {
     fn close(&mut self, window: &mut Window) {
         self.release(window);
         window.remove_window();
+    }
+
+    fn current_buffer_timeline(&self) -> Option<Timeline> {
+        let buffer = self.config.buffer.as_ref()?;
+        let shown = self.picker.as_ref().map(|p| (p.session.frames[p.selected].pts, self.config.read_before));
+        Timeline::read(buffer, shown)
+    }
+
+    fn load_target(&mut self, buffer: RingBuffer, meta: Meta, target: Target, cx: &mut Context<Self>) {
+        let capture_window = Duration::from_millis(u64::from(prefs::get(cx).clamped_capture_window_ms()));
+        let bg_buffer = buffer.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(marin_capture::open_preview_session(&bg_buffer, target, capture_window));
+        });
+        self.loading = Some(PendingReload { meta, buffer, rx });
+        cx.notify();
+    }
+
+    fn jump_elapsed(&mut self, target_elapsed: i64, cx: &mut Context<Self>) {
+        let Some(buffer) = self.config.buffer.clone() else { return };
+        let Some(target) = timeshift::resolve_capture_target(&buffer, target_elapsed) else { return };
+        let meta = self.config.meta.clone();
+        self.load_target(buffer, meta, target, cx);
+    }
+
+    fn jump_relative_ticks(&mut self, delta_ticks: i64, cx: &mut Context<Self>) {
+        let Some(t) = self.current_buffer_timeline() else { return };
+        let target_elapsed = (t.at + delta_ticks).clamp(t.oldest, t.live);
+        self.jump_elapsed(target_elapsed, cx);
+    }
+
+    fn jump_to_player(&mut self, cx: &mut Context<Self>) {
+        let snapshot = self.config.marin.upgrade().and_then(|m| m.read(cx).current_capture_snapshot());
+        let Some((meta, buffer, target)) = snapshot else { return };
+        self.load_target(buffer, meta, target, cx);
+    }
+
+    fn poll_loading(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pending) = &self.loading else { return };
+        let result = match pending.rx.try_recv() {
+            Ok(r) => r,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.loading = None;
+                return;
+            }
+        };
+        let PendingReload { meta, buffer, .. } = self.loading.take().expect("checked above");
+        match result {
+            Ok(session) => {
+                let f = &session.frames;
+                println!(
+                    "capture: session frames={} first={} last={} selected={} pts={}",
+                    f.len(),
+                    f[0].pts.ticks(),
+                    f[f.len() - 1].pts.ticks(),
+                    session.selected,
+                    f[session.selected].pts.ticks()
+                );
+                let config = CaptureConfig {
+                    meta,
+                    buffer: Some(buffer),
+                    read_before: session.read_before(),
+                    marin: self.config.marin.clone(),
+                };
+                self.replace_session(session, config, window, cx);
+            }
+            Err(e) => {
+                eprintln!("marin: capture timeshift: {e}");
+                if let Some(picker) = &mut self.picker {
+                    picker.note = Some(format!("シーン移動失敗: {e}"));
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn update_buffer_scrub_from_x(&mut self, x: Pixels) {
+        let Some(bounds) = self.buffer_bounds.get() else { return };
+        let frac = x_to_fraction(f32::from(x), f32::from(bounds.origin.x), f32::from(bounds.size.width));
+        self.buffer_scrub_fraction = Some(frac);
+    }
+
+    fn commit_buffer_scrub(&mut self, cx: &mut Context<Self>) {
+        let Some(frac) = self.buffer_scrub_fraction.take() else { return };
+        let Some(t) = self.current_buffer_timeline() else { return };
+        let target_elapsed = t.at_fraction(frac);
+        self.jump_elapsed(target_elapsed, cx);
     }
 
     fn step(&mut self, by: Move, cx: &mut Context<Self>) {
@@ -309,21 +470,239 @@ impl CaptureWindow {
 
     fn save(&mut self, cx: &mut Context<Self>) {
         if let Some(picker) = &mut self.picker {
-            picker.save(&self.config);
+            picker.save(&self.config, cx);
             cx.notify();
         }
     }
 
     fn copy_only(&mut self, cx: &mut Context<Self>) {
         if let Some(picker) = &mut self.picker {
-            picker.copy_only(&self.config);
+            picker.copy_only(&self.config, cx);
             cx.notify();
         }
+    }
+    fn render_timeshift_bar(&self, timeline: Timeline, cx: &mut Context<Self>) -> gpui::Div {
+        let settings = prefs::get(cx);
+        let seek_step_secs = i64::from(settings.clamped_seek_step_secs());
+        let window_step_ticks = i64::from(settings.clamped_capture_window_ms()) * (timeshift::SECOND / 1000) * 2;
+        let oldest_frac = timeline.fraction(timeline.oldest);
+        let at_frac = self.buffer_scrub_fraction.unwrap_or_else(|| timeline.fraction(timeline.at));
+        let behind = match self.buffer_scrub_fraction {
+            Some(frac) => timeline.live - timeline.at_fraction(frac),
+            None => timeline.behind(),
+        };
+        let behind_text: SharedString = if behind < 2 * timeshift::SECOND {
+            "LIVE付近".into()
+        } else {
+            timeshift::behind_label(behind).into()
+        };
+        let buffer_bounds = self.buffer_bounds.clone();
+        let loading = self.loading.is_some();
+
+        let jump_btn = |id: &'static str, glyph: Icon, delta_ticks: i64| {
+            theme::icon_button(id, glyph, 26.)
+                .when(loading, |d| d.opacity(0.4))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    window.focus(&this.focus, cx);
+                    this.jump_relative_ticks(delta_ticks, cx);
+                }))
+        };
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(jump_btn("ts-cap-back-step", Icon::ChevronsLeft, -seek_step_secs * timeshift::SECOND))
+                    .child(jump_btn("ts-cap-back-win", Icon::ChevronLeft, -window_step_ticks)),
+            )
+            .child(
+                div()
+                    .id("capture-buffer-bar")
+                    .flex_1()
+                    .h(px(22.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                        window.focus(&this.focus, cx);
+                        this.dragging_buffer = true;
+                        this.update_buffer_scrub_from_x(ev.position.x);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .h(px(5.))
+                            .rounded_full()
+                            .bg(theme::c(0xFFFFFF18))
+                            // Retained buffer portion
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left(gpui::relative(oldest_frac))
+                                    .right_0()
+                                    .rounded_full()
+                                    .bg(theme::c(0xFFFFFF2E)),
+                            )
+                            // Filled up to current capture position
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left(gpui::relative(oldest_frac))
+                                    .w(gpui::relative((at_frac - oldest_frac).max(0.0)))
+                                    .rounded_full()
+                                    .bg(theme::c(ACCENT)),
+                            )
+                            // Thumb
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(-4.))
+                                    .left(gpui::relative(at_frac))
+                                    .ml(px(-6.))
+                                    .size(px(13.))
+                                    .rounded_full()
+                                    .bg(theme::c(TEXT))
+                                    .border_2()
+                                    .border_color(theme::c(ACCENT)),
+                            )
+                            .child(
+                                canvas(
+                                    |_, _, _| {},
+                                    move |bounds, (), _, _| {
+                                        buffer_bounds.set(Some(bounds));
+                                    },
+                                )
+                                .absolute()
+                                .inset_0(),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .min_w(px(54.))
+                    .text_right()
+                    .text_size(px(CAPTION))
+                    .text_color(theme::c(TEXT_2))
+                    .child(behind_text),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(jump_btn("ts-cap-fwd-win", Icon::ChevronRight, window_step_ticks))
+                    .child(jump_btn("ts-cap-fwd-step", Icon::ChevronsRight, seek_step_secs * timeshift::SECOND)),
+            )
+            .child(
+                div()
+                    .id("ts-cap-now")
+                    .flex_none()
+                    .h(px(26.))
+                    .px(px(10.))
+                    .rounded_full()
+                    .bg(theme::c(FILL))
+                    .border_1()
+                    .border_color(theme::c(BORDER))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .text_size(px(CAPTION))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::c(TEXT))
+                    .hover(|d| d.bg(theme::c(FILL_HOVER)))
+                    .when(loading, |d| d.opacity(0.5))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        window.focus(&this.focus, cx);
+                        this.jump_to_player(cx);
+                    }))
+                    .child(div().size(px(6.)).rounded_full().bg(theme::c(LIVE)))
+                    .child("現在の再生位置"),
+            )
+    }
+
+    fn render_settings_drawer(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let marin = self.config.marin.clone();
+        div()
+            .id("capture-settings-drawer")
+            .w(px(420.))
+            .flex_none()
+            .h_full()
+            .bg(theme::c(SURFACE))
+            .border_l_1()
+            .border_color(theme::c(BORDER))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(16.))
+                    .py(px(12.))
+                    .border_b_1()
+                    .border_color(theme::c(BORDER))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_size(px(BODY)).font_weight(FontWeight::SEMIBOLD).text_color(theme::c(TEXT)).child("キャプチャ設定"))
+                    .child(theme::icon_button("capture-settings-close", Icon::Close, 26.).on_click(cx.listener(|this, _, window, cx| {
+                        this.settings_open = false;
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    }))),
+            )
+            .child(
+                div()
+                    .id("capture-settings-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p(px(16.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(18.))
+                    .child(prefs_ui::capture_section(&self.capture_fields, cx))
+                    .child(
+                        div().pt(px(8.)).border_t_1().border_color(theme::c(BORDER)).child(
+                            theme::button("capture-open-full-settings", "ファイル名・詳細設定を開く", Some(Icon::Settings), false)
+                                .w_full()
+                                .on_click(move |_, _, cx: &mut App| {
+                                    SettingsWindow::open_category(marin.clone(), Category::FileName, cx);
+                                }),
+                        ),
+                    ),
+            )
     }
 }
 
 impl Render for CaptureWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.poll_loading(window, cx);
+        let loading = self.loading.is_some();
+        if loading {
+            window.request_animation_frame();
+        }
+        let buffer_timeline = self.current_buffer_timeline();
+
         let Some(picker) = &mut self.picker else {
             return div().size_full().bg(theme::c(0x090A0EFF)).into_any_element();
         };
@@ -347,7 +726,9 @@ impl Render for CaptureWindow {
         let origin_frac = index_to_fraction(origin_index, total);
         let busy = picker.saving.is_some();
         let note = picker.note.clone();
-        let format = self.config.format;
+        let settings = prefs::get(cx);
+        let format: Format = settings.format.into();
+        let save_label = if settings.copy_on_save { "保存してコピー" } else { "保存" };
         let subtitle: Option<String> = match (&self.config.meta.service, &self.config.meta.program) {
             (Some(s), Some(p)) => Some(format!("{s}  ·  {p}")),
             (Some(s), None) => Some(s.clone()),
@@ -366,49 +747,60 @@ impl Render for CaptureWindow {
                 .child(fill_image_canvas(image))
         });
 
-        let top_bar = div()
-            .flex_none()
-            .h(px(44.))
-            .pl(px(TRAFFIC_LIGHT_PAD))
-            .pr(px(14.))
-            .bg(theme::c(0x0B0C10E6))
-            .border_b_1()
-            .border_color(theme::c(BORDER))
-            .window_control_area(WindowControlArea::Drag)
+        let title = div()
+            .flex_1()
+            .min_w_0()
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
-            .gap(px(12.))
+            .gap(px(10.))
+            .child(theme::icon(Icon::Camera, 16., ACCENT))
+            .child(div().flex_none().text_size(px(BODY)).font_weight(FontWeight::SEMIBOLD).text_color(theme::c(TEXT)).child("キャプチャ"))
+            .when_some(subtitle, |d, sub| d.child(div().flex_1().min_w_0().text_size(px(SMALL)).text_color(theme::c(TEXT_2)).truncate().child(sub)));
+        // Windows has its own close caption button at the end of the bar.
+        let trailing = div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.))
+            .when(loading, |d| {
+                d.child(
+                    div()
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded_full()
+                        .bg(theme::c(ACCENT_SOFT))
+                        .text_size(px(CAPTION))
+                        .text_color(theme::c(ACCENT))
+                        .child("読み込み中..."),
+                )
+            })
+            .children(note.map(|n| {
+                let color = if n.contains("失敗") { WARN } else { ACCENT };
+                div().text_size(px(SMALL)).text_color(theme::c(color)).child(SharedString::from(n))
+            }))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(theme::icon(Icon::Camera, 16., ACCENT))
-                    .child(div().flex_none().text_size(px(BODY)).font_weight(FontWeight::SEMIBOLD).text_color(theme::c(TEXT)).child("キャプチャ"))
-                    .when_some(subtitle, |d, sub| {
-                        d.child(div().flex_1().min_w_0().text_size(px(SMALL)).text_color(theme::c(TEXT_2)).truncate().child(sub))
-                    }),
+                theme::icon_button("picker-settings", Icon::Settings, 28.)
+                    .when(self.settings_open, |b| b.bg(theme::c(FILL_ACTIVE)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.settings_open = !this.settings_open;
+                        if !this.settings_open {
+                            window.focus(&this.focus, cx);
+                        }
+                        cx.notify();
+                    })),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.))
-                    .children(note.map(|n| {
-                        let color = if n.contains("失敗") { WARN } else { ACCENT };
-                        div().text_size(px(SMALL)).text_color(theme::c(color)).child(SharedString::from(n))
-                    }))
-                    .child(theme::icon_button("picker-close", Icon::Close, 28.).on_click(cx.listener(|this, _, window, _| {
-                        this.close(window);
-                    }))),
-            );
+            .when(!cfg!(windows), |d| {
+                d.child(theme::icon_button("picker-close", Icon::Close, 28.).on_click(cx.listener(|this, _, window, _| {
+                    this.close(window);
+                })))
+            });
+        let top_bar = theme::title_bar("capture-top-bar", window, None, title, Some(trailing.into_any_element()))
+            .h(px(44.))
+            .bg(theme::c(0x0B0C10E6))
+            .border_b_1()
+            .border_color(theme::c(BORDER));
 
         let show_origin_label = origin_frac > 0.12 && origin_frac < 0.88;
         let time_ruler = div()
@@ -447,7 +839,8 @@ impl Render for CaptureWindow {
             .w_full()
             .h(px(64.))
             .cursor_col_resize()
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                window.focus(&this.focus, cx);
                 this.dragging_timeline = true;
                 this.scrub_from_x(ev.position.x, cx);
             }))
@@ -582,11 +975,14 @@ impl Render for CaptureWindow {
                             .on_click(cx.listener(|this, _, _, cx| this.copy_only(cx))),
                     )
                     .child(
-                        theme::button("picker-save", "保存してコピー", Some(Icon::Save), true)
+                        theme::button("picker-save", save_label, Some(Icon::Save), true)
                             .when(busy, |d| d.opacity(0.5))
                             .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
                     ),
             );
+
+        let timeshift_bar = buffer_timeline.map(|t| self.render_timeshift_bar(t, cx));
+        let settings_drawer = self.settings_open.then(|| self.render_settings_drawer(cx));
 
         let controls = div()
             .flex_none()
@@ -599,6 +995,7 @@ impl Render for CaptureWindow {
             .flex()
             .flex_col()
             .gap(px(8.))
+            .children(timeshift_bar)
             .child(div().flex().flex_col().gap(px(4.)).child(time_ruler).child(filmstrip_track))
             .child(bottom_bar);
 
@@ -614,9 +1011,17 @@ impl Render for CaptureWindow {
                 if this.dragging_timeline {
                     this.scrub_from_x(ev.position.x, cx);
                 }
+                if this.dragging_buffer {
+                    this.update_buffer_scrub_from_x(ev.position.x);
+                    cx.notify();
+                }
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, _| {
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| {
                 this.dragging_timeline = false;
+                if this.dragging_buffer {
+                    this.dragging_buffer = false;
+                    this.commit_buffer_scrub(cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &PrevFrame, _, cx| this.step(Move::Frame(-1), cx)))
             .on_action(cx.listener(|this, _: &NextFrame, _, cx| this.step(Move::Frame(1), cx)))
@@ -627,15 +1032,27 @@ impl Render for CaptureWindow {
             .child(top_bar)
             .child(
                 div()
-                    .id("capture-preview")
                     .flex_1()
                     .min_h_0()
-                    .p(px(10.))
-                    .rounded(px(R_MD))
-                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                        this.handle_scroll(ev, cx);
-                    }))
-                    .child(image_canvas(preview)),
+                    .flex()
+                    .flex_row()
+                    .child(
+                        div()
+                            .id("capture-preview")
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .p(px(10.))
+                            .rounded(px(R_MD))
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                window.focus(&this.focus, cx);
+                            }))
+                            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                                this.handle_scroll(ev, cx);
+                            }))
+                            .child(image_canvas(preview)),
+                    )
+                    .children(settings_drawer),
             )
             .child(controls)
             .into_any_element()

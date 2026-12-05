@@ -4,11 +4,14 @@
 //! `MARIN_STATE_DIR` overrides the folder, so check scripts start from a known channel and
 //! default settings, and find plugins in `$MARIN_STATE_DIR/plugins`.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use marin_plugin_host::PipelineConfig;
 use marin_source::{BaseUrl, ServiceItemId};
 use serde::{Deserialize, Serialize};
+
+use crate::keymap::Command;
 
 const LAST_SERVICE: &str = "last-service";
 const SETTINGS: &str = "settings.json";
@@ -45,6 +48,28 @@ impl From<Format> for marin_capture::Format {
     }
 }
 
+/// The capture output resolution, as stored.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptureSize {
+    #[default]
+    Fhd,
+    Hd,
+    Uhd,
+    Source,
+}
+
+impl From<CaptureSize> for marin_capture::OutputSize {
+    fn from(s: CaptureSize) -> Self {
+        match s {
+            CaptureSize::Fhd => marin_capture::OutputSize::Fhd,
+            CaptureSize::Hd => marin_capture::OutputSize::Hd,
+            CaptureSize::Uhd => marin_capture::OutputSize::Uhd,
+            CaptureSize::Source => marin_capture::OutputSize::Source,
+        }
+    }
+}
+
 pub const DEFAULT_TIMESHIFT_BUFFER_MB: u32 = 1024;
 pub const MIN_TIMESHIFT_BUFFER_MB: u32 = 256;
 pub const MAX_TIMESHIFT_BUFFER_MB: u32 = 8192;
@@ -52,6 +77,18 @@ pub const MAX_TIMESHIFT_BUFFER_MB: u32 = 8192;
 pub const DEFAULT_CAPTURE_WINDOW_MS: u32 = 1000;
 pub const MIN_CAPTURE_WINDOW_MS: u32 = 250;
 pub const MAX_CAPTURE_WINDOW_MS: u32 = 5000;
+
+pub const DEFAULT_JPEG_QUALITY: u8 = marin_capture::DEFAULT_JPEG_QUALITY;
+pub const MIN_JPEG_QUALITY: u8 = marin_capture::MIN_JPEG_QUALITY;
+pub const MAX_JPEG_QUALITY: u8 = marin_capture::MAX_JPEG_QUALITY;
+
+pub const DEFAULT_SEEK_STEP_SECS: u32 = 10;
+pub const MIN_SEEK_STEP_SECS: u32 = 1;
+pub const MAX_SEEK_STEP_SECS: u32 = 120;
+
+pub const DEFAULT_CONTROLS_HIDE_MS: u32 = 2500;
+pub const MIN_CONTROLS_HIDE_MS: u32 = 500;
+pub const MAX_CONTROLS_HIDE_MS: u32 = 15_000;
 
 /// Everything the settings panel changes. A missing or unreadable file gives the defaults.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -61,17 +98,33 @@ pub struct Settings {
     pub mirakurun: Option<String>,
     /// Where captures go; `None` is `~/Pictures/marin` unless `--out` says otherwise.
     pub capture_dir: Option<PathBuf>,
+    /// Relative path template for saved captures, parsed where used.
+    pub file_name_template: String,
     pub format: Format,
+    /// JPEG encoding quality (clamped to `50..=100`).
+    pub jpeg_quality: u8,
+    /// Output resolution for saved/copied captures.
+    pub capture_size: CaptureSize,
+    /// Whether saving a capture also copies it to the clipboard.
+    pub copy_on_save: bool,
     pub volume: f32,
     pub muted: bool,
     /// Whether ARIB closed captions are shown when the broadcast carries them.
     pub captions: bool,
     /// Timeshift ring buffer size in MiB (clamped to `256..=8192`).
     pub timeshift_buffer_mb: u32,
+    /// Directory for the timeshift ring buffer file; `None` uses the system temp dir.
+    pub buffer_dir: Option<PathBuf>,
+    /// Seek back/forward step in seconds (clamped to `1..=120`).
+    pub seek_step_secs: u32,
+    /// Hover controls auto-hide delay in milliseconds (clamped to `500..=15000`).
+    pub controls_hide_ms: u32,
     /// Half-width of the capture decode window in milliseconds (clamped to `250..=5000`).
     pub capture_window_ms: u32,
     /// The plugin extensions that run on a capture, in order per stage.
     pub pipeline: PipelineConfig,
+    /// Keyboard shortcut overrides; absent commands use defaults, an empty list unbinds.
+    pub keys: BTreeMap<Command, Vec<String>>,
 }
 
 impl Settings {
@@ -82,6 +135,38 @@ impl Settings {
     pub fn clamped_capture_window_ms(&self) -> u32 {
         self.capture_window_ms.clamp(MIN_CAPTURE_WINDOW_MS, MAX_CAPTURE_WINDOW_MS)
     }
+
+    pub fn clamped_jpeg_quality(&self) -> u8 {
+        self.jpeg_quality.clamp(MIN_JPEG_QUALITY, MAX_JPEG_QUALITY)
+    }
+
+    pub fn clamped_seek_step_secs(&self) -> u32 {
+        self.seek_step_secs.clamp(MIN_SEEK_STEP_SECS, MAX_SEEK_STEP_SECS)
+    }
+
+    pub fn clamped_controls_hide_ms(&self) -> u32 {
+        self.controls_hide_ms.clamp(MIN_CONTROLS_HIDE_MS, MAX_CONTROLS_HIDE_MS)
+    }
+
+    pub fn parsed_template(&self) -> marin_capture::NameTemplate {
+        marin_capture::NameTemplate::parse(&self.file_name_template).unwrap_or_else(|e| {
+            eprintln!("marin: invalid file_name_template {:?}: {e}; using default", self.file_name_template);
+            marin_capture::NameTemplate::default()
+        })
+    }
+
+    pub fn save_options(&self) -> marin_capture::SaveOptions {
+        marin_capture::SaveOptions {
+            format: self.format.into(),
+            jpeg_quality: self.clamped_jpeg_quality(),
+            size: self.capture_size.into(),
+            template: self.parsed_template(),
+        }
+    }
+
+    pub fn resolved_buffer_dir(&self) -> PathBuf {
+        self.buffer_dir.clone().unwrap_or_else(std::env::temp_dir)
+    }
 }
 
 impl Default for Settings {
@@ -89,13 +174,21 @@ impl Default for Settings {
         Settings {
             mirakurun: None,
             capture_dir: None,
+            file_name_template: marin_capture::DEFAULT_TEMPLATE.to_owned(),
             format: Format::Png,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            capture_size: CaptureSize::Fhd,
+            copy_on_save: true,
             volume: 1.0,
             muted: false,
             captions: false,
             timeshift_buffer_mb: DEFAULT_TIMESHIFT_BUFFER_MB,
+            buffer_dir: None,
+            seek_step_secs: DEFAULT_SEEK_STEP_SECS,
+            controls_hide_ms: DEFAULT_CONTROLS_HIDE_MS,
             capture_window_ms: DEFAULT_CAPTURE_WINDOW_MS,
             pipeline: PipelineConfig::default(),
+            keys: BTreeMap::new(),
         }
     }
 }
@@ -166,6 +259,13 @@ mod tests {
         assert!(!partial.captions);
         assert_eq!(partial.timeshift_buffer_mb, DEFAULT_TIMESHIFT_BUFFER_MB);
         assert_eq!(partial.capture_window_ms, DEFAULT_CAPTURE_WINDOW_MS);
+        assert_eq!(partial.file_name_template, marin_capture::DEFAULT_TEMPLATE);
+        assert_eq!(partial.jpeg_quality, DEFAULT_JPEG_QUALITY);
+        assert_eq!(partial.capture_size, CaptureSize::Fhd);
+        assert!(partial.copy_on_save);
+        assert_eq!(partial.buffer_dir, None);
+        assert_eq!(partial.seek_step_secs, DEFAULT_SEEK_STEP_SECS);
+        assert_eq!(partial.controls_hide_ms, DEFAULT_CONTROLS_HIDE_MS);
     }
 
     #[test]
@@ -175,13 +275,39 @@ mod tests {
         assert_eq!(defaults.capture_window_ms, 1000);
         assert_eq!(defaults.clamped_timeshift_buffer_mb(), 1024);
         assert_eq!(defaults.clamped_capture_window_ms(), 1000);
+        assert_eq!(defaults.clamped_jpeg_quality(), 95);
+        assert_eq!(defaults.clamped_seek_step_secs(), 10);
+        assert_eq!(defaults.clamped_controls_hide_ms(), 2500);
 
-        let low = Settings { timeshift_buffer_mb: 16, capture_window_ms: 50, ..Settings::default() };
+        let low = Settings {
+            timeshift_buffer_mb: 16,
+            capture_window_ms: 50,
+            jpeg_quality: 10,
+            seek_step_secs: 0,
+            controls_hide_ms: 10,
+            ..Settings::default()
+        };
         assert_eq!(low.clamped_timeshift_buffer_mb(), 256);
         assert_eq!(low.clamped_capture_window_ms(), 250);
+        assert_eq!(low.clamped_jpeg_quality(), 50);
+        assert_eq!(low.clamped_seek_step_secs(), 1);
+        assert_eq!(low.clamped_controls_hide_ms(), 500);
 
-        let high = Settings { timeshift_buffer_mb: 32768, capture_window_ms: 60000, ..Settings::default() };
+        let high = Settings {
+            timeshift_buffer_mb: 32768,
+            capture_window_ms: 60000,
+            jpeg_quality: 200,
+            seek_step_secs: 999,
+            controls_hide_ms: 999_999,
+            ..Settings::default()
+        };
         assert_eq!(high.clamped_timeshift_buffer_mb(), 8192);
         assert_eq!(high.clamped_capture_window_ms(), 5000);
+        assert_eq!(high.clamped_jpeg_quality(), 100);
+        assert_eq!(high.clamped_seek_step_secs(), 120);
+        assert_eq!(high.clamped_controls_hide_ms(), 15_000);
+
+        let bad_tpl = Settings { file_name_template: "{bad".into(), ..Settings::default() };
+        assert_eq!(bad_tpl.parsed_template(), marin_capture::NameTemplate::default());
     }
 }

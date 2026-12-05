@@ -5,6 +5,7 @@
 //! before its goal (see `tune::Playhead::open`).
 
 use marin_buffer::RingBuffer;
+use marin_capture::Target;
 use marin_core::Pts90k;
 
 use crate::model::Playback;
@@ -85,6 +86,20 @@ pub fn resolve(buffer: &RingBuffer, goal: Goal) -> Option<(u64, i64, Playback)> 
         };
         let key = index.keyframe_at_or_before_elapsed(target)?;
         Some((key.offset, key.elapsed, mode))
+    })
+}
+
+/// Resolves an `elapsed` tick inside `buffer` to a decodable capture [`Target`], clamped to frames
+/// at or after the earliest retained keyframe so decoding always has a starting keyframe.
+pub fn resolve_capture_target(buffer: &RingBuffer, target_elapsed: i64) -> Option<Target> {
+    buffer.with_index(|index| {
+        let first_kf = index.frames().find(|f| f.keyframe)?;
+        let wanted = target_elapsed.max(first_kf.elapsed);
+        let best = index
+            .frames()
+            .filter(|f| f.offset >= first_kf.offset)
+            .min_by_key(|f| f.elapsed.abs_diff(wanted))?;
+        Some(Target { pts: best.pts, read_before: best.offset.saturating_add(1) })
     })
 }
 

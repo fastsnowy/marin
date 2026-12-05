@@ -31,7 +31,7 @@ A desktop app for watching TV from a Mirakurun server and capturing anime frames
 1. Download the archive for your platform from [Releases](https://github.com/howamun-day/marin/releases).
    - **macOS:** unpack `marin-macos-arm64.tar.gz` and move `marin.app` to `/Applications`. If Gatekeeper blocks it, right-click → Open, or run `xattr -dr com.apple.quarantine /Applications/marin.app`.
    - **Windows:** unpack `marin-windows-x86_64.zip` and run `marin.exe`.
-2. Open settings (gear icon in the bottom bar) → **接続** (Connection), enter your Mirakurun URL such as `http://192.168.1.10:40772`, and press 接続を適用 (Apply).
+2. Open the settings window (gear icon in the bottom bar) → **接続** (Connection), enter your Mirakurun URL such as `http://192.168.1.10:40772`, and press 接続を適用 (Apply).
 3. Optional: **プラグイン** (Plugins) → paste `https://github.com/howamun-day/marin/releases` into the URL field and press URL から追加 (Add from URL) to get the bundled plugins.
 
 Downloads can be checked against `SHA256SUMS.txt`.
@@ -58,7 +58,7 @@ Everything works with the mouse. Moving it over the video shows the controls.
 
 ## Plugins
 
-Add plugins from settings → **プラグイン**: paste a GitHub link (`owner/repo`, a `tree` or `blob` link, or `/releases`) or a direct link to a `.zip`, `.js` or `.ts`, pick a file, or drop one on the window. marin lists every plugin it found with the permissions it asks for, and installs nothing until you confirm. A plugin with an id that is already installed replaces it and keeps its settings.
+Add plugins from settings → **プラグイン**: paste a GitHub link (`owner/repo`, a `tree` or `blob` link, or `/releases`) or a direct link to a `.zip`, `.js` or `.ts`, pick a file, or drop one on the player or settings window. marin lists every plugin it found with the permissions it asks for, and installs nothing until you confirm. A plugin with an id that is already installed replaces it and keeps its settings.
 
 | Plugin | Kind | What it does |
 |---|---|---|

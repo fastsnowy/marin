@@ -2,7 +2,8 @@
 //! from (icon buttons, chips, segmented controls, switches, buttons, panels).
 
 use gpui::{
-    BoxShadow, ElementId, FontWeight, Hsla, SharedString, Stateful, Div, Svg, div, point, prelude::*, px, rgba, svg,
+    AnyElement, BoxShadow, Div, ElementId, FontWeight, Hsla, SharedString, Stateful, Svg, Window, WindowControlArea, div, point, prelude::*, px,
+    rgba, svg,
 };
 
 use crate::icons::Icon;
@@ -148,4 +149,75 @@ pub fn shadow(color: u32, y: f32, blur: f32) -> BoxShadow {
 /// A small heading over a group of settings or list items.
 pub fn section_label(text: impl Into<SharedString>) -> Div {
     div().text_size(px(CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT_3)).child(text.into())
+}
+
+/// Left padding that clears the macOS traffic lights in a frameless title bar.
+pub const TRAFFIC_LIGHT_PAD: f32 = if cfg!(target_os = "macos") { 78. } else { 16. };
+const TITLE_GAP: f32 = 12.;
+
+/// A frameless window's title bar; the caller sets its height and background.
+///
+/// `content` fills the drag region, so it must hold nothing clickable: Windows answers its
+/// caption hit test with the first drag or caption region under the pointer, parents first, so a
+/// button inside the drag region would move the window instead of being clicked. `leading` and
+/// `trailing` controls sit beside the drag region, outside it. On Windows the minimise, maximise
+/// and close caption buttons come last, except in full screen, where GPUI skips that hit test.
+pub fn title_bar(
+    id: impl Into<ElementId>,
+    window: &Window,
+    leading: Option<AnyElement>,
+    content: impl IntoElement,
+    trailing: Option<AnyElement>,
+) -> Stateful<Div> {
+    let captions = cfg!(windows) && !window.is_fullscreen();
+    let drag = div()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .when(leading.is_some(), |d| d.pl(px(TITLE_GAP)))
+        .when(trailing.is_some() || captions, |d| d.pr(px(TITLE_GAP)))
+        .flex()
+        .flex_row()
+        .items_center()
+        .window_control_area(WindowControlArea::Drag)
+        .child(content);
+    div()
+        .id(id)
+        .flex_none()
+        .pl(px(TRAFFIC_LIGHT_PAD))
+        .when(!captions, |d| d.pr(px(16.)))
+        .flex()
+        .flex_row()
+        .items_center()
+        .children(leading)
+        .child(drag)
+        .children(trailing)
+        .when(captions, |d| d.child(caption_buttons(window)))
+}
+
+/// Windows' minimise, maximise and close. They have no click handlers: the system acts on the
+/// caption hit test (close posts WM_CLOSE itself), so a handler would act a second time.
+fn caption_buttons(window: &Window) -> Div {
+    let button = |id: &'static str, area: WindowControlArea, glyph: Icon, hover: u32| {
+        div()
+            .id(id)
+            .flex_none()
+            .w(px(46.))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .window_control_area(area)
+            .hover(|d| d.bg(c(hover)))
+            .child(icon(glyph, 14., TEXT))
+    };
+    let max_glyph = if window.is_maximized() { Icon::Copy } else { Icon::Square };
+    div()
+        .flex_none()
+        .h_full()
+        .flex()
+        .flex_row()
+        .child(button("caption-min", WindowControlArea::Min, Icon::Minus, FILL_HOVER))
+        .child(button("caption-max", WindowControlArea::Max, max_glyph, FILL_HOVER))
+        .child(button("caption-close", WindowControlArea::Close, Icon::Close, 0xC42B1CFF))
 }
