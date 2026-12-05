@@ -37,7 +37,6 @@ impl Source {
 }
 
 pub struct Tuned {
-    pub source: Source,
     pub buffer: RingBuffer,
     pub player: Player<Picture>,
     /// The buffer offset the player has read up to. Every frame on screen was read before it.
@@ -57,8 +56,9 @@ impl Tuned {
         let stream = buffer.stream(0, AtEnd::Follow).map_err(|e| format!("buffer: {e}"))?;
         let read_position = stream.position();
         let stop = Arc::new(AtomicBool::new(false));
+        let describe = source.describe();
         let thread = {
-            let (source, stop, read_position) = (source.clone(), stop.clone(), read_position.clone());
+            let (stop, read_position) = (stop.clone(), read_position.clone());
             std::thread::Builder::new()
                 .name("marin-receive".into())
                 .spawn(move || {
@@ -75,8 +75,8 @@ impl Tuned {
         // If the player fails to open, dropping the receiver stops the thread.
         let receiver = Receiver { stop, thread: Some(thread) };
         let player = Player::open(stream, |frame| picture_of(&frame)).map_err(|e| format!("player: {e}"))?;
-        println!("tune: {} opened in {} ms", source.describe(), started.elapsed().as_millis());
-        Ok(Tuned { source, buffer, player, read_position, _receiver: receiver })
+        println!("tune: {describe} opened in {} ms", started.elapsed().as_millis());
+        Ok(Tuned { buffer, player, read_position, _receiver: receiver })
     }
 }
 

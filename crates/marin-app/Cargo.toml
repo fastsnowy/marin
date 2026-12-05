@@ -10,6 +10,7 @@ gpui.workspace = true
 gpui_platform.workspace = true
 image = { version = "0.25", default-features = false }
 marin-buffer = { path = "../marin-buffer" }
+marin-capture = { path = "../marin-capture" }
 marin-core = { path = "../marin-core" }
 marin-media = { path = "../marin-media" }
 marin-source = { path = "../marin-source" }

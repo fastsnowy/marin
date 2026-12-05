@@ -3333,6 +3333,7 @@ dependencies = [
  "gpui-pre-platform",
  "image",
  "marin-buffer",
+ "marin-capture",
  "marin-core",
  "marin-media",
  "marin-source",

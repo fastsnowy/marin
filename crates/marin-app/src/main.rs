@@ -1,26 +1,36 @@
 //! marin: plays an MPEG-TS file or a Mirakurun service in a GPUI window.
 //!
-//! Usage: `marin [FILE.ts]` or `marin --mirakurun http://host:40772 [--service NAME_OR_ID]`.
+//! Usage: `marin [--out DIR] [FILE.ts]` or
+//! `marin [--out DIR] --mirakurun http://host:40772 [--service NAME_OR_ID]`.
+//!
+//! Space pauses, Up/Down switch channels, C opens the capture picker on the frame on screen.
 
 mod meter;
+mod picker;
 mod tune;
 mod video;
 
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     App, Bounds, Context, Corners, FocusHandle, KeyBinding, Render, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions, actions,
     canvas, div, prelude::*, px, rgb, size,
 };
+use marin_capture::{Meta, Session, Target};
 use marin_source::{BaseUrl, Client, Program, Service};
 
 use meter::Meter;
+use picker::{Move, Picker};
 use tune::{Source, Tuned};
 use video::{Picture, fit};
 
-actions!(marin, [TogglePause, PrevChannel, NextChannel]);
+actions!(marin, [TogglePause, PrevChannel, NextChannel, Capture, PrevFrame, NextFrame, BackSecond, ForwardSecond, SaveFrame, CloseCapture]);
+
+/// How far either side of the shown frame a capture session decodes.
+const CAPTURE_WINDOW: Duration = Duration::from_secs(1);
 
 /// A service and its schedule, fetched once at startup.
 struct Channel {
@@ -45,6 +55,19 @@ enum Origin {
 }
 
 impl Origin {
+    /// Service and program for capture metadata. A file has neither; its name stands in for the
+    /// program.
+    fn capture_meta(&self) -> Meta {
+        let (service, program) = match self {
+            Origin::File(path) => (None, path.file_stem().map(|s| s.to_string_lossy().into_owned())),
+            Origin::Mirakurun { channels, selected, .. } => {
+                let ch = &channels[*selected];
+                (Some(ch.service.name.clone()), ch.on_air(now_ms()).map(str::to_owned))
+            }
+        };
+        Meta { service, program, source: self.source().describe(), ..Meta::default() }
+    }
+
     fn source(&self) -> Source {
         match self {
             Origin::File(path) => Source::File(path.clone()),
@@ -53,8 +76,18 @@ impl Origin {
     }
 }
 
+/// What the video area is doing.
+enum Mode {
+    Watching,
+    /// C was pressed; the session around the frame on screen decodes on a background thread.
+    Opening { rx: mpsc::Receiver<Result<Session, marin_capture::Error>> },
+    Picking(Picker),
+}
+
 struct Marin {
     origin: Origin,
+    out_dir: PathBuf,
+    mode: Mode,
     tuned: Option<Tuned>,
     /// A tune in progress on a background thread. Replacing it drops the old receiver, and the
     /// stale result is dropped on its own thread.
@@ -67,6 +100,7 @@ struct Marin {
 
 impl Marin {
     fn tune(&mut self, window: &mut Window) {
+        self.close_capture(window);
         self.tuned = None;
         if let Some(old) = self.current.take() {
             let _ = window.drop_image(old.image);
@@ -91,6 +125,73 @@ impl Marin {
         let Origin::Mirakurun { selected, .. } = &mut self.origin else { return };
         *selected = index;
         self.tune(window);
+    }
+
+    /// Pauses and decodes the session around the frame on screen.
+    fn capture(&mut self) {
+        let (Mode::Watching, Some(tuned), Some(current)) = (&self.mode, &self.tuned, &self.current) else { return };
+        tuned.player.set_paused(true);
+        let target = Target { pts: current.pts, read_before: tuned.read_position.load(Ordering::Acquire) };
+        println!("capture: shown pts={} read_before={}", target.pts.ticks(), target.read_before);
+        let buffer = tuned.buffer.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(marin_capture::open_session(&buffer, target, CAPTURE_WINDOW));
+        });
+        self.mode = Mode::Opening { rx };
+        self.status = Some("decoding capture".into());
+    }
+
+    fn poll_capture(&mut self) {
+        let Mode::Opening { rx } = &self.mode else { return };
+        let Ok(result) = rx.try_recv() else { return };
+        self.status = None;
+        match result {
+            Ok(session) => {
+                let f = &session.frames;
+                println!(
+                    "capture: session frames={} first={} last={} selected={} pts={}",
+                    f.len(),
+                    f[0].pts.ticks(),
+                    f[f.len() - 1].pts.ticks(),
+                    session.selected,
+                    f[session.selected].pts.ticks()
+                );
+                self.mode = Mode::Picking(Picker::new(session));
+            }
+            Err(e) => {
+                eprintln!("marin: capture: {e}");
+                self.status = Some(format!("capture failed: {e}"));
+                self.mode = Mode::Watching;
+                self.resume();
+            }
+        }
+    }
+
+    fn close_capture(&mut self, window: &mut Window) {
+        if let Mode::Picking(picker) = std::mem::replace(&mut self.mode, Mode::Watching) {
+            picker.close(window);
+        }
+        self.resume();
+    }
+
+    fn resume(&self) {
+        if let Some(t) = &self.tuned {
+            t.player.set_paused(false);
+        }
+    }
+
+    fn picker(&mut self) -> Option<&mut Picker> {
+        match &mut self.mode {
+            Mode::Picking(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    fn step_picker(&mut self, by: Move) {
+        if let Some(p) = self.picker() {
+            p.step(by);
+        }
     }
 
     fn poll_tuning(&mut self) {
@@ -136,6 +237,7 @@ const PANEL_WIDTH: f32 = 260.;
 impl Render for Marin {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.poll_tuning();
+        self.poll_capture();
         let mut fresh = false;
         if let Some(tuned) = &self.tuned {
             if let Some(due) = tuned.player.frame_for_display() {
@@ -152,11 +254,18 @@ impl Render for Marin {
 
         let picture = self.current.as_ref().map(|p| (p.image.clone(), p.aspect));
         let upload = self.meter.upload.clone();
+        let picking = match &mut self.mode {
+            Mode::Picking(picker) => Some(picker.render(window)),
+            _ => None,
+        };
+        let watching = picking.is_none();
         let video = div()
             .flex_1()
             .h_full()
             .relative()
-            .child(
+            .flex()
+            .children(picking)
+            .when(watching, |d| d.child(
                 canvas(
                     |_, _, _| {},
                     move |bounds, (), window, _| {
@@ -171,7 +280,7 @@ impl Render for Marin {
                     },
                 )
                 .size_full(),
-            )
+            ))
             .when_some(self.status.clone(), |d, status| {
                 d.child(div().absolute().top_2().left_2().px_2().py_1().bg(rgb(0x000000)).text_color(rgb(0xf0f0f0)).text_sm().child(status))
             });
@@ -182,12 +291,24 @@ impl Render for Marin {
             .bg(gpui::black())
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &TogglePause, _, _| {
-                if let Some(t) = &this.tuned {
+                if let (Mode::Watching, Some(t)) = (&this.mode, &this.tuned) {
                     t.player.set_paused(!t.player.is_paused());
                 }
             }))
             .on_action(cx.listener(|this, _: &PrevChannel, window, _| this.step_channel(-1, window)))
             .on_action(cx.listener(|this, _: &NextChannel, window, _| this.step_channel(1, window)))
+            .on_action(cx.listener(|this, _: &Capture, _, _| this.capture()))
+            .on_action(cx.listener(|this, _: &PrevFrame, _, _| this.step_picker(Move::Frame(-1))))
+            .on_action(cx.listener(|this, _: &NextFrame, _, _| this.step_picker(Move::Frame(1))))
+            .on_action(cx.listener(|this, _: &BackSecond, _, _| this.step_picker(Move::Second(-1))))
+            .on_action(cx.listener(|this, _: &ForwardSecond, _, _| this.step_picker(Move::Second(1))))
+            .on_action(cx.listener(|this, _: &SaveFrame, _, _| {
+                let (meta, dir) = (this.origin.capture_meta(), this.out_dir.clone());
+                if let Some(p) = this.picker() {
+                    p.save(meta, dir);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CloseCapture, window, _| this.close_capture(window)))
             .children(self.channel_list(cx))
             .child(video)
     }
@@ -196,17 +317,19 @@ impl Render for Marin {
 struct Args {
     mirakurun: Option<String>,
     service: Option<String>,
+    out: PathBuf,
     file: PathBuf,
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut args = Args { mirakurun: None, service: None, file: "fixtures/sample.ts".into() };
+    let mut args = Args { mirakurun: None, service: None, out: marin_capture::default_dir(), file: "fixtures/sample.ts".into() };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut value = || it.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
             "--mirakurun" => args.mirakurun = Some(value()?),
             "--service" => args.service = Some(value()?),
+            "--out" => args.out = value()?.into(),
             _ if arg.starts_with("--") => return Err(format!("unknown option {arg}")),
             _ => args.file = arg.into(),
         }
@@ -243,7 +366,7 @@ fn open_origin(args: &Args) -> Result<Origin, String> {
 }
 
 fn main() {
-    let origin = parse_args().and_then(|args| open_origin(&args)).unwrap_or_else(|e| {
+    let (origin, out_dir) = parse_args().and_then(|args| Ok((open_origin(&args)?, args.out))).unwrap_or_else(|e| {
         eprintln!("marin: {e}");
         std::process::exit(1);
     });
@@ -253,6 +376,13 @@ fn main() {
             KeyBinding::new("space", TogglePause, None),
             KeyBinding::new("up", PrevChannel, None),
             KeyBinding::new("down", NextChannel, None),
+            KeyBinding::new("c", Capture, None),
+            KeyBinding::new("left", PrevFrame, None),
+            KeyBinding::new("right", NextFrame, None),
+            KeyBinding::new("pageup", BackSecond, None),
+            KeyBinding::new("pagedown", ForwardSecond, None),
+            KeyBinding::new("enter", SaveFrame, None),
+            KeyBinding::new("escape", CloseCapture, None),
         ]);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         let bounds = Bounds::centered(None, size(px(width), px(540.)), cx);
@@ -265,7 +395,7 @@ fn main() {
             cx.new(|cx| {
                 let focus = cx.focus_handle();
                 window.focus(&focus, cx);
-                let mut marin = Marin { origin, tuned: None, tuning: None, status: None, current: None, focus, meter: Meter::new() };
+                let mut marin = Marin { origin, out_dir, mode: Mode::Watching, tuned: None, tuning: None, status: None, current: None, focus, meter: Meter::new() };
                 marin.tune(window);
                 marin
             })
