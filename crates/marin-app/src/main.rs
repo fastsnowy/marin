@@ -34,8 +34,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Bounds, Context, Corners, FocusHandle, KeyBinding, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Render, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, actions, canvas, div, point, prelude::*, px, size,
+    AnyWindowHandle, App, Bounds, Context, Corners, FocusHandle, KeyBinding, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Render,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, actions, canvas, div, point, prelude::*, px, size,
 };
 use marin_capture::{Meta, Session, Target};
 use marin_guide::{Band, Filter, Guide};
@@ -48,7 +48,7 @@ use jst::now_ms;
 use logos::Logos;
 use meter::Meter;
 use model::{Chrome, Playback};
-use picker::{Move, Picker};
+use picker::{CaptureConfig, CaptureWindow};
 use plugins::Plugins;
 use settings::SettingsPanel;
 use state::Settings;
@@ -132,9 +132,6 @@ impl Origin {
 /// What the video area is doing.
 pub enum Mode {
     Watching,
-    /// C was pressed; the session around the frame on screen decodes on a background thread.
-    Opening { rx: mpsc::Receiver<Result<Session, marin_capture::Error>> },
-    Picking(Picker),
     /// The programme guide fills the window; playback goes on behind it.
     Guide(GuideView),
 }
@@ -151,6 +148,8 @@ pub struct Marin {
     tuning: Option<mpsc::Receiver<Result<Tuned, String>>>,
     /// A timeshift seek opening a new playhead on the existing buffer.
     seeking: Option<mpsc::Receiver<Result<Playhead, String>>>,
+    /// A capture session decoding on a background thread; playback continues uninterrupted.
+    opening_capture: Option<(Meta, mpsc::Receiver<Result<Session, marin_capture::Error>>)>,
     pub status: Option<String>,
     current: Option<Picture>,
     pub focus: FocusHandle,
@@ -173,7 +172,7 @@ pub struct Marin {
 impl Marin {
     fn tune(&mut self, window: &mut Window) {
         let requested = Instant::now();
-        self.close_capture(window);
+        self.opening_capture = None;
         self.tuned = None;
         self.seeking = None;
         if let Some(old) = self.current.take() {
@@ -302,12 +301,14 @@ impl Marin {
         self.tune(window);
     }
 
-    /// Pauses and decodes the session around the frame on screen.
+    /// Decodes the session around the frame on screen on a background thread without pausing
+    /// playback, then opens a separate capture window when ready.
     pub fn capture(&mut self) {
+        if self.opening_capture.is_some() {
+            return;
+        }
         let (Mode::Watching, Some(tuned), Some(current)) = (&self.mode, &self.tuned, &self.current) else { return };
-        self.channels_open = false;
-        self.settings_panel = None;
-        tuned.head.player.set_paused(true);
+        let meta = self.origin.capture_meta();
         let target = Target { pts: current.pts, read_before: tuned.head.read_position.load(Ordering::Acquire) };
         println!("capture: shown pts={} read_before={}", target.pts.ticks(), target.read_before);
         let buffer = tuned.buffer.clone();
@@ -315,33 +316,20 @@ impl Marin {
         std::thread::spawn(move || {
             let _ = tx.send(marin_capture::open_session(&buffer, target, CAPTURE_WINDOW));
         });
-        self.mode = Mode::Opening { rx };
-        self.status = Some("キャプチャをデコード中...".into());
+        self.opening_capture = Some((meta, rx));
     }
 
-    pub fn save_capture(&mut self) {
-        let meta = self.origin.capture_meta();
-        let dir = self.out_dir.clone();
-        let format = self.settings.format.into();
-        let host = self.plugins.host();
-        let pipeline = self.settings.pipeline.clone();
-        if let Some(p) = self.picker() {
-            p.save(meta, dir, format, host, pipeline);
-        }
-    }
-
-    pub fn copy_capture(&mut self) {
-        let host = self.plugins.host();
-        let pipeline = self.settings.pipeline.clone();
-        if let Some(p) = self.picker() {
-            p.copy_only(host, pipeline);
-        }
-    }
-
-    fn poll_capture(&mut self) {
-        let Mode::Opening { rx } = &self.mode else { return };
-        let Ok(result) = rx.try_recv() else { return };
-        self.status = None;
+    fn poll_capture(&mut self, cx: &mut Context<Self>) {
+        let Some((_, rx)) = &self.opening_capture else { return };
+        let result = match rx.try_recv() {
+            Ok(r) => r,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.opening_capture = None;
+                return;
+            }
+        };
+        let (meta, _) = self.opening_capture.take().expect("checked above");
         match result {
             Ok(session) => {
                 let f = &session.frames;
@@ -353,41 +341,21 @@ impl Marin {
                     session.selected,
                     f[session.selected].pts.ticks()
                 );
-                self.mode = Mode::Picking(Picker::new(session));
+                let config = CaptureConfig {
+                    meta,
+                    out_dir: self.out_dir.clone(),
+                    format: self.settings.format.into(),
+                    host: self.plugins.host(),
+                    pipeline: self.settings.pipeline.clone(),
+                };
+                cx.defer(move |cx| {
+                    CaptureWindow::open(session, config, cx);
+                });
             }
             Err(e) => {
                 eprintln!("marin: capture: {e}");
                 self.status = Some(format!("capture failed: {e}"));
-                self.mode = Mode::Watching;
-                self.resume();
             }
-        }
-    }
-
-    pub fn close_capture(&mut self, window: &mut Window) {
-        if let Mode::Picking(picker) = std::mem::replace(&mut self.mode, Mode::Watching) {
-            picker.close(window);
-            println!("capture: closed");
-        }
-        self.resume();
-    }
-
-    fn resume(&self) {
-        if let Some(t) = &self.tuned {
-            t.head.player.set_paused(false);
-        }
-    }
-
-    fn picker(&mut self) -> Option<&mut Picker> {
-        match &mut self.mode {
-            Mode::Picking(p) => Some(p),
-            _ => None,
-        }
-    }
-
-    pub fn step_picker(&mut self, by: Move) {
-        if let Some(p) = self.picker() {
-            p.step(by);
         }
     }
 
@@ -415,7 +383,7 @@ impl Render for Marin {
         let frame_start = Instant::now();
         self.poll_tuning();
         self.poll_seeking();
-        self.poll_capture();
+        self.poll_capture(cx);
         self.plugins.poll();
         self.logos.poll();
         if let Origin::Mirakurun(live) = &mut self.origin {
@@ -452,17 +420,30 @@ impl Render for Marin {
 
         let picture = self.current.as_ref().map(|p| (p.image.clone(), p.aspect));
         let upload = self.meter.upload.clone();
-        let format = self.settings.format.into();
-        let picking = match &mut self.mode {
-            Mode::Picking(picker) => Some(picker.render(format, window, cx)),
-            _ => None,
-        };
-        let watching = !in_guide && picking.is_none();
+        let watching = !in_guide;
         let timeline = watching.then(|| self.current_timeline()).flatten();
         let fullscreen = window.is_fullscreen();
         let chrome_overlay = watching.then(|| self.render_chrome(frame_start, timeline, fullscreen, cx)).flatten();
         let drawer = watching.then(|| self.render_channel_drawer(cx)).flatten();
         let settings_modal = watching.then(|| self.render_settings(cx)).flatten();
+        let capture_pill = (watching && self.opening_capture.is_some()).then(|| {
+            div()
+                .absolute()
+                .top(px(64.))
+                .right(px(16.))
+                .px(px(12.))
+                .py(px(6.))
+                .rounded_full()
+                .bg(theme::c(theme::SURFACE))
+                .border_1()
+                .border_color(theme::c(theme::BORDER))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .child(theme::icon(icons::Icon::Camera, 13., theme::ACCENT))
+                .child(div().text_size(px(theme::CAPTION)).text_color(theme::c(theme::TEXT)).child("キャプチャを準備中..."))
+        });
 
         let key_ctx = if in_guide {
             "Guide"
@@ -504,18 +485,11 @@ impl Render for Marin {
             .on_action(cx.listener(|this, _: &PrevChannel, window, _| this.step_channel(-1, window)))
             .on_action(cx.listener(|this, _: &NextChannel, window, _| this.step_channel(1, window)))
             .on_action(cx.listener(|this, _: &Capture, _, _| this.capture()))
-            .on_action(cx.listener(|this, _: &PrevFrame, _, _| this.step_picker(Move::Frame(-1))))
-            .on_action(cx.listener(|this, _: &NextFrame, _, _| this.step_picker(Move::Frame(1))))
-            .on_action(cx.listener(|this, _: &BackSecond, _, _| this.step_picker(Move::Second(-1))))
-            .on_action(cx.listener(|this, _: &ForwardSecond, _, _| this.step_picker(Move::Second(1))))
-            .on_action(cx.listener(|this, _: &SaveFrame, _, _| this.save_capture()))
             .on_action(cx.listener(|this, _: &CloseCapture, window, cx| {
                 if this.settings_panel.is_some() {
                     this.close_settings(window, cx);
                 } else if this.channels_open {
                     this.channels_open = false;
-                } else {
-                    this.close_capture(window);
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenGuide, window, _| this.open_guide(window)))
@@ -563,10 +537,10 @@ impl Render for Marin {
                         ),
                 )
                 .children(chrome_overlay)
+                .children(capture_pill)
                 .children(drawer)
                 .children(settings_modal)
             })
-            .children(picking)
     }
 }
 
@@ -648,6 +622,7 @@ fn main() {
     let plugins = Plugins::load();
     gpui_platform::application().with_assets(icons::Assets).run(move |cx: &mut App| {
         let player = Some("Player");
+        let capture = Some("Capture");
         let settings_ctx = Some("Settings && !Search");
         let guide = Some("Guide && !Search");
         let search = Some("Search");
@@ -656,13 +631,14 @@ fn main() {
             KeyBinding::new("up", PrevChannel, player),
             KeyBinding::new("down", NextChannel, player),
             KeyBinding::new("c", Capture, player),
-            KeyBinding::new("left", PrevFrame, player),
-            KeyBinding::new("right", NextFrame, player),
-            KeyBinding::new("pageup", BackSecond, player),
-            KeyBinding::new("pagedown", ForwardSecond, player),
-            KeyBinding::new("enter", SaveFrame, player),
             KeyBinding::new("escape", CloseCapture, player),
             KeyBinding::new("escape", CloseCapture, settings_ctx),
+            KeyBinding::new("left", PrevFrame, capture),
+            KeyBinding::new("right", NextFrame, capture),
+            KeyBinding::new("pageup", BackSecond, capture),
+            KeyBinding::new("pagedown", ForwardSecond, capture),
+            KeyBinding::new("enter", SaveFrame, capture),
+            KeyBinding::new("escape", CloseCapture, capture),
             KeyBinding::new("g", OpenGuide, player),
             KeyBinding::new("g", CloseGuide, guide),
             KeyBinding::new("escape", CloseGuide, guide),
@@ -680,7 +656,6 @@ fn main() {
             KeyBinding::new("escape", CloseSearch, search),
             KeyBinding::new("backspace", search::Backspace, search),
         ]);
-        cx.on_window_closed(|cx, _| cx.quit()).detach();
         let bounds = Bounds::centered(None, size(px(1120.), px(630.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -706,6 +681,7 @@ fn main() {
                     tuned: None,
                     tuning: None,
                     seeking: None,
+                    opening_capture: None,
                     status: None,
                     current: None,
                     focus,
@@ -728,7 +704,14 @@ fn main() {
                 marin
             })
         });
-        opened.expect("open window");
+        let main_window = opened.expect("open window");
+        let main_window_id = AnyWindowHandle::from(main_window).window_id();
+        cx.on_window_closed(move |cx, closed_id| {
+            if closed_id == main_window_id || cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
         cx.activate(true);
     });
 }
