@@ -73,7 +73,7 @@ marin path/to/recording.ts                    # ローカルの MPEG-TS を再�
 
 ## ソースからのビルド
 
-Rust 1.100.1（`rust-toolchain.toml` で固定）と FFmpeg 9.1 が必要です。macOS では `brew install ffmpeg pkg-config` を先に実行します。
+Rust 1.100.1（`rust-toolchain.toml` で固定）と FFmpeg 9.1 が必要です。macOS では `brew install ffmpeg pkg-config` を先に実行します。開発には Homebrew の FFmpeg で足ります。リリース版と同じ LGPL の FFmpeg でビルドするときは、`scripts/build-ffmpeg.sh macos <prefix>` を実行して `PKG_CONFIG_PATH=<prefix>/lib/pkgconfig` を設定します。
 
 ```bash
 cargo build --release -p marin-app   # アプリ本体
@@ -96,4 +96,8 @@ cargo test --workspace               # 上で作ったフィクスチャを使�
 
 ## ライセンス
 
-MIT OR Apache-2.0
+marin のソースコードは [MIT License](LICENSE) で公開しています。
+
+リリース版のアーカイブには FFmpeg 9.1 の共有ライブラリも入っています。これは [`scripts/build-ffmpeg.sh`](scripts/build-ffmpeg.sh) で `--disable-gpl --disable-nonfree` を指定し、外部ライブラリなしでビルドしたものです。そのため同梱の FFmpeg は LGPL-2.1-or-later で、自分でビルドしたライブラリに差し替えられます。ライセンス文書は各アーカイブの `licenses/`（macOS では `marin.app/Contents/Resources/licenses`）にあります。marin のライセンス、FFmpeg のライセンスとソース tarball の URL・SHA-256、marin に組み込まれた Rust クレートなどサードパーティコードの通知が含まれます。
+
+`crates/marin-app/assets/icons` の Lucide アイコンは [ISC License](crates/marin-app/assets/icons/LICENSE) です。同梱の sucrase については [`crates/marin-plugin-host/vendor/README.md`](crates/marin-plugin-host/vendor/README.md) を参照してください。
