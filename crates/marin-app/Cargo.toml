@@ -12,6 +12,7 @@ image = { version = "0.25", default-features = false }
 marin-buffer = { path = "../marin-buffer" }
 marin-capture = { path = "../marin-capture" }
 marin-core = { path = "../marin-core" }
+marin-guide = { path = "../marin-guide" }
 marin-media = { path = "../marin-media" }
 marin-source = { path = "../marin-source" }
 tokio = { version = "1.54.1", features = ["rt", "time"] }

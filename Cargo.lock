@@ -3335,6 +3335,7 @@ dependencies = [
  "marin-buffer",
  "marin-capture",
  "marin-core",
+ "marin-guide",
  "marin-media",
  "marin-source",
  "tokio",

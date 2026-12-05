@@ -4,24 +4,31 @@
 //! `marin [--out DIR] --mirakurun http://host:40772 [--service NAME_OR_ID]`.
 //!
 //! Space pauses, Up/Down switch channels, C opens the capture picker on the frame on screen.
+//! Without --service a Mirakurun starts on the service watched last, else the first one.
 
+mod feed;
+mod jst;
 mod meter;
 mod picker;
+mod state;
 mod tune;
 mod video;
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, Bounds, Context, Corners, FocusHandle, KeyBinding, Render, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions, actions,
     canvas, div, prelude::*, px, rgb, size,
 };
 use marin_capture::{Meta, Session, Target};
-use marin_source::{BaseUrl, Client, Program, Service};
+use marin_guide::Guide;
+use marin_source::{BaseUrl, Client, Service};
 
+use feed::Feed;
+use jst::now_ms;
 use meter::Meter;
 use picker::{Move, Picker};
 use tune::{Source, Tuned};
@@ -32,26 +39,52 @@ actions!(marin, [TogglePause, PrevChannel, NextChannel, Capture, PrevFrame, Next
 /// How far either side of the shown frame a capture session decodes.
 const CAPTURE_WINDOW: Duration = Duration::from_secs(1);
 
-/// A service and its schedule, fetched once at startup.
-struct Channel {
-    service: Service,
-    programs: Vec<Program>,
-}
-
-impl Channel {
-    fn on_air(&self, now_ms: i64) -> Option<&str> {
-        self.programs.iter().find(|p| p.start_at <= now_ms && now_ms < p.start_at + p.duration).and_then(|p| p.name.as_deref())
-    }
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
-}
-
 /// What the window plays from. Only a Mirakurun has channels to switch between.
 enum Origin {
     File(PathBuf),
-    Mirakurun { client: Client, channels: Vec<Channel>, selected: usize },
+    Mirakurun(Box<Live>),
+}
+
+/// A Mirakurun: the service playing and the guide, which fills in on a background thread.
+struct Live {
+    client: Client,
+    /// Starts with services only; programmes arrive from `feed`.
+    guide: Guide,
+    guide_state: GuideState,
+    feed: mpsc::Receiver<Feed>,
+    /// The service tuned. Kept by value, so a reloaded guide cannot leave it dangling.
+    service: Service,
+}
+
+enum GuideState {
+    Loading,
+    Ready,
+    Failed(String),
+}
+
+impl Live {
+    /// Takes in what the feed thread sent since the last frame.
+    fn poll_feed(&mut self) {
+        let mut events = Vec::new();
+        for feed in self.feed.try_iter() {
+            match feed {
+                Feed::Loaded(guide) => {
+                    self.guide = guide;
+                    self.guide_state = GuideState::Ready;
+                    events.clear();
+                }
+                Feed::Event(event) => events.push(event),
+                Feed::Failed(e) => self.guide_state = GuideState::Failed(e),
+            }
+        }
+        if self.guide.apply(&events) {
+            println!("guide: applied {} events", events.len());
+        }
+    }
+
+    fn on_air(&self, service: &Service) -> Option<&str> {
+        self.guide.now_next(service.id, now_ms()).now.and_then(|p| p.name.as_deref())
+    }
 }
 
 impl Origin {
@@ -60,10 +93,7 @@ impl Origin {
     fn capture_meta(&self) -> Meta {
         let (service, program) = match self {
             Origin::File(path) => (None, path.file_stem().map(|s| s.to_string_lossy().into_owned())),
-            Origin::Mirakurun { channels, selected, .. } => {
-                let ch = &channels[*selected];
-                (Some(ch.service.name.clone()), ch.on_air(now_ms()).map(str::to_owned))
-            }
+            Origin::Mirakurun(live) => (Some(live.service.name.clone()), live.on_air(&live.service).map(str::to_owned)),
         };
         Meta { service, program, source: self.source().describe(), ..Meta::default() }
     }
@@ -71,7 +101,7 @@ impl Origin {
     fn source(&self) -> Source {
         match self {
             Origin::File(path) => Source::File(path.clone()),
-            Origin::Mirakurun { client, channels, selected } => Source::Mirakurun { client: client.clone(), service: channels[*selected].service.clone() },
+            Origin::Mirakurun(live) => Source::Mirakurun { client: live.client.clone(), service: live.service.clone() },
         }
     }
 }
@@ -108,6 +138,9 @@ impl Marin {
         if let Some(old) = self.current.take() {
             let _ = window.drop_image(old.image);
         }
+        if let Origin::Mirakurun(live) = &self.origin {
+            state::save_last_service(live.client.base(), live.service.id);
+        }
         let source = self.origin.source();
         println!("tune: start {} at {} ms after launch", source.describe(), self.launched.elapsed().as_millis());
         let (tx, rx) = mpsc::channel();
@@ -119,14 +152,16 @@ impl Marin {
     }
 
     fn step_channel(&mut self, delta: isize, window: &mut Window) {
-        let Origin::Mirakurun { channels, selected, .. } = &mut self.origin else { return };
-        *selected = (*selected as isize + delta).rem_euclid(channels.len() as isize) as usize;
-        self.tune(window);
+        let Origin::Mirakurun(live) = &self.origin else { return };
+        let services = live.guide.services();
+        let at = services.iter().position(|s| s.id == live.service.id).unwrap_or(0);
+        let next = services[(at as isize + delta).rem_euclid(services.len() as isize) as usize].clone();
+        self.select_service(next, window);
     }
 
-    fn select_channel(&mut self, index: usize, window: &mut Window) {
-        let Origin::Mirakurun { selected, .. } = &mut self.origin else { return };
-        *selected = index;
+    fn select_service(&mut self, service: Service, window: &mut Window) {
+        let Origin::Mirakurun(live) = &mut self.origin else { return };
+        live.service = service;
         self.tune(window);
     }
 
@@ -216,32 +251,75 @@ impl Marin {
     }
 
     fn channel_list(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let Origin::Mirakurun { channels, selected, .. } = &self.origin else { return None };
-        let now = now_ms();
-        let rows = channels.iter().enumerate().map(|(i, ch)| {
-            let program: SharedString = ch.on_air(now).unwrap_or("").to_owned().into();
+        let Origin::Mirakurun(live) = &self.origin else { return None };
+        let rows = live.guide.services().iter().enumerate().map(|(i, service)| {
+            let program: SharedString = live.on_air(service).unwrap_or("").to_owned().into();
+            let selected = service.id == live.service.id;
+            let target = service.clone();
             div()
                 .id(("channel", i))
                 .px_3()
                 .py_2()
                 .border_b_1()
                 .border_color(rgb(0x2a2a2a))
-                .when(i == *selected, |d| d.bg(rgb(0x1f3d66)))
-                .when(i != *selected, |d| d.hover(|d| d.bg(rgb(0x262626))))
-                .on_click(cx.listener(move |this, _, window, _| this.select_channel(i, window)))
-                .child(div().text_sm().child(SharedString::from(ch.service.name.clone())))
-                .child(div().text_xs().text_color(rgb(0xa0a0a0)).child(program))
+                .when(selected, |d| d.bg(rgb(0x1f3d66)))
+                .when(!selected, |d| d.hover(|d| d.bg(rgb(0x262626))))
+                .on_click(cx.listener(move |this, _, window, _| this.select_service(target.clone(), window)))
+                .child(div().text_sm().child(SharedString::from(service.name.clone())))
+                .child(div().text_xs().text_color(rgb(0xa0a0a0)).truncate().child(program))
         });
-        Some(div().w(px(PANEL_WIDTH)).h_full().flex_none().bg(rgb(0x161616)).text_color(rgb(0xf0f0f0)).children(rows))
+        Some(div().id("channels").w(px(PANEL_WIDTH)).h_full().flex_none().overflow_y_scroll().bg(rgb(0x161616)).text_color(rgb(0xf0f0f0)).children(rows))
+    }
+
+    /// The programme on air on the tuned service and the one after it.
+    fn info_line(&self) -> Option<impl IntoElement + use<>> {
+        let Origin::Mirakurun(live) = &self.origin else { return None };
+        let now = now_ms();
+        let on = live.guide.now_next(live.service.id, now);
+        let current: SharedString = match (on.now, &live.guide_state) {
+            (Some(p), _) => format!(
+                "{}–{}  {}  残り{}分",
+                jst::hhmm(p.start_at),
+                jst::hhmm(p.end_at()),
+                p.name.as_deref().unwrap_or("(番組名なし)"),
+                jst::minutes_left(now, p.end_at())
+            ),
+            (None, GuideState::Loading) => "番組情報を読み込み中".into(),
+            (None, GuideState::Failed(e)) => format!("番組情報を取得できません: {e}"),
+            (None, GuideState::Ready) => "番組情報なし".into(),
+        }
+        .into();
+        let next: Option<SharedString> = on.next.map(|p| format!("次 {}  {}", jst::hhmm(p.start_at), p.name.as_deref().unwrap_or("")).into());
+        Some(
+            div()
+                .flex_none()
+                .h(px(INFO_HEIGHT))
+                .px_3()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_4()
+                .bg(rgb(0x161616))
+                .text_color(rgb(0xf0f0f0))
+                .text_sm()
+                .child(div().flex_none().text_color(rgb(0x8ab4f8)).child(SharedString::from(live.service.name.clone())))
+                .child(div().flex_1().min_w_0().truncate().child(current))
+                .children(next.map(|n| div().flex_none().max_w(px(360.)).truncate().text_color(rgb(0xa0a0a0)).child(n))),
+        )
     }
 }
 
+/// Height of the now/next line under the video.
+const INFO_HEIGHT: f32 = 32.;
 const PANEL_WIDTH: f32 = 260.;
 
 impl Render for Marin {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.poll_tuning();
         self.poll_capture();
+        if let Origin::Mirakurun(live) = &mut self.origin {
+            live.poll_feed();
+        }
         let mut fresh = false;
         if let Some(tuned) = &self.tuned {
             if let Some(due) = tuned.player.frame_for_display() {
@@ -269,8 +347,8 @@ impl Render for Marin {
         let watching = picking.is_none();
         let video = div()
             .flex_1()
-            .min_w_0()
-            .h_full()
+            .min_h_0()
+            .w_full()
             .relative()
             .flex()
             .children(picking)
@@ -293,6 +371,8 @@ impl Render for Marin {
             .when_some(self.status.clone(), |d, status| {
                 d.child(div().absolute().top_2().left_2().px_2().py_1().bg(rgb(0x000000)).text_color(rgb(0xf0f0f0)).text_sm().child(status))
             });
+        let info = self.info_line();
+        let video = div().flex_1().min_w_0().h_full().flex().flex_col().child(video).children(info);
         div()
             .size_full()
             .flex()
@@ -346,43 +426,35 @@ fn parse_args() -> Result<Args, String> {
     Ok(args)
 }
 
-/// Fetches the services and their programs. A Mirakurun on the LAN answers in milliseconds, so
-/// startup waits for it rather than opening an empty window.
-fn fetch_channels(client: &Client) -> Result<Vec<Channel>, marin_source::Error> {
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
-    runtime.block_on(async {
-        let programs = client.programs().await?;
-        let channels = client
-            .services()
-            .await?
-            .into_iter()
-            .map(|service| Channel { programs: programs.iter().filter(|p| p.service_item_id() == service.id).cloned().collect(), service })
-            .collect();
-        Ok(channels)
-    })
-}
-
-fn open_origin(args: &Args) -> Result<Origin, String> {
+/// Asks for the services only, which a Mirakurun answers in tens of milliseconds, so playback can
+/// start at once. The programmes load on the feed thread.
+fn open_origin(args: &Args, launched: Instant) -> Result<Origin, String> {
     let Some(url) = &args.mirakurun else { return Ok(Origin::File(args.file.clone())) };
     let client = Client::new(BaseUrl::parse(url).map_err(|e| e.to_string())?);
-    let channels = fetch_channels(&client).map_err(|e| e.to_string())?;
-    if channels.is_empty() {
-        return Err(format!("{url} lists no services"));
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
+    let services = runtime.block_on(client.services()).map_err(|e| e.to_string())?;
+    let guide = Guide::new(services, Vec::new());
+    let services = guide.services();
+    let found = |want: &str| services.iter().find(|s| s.name == want || s.id.to_string() == want);
+    let service = match &args.service {
+        Some(want) => found(want).ok_or(format!("no service {want}"))?,
+        None => state::last_service(client.base())
+            .and_then(|id| services.iter().find(|s| s.id == id))
+            .or(services.first())
+            .ok_or(format!("{url} lists no TV services"))?,
     }
-    let selected = match &args.service {
-        None => 0,
-        Some(want) => channels.iter().position(|c| c.service.name == *want || c.service.id.to_string() == *want).ok_or(format!("no service {want}"))?,
-    };
-    Ok(Origin::Mirakurun { client, channels, selected })
+    .clone();
+    let feed = feed::spawn(client.clone(), launched);
+    Ok(Origin::Mirakurun(Box::new(Live { client, guide, guide_state: GuideState::Loading, feed, service })))
 }
 
 fn main() {
     let launched = Instant::now();
-    let (origin, out_dir) = parse_args().and_then(|args| Ok((open_origin(&args)?, args.out))).unwrap_or_else(|e| {
+    let (origin, out_dir) = parse_args().and_then(|args| Ok((open_origin(&args, launched)?, args.out))).unwrap_or_else(|e| {
         eprintln!("marin: {e}");
         std::process::exit(1);
     });
-    let width = if matches!(origin, Origin::Mirakurun { .. }) { 960. + PANEL_WIDTH } else { 960. };
+    let width = if matches!(origin, Origin::Mirakurun(_)) { 960. + PANEL_WIDTH } else { 960. };
     gpui_platform::application().run(move |cx: &mut App| {
         cx.bind_keys([
             KeyBinding::new("space", TogglePause, None),

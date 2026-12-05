@@ -1,6 +1,10 @@
 # Helpers for driving the marin window from check scripts. Source it; do not run it.
 # Keys go through System Events, so the terminal running the script needs Accessibility access.
 
+# marin remembers the last service per server; every check starts from an empty memory, so the
+# first service plays.
+MARIN_STATE_DIR=$(mktemp -d -t marin-state); export MARIN_STATE_DIR
+
 winid_bin=target/tools/winid
 if [ ! -x "$winid_bin" ] || [ scripts/tools/winid.swift -nt "$winid_bin" ]; then
   mkdir -p target/tools && swiftc -O scripts/tools/winid.swift -o "$winid_bin"
