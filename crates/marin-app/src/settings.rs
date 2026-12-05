@@ -10,8 +10,9 @@ use marin_source::BaseUrl;
 use crate::icons::Icon;
 use crate::plugin_install::InstallPanel;
 use crate::plugins::{self, Plugins};
+use crate::prefs;
 use crate::search::SearchField;
-use crate::state::{self, Format};
+use crate::state::Format;
 use crate::theme::{self, BODY, BORDER, CAPTION, FILL, R_MD, R_SM, SMALL, TEXT, TEXT_2, TEXT_3, TITLE, WARN};
 use crate::timeshift;
 use crate::Marin;
@@ -113,13 +114,8 @@ impl Marin {
         if self.settings_panel.is_some() {
             return;
         }
-        let mirakurun = self.settings.mirakurun.clone().or_else(|| self.live().map(|l| l.client.base().to_string())).unwrap_or_default();
-        let capture_dir = self
-            .settings
-            .capture_dir
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| self.out_dir.display().to_string());
+        let mirakurun = prefs::get(cx).mirakurun.clone().or_else(|| self.live().map(|l| l.client.base().to_string())).unwrap_or_default();
+        let capture_dir = prefs::capture_dir(cx).display().to_string();
         self.settings_panel = Some(SettingsPanel::new(&mirakurun, &capture_dir, cx));
         self.channels_open = false;
     }
@@ -135,8 +131,7 @@ impl Marin {
         let url_raw = panel.mirakurun_field.read(cx).query().trim().to_owned();
 
         if url_raw.is_empty() {
-            self.settings.mirakurun = None;
-            state::save_settings(&self.settings);
+            prefs::edit(cx, |s| s.mirakurun = None);
             if let Some(p) = &mut self.settings_panel {
                 p.connection_note = Some(("接続設定をクリアしました".into(), false));
             }
@@ -154,11 +149,10 @@ impl Marin {
         };
 
         let needs_reconnect = should_reconnect(&parsed, self.live().map(|l| l.client.base()));
-        self.settings.mirakurun = Some(url_raw.clone());
-        state::save_settings(&self.settings);
+        prefs::edit(cx, |s| s.mirakurun = Some(url_raw.clone()));
 
         let note = if needs_reconnect {
-            match self.reconnect_mirakurun(&url_raw, window) {
+            match self.reconnect_mirakurun(&url_raw, window, cx) {
                 Ok(()) => ("Mirakurunに接続しました".into(), false),
                 Err(e) => (format!("接続エラー: {e}"), true),
             }
@@ -174,15 +168,8 @@ impl Marin {
         let Some(panel) = &self.settings_panel else { return };
         let dir_raw = panel.capture_dir_field.read(cx).query().trim().to_owned();
 
-        if dir_raw.is_empty() {
-            self.settings.capture_dir = None;
-            self.out_dir = marin_capture::default_dir();
-        } else {
-            let path = PathBuf::from(&dir_raw);
-            self.settings.capture_dir = Some(path.clone());
-            self.out_dir = path;
-        }
-        state::save_settings(&self.settings);
+        let dir = (!dir_raw.is_empty()).then(|| PathBuf::from(&dir_raw));
+        prefs::edit(cx, |s| s.capture_dir = dir);
         if let Some(p) = &mut self.settings_panel {
             p.capture_note = Some(("保存先を保存しました".into(), false));
         }
@@ -203,9 +190,7 @@ impl Marin {
                     let display = path.display().to_string();
                     panel.capture_dir_field.update(cx, |field, cx| field.set_text(display, cx));
                 }
-                this.settings.capture_dir = Some(path.clone());
-                this.out_dir = path;
-                state::save_settings(&this.settings);
+                prefs::edit(cx, |s| s.capture_dir = Some(path));
                 if let Some(panel) = &mut this.settings_panel {
                     panel.capture_note = Some(("保存先を保存しました".into(), false));
                 }
@@ -380,15 +365,12 @@ impl Marin {
     }
 
     fn render_playback_tab(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let selected_mb = self.settings.clamped_timeshift_buffer_mb();
+        let selected_mb = prefs::get(cx).clamped_timeshift_buffer_mb();
         let buffer_control = theme::segmented(TIMESHIFT_PRESETS.iter().map(|&(mb, label)| {
             (
                 div()
                     .id(("ts-buf", usize::try_from(mb).unwrap_or(0)))
-                    .on_click(cx.listener(move |this, _, _, _| {
-                        this.settings.timeshift_buffer_mb = mb;
-                        state::save_settings(&this.settings);
-                    }))
+                    .on_click(cx.listener(move |_, _, _, cx| prefs::edit(cx, |s| s.timeshift_buffer_mb = mb)))
                     .child(label),
                 selected_mb == mb,
             )
@@ -435,8 +417,8 @@ impl Marin {
     }
 
     fn render_capture_tab(&self, panel: &SettingsPanel, cx: &mut Context<Self>) -> gpui::Div {
-        let format = self.settings.format;
-        let window_ms = self.settings.clamped_capture_window_ms();
+        let format = prefs::get(cx).format;
+        let window_ms = prefs::get(cx).clamped_capture_window_ms();
         let capture_dir_field = panel.capture_dir_field.clone();
         let note_el = panel.capture_note.as_ref().map(|(msg, is_err)| {
             div()
@@ -447,17 +429,11 @@ impl Marin {
 
         let format_control = theme::segmented([
             (
-                div().id("fmt-png").on_click(cx.listener(|this, _, _, _| {
-                    this.settings.format = Format::Png;
-                    state::save_settings(&this.settings);
-                })).child("PNG"),
+                div().id("fmt-png").on_click(cx.listener(|_, _, _, cx| prefs::edit(cx, |s| s.format = Format::Png))).child("PNG"),
                 format == Format::Png,
             ),
             (
-                div().id("fmt-jpeg").on_click(cx.listener(|this, _, _, _| {
-                    this.settings.format = Format::Jpeg;
-                    state::save_settings(&this.settings);
-                })).child("JPEG"),
+                div().id("fmt-jpeg").on_click(cx.listener(|_, _, _, cx| prefs::edit(cx, |s| s.format = Format::Jpeg))).child("JPEG"),
                 format == Format::Jpeg,
             ),
         ]);
@@ -466,10 +442,7 @@ impl Marin {
             (
                 div()
                     .id(("cap-win", usize::try_from(ms).unwrap_or(0)))
-                    .on_click(cx.listener(move |this, _, _, _| {
-                        this.settings.capture_window_ms = ms;
-                        state::save_settings(&this.settings);
-                    }))
+                    .on_click(cx.listener(move |_, _, _, cx| prefs::edit(cx, |s| s.capture_window_ms = ms)))
                     .child(label),
                 window_ms == ms,
             )
@@ -531,7 +504,7 @@ impl Marin {
     }
 
     fn render_plugins_section(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let dir_text = self.plugins.dir().display().to_string();
+        let dir_text = cx.global::<Plugins>().dir().display().to_string();
         let header = div()
             .flex()
             .flex_row()
@@ -559,8 +532,8 @@ impl Marin {
                         theme::button("plugins-open-folder", "フォルダを開く", Some(Icon::FolderOpen), false)
                             .on_click(cx.listener(|this, _, _, cx| this.open_plugins_folder(cx))),
                     )
-                    .child(theme::button("plugins-reload", "再読み込み", Some(Icon::Back), false).on_click(cx.listener(|this, _, _, _| {
-                        this.plugins = Plugins::load();
+                    .child(theme::button("plugins-reload", "再読み込み", Some(Icon::Back), false).on_click(cx.listener(|this, _, _, cx| {
+                        plugins::reload(cx);
                         if let Some(panel) = &mut this.settings_panel {
                             panel.plugin_forms.clear();
                         }
@@ -572,11 +545,16 @@ impl Marin {
             body = body.child(self.render_install_card(&panel.install, cx));
         }
 
-        match &self.plugins {
-            Plugins::Loading { .. } => {
+        let loaded = match cx.global::<Plugins>() {
+            Plugins::Loading { .. } => None,
+            Plugins::Failed { error, .. } => Some(Err(error.clone())),
+            Plugins::Ready { host, errors, .. } => Some(Ok((host.clone(), errors.clone()))),
+        };
+        match loaded {
+            None => {
                 body = body.child(div().text_size(px(BODY)).text_color(theme::c(TEXT_2)).child("プラグインを読み込み中..."));
             }
-            Plugins::Failed { error, .. } => {
+            Some(Err(error)) => {
                 body = body.child(
                     div()
                         .flex()
@@ -586,10 +564,10 @@ impl Marin {
                         .text_size(px(SMALL))
                         .text_color(theme::c(WARN))
                         .child(theme::icon(Icon::Alert, 14., WARN))
-                        .child(SharedString::from(error.clone())),
+                        .child(SharedString::from(error)),
                 );
             }
-            Plugins::Ready { host, errors, .. } => {
+            Some(Ok((host, errors))) => {
                 for err in errors {
                     body = body.child(
                         div()
@@ -628,9 +606,9 @@ impl Marin {
 
                 // Active pipeline order per world
                 for world in [World::Enricher, World::Processor, World::Sink, World::Overlay, World::Panel] {
-                    let list = plugins::steps(&self.settings.pipeline, world);
+                    let list = plugins::steps(&prefs::get(cx).pipeline, world).to_vec();
                     if list.len() > 1 {
-                        body = body.child(self.render_stage_order(world, list, cx));
+                        body = body.child(self.render_stage_order(world, &list, cx));
                     }
                 }
             }
@@ -646,7 +624,7 @@ impl Marin {
             }
             return;
         }
-        let current = self.plugins.host().and_then(|h| h.settings(&id).ok());
+        let current = plugins::host(cx).and_then(|h| h.settings(&id).ok());
         let current_obj = current.as_ref().and_then(|v| v.as_object());
         let inputs = fields
             .iter()
@@ -733,7 +711,7 @@ impl Marin {
             })
             .collect();
 
-        let result = match self.plugins.host() {
+        let result = match plugins::host(cx) {
             Some(host) => {
                 let existing = host.settings(id).ok();
                 let existing_obj = existing.as_ref().and_then(|v| v.as_object());
@@ -762,7 +740,7 @@ impl Marin {
             World::Panel => Icon::Plugin,
         };
         let perms = permission_badges(&manifest.permissions);
-        let active_list = plugins::steps(&self.settings.pipeline, manifest.world);
+        let active_list = plugins::steps(&prefs::get(cx).pipeline, manifest.world).to_vec();
         let schema_fields = manifest.settings_schema.as_ref().map(parse_schema_fields).unwrap_or_default();
         let has_settings = !schema_fields.is_empty();
         let expanded_form = self.settings_panel.as_ref().and_then(|p| p.plugin_forms.get(&manifest.id));
@@ -786,9 +764,8 @@ impl Marin {
                         .child(div().text_size(px(BODY)).text_color(theme::c(TEXT)).child(SharedString::from(ext.label.clone())))
                         .child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).child(SharedString::from(step.to_string()))),
                 )
-                .child(theme::switch(("plugin-ext", mi * 32 + ei), enabled).on_click(cx.listener(move |this, _, _, _| {
-                    plugins::toggle(&mut this.settings.pipeline, &m_clone, s_clone.clone());
-                    state::save_settings(&this.settings);
+                .child(theme::switch(("plugin-ext", mi * 32 + ei), enabled).on_click(cx.listener(move |_, _, _, cx| {
+                    prefs::edit(cx, |s| plugins::toggle(&mut s.pipeline, &m_clone, s_clone.clone()));
                 })))
         }).collect();
 
@@ -975,13 +952,11 @@ impl Marin {
                         .flex()
                         .flex_row()
                         .gap(px(2.))
-                        .child(theme::icon_button(("step-up", base_id), Icon::ArrowUp, 24.).on_click(cx.listener(move |this, _, _, _| {
-                            plugins::shift(plugins::steps_mut(&mut this.settings.pipeline, world), &s_up, -1);
-                            state::save_settings(&this.settings);
+                        .child(theme::icon_button(("step-up", base_id), Icon::ArrowUp, 24.).on_click(cx.listener(move |_, _, _, cx| {
+                            prefs::edit(cx, |s| plugins::shift(plugins::steps_mut(&mut s.pipeline, world), &s_up, -1));
                         })))
-                        .child(theme::icon_button(("step-dn", base_id + 1), Icon::ArrowDown, 24.).on_click(cx.listener(move |this, _, _, _| {
-                            plugins::shift(plugins::steps_mut(&mut this.settings.pipeline, world), &s_dn, 1);
-                            state::save_settings(&this.settings);
+                        .child(theme::icon_button(("step-dn", base_id + 1), Icon::ArrowDown, 24.).on_click(cx.listener(move |_, _, _, cx| {
+                            prefs::edit(cx, |s| plugins::shift(plugins::steps_mut(&mut s.pipeline, world), &s_dn, 1));
                         }))),
                 )
         });

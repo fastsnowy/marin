@@ -12,6 +12,7 @@ use marin_guide::Band;
 use crate::icons::Icon;
 use crate::jst::{self, now_ms};
 use crate::model::Playback;
+use crate::prefs;
 use crate::theme::{self, ACCENT, BODY, BORDER, CAPTION, FILL, FILL_ACTIVE, FILL_HOVER, LIVE, R_MD, R_SM, SMALL, TEXT, TEXT_2, TEXT_3, TITLE};
 use crate::timeshift::{self, Goal, Timeline};
 use crate::{GuideState, Marin, Origin};
@@ -153,8 +154,10 @@ impl Marin {
             None
         };
 
-        let vol = if self.settings.muted { 0.0 } else { self.settings.volume };
-        let vol_icon = if self.settings.muted || vol <= 0.001 {
+        let settings = prefs::get(cx);
+        let vol = if settings.muted { 0.0 } else { settings.volume };
+        let has_panels = !settings.pipeline.panels.is_empty();
+        let vol_icon = if settings.muted || vol <= 0.001 {
             Icon::Muted
         } else if vol < 0.5 {
             Icon::VolumeLow
@@ -170,9 +173,9 @@ impl Marin {
             .flex()
             .items_center()
             .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &gpui::MouseDownEvent, _, _| {
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
                 this.dragging_volume = true;
-                this.set_volume_from_x(ev.position.x);
+                this.set_volume_from_x(ev.position.x, cx);
             }))
             .child(
                 div()
@@ -210,8 +213,8 @@ impl Marin {
             })))
             .children(live_pill)
             .child(div().w(px(6.)))
-            .child(theme::icon_button("btn-mute", vol_icon, 30.).on_click(cx.listener(|this, _, _, _| {
-                this.toggle_mute();
+            .child(theme::icon_button("btn-mute", vol_icon, 30.).on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_mute(cx);
             })))
             .child(volume_slider);
 
@@ -235,7 +238,7 @@ impl Marin {
                     this.open_guide(window);
                 })))
             })
-            .when(!self.settings.pipeline.panels.is_empty(), |d| {
+            .when(has_panels, |d| {
                 d.child(
                     theme::icon_button("btn-plugin-panel", Icon::Plugin, 32.)
                         .when(self.plugin_panel_open, |b| b.bg(theme::c(FILL_ACTIVE)))
@@ -248,8 +251,8 @@ impl Marin {
                         })),
                 )
             })
-            .child(theme::icon_button("btn-capture", Icon::Camera, 32.).on_click(cx.listener(|this, _, _, _| {
-                this.capture();
+            .child(theme::icon_button("btn-capture", Icon::Camera, 32.).on_click(cx.listener(|this, _, _, cx| {
+                this.capture(cx);
             })))
             .child(theme::icon_button("btn-settings", Icon::Settings, 32.).on_click(cx.listener(|this, _, _, cx| {
                 this.open_settings(cx);
@@ -397,8 +400,8 @@ impl Marin {
                     .cursor_pointer()
                     .when(selected, |d| d.bg(theme::c(theme::ACCENT_SOFT)).border_1().border_color(theme::c(0x3DB2FF66)))
                     .when(!selected, |d| d.hover(|d| d.bg(theme::c(FILL_HOVER))))
-                    .on_click(cx.listener(move |this, _, window, _| {
-                        this.select_service(target.clone(), window);
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_service(target.clone(), window, cx);
                     }))
                     .flex()
                     .flex_col()

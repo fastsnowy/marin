@@ -19,6 +19,7 @@ mod model;
 mod picker;
 mod plugin_install;
 mod plugins;
+mod prefs;
 mod search;
 mod settings;
 mod state;
@@ -146,9 +147,6 @@ struct PendingCapture {
 
 pub struct Marin {
     pub origin: Origin,
-    pub out_dir: PathBuf,
-    pub settings: Settings,
-    pub plugins: Plugins,
     pub ui_plugins: UiPlugins,
     pub plugin_panel_open: bool,
     pub logos: Logos,
@@ -180,7 +178,7 @@ pub struct Marin {
 }
 
 impl Marin {
-    fn tune(&mut self, window: &mut Window) {
+    fn tune(&mut self, window: &mut Window, cx: &App) {
         let requested = Instant::now();
         self.opening_capture = None;
         self.tuned = None;
@@ -192,7 +190,7 @@ impl Marin {
             state::save_last_service(live.client.base(), live.service.id);
         }
         let source = self.origin.source();
-        let buffer_bytes = u64::from(self.settings.clamped_timeshift_buffer_mb()) * (1 << 20);
+        let buffer_bytes = u64::from(prefs::get(cx).clamped_timeshift_buffer_mb()) * (1 << 20);
         println!("tune: start {} at {} ms after launch, {} ms after the request", source.describe(), self.launched.elapsed().as_millis(), requested.elapsed().as_millis());
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -202,18 +200,19 @@ impl Marin {
         self.status = Some("選局中...".into());
     }
 
-    pub fn reconnect_mirakurun(&mut self, url: &str, window: &mut Window) -> Result<(), String> {
+    pub fn reconnect_mirakurun(&mut self, url: &str, window: &mut Window, cx: &App) -> Result<(), String> {
         let (live, logos) = connect_mirakurun(url, None, self.launched)?;
         self.channel_band = Band::of(&live.service);
         self.origin = Origin::Mirakurun(Box::new(live));
         self.logos = logos;
-        self.tune(window);
+        self.tune(window, cx);
         Ok(())
     }
 
-    fn apply_volume(&self) {
+    fn apply_volume(&self, cx: &App) {
         if let Some(t) = &self.tuned {
-            let gain = if self.settings.muted { 0.0 } else { self.settings.volume };
+            let settings = prefs::get(cx);
+            let gain = if settings.muted { 0.0 } else { settings.volume };
             t.head.player.set_volume(gain);
         }
     }
@@ -228,19 +227,21 @@ impl Marin {
         }
     }
 
-    pub fn toggle_mute(&mut self) {
-        self.settings.muted = !self.settings.muted;
-        self.apply_volume();
-        state::save_settings(&self.settings);
+    pub fn toggle_mute(&mut self, cx: &mut App) {
+        prefs::edit(cx, |s| s.muted = !s.muted);
+        self.apply_volume(cx);
     }
 
-    pub fn set_volume_from_x(&mut self, x: Pixels) {
+    /// Saved when the drag ends.
+    pub fn set_volume_from_x(&mut self, x: Pixels, cx: &mut App) {
         let Some(bounds) = self.volume_bounds.get() else { return };
         let w = f32::from(bounds.size.width).max(1.0);
         let frac = ((f32::from(x) - f32::from(bounds.origin.x)) / w).clamp(0.0, 1.0);
-        self.settings.volume = frac;
-        self.settings.muted = frac <= 0.001;
-        self.apply_volume();
+        prefs::edit_unsaved(cx, |s| {
+            s.volume = frac;
+            s.muted = frac <= 0.001;
+        });
+        self.apply_volume(cx);
     }
 
     pub fn update_scrub_from_x(&mut self, x: Pixels) {
@@ -283,13 +284,13 @@ impl Marin {
         self.status = Some("シーク中...".into());
     }
 
-    fn poll_seeking(&mut self) {
+    fn poll_seeking(&mut self, cx: &App) {
         let Some(rx) = &self.seeking else { return };
         match rx.try_recv() {
             Ok(Ok(head)) => {
                 if let Some(tuned) = &mut self.tuned {
                     tuned.replace_head(head);
-                    self.apply_volume();
+                    self.apply_volume(cx);
                 }
                 self.status = None;
             }
@@ -303,7 +304,7 @@ impl Marin {
         self.seeking = None;
     }
 
-    fn step_channel(&mut self, delta: isize, window: &mut Window) {
+    fn step_channel(&mut self, delta: isize, window: &mut Window, cx: &App) {
         let Origin::Mirakurun(live) = &self.origin else { return };
         let services = live.guide.services();
         if services.is_empty() {
@@ -311,19 +312,19 @@ impl Marin {
         }
         let at = services.iter().position(|s| s.id == live.service.id).unwrap_or(0);
         let next = services[(at as isize + delta).rem_euclid(services.len() as isize) as usize].clone();
-        self.select_service(next, window);
+        self.select_service(next, window, cx);
     }
 
-    pub fn select_service(&mut self, service: Service, window: &mut Window) {
+    pub fn select_service(&mut self, service: Service, window: &mut Window, cx: &App) {
         let Origin::Mirakurun(live) = &mut self.origin else { return };
         live.service = service;
         self.channel_band = Band::of(&live.service);
-        self.tune(window);
+        self.tune(window, cx);
     }
 
     /// Decodes the session around the frame on screen on a background thread without pausing
     /// playback, then opens a separate capture window when ready.
-    pub fn capture(&mut self) {
+    pub fn capture(&mut self, cx: &App) {
         if self.opening_capture.is_some() {
             return;
         }
@@ -332,7 +333,7 @@ impl Marin {
         let target = Target { pts: current.pts, read_before: tuned.head.read_position.load(Ordering::Acquire) };
         println!("capture: shown pts={} read_before={}", target.pts.ticks(), target.read_before);
         let buffer = tuned.buffer.clone();
-        let capture_window = Duration::from_millis(u64::from(self.settings.clamped_capture_window_ms()));
+        let capture_window = Duration::from_millis(u64::from(prefs::get(cx).clamped_capture_window_ms()));
         let bg_buffer = buffer.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -363,15 +364,7 @@ impl Marin {
                     session.selected,
                     f[session.selected].pts.ticks()
                 );
-                let config = CaptureConfig {
-                    meta,
-                    out_dir: self.out_dir.clone(),
-                    format: self.settings.format.into(),
-                    host: self.plugins.host(),
-                    pipeline: self.settings.pipeline.clone(),
-                    buffer: Some(buffer),
-                    read_before: session.read_before(),
-                };
+                let config = CaptureConfig { meta, buffer: Some(buffer), read_before: session.read_before() };
                 cx.defer(move |cx| {
                     CaptureWindow::open(session, config, cx);
                 });
@@ -383,12 +376,12 @@ impl Marin {
         }
     }
 
-    fn poll_tuning(&mut self) {
+    fn poll_tuning(&mut self, cx: &App) {
         let Some(rx) = &self.tuning else { return };
         match rx.try_recv() {
             Ok(Ok(tuned)) => {
                 self.tuned = Some(tuned);
-                self.apply_volume();
+                self.apply_volume(cx);
                 self.status = None;
             }
             Ok(Err(e)) => {
@@ -405,10 +398,10 @@ impl Marin {
 impl Render for Marin {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let frame_start = Instant::now();
-        self.poll_tuning();
-        self.poll_seeking();
+        self.poll_tuning(cx);
+        self.poll_seeking(cx);
         self.poll_capture(cx);
-        self.plugins.poll();
+        plugins::poll(cx);
         self.logos.poll();
         if let Origin::Mirakurun(live) = &mut self.origin {
             live.poll_feed();
@@ -446,7 +439,7 @@ impl Render for Marin {
 
         let program_info = self.current_program_info();
         let elapsed_ms = self.launched.elapsed().as_millis() as u64;
-        self.ui_plugins.poll(self.plugins.host().as_ref(), &self.settings.pipeline, &program_info, elapsed_ms);
+        self.ui_plugins.poll(plugins::host(cx).as_ref(), &prefs::get(cx).pipeline, &program_info, elapsed_ms);
 
         self.tick_guide_meter();
         let guide = self.render_guide(frame_start, window, cx);
@@ -502,16 +495,16 @@ impl Render for Marin {
                     this.install_dropped(paths.paths(), cx);
                 }
             }))
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, _| {
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 this.chrome.pointer_moved(Instant::now());
                 if this.dragging_seek {
                     this.update_scrub_from_x(ev.position.x);
                 }
                 if this.dragging_volume {
-                    this.set_volume_from_x(ev.position.x);
+                    this.set_volume_from_x(ev.position.x, cx);
                 }
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, _| {
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| {
                 if this.dragging_seek {
                     this.dragging_seek = false;
                     if let (Some(frac), Some(t)) = (this.scrub_fraction.take(), this.current_timeline()) {
@@ -520,13 +513,13 @@ impl Render for Marin {
                 }
                 if this.dragging_volume {
                     this.dragging_volume = false;
-                    state::save_settings(&this.settings);
+                    prefs::save(cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &TogglePause, _, _| this.toggle_pause()))
-            .on_action(cx.listener(|this, _: &PrevChannel, window, _| this.step_channel(-1, window)))
-            .on_action(cx.listener(|this, _: &NextChannel, window, _| this.step_channel(1, window)))
-            .on_action(cx.listener(|this, _: &Capture, _, _| this.capture()))
+            .on_action(cx.listener(|this, _: &PrevChannel, window, cx| this.step_channel(-1, window, cx)))
+            .on_action(cx.listener(|this, _: &NextChannel, window, cx| this.step_channel(1, window, cx)))
+            .on_action(cx.listener(|this, _: &Capture, _, cx| this.capture(cx)))
             .on_action(cx.listener(|this, _: &CloseCapture, window, cx| {
                 if this.settings_panel.is_some() {
                     this.close_settings(window, cx);
@@ -653,11 +646,10 @@ fn open_origin(args: &Args, settings: &Settings, launched: Instant) -> Result<(O
 fn main() {
     let launched = Instant::now();
     let settings = state::load_settings();
-    let (origin, logos, out_dir) = parse_args()
+    let (origin, logos, out_override) = parse_args()
         .and_then(|args| {
             let (origin, logos) = open_origin(&args, &settings, launched)?;
-            let out_dir = args.out.or_else(|| settings.capture_dir.clone()).unwrap_or_else(marin_capture::default_dir);
-            Ok((origin, logos, out_dir))
+            Ok((origin, logos, args.out))
         })
         .unwrap_or_else(|e| {
             eprintln!("marin: {e}");
@@ -669,6 +661,8 @@ fn main() {
     };
     let plugins = Plugins::load();
     gpui_platform::application().with_assets(icons::Assets).run(move |cx: &mut App| {
+        prefs::init(settings, out_override, cx);
+        cx.set_global(plugins);
         let player = Some("Player");
         let capture = Some("Capture");
         let settings_ctx = Some("Settings && !Search");
@@ -722,9 +716,6 @@ fn main() {
                 let now = Instant::now();
                 let mut marin = Marin {
                     origin,
-                    out_dir,
-                    settings,
-                    plugins,
                     ui_plugins: UiPlugins::new(),
                     plugin_panel_open: false,
                     logos,
@@ -751,7 +742,7 @@ fn main() {
                     dragging_volume: false,
                     volume_bounds: Rc::default(),
                 };
-                marin.tune(window);
+                marin.tune(window, cx);
                 marin
             })
         });

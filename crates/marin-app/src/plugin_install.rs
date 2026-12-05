@@ -51,7 +51,7 @@ impl Marin {
 
     /// Opens the plugins folder in Finder / Explorer, creating it first.
     pub fn open_plugins_folder(&mut self, cx: &mut Context<Self>) {
-        let dir = self.plugins.dir().clone();
+        let dir = cx.global::<Plugins>().dir().clone();
         if dir.as_os_str().is_empty() {
             self.set_install_state(State::Note("プラグインフォルダの場所がわかりません".into(), true));
             return;
@@ -168,7 +168,7 @@ impl Marin {
             let _ = this.update(cx, |this, cx| {
                 let state = match result {
                     Ok(ids) => {
-                        this.plugins = Plugins::load();
+                        plugins::reload(cx);
                         if let Some(p) = &mut this.settings_panel {
                             p.clear_plugin_forms();
                         }

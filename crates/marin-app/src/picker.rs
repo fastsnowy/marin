@@ -4,13 +4,12 @@
 //! thread.
 
 use std::cell::Cell;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, mpsc};
 
 use gpui::{
     App, Bounds, Context, Corners, FocusHandle, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollDelta,
-    ScrollEvent, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions, canvas, div, point, prelude::*, px, size,
+    ScrollEvent, SharedString, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, canvas, div, point, prelude::*, px, size,
 };
 use marin_buffer::RingBuffer;
 use marin_capture::{Format, Meta, Session, Target};
@@ -18,6 +17,8 @@ use marin_core::{Plane, VideoFrame};
 use marin_plugin_host::{Host, Pipeline, PipelineConfig};
 
 use crate::icons::Icon;
+use crate::prefs::{self, Prefs};
+use crate::plugins;
 use crate::theme::{self, ACCENT, BODY, BORDER, CAPTION, FILL, R_MD, R_SM, SMALL, TEXT, TEXT_2, TEXT_3, WARN};
 use crate::video::{Picture, fit, picture_of};
 use crate::{BackSecond, CloseCapture, ForwardSecond, NextFrame, PrevFrame, SaveFrame};
@@ -31,13 +32,10 @@ const SECOND_TICKS: i64 = 90_000;
 /// Pixel threshold for smooth trackpad scroll to nudge by one frame.
 const SCROLL_STEP_PX: f32 = 18.0;
 
-/// Configuration snapshotted from the main player when a capture window opens.
+/// What the player knew when the capture opened. The folder, format and plugins come from the
+/// globals when a frame is saved.
 pub struct CaptureConfig {
     pub meta: Meta,
-    pub out_dir: PathBuf,
-    pub format: Format,
-    pub host: Option<Arc<Host>>,
-    pub pipeline: PipelineConfig,
     pub buffer: Option<RingBuffer>,
     pub read_before: u64,
 }
@@ -92,17 +90,17 @@ impl Picker {
     }
 
     /// Renders, runs plugins, saves and copies the selected field on a background thread.
-    pub fn save(&mut self, config: &CaptureConfig) {
+    pub fn save(&mut self, config: &CaptureConfig, cx: &App) {
         if self.saving.is_some() {
             return;
         }
         let preview = self.session.frames[self.selected].clone();
         let mut meta = config.meta.clone();
         meta.broadcast_time = self.session.broadcast_time(self.selected);
-        let dir = config.out_dir.clone();
-        let format = config.format;
-        let host = config.host.clone();
-        let pipeline_cfg = config.pipeline.clone();
+        let dir = prefs::capture_dir(cx);
+        let format: Format = prefs::get(cx).format.into();
+        let host = plugins::host(cx);
+        let pipeline_cfg = prefs::get(cx).pipeline.clone();
         let buffer = config.buffer.clone();
         let read_before = config.read_before;
         let (tx, rx) = mpsc::channel();
@@ -131,13 +129,13 @@ impl Picker {
     }
 
     /// Renders with plugins and copies to clipboard without saving a file.
-    pub fn copy_only(&mut self, config: &CaptureConfig) {
+    pub fn copy_only(&mut self, config: &CaptureConfig, cx: &App) {
         if self.saving.is_some() {
             return;
         }
         let preview = self.session.frames[self.selected].clone();
-        let host = config.host.clone();
-        let pipeline_cfg = config.pipeline.clone();
+        let host = plugins::host(cx);
+        let pipeline_cfg = prefs::get(cx).pipeline.clone();
         let buffer = config.buffer.clone();
         let read_before = config.read_before;
         let (tx, rx) = mpsc::channel();
@@ -202,6 +200,8 @@ pub struct CaptureWindow {
     dragging_timeline: bool,
     timeline_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     scroll_accum: f32,
+    /// Redraws the format shown when another window changes it.
+    _prefs: Subscription,
 }
 
 impl CaptureWindow {
@@ -227,6 +227,7 @@ impl CaptureWindow {
                     dragging_timeline: false,
                     timeline_bounds: Rc::default(),
                     scroll_accum: 0.0,
+                    _prefs: cx.observe_global::<Prefs>(|_, cx| cx.notify()),
                 }
             });
             let weak = entity.downgrade();
@@ -307,14 +308,14 @@ impl CaptureWindow {
 
     fn save(&mut self, cx: &mut Context<Self>) {
         if let Some(picker) = &mut self.picker {
-            picker.save(&self.config);
+            picker.save(&self.config, cx);
             cx.notify();
         }
     }
 
     fn copy_only(&mut self, cx: &mut Context<Self>) {
         if let Some(picker) = &mut self.picker {
-            picker.copy_only(&self.config);
+            picker.copy_only(&self.config, cx);
             cx.notify();
         }
     }
@@ -345,7 +346,7 @@ impl Render for CaptureWindow {
         let origin_frac = index_to_fraction(origin_index, total);
         let busy = picker.saving.is_some();
         let note = picker.note.clone();
-        let format = self.config.format;
+        let format: Format = prefs::get(cx).format.into();
         let subtitle: Option<String> = match (&self.config.meta.service, &self.config.meta.program) {
             (Some(s), Some(p)) => Some(format!("{s}  ·  {p}")),
             (Some(s), None) => Some(s.clone()),
