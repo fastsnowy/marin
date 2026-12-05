@@ -12,7 +12,8 @@ use gpui::{
     App, Bounds, Context, Corners, FocusHandle, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollDelta,
     ScrollEvent, SharedString, TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowOptions, canvas, div, point, prelude::*, px, size,
 };
-use marin_capture::{Format, Meta, Session};
+use marin_buffer::RingBuffer;
+use marin_capture::{Format, Meta, Session, Target};
 use marin_core::{Plane, VideoFrame};
 use marin_plugin_host::{Host, Pipeline, PipelineConfig};
 
@@ -23,8 +24,8 @@ use crate::{BackSecond, CloseCapture, ForwardSecond, NextFrame, PrevFrame, SaveF
 
 /// Number of evenly spaced thumbnails rendered in the filmstrip track.
 const FILMSTRIP_COUNT: usize = 10;
-/// Thumbnails take every Nth pixel: 1440x1080 becomes 360x270.
-const THUMB_STEP: usize = 4;
+/// Target thumbnail width for the filmstrip strip; step adapts to preview or full-res frames.
+const THUMB_TARGET_WIDTH: usize = 360;
 /// One second at 59.94 fields per second, in 90 kHz ticks.
 const SECOND_TICKS: i64 = 90_000;
 /// Pixel threshold for smooth trackpad scroll to nudge by one frame.
@@ -39,6 +40,8 @@ pub struct CaptureConfig {
     pub format: Format,
     pub host: Option<Arc<Host>>,
     pub pipeline: PipelineConfig,
+    pub buffer: Option<RingBuffer>,
+    pub read_before: u64,
 }
 
 pub enum Move {
@@ -91,14 +94,22 @@ impl Picker {
     }
 
     /// Renders, runs plugins, saves and copies the selected field on a background thread.
-    pub fn save(&mut self, mut meta: Meta, dir: PathBuf, format: Format, host: Option<Arc<Host>>, pipeline_cfg: PipelineConfig) {
+    pub fn save(&mut self, config: &CaptureConfig) {
         if self.saving.is_some() {
             return;
         }
-        let frame = self.session.frames[self.selected].clone();
+        let preview = self.session.frames[self.selected].clone();
+        let mut meta = config.meta.clone();
         meta.broadcast_time = self.session.broadcast_time(self.selected);
+        let dir = config.out_dir.clone();
+        let format = config.format;
+        let host = config.host.clone();
+        let pipeline_cfg = config.pipeline.clone();
+        let buffer = config.buffer.clone();
+        let read_before = config.read_before;
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
+            let frame = decode_full_res(preview, buffer.as_ref(), read_before);
             let pipeline = resolve_pipeline(host.as_deref(), &pipeline_cfg);
             let result = marin_capture::save_with(&frame, &meta, &dir, format, &pipeline).and_then(|saved| {
                 println!("capture: saved path={} pts={}", saved.path.display(), frame.pts.ticks());
@@ -122,13 +133,18 @@ impl Picker {
     }
 
     /// Renders with plugins and copies to clipboard without saving a file.
-    pub fn copy_only(&mut self, host: Option<Arc<Host>>, pipeline_cfg: PipelineConfig) {
+    pub fn copy_only(&mut self, config: &CaptureConfig) {
         if self.saving.is_some() {
             return;
         }
-        let frame = self.session.frames[self.selected].clone();
+        let preview = self.session.frames[self.selected].clone();
+        let host = config.host.clone();
+        let pipeline_cfg = config.pipeline.clone();
+        let buffer = config.buffer.clone();
+        let read_before = config.read_before;
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
+            let frame = decode_full_res(preview, buffer.as_ref(), read_before);
             let pipeline = resolve_pipeline(host.as_deref(), &pipeline_cfg);
             let result = marin_capture::render_with(&frame, &pipeline).and_then(|(image, failures)| {
                 for f in &failures {
@@ -293,20 +309,14 @@ impl CaptureWindow {
 
     fn save(&mut self, cx: &mut Context<Self>) {
         if let Some(picker) = &mut self.picker {
-            picker.save(
-                self.config.meta.clone(),
-                self.config.out_dir.clone(),
-                self.config.format,
-                self.config.host.clone(),
-                self.config.pipeline.clone(),
-            );
+            picker.save(&self.config);
             cx.notify();
         }
     }
 
     fn copy_only(&mut self, cx: &mut Context<Self>) {
         if let Some(picker) = &mut self.picker {
-            picker.copy_only(self.config.host.clone(), self.config.pipeline.clone());
+            picker.copy_only(&self.config);
             cx.notify();
         }
     }
@@ -698,6 +708,19 @@ pub fn format_ruler_time(delta_ticks: i64) -> String {
     }
 }
 
+fn decode_full_res(preview: VideoFrame, buffer: Option<&RingBuffer>, read_before: u64) -> VideoFrame {
+    let Some(buffer) = buffer else {
+        return preview;
+    };
+    match marin_capture::decode_frame(buffer, Target { pts: preview.pts, read_before }) {
+        Ok(frame) => frame,
+        Err(e) => {
+            eprintln!("marin: capture: full-res re-decode failed ({e}); falling back to preview frame");
+            preview
+        }
+    }
+}
+
 fn resolve_pipeline(host: Option<&Host>, cfg: &PipelineConfig) -> Pipeline {
     let Some(host) = host else { return Pipeline::default() };
     if cfg.processors.is_empty() && cfg.enrichers.is_empty() && cfg.sinks.is_empty() {
@@ -733,22 +756,27 @@ fn fill_image_canvas(image: Arc<gpui::RenderImage>) -> impl IntoElement {
     .size_full()
 }
 
-/// Every `THUMB_STEP`th pixel of each plane. Aliasing is fine at strip size.
+/// Subsamples each plane down to ~`THUMB_TARGET_WIDTH` px wide with even YUV420p dimensions.
+/// Aliasing is fine at strip size.
 fn thumbnail(frame: &VideoFrame) -> VideoFrame {
-    let sample = |plane: &Plane, width: usize, height: usize| {
-        let (w, h) = (width / THUMB_STEP, height / THUMB_STEP);
-        let data = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).map(|(x, y)| plane.data[y * THUMB_STEP * plane.stride + x * THUMB_STEP]).collect();
-        Plane { data, stride: w }
-    };
     let (w, h) = (frame.width as usize, frame.height as usize);
+    let step = (w / THUMB_TARGET_WIDTH).max(1);
+    let (tw, th) = ((w / step) & !1, (h / step) & !1);
+    if tw == 0 || th == 0 {
+        return frame.clone();
+    }
+    let sample = |plane: &Plane, out_w: usize, out_h: usize| {
+        let data = (0..out_h).flat_map(|y| (0..out_w).map(move |x| (x, y))).map(|(x, y)| plane.data[y * step * plane.stride + x * step]).collect();
+        Plane { data, stride: out_w }
+    };
     let [y, u, v] = &frame.planes;
     VideoFrame {
         pts: frame.pts,
-        width: (w / THUMB_STEP) as u32,
-        height: (h / THUMB_STEP) as u32,
+        width: tw as u32,
+        height: th as u32,
         sar: frame.sar,
         color: frame.color,
-        planes: [sample(y, w, h), sample(u, w / 2, h / 2), sample(v, w / 2, h / 2)],
+        planes: [sample(y, tw, th), sample(u, tw / 2, th / 2), sample(v, tw / 2, th / 2)],
     }
 }
 

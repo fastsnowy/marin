@@ -37,6 +37,7 @@ use gpui::{
     AnyWindowHandle, App, Bounds, Context, Corners, FocusHandle, KeyBinding, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Render,
     TitlebarOptions, Window, WindowBounds, WindowOptions, actions, canvas, div, point, prelude::*, px, size,
 };
+use marin_buffer::RingBuffer;
 use marin_capture::{Meta, Session, Target};
 use marin_guide::{Band, Filter, Guide};
 use marin_media::Startup;
@@ -136,6 +137,13 @@ pub enum Mode {
     Guide(GuideView),
 }
 
+/// A capture session currently decoding on a background thread.
+struct PendingCapture {
+    meta: Meta,
+    buffer: RingBuffer,
+    rx: mpsc::Receiver<Result<Session, marin_capture::Error>>,
+}
+
 pub struct Marin {
     pub origin: Origin,
     pub out_dir: PathBuf,
@@ -149,7 +157,7 @@ pub struct Marin {
     /// A timeshift seek opening a new playhead on the existing buffer.
     seeking: Option<mpsc::Receiver<Result<Playhead, String>>>,
     /// A capture session decoding on a background thread; playback continues uninterrupted.
-    opening_capture: Option<(Meta, mpsc::Receiver<Result<Session, marin_capture::Error>>)>,
+    opening_capture: Option<PendingCapture>,
     pub status: Option<String>,
     current: Option<Picture>,
     pub focus: FocusHandle,
@@ -312,16 +320,17 @@ impl Marin {
         let target = Target { pts: current.pts, read_before: tuned.head.read_position.load(Ordering::Acquire) };
         println!("capture: shown pts={} read_before={}", target.pts.ticks(), target.read_before);
         let buffer = tuned.buffer.clone();
+        let bg_buffer = buffer.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(marin_capture::open_session(&buffer, target, CAPTURE_WINDOW));
+            let _ = tx.send(marin_capture::open_preview_session(&bg_buffer, target, CAPTURE_WINDOW));
         });
-        self.opening_capture = Some((meta, rx));
+        self.opening_capture = Some(PendingCapture { meta, buffer, rx });
     }
 
     fn poll_capture(&mut self, cx: &mut Context<Self>) {
-        let Some((_, rx)) = &self.opening_capture else { return };
-        let result = match rx.try_recv() {
+        let Some(pending) = &self.opening_capture else { return };
+        let result = match pending.rx.try_recv() {
             Ok(r) => r,
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -329,7 +338,7 @@ impl Marin {
                 return;
             }
         };
-        let (meta, _) = self.opening_capture.take().expect("checked above");
+        let PendingCapture { meta, buffer, .. } = self.opening_capture.take().expect("checked above");
         match result {
             Ok(session) => {
                 let f = &session.frames;
@@ -347,6 +356,8 @@ impl Marin {
                     format: self.settings.format.into(),
                     host: self.plugins.host(),
                     pipeline: self.settings.pipeline.clone(),
+                    buffer: Some(buffer),
+                    read_before: session.read_before(),
                 };
                 cx.defer(move |cx| {
                     CaptureWindow::open(session, config, cx);
