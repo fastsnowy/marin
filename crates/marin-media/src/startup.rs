@@ -23,9 +23,11 @@ pub enum Mark {
     ClockStarted,
     /// The UI took the first frame for display.
     FirstShown,
+    /// The first frame the clock made due: from here pictures move.
+    FirstDue,
 }
 
-const MARKS: usize = Mark::FirstShown as usize + 1;
+const MARKS: usize = Mark::FirstDue as usize + 1;
 
 impl Mark {
     fn name(self) -> &'static str {
@@ -41,6 +43,7 @@ impl Mark {
             Mark::AudioDevice => "audio_device",
             Mark::ClockStarted => "clock_started",
             Mark::FirstShown => "first_shown",
+            Mark::FirstDue => "first_due",
         }
     }
 }

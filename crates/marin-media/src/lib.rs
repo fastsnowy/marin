@@ -97,8 +97,8 @@ struct Counters {
 pub(crate) struct Shared<T> {
     stop: Arc<AtomicBool>,
     paused: AtomicBool,
-    /// Set once a frame is queued and the UI has asked for one, so the clock starts when the
-    /// window can show the first frame rather than while it is still opening.
+    /// Set once the UI has taken the first frame, so the clock starts when the window shows it
+    /// rather than while the window is still opening.
     viewer_ready: AtomicBool,
     startup: Startup,
     packets: PacketQueue,
@@ -164,15 +164,20 @@ impl<T> Player<T> {
     }
 
     /// The frame to show now, if one came due since the last call.
+    ///
+    /// The first frame is shown as soon as it is decoded and held until the clock reaches it. The
+    /// clock starts at the first audio sample, which on a live stream comes 0.3-0.9 s of PTS
+    /// before the first keyframe, so waiting for the frame to come due left the window black.
     pub fn frame_for_display(&self) -> Option<Due<T>> {
-        let Some(clock) = self.shared.clock.at(Instant::now()) else {
-            if self.shared.frames.len() > 0 {
-                self.shared.viewer_ready.store(true, Ordering::Release);
-            }
-            return None;
-        };
+        if !self.shared.viewer_ready.load(Ordering::Acquire) {
+            let (at, frame) = self.shared.frames.take_first()?;
+            self.shared.viewer_ready.store(true, Ordering::Release);
+            self.shared.startup.mark_with(Mark::FirstShown, format_args!("pts={}", at.pts.ticks()));
+            return Some(Due { pts: at.pts, clock: None, epoch: at.epoch, frame, dropped: 0 });
+        }
+        let clock = self.shared.clock.at(Instant::now())?;
         let due = self.shared.frames.take_due(clock)?;
-        self.shared.startup.mark_with(Mark::FirstShown, format_args!("pts={} clock={}", due.pts.ticks(), due.clock.ticks()));
+        self.shared.startup.mark_with(Mark::FirstDue, format_args!("pts={} clock={}", due.pts.ticks(), clock.pts.ticks()));
         Some(due)
     }
 

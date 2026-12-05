@@ -340,7 +340,9 @@ impl Render for Marin {
                     self.first_shown = true;
                     println!("frame: first shown {} ms after launch", self.launched.elapsed().as_millis());
                 }
-                self.meter.frame(due.pts, due.clock, due.epoch, due.dropped);
+                if let Some(clock) = due.clock {
+                    self.meter.frame(due.pts, clock, due.epoch, due.dropped);
+                }
                 if let Some(old) = self.current.replace(due.frame) {
                     // Every frame is a new atlas texture; without this the atlas keeps them all.
                     let _ = window.drop_image(old.image);
