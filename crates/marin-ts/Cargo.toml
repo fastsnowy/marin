@@ -3,6 +3,7 @@ name = "marin-ts"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [dependencies]
 marin-core = { path = "../marin-core" }

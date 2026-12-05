@@ -75,7 +75,7 @@ Writing one takes a single file and no toolchain; see [docs/plugins.md](docs/plu
 
 ## Build from source
 
-Needs Rust 1.100.1 (pinned in `rust-toolchain.toml`) and FFmpeg 9.1. On macOS: `brew install ffmpeg pkg-config`.
+Needs Rust 1.100.1 (pinned in `rust-toolchain.toml`) and FFmpeg 9.1. On macOS: `brew install ffmpeg pkg-config`. Homebrew's FFmpeg is fine for development; to build against the LGPL FFmpeg the release ships, run `scripts/build-ffmpeg.sh macos <prefix>` and set `PKG_CONFIG_PATH=<prefix>/lib/pkgconfig`.
 
 ```bash
 cargo build --release -p marin-app   # the app
@@ -96,4 +96,8 @@ cargo test --workspace               # tests read the fixtures above
 
 ## License
 
-MIT OR Apache-2.0
+marin's source code is licensed under the [MIT License](LICENSE).
+
+The release archives also contain FFmpeg 9.1 as shared libraries, built by [`scripts/build-ffmpeg.sh`](scripts/build-ffmpeg.sh) with `--disable-gpl --disable-nonfree` and no external libraries, so FFmpeg in them is under the LGPL-2.1-or-later and you may replace the libraries with your own build. Each archive carries the license texts in `licenses/` (`marin.app/Contents/Resources/licenses` on macOS): marin's license, FFmpeg's license with the URL and SHA-256 of its source tarball, and the notices for the Rust crates and other third-party code compiled into marin.
+
+The Lucide icons in `crates/marin-app/assets/icons` are under the [ISC License](crates/marin-app/assets/icons/LICENSE), and the vendored sucrase bundle is described in [`crates/marin-plugin-host/vendor/README.md`](crates/marin-plugin-host/vendor/README.md).

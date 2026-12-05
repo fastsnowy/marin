@@ -1,0 +1,42 @@
+name: FFmpeg (Windows)
+
+# Cross-compiles the LGPL FFmpeg that the Windows jobs link and ship (scripts/build-ffmpeg.sh) and
+# hands it on as the `ffmpeg-windows-x86_64` artifact, a tarball of the install prefix.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build FFmpeg (Windows x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Restore FFmpeg build
+        id: cache
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ runner.temp }}/ffmpeg
+          key: ffmpeg-windows-x86_64-${{ hashFiles('scripts/build-ffmpeg.sh') }}
+
+      - name: Install mingw-w64 and nasm
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-win32 binutils-mingw-w64-x86-64 nasm
+
+      - name: Build FFmpeg
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: scripts/build-ffmpeg.sh windows "$RUNNER_TEMP/ffmpeg"
+
+      - name: Pack FFmpeg
+        run: tar -czf ffmpeg-windows-x86_64.tar.gz -C "$RUNNER_TEMP/ffmpeg" .
+
+      - name: Upload FFmpeg artifact
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ffmpeg-windows-x86_64
+          path: ffmpeg-windows-x86_64.tar.gz
+          if-no-files-found: error

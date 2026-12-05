@@ -10,6 +10,11 @@ on:
         description: 'Release tag (e.g. v0.1.0); defaults to Cargo.toml version'
         required: false
         type: string
+      publish:
+        description: 'Publish the GitHub Release; off builds and checks the archives only'
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -17,15 +22,71 @@ permissions:
   attestations: write
 
 jobs:
-  build-macos:
-    name: Build macOS (arm64)
-    runs-on: macos-15
+  notices:
+    name: Third-party notices
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
 
-      - name: Install FFmpeg, pkg-config, and dylibbundler
-        run: brew install ffmpeg pkg-config dylibbundler
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2.9.3
+
+      - name: Install cargo-about
+        run: cargo install cargo-about --version 0.9.3 --features cli --locked
+
+      - name: Generate third-party notices
+        run: cargo about generate --locked --fail -o THIRD-PARTY-NOTICES.txt scripts/third-party-notices.hbs
+
+      - name: Upload notices artifact
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: third-party-notices
+          path: THIRD-PARTY-NOTICES.txt
+          if-no-files-found: error
+
+  ffmpeg-windows:
+    name: FFmpeg (Windows)
+    uses: ./.github/workflows/ffmpeg-windows.yml
+
+  build-macos:
+    name: Build macOS (arm64)
+    runs-on: macos-15
+    needs: notices
+    env:
+      # Matches LSMinimumSystemVersion and the FFmpeg build.
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Install pkg-config and dylibbundler
+        run: brew install pkg-config dylibbundler
+
+      - name: Restore FFmpeg build
+        id: ffmpeg-cache
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ runner.temp }}/ffmpeg
+          key: ffmpeg-macos-arm64-${{ hashFiles('scripts/build-ffmpeg.sh') }}
+
+      - name: Build FFmpeg (LGPL)
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        run: scripts/build-ffmpeg.sh macos "$RUNNER_TEMP/ffmpeg"
+
+      - name: Use the LGPL FFmpeg
+        run: echo "PKG_CONFIG_PATH=$RUNNER_TEMP/ffmpeg/lib/pkgconfig" >> "$GITHUB_ENV"
+
+      - name: Download third-party notices
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: third-party-notices
+          path: ${{ runner.temp }}/notices
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -89,6 +150,9 @@ jobs:
             -d "$APP_DIR/Contents/Frameworks" \
             -p "@executable_path/../Frameworks/"
 
+          scripts/stage-licenses.sh "$APP_DIR/Contents/Resources/licenses" \
+            "$RUNNER_TEMP/ffmpeg" "$RUNNER_TEMP/notices/THIRD-PARTY-NOTICES.txt"
+
           codesign --force --deep --sign - "$APP_DIR"
           codesign --verify --deep --strict "$APP_DIR"
 
@@ -104,9 +168,24 @@ jobs:
   build-windows:
     name: Build Windows (x86_64)
     runs-on: windows-latest
+    needs:
+      - notices
+      - ffmpeg-windows
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
+
+      - name: Download FFmpeg (LGPL)
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: ffmpeg-windows-x86_64
+          path: ${{ runner.temp }}
+
+      - name: Download third-party notices
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: third-party-notices
+          path: ${{ runner.temp }}/notices
 
       - name: Install FFmpeg and LLVM
         shell: pwsh
@@ -117,16 +196,13 @@ jobs:
             choco install llvm --no-progress -y
           }
 
-          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-gpl-shared-9.1.zip"
-          Invoke-WebRequest -Uri $url -OutFile "ffmpeg.zip"
-          Expand-Archive -Path "ffmpeg.zip" -DestinationPath "C:\ffmpeg-extract" -Force
-          $inner = Get-ChildItem -Path "C:\ffmpeg-extract" -Directory | Select-Object -First 1
-          Move-Item -Path $inner.FullName -Destination "C:\ffmpeg"
-          Remove-Item -Path "ffmpeg.zip", "C:\ffmpeg-extract" -Recurse -Force
+          # Windows' own bsdtar: Git's GNU tar reads "C:" in a path as a remote host.
+          New-Item -ItemType Directory -Force -Path "C:\ffmpeg" | Out-Null
+          & "$env:SystemRoot\System32\tar.exe" -xzf "$env:RUNNER_TEMP\ffmpeg-windows-x86_64.tar.gz" -C "C:\ffmpeg"
+          if ($LASTEXITCODE -ne 0) { throw "extracting FFmpeg failed" }
 
           "FFMPEG_DIR=C:\ffmpeg" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "PKG_CONFIG_PATH=C:\ffmpeg\lib\pkgconfig" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "C:\ffmpeg\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
       - name: Setup Rust toolchain
@@ -148,6 +224,18 @@ jobs:
           New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
           Copy-Item -Path "target\release\marin.exe" -Destination $bundleDir
           Copy-Item -Path "C:\ffmpeg\bin\*.dll" -Destination $bundleDir
+
+      - name: Stage licenses
+        shell: bash
+        run: |
+          scripts/stage-licenses.sh dist/marin-windows-x86_64/licenses /c/ffmpeg \
+            "$(cygpath -u "$RUNNER_TEMP")/notices/THIRD-PARTY-NOTICES.txt"
+
+      - name: Compress Windows bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bundleDir = "dist\marin-windows-x86_64"
           Compress-Archive -Path "$bundleDir\*" -DestinationPath "dist\marin-windows-x86_64.zip" -Force
 
       - name: Upload Windows artifact
@@ -171,6 +259,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
+          cp LICENSE plugins/dist/
           (cd plugins/dist && zip -r ../../dist/marin-plugins.zip .)
 
       - name: Upload plugins artifact
@@ -211,7 +300,15 @@ jobs:
         uses: actions/download-artifact@v8.0.2
         with:
           path: release-assets
+          pattern: marin-*
           merge-multiple: true
+
+      - name: Check license files and FFmpeg license
+        run: |
+          set -euo pipefail
+          scripts/check-release-licenses.sh app release-assets/marin-macos-arm64.tar.gz
+          scripts/check-release-licenses.sh app release-assets/marin-windows-x86_64.zip
+          scripts/check-release-licenses.sh plugins release-assets/marin-plugins.zip
 
       - name: Generate SHA256 checksums
         run: |
@@ -220,7 +317,7 @@ jobs:
 
       # Artifact attestations on private repositories require GitHub Enterprise Cloud.
       - name: Attest build provenance
-        if: ${{ !github.event.repository.private }}
+        if: ${{ !github.event.repository.private && (github.event_name != 'workflow_dispatch' || inputs.publish) }}
         uses: actions/attest-build-provenance@v4.2.2
         with:
           subject-path: |
@@ -229,6 +326,7 @@ jobs:
             release-assets/marin-plugins.zip
 
       - name: Create GitHub Release
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
         uses: softprops/action-gh-release@v3.0.5
         with:
           tag_name: ${{ steps.meta.outputs.tag }}

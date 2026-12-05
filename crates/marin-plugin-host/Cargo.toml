@@ -4,6 +4,7 @@ description = "Loads marin JavaScript plugins (QuickJS), enforces their permissi
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [dependencies]
 marin-core = { path = "../marin-core" }
