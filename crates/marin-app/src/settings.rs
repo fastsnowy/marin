@@ -122,6 +122,8 @@ impl Marin {
             .unwrap_or_else(|| self.out_dir.display().to_string());
         self.settings_panel = Some(SettingsPanel::new(&mirakurun, &capture_dir, cx));
         self.channels_open = false;
+        self.tracks_open = false;
+        self.plugin_panel_open = false;
     }
 
     pub fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -432,6 +434,26 @@ impl Marin {
                     .child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).child("次回選局から反映されます")),
             )
             .children(retained_info)
+            .child(div().h(px(1.)).w_full().bg(theme::c(BORDER)))
+            .child(theme::section_label("字幕"))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(div().text_size(px(BODY)).text_color(theme::c(TEXT)).child("字幕を表示"))
+                            .child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).child("字幕がある番組でARIB字幕を重ねて表示します")),
+                    )
+                    .child(theme::switch("settings-captions-toggle", self.settings.captions).on_click(cx.listener(|this, _, _, _| {
+                        this.toggle_captions();
+                    }))),
+            )
     }
 
     fn render_capture_tab(&self, panel: &SettingsPanel, cx: &mut Context<Self>) -> gpui::Div {

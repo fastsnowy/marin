@@ -64,6 +64,8 @@ pub struct Settings {
     pub format: Format,
     pub volume: f32,
     pub muted: bool,
+    /// Whether ARIB closed captions are shown when the broadcast carries them.
+    pub captions: bool,
     /// Timeshift ring buffer size in MiB (clamped to `256..=8192`).
     pub timeshift_buffer_mb: u32,
     /// Half-width of the capture decode window in milliseconds (clamped to `250..=5000`).
@@ -90,6 +92,7 @@ impl Default for Settings {
             format: Format::Png,
             volume: 1.0,
             muted: false,
+            captions: false,
             timeshift_buffer_mb: DEFAULT_TIMESHIFT_BUFFER_MB,
             capture_window_ms: DEFAULT_CAPTURE_WINDOW_MS,
             pipeline: PipelineConfig::default(),
@@ -150,6 +153,7 @@ mod tests {
         let mut s = Settings {
             format: Format::Jpeg,
             volume: 0.4,
+            captions: true,
             timeshift_buffer_mb: 2048,
             capture_window_ms: 2000,
             ..Settings::default()
@@ -159,6 +163,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<Settings>(&text).unwrap(), s);
         let partial: Settings = serde_json::from_str(r#"{"format":"jpeg"}"#).unwrap();
         assert_eq!(partial, Settings { format: Format::Jpeg, ..Settings::default() });
+        assert!(!partial.captions);
         assert_eq!(partial.timeshift_buffer_mb, DEFAULT_TIMESHIFT_BUFFER_MB);
         assert_eq!(partial.capture_window_ms, DEFAULT_CAPTURE_WINDOW_MS);
     }
