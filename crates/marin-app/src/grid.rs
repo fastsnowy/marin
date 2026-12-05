@@ -9,8 +9,8 @@ use std::time::Instant;
 use gpui::{
     AnyElement, Context, Entity, FontWeight, Hsla, ScrollEvent, SharedString, Size, Window, canvas, div, prelude::*, px, rgb,
 };
-use marin_guide::{Filter, Guide, Millis};
-use marin_source::{ChannelType, Program, ProgramId, Service};
+use marin_guide::{Band, Filter, Guide, Millis, Preset};
+use marin_source::{Program, ProgramId, Service};
 
 use crate::jst::{self, HOUR, MINUTE, now_ms};
 use crate::search::SearchField;
@@ -23,25 +23,11 @@ pub const COL_W: f32 = 150.;
 pub const PX_PER_MIN: f32 = 3.;
 const DETAILS_W: f32 = 320.;
 
-/// One tab of the guide.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Band {
-    GR,
-    BS,
-    CS,
+trait NextBand {
+    fn next(self) -> Band;
 }
 
-impl Band {
-    const ALL: [Band; 3] = [Band::GR, Band::BS, Band::CS];
-
-    fn of(service: &Service) -> Band {
-        match service.channel.as_ref().map(|c| c.kind) {
-            Some(ChannelType::BS) => Band::BS,
-            Some(ChannelType::CS | ChannelType::SKY) => Band::CS,
-            Some(ChannelType::GR) | None => Band::GR,
-        }
-    }
-
+impl NextBand for Band {
     fn next(self) -> Band {
         Band::ALL[(Band::ALL.iter().position(|b| *b == self).unwrap_or(0) + 1) % Band::ALL.len()]
     }
@@ -255,7 +241,13 @@ impl Marin {
             search.query = query.clone();
             search.last_hit = None;
         }
-        let hit = live.guide.search(Filter { text: &query, anime_only }, now_ms(), search.last_hit);
+        let mut filter = Filter::default();
+        filter.band = view.band;
+        filter.set_text(&query);
+        if anime_only {
+            filter.toggle_preset(Preset::Anime);
+        }
+        let hit = live.guide.search(&filter, now_ms(), search.last_hit);
         search.missed = hit.is_none();
         search.last_hit = hit.map(|p| p.id);
         let Some(p) = hit else {

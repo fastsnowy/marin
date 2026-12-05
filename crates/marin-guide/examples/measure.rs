@@ -8,7 +8,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use marin_guide::{Filter, Guide};
+use marin_guide::{Filter, Guide, Preset};
 use marin_source::{Program, Service};
 
 /// Bytes currently allocated, so the Guide's heap is the difference across building it.
@@ -87,25 +87,19 @@ fn main() {
             cells += std::hint::black_box(guide.window(id, now, now + 3 * 3_600_000)).len();
         }
     });
+    let mut news = Filter::default();
+    news.set_text("ニュース");
     let search = median_us(21, || {
-        std::hint::black_box(guide.search(
-            Filter {
-                text: "ニュース",
-                anime_only: false,
-            },
-            now,
-            None,
-        ));
+        std::hint::black_box(guide.search(&news, now, None));
     });
+    let mut anime_only = Filter::default();
+    anime_only.toggle_preset(Preset::Anime);
     let anime = median_us(21, || {
-        std::hint::black_box(guide.search(
-            Filter {
-                text: "",
-                anime_only: true,
-            },
-            now,
-            None,
-        ));
+        std::hint::black_box(guide.search(&anime_only, now, None));
+    });
+    anime_only.matching_only = true;
+    let columns = median_us(21, || {
+        std::hint::black_box(guide.columns(&anime_only, now));
     });
 
     println!(
@@ -132,5 +126,5 @@ fn main() {
     println!("nameless after resolving shared events: {nameless} (input had {nameless_in})");
     println!("now_next for all {} services: {now_next:.1} us", ids.len());
     println!("window [now, now+3h) for all services: {window:.1} us, {cells} programs");
-    println!("search \"ニュース\": {search:.0} us; anime-only search: {anime:.0} us");
+    println!("search \"ニュース\": {search:.0} us; anime-only search: {anime:.0} us; anime columns (matching only): {columns:.0} us");
 }

@@ -287,98 +287,192 @@ fn renamed_main_programme_reaches_its_shared_copy() {
     );
 }
 
+fn text(t: &str) -> Filter {
+    let mut f = Filter::default();
+    f.set_text(t);
+    f
+}
+
+/// Follows `search` from the first match: (service, minutes after T0) of the first `n` hits.
+fn hits(g: &Guide, filter: &Filter, from: Millis, n: usize) -> Vec<(u16, i64)> {
+    std::iter::successors(g.search(filter, from, None), |p| {
+        g.search(filter, from, Some(p.id))
+    })
+    .take(n)
+    .map(|p| (p.service_id.0, (p.start_at - T0) / MIN))
+    .collect()
+}
+
 #[test]
 fn search_steps_through_matches_by_start_then_service_and_wraps() {
     let g = guide();
-    let find = |text, after| {
-        g.search(
-            Filter {
-                text,
-                anime_only: false,
-            },
-            T0,
-            after,
-        )
-        .map(|p| (p.service_id.0, p.start_at))
-    };
-    let first = find("マリン", None).unwrap();
     // SUB's shared copy of the anime matches too, after MAIN at the same start.
-    assert_eq!(first, (MAIN, T0 + 30 * MIN));
-    let order: Vec<_> = std::iter::successors(
-        g.search(
-            Filter {
-                text: "マリン",
-                anime_only: false,
-            },
-            T0,
-            None,
-        ),
-        |p| {
-            g.search(
-                Filter {
-                    text: "マリン",
-                    anime_only: false,
-                },
-                T0,
-                Some(p.id),
-            )
-        },
-    )
-    .take(4)
-    .map(|p| (p.service_id.0, (p.start_at - T0) / MIN))
-    .collect();
-    assert_eq!(order, [(MAIN, 30), (SUB, 30), (OTHER, 45), (MAIN, 30)]);
-    assert_eq!(find("存在しない", None), None);
+    assert_eq!(
+        hits(&g, &text("マリン"), T0, 4),
+        [(MAIN, 30), (SUB, 30), (OTHER, 45), (MAIN, 30)]
+    );
+    assert!(g.search(&text("存在しない"), T0, None).is_none());
 }
 
 #[test]
 fn search_ignores_case_and_width_and_skips_ended_programmes() {
     let g = guide();
-    let found = g.search(
-        Filter {
-            text: "nhk ニュース",
-            anime_only: false,
-        },
-        T0,
-        None,
+    assert_eq!(
+        name(g.search(&text("nhk ニュース"), T0, None)),
+        Some("ＮＨＫ　ニュース７")
     );
-    assert_eq!(name(found), Some("ＮＨＫ　ニュース７"));
-    assert!(
-        g.search(
-            Filter {
-                text: "nhk",
-                anime_only: false
-            },
-            T0 + 45 * MIN,
-            None
-        )
-        .is_none()
-    );
+    assert!(g.search(&text("nhk"), T0 + 45 * MIN, None).is_none());
 }
 
 #[test]
-fn anime_filter_finds_only_anime() {
+fn anime_preset_finds_only_anime_and_combines_with_text() {
     let g = guide();
-    let anime = Filter {
-        text: "",
-        anime_only: true,
-    };
-    let all: Vec<_> = std::iter::successors(g.search(anime, T0, None), |p| {
-        g.search(anime, T0, Some(p.id))
-    })
-    .take(4)
-    .map(|p| (p.service_id.0, (p.start_at - T0) / MIN))
-    .collect();
-    assert_eq!(all, [(MAIN, 30), (SUB, 30), (MAIN, 120), (MAIN, 30)]);
-    assert!(
-        g.search(
-            Filter {
-                text: "ニュース",
-                anime_only: true
-            },
-            T0,
-            None
-        )
-        .is_none()
+    let mut anime = Filter::default();
+    anime.toggle_preset(Preset::Anime);
+    assert!(anime.preset_on(Preset::Anime));
+    assert_eq!(
+        hits(&g, &anime, T0, 4),
+        [(MAIN, 30), (SUB, 30), (MAIN, 120), (MAIN, 30)]
     );
+    anime.set_text("ニュース");
+    assert!(g.search(&anime, T0, None).is_none());
+    anime.toggle_preset(Preset::Anime);
+    assert!(!anime.preset_on(Preset::Anime));
+    assert!(anime.genres.is_empty());
+}
+
+#[test]
+fn genres_are_a_multi_select_over_every_listed_genre() {
+    let g = guide();
+    let mut f = Filter::default();
+    f.genres.toggle(Genre::Movie);
+    f.genres.toggle(Genre::Documentary);
+    assert_eq!(f.genres.len(), 2);
+    assert_eq!(hits(&g, &f, T0, 3), [(OTHER, 45), (MAIN, 60), (OTHER, 45)]);
+    // A second listed genre counts, not only the first.
+    let mut p = program(MAIN, 200, 30, "ドラマ映画", 3);
+    p.genres.push(marin_source::Genre {
+        lv1: 6,
+        lv2: 0,
+        un1: 15,
+        un2: 15,
+    });
+    assert!(f.matches(&p, T0));
+    assert_eq!(Genre::of(&p), Some(Genre::Drama));
+    f.genres.toggle(Genre::Movie);
+    assert!(!f.matches(&p, T0));
+}
+
+#[test]
+fn genre_labels_cover_every_arib_genre() {
+    let lv1: Vec<u8> = Genre::ALL.iter().map(|g| g.lv1()).collect();
+    assert_eq!(lv1, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 15]);
+    for g in Genre::ALL {
+        assert_eq!(Genre::from_lv1(g.lv1()), Some(g));
+        assert!(!g.label().is_empty());
+    }
+    assert_eq!(Genre::from_lv1(0xC), None);
+    assert_eq!(Genre::Anime.label(), "アニメ/特撮");
+}
+
+#[test]
+fn airing_now_matches_only_what_is_on_air() {
+    let g = guide();
+    let mut f = Filter::default();
+    f.toggle_preset(Preset::AiringNow);
+    let at = T0 + 40 * MIN;
+    let on_air: Vec<_> = g
+        .programs(id(MAIN))
+        .iter()
+        .filter(|p| f.matches(p, at))
+        .filter_map(|p| p.name.as_deref())
+        .collect();
+    assert_eq!(on_air, ["灯台守のマリン #7"]);
+    assert!(f.narrows());
+}
+
+#[test]
+fn new_series_preset_matches_the_new_mark() {
+    let mut f = Filter::default();
+    f.toggle_preset(Preset::NewSeries);
+    let p = |name| program(MAIN, 0, 30, name, 7);
+    assert!(f.matches(&p("🈟灯台守のマリン #1"), T0));
+    assert!(f.matches(&p("[新]灯台守のマリン #1"), T0));
+    assert!(!f.matches(&p("灯台守のマリン #2"), T0));
+}
+
+#[test]
+fn an_empty_filter_matches_everything_and_does_not_narrow() {
+    let g = guide();
+    let f = Filter::default();
+    assert!(!f.narrows());
+    let mut all = g.services().iter().flat_map(|s| g.programs(s.id));
+    assert!(all.all(|p| f.matches(p, T0)));
+    let mut cleared = text("x");
+    cleared.toggle_preset(Preset::Anime);
+    cleared.band = Band::BS;
+    cleared.clear();
+    assert_eq!(cleared.band, Band::BS);
+    assert!(!cleared.narrows());
+}
+
+fn service_on(id: u16, network: u16, band: &str) -> Service {
+    serde_json::from_value(json!({
+        "id": ServiceItemId::new(NetworkId(network), marin_source::ServiceId(id)).0,
+        "serviceId": id, "networkId": network, "name": format!("svc{id}"), "type": 1,
+        "channel": { "type": band, "channel": "x" },
+    }))
+    .unwrap()
+}
+
+#[test]
+fn band_picks_columns_and_matching_only_drops_columns_without_a_match() {
+    let base = guide();
+    let mut movie = program(151, 0, 120, "BS映画", 6);
+    movie.network_id = NetworkId(4);
+    movie.id = ProgramId::new(NetworkId(4), marin_source::ServiceId(151), movie.event_id);
+    let g = Guide::new(
+        base.services()
+            .iter()
+            .cloned()
+            .chain([service_on(151, 4, "BS"), service_on(333, 7, "SKY")])
+            .collect(),
+        base.services()
+            .iter()
+            .flat_map(|s| base.programs(s.id).to_vec())
+            .chain([movie])
+            .collect(),
+    );
+    let ids = |f: &Filter, now| -> Vec<u16> {
+        g.columns(f, now)
+            .iter()
+            .map(|s| s.service_id.0)
+            .collect()
+    };
+    let mut f = Filter::default();
+    assert_eq!(ids(&f, T0), [MAIN, SUB, OTHER]);
+    f.band = Band::BS;
+    assert_eq!(ids(&f, T0), [151]);
+    f.band = Band::CS;
+    assert_eq!(ids(&f, T0), [333]);
+
+    f.band = Band::GR;
+    f.toggle_preset(Preset::Anime);
+    // Without matching_only every column stays; with it, OTHER (no anime) goes.
+    assert_eq!(ids(&f, T0), [MAIN, SUB, OTHER]);
+    f.matching_only = true;
+    assert_eq!(ids(&f, T0), [MAIN, SUB]);
+    // After SUB's last anime ends only MAIN still has one to come.
+    assert_eq!(ids(&f, T0 + 60 * MIN), [MAIN]);
+    // matching_only alone, with nothing narrowing, hides nothing.
+    f.clear();
+    f.matching_only = true;
+    assert_eq!(ids(&f, T0), [MAIN, SUB, OTHER]);
+
+    let mut movies = Filter::default();
+    movies.band = Band::BS;
+    movies.genres.toggle(Genre::Movie);
+    assert_eq!(name(g.search(&movies, T0, None)), Some("BS映画"));
+    movies.band = Band::GR;
+    assert_eq!(name(g.search(&movies, T0, None)), Some("マリン劇場"));
 }
