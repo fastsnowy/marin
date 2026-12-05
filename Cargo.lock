@@ -3581,6 +3581,7 @@ dependencies = [
 name = "marin-app"
 version = "0.1.0"
 dependencies = [
+ "embed-resource",
  "futures-util",
  "gpui-pre",
  "gpui-pre-platform",

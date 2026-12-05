@@ -52,6 +52,7 @@ jobs:
           APP_DIR="dist/marin.app"
           mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$APP_DIR/Contents/Frameworks"
           cp target/release/marin "$APP_DIR/Contents/MacOS/marin"
+          cp crates/marin-app/assets/marin.icns "$APP_DIR/Contents/Resources/marin.icns"
           chmod +x "$APP_DIR/Contents/MacOS/marin"
 
           cat > "$APP_DIR/Contents/Info.plist" <<EOF
@@ -66,6 +67,8 @@ jobs:
             <key>CFBundleIdentifier</key>
             <string>dev.marin.app</string>
             <key>CFBundleExecutable</key>
+            <string>marin</string>
+            <key>CFBundleIconFile</key>
             <string>marin</string>
             <key>CFBundlePackageType</key>
             <string>APPL</string>
