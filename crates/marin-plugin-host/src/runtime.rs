@@ -255,7 +255,9 @@ impl Plugin {
             slot.live = Some(live);
         }
         let Live { store, bindings } = slot.live.as_mut().expect("instantiated above");
-        store.data_mut().denied = None;
+        let state = store.data_mut();
+        state.denied = None;
+        state.hit_memory_cap = false;
         store.set_epoch_deadline(ticks(budget));
         match f(store, bindings) {
             Ok(Ok(v)) => Ok(v),

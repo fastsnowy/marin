@@ -358,6 +358,13 @@ mod tests {
     }
 
     #[test]
+    fn host_and_pipeline_can_move_to_the_save_thread() {
+        fn send_sync<T: Send + Sync>() {}
+        send_sync::<crate::Host>();
+        send_sync::<Pipeline>();
+    }
+
+    #[test]
     fn step_refs_round_trip_through_text() {
         let s: StepRef = "dev.marin.frame-filters/invert".parse().unwrap();
         assert_eq!(s.to_string(), "dev.marin.frame-filters/invert");

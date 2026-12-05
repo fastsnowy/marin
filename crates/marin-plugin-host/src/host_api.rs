@@ -110,6 +110,12 @@ impl Host for State {
             .method(method)
             .uri(url.as_str());
         for (name, value) in &req.headers {
+            // The Host header must name the host the allowlist checked.
+            if name.eq_ignore_ascii_case("host") {
+                return Err(HttpError::InvalidRequest(
+                    "the host header is set from the URL".into(),
+                ));
+            }
             builder = builder.header(name, value);
         }
         let agent = &self.plugin.http;
@@ -240,6 +246,12 @@ mod tests {
         ));
         assert!(matches!(
             s.http_request(req("ftp://127.0.0.1:9/x")),
+            Err(HttpError::InvalidRequest(_))
+        ));
+        let mut spoofed = req("http://127.0.0.1:9/");
+        spoofed.headers.push(("Host".into(), "evil.example".into()));
+        assert!(matches!(
+            s.http_request(spoofed),
             Err(HttpError::InvalidRequest(_))
         ));
     }
