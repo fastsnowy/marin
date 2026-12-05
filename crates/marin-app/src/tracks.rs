@@ -301,7 +301,7 @@ impl Marin {
                 .w(px(MENU_W))
                 .overflow_hidden()
                 .on_hover(cx.listener(|this, hovered, _, _| {
-                    this.hover_controls = *hovered;
+                    this.hover.tracks = *hovered;
                 }))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(body)

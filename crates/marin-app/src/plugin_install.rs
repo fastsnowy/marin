@@ -1,6 +1,6 @@
-//! Adding plugins from the settings window's プラグイン page: from a URL (GitHub or a direct link), from a
-//! picked or dropped `.zip` / `.js` / `.ts` / folder, with a review of what each plugin may do
-//! before anything is installed. Fetching and installing run off the UI thread.
+//! Adding plugins from the settings window's プラグイン page: from a GitHub URL or a picked /
+//! dropped `.zip` archive, with a review of what each plugin may do before anything is installed.
+//! Fetching and installing run off the UI thread.
 
 use std::path::PathBuf;
 
@@ -10,6 +10,7 @@ use marin_plugin_host::install::{Staged, StagedPlugin};
 
 use crate::icons::Icon;
 use crate::plugins::{self, Plugins};
+use crate::prefs;
 use crate::search::SearchField;
 use crate::settings::{Category, SettingsWindow};
 use crate::theme::{self, BODY, BORDER, CAPTION, FILL, R_MD, SMALL, TEXT, TEXT_2, TEXT_3, WARN};
@@ -60,9 +61,9 @@ impl SettingsWindow {
     fn pick_plugin_source(&mut self, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
-            directories: true,
+            directories: false,
             multiple: false,
-            prompt: Some("追加するプラグイン (.zip / .js / .ts / フォルダ) を選択".into()),
+            prompt: Some("追加するプラグイン (.zip) を選択".into()),
         });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = receiver.await else { return };
@@ -172,6 +173,39 @@ impl SettingsWindow {
         self.set_install_state(State::Idle);
     }
 
+    pub fn uninstall_plugin(&mut self, id: PluginId, name: String, cx: &mut Context<Self>) {
+        if matches!(self.install.state, State::Busy(_)) {
+            return;
+        }
+        let Some(installer) = plugins::installer() else {
+            self.set_install_state(State::Note("プラグインフォルダの場所がわかりません".into(), true));
+            return;
+        };
+        self.set_install_state(State::Busy("アンインストールしています..."));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let id_bg = id.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { installer.uninstall(&id_bg, true) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let state = match result {
+                    Ok(true) => {
+                        prefs::edit(cx, |s| plugins::remove_plugin_steps(&mut s.pipeline, &id));
+                        plugins::reload(cx);
+                        State::Note(format!("「{name}」をアンインストールしました。"), false)
+                    }
+                    Ok(false) => State::Note(format!("「{name}」はすでに削除されています。"), false),
+                    Err(e) => State::Note(format!("アンインストールできませんでした: {e}"), true),
+                };
+                this.set_install_state(state);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn render_install_card(&self, cx: &mut Context<Self>) -> gpui::Div {
         let panel = &self.install;
         let busy = matches!(panel.state, State::Busy(_));
@@ -185,7 +219,7 @@ impl SettingsWindow {
                 this.install.url_field.update(cx, |field, cx| field.paste(cx));
             })))
             .child(
-                theme::button("plugin-url-install", "URL から追加", Some(Icon::Download), true)
+                theme::button("plugin-url-install", "GitHub から追加", Some(Icon::Download), true)
                     .when(busy, |d| d.opacity(0.5))
                     .on_click(cx.listener(|this, _, _, cx| this.install_from_url(cx))),
             );
@@ -196,7 +230,7 @@ impl SettingsWindow {
             .items_center()
             .gap(px(10.))
             .child(
-                theme::button("plugin-file-install", "ファイルから追加...", Some(Icon::FilePlus), false)
+                theme::button("plugin-file-install", ".zip から追加...", Some(Icon::FilePlus), false)
                     .when(busy, |d| d.opacity(0.5))
                     .on_click(cx.listener(|this, _, _, cx| this.pick_plugin_source(cx))),
             )
@@ -206,7 +240,7 @@ impl SettingsWindow {
                     .min_w_0()
                     .text_size(px(CAPTION))
                     .text_color(theme::c(TEXT_3))
-                    .child(".zip・.js・.ts・フォルダ。このウィンドウかプレーヤーへのドラッグ＆ドロップでも追加できます。"),
+                    .child(".zip ファイルを選択、またはウィンドウへドラッグ＆ドロップ。ローカル開発時は上の「フォルダを開く」から直接配置できます。"),
             );
 
         let status = match &panel.state {
@@ -255,7 +289,7 @@ impl SettingsWindow {
                         div()
                             .text_size(px(CAPTION))
                             .text_color(theme::c(TEXT_3))
-                            .child("GitHub の URL（リポジトリ・tree・blob・Releases）か、.zip・.js・.ts への直接リンク"),
+                            .child("GitHub のリンク（リポジトリ・tree・blob・Releases）またはローカルの .zip"),
                     ),
             )
             .child(url_row)

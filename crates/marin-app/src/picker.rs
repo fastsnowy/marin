@@ -16,11 +16,14 @@ use gpui::{
 use marin_buffer::RingBuffer;
 use marin_capture::{Format, Meta, Session, Target};
 use marin_core::{Plane, VideoFrame};
-use marin_plugin_host::{Host, Pipeline, PipelineConfig};
+use marin_plugin_host::types::ProgramInfo;
+use marin_plugin_host::{Host, Pipeline, PipelineConfig, StepRef, World};
 
 use crate::Marin;
+use crate::enrich::EnrichTracker;
 use crate::icons::Icon;
-use crate::plugins;
+use crate::plugin_ui::{self, PluginForms};
+use crate::plugins::{self, Plugins};
 use crate::prefs::{self, Prefs};
 use crate::prefs_ui::{self, CaptureFields};
 use crate::settings::{Category, SettingsWindow};
@@ -98,20 +101,23 @@ impl Picker {
         self.saving.is_some()
     }
 
-    /// Renders, runs plugins, saves and copies the selected field on a background thread.
+    /// Renders, runs enrichers & processors, saves locally, and optionally copies to clipboard.
+    /// Sink plugins (such as Send to Eagle) are intentionally skipped here to avoid duplicate saves;
+    /// use [`Self::send_to_sink`] from the dedicated sink button instead.
     pub fn save(&mut self, config: &CaptureConfig, cx: &App) {
         if self.saving.is_some() {
             return;
         }
         let preview = self.session.frames[self.selected].clone();
         let mut meta = config.meta.clone();
-        meta.broadcast_time = self.session.broadcast_time(self.selected);
+        meta.broadcast_time = self.session.broadcast_time(self.selected).or(meta.broadcast_time);
         let dir = prefs::capture_dir(cx);
         let settings = prefs::get(cx);
         let options = settings.save_options();
         let copy_on_save = settings.copy_on_save;
         let host = plugins::host(cx);
-        let pipeline_cfg = settings.pipeline.clone();
+        let mut pipeline_cfg = settings.pipeline.clone();
+        pipeline_cfg.sinks.clear();
         let buffer = config.buffer.clone();
         let read_before = config.read_before;
         let (tx, rx) = mpsc::channel();
@@ -140,6 +146,47 @@ impl Picker {
         });
         self.saving = Some(rx);
         self.note = Some("保存中...".into());
+    }
+
+    /// Renders with enrichers & processors and sends to a single sink via a temporary file,
+    /// without writing to the local capture directory (prevents duplicate saves in Eagle, etc.).
+    pub fn send_to_sink(&mut self, step: StepRef, label: String, config: &CaptureConfig, cx: &App) {
+        if self.saving.is_some() {
+            return;
+        }
+        let preview = self.session.frames[self.selected].clone();
+        let mut meta = config.meta.clone();
+        meta.broadcast_time = self.session.broadcast_time(self.selected).or(meta.broadcast_time);
+        let settings = prefs::get(cx);
+        let options = settings.save_options();
+        let host = plugins::host(cx);
+        let pipeline_cfg = PipelineConfig {
+            processors: settings.pipeline.processors.clone(),
+            enrichers: settings.pipeline.enrichers.clone(),
+            sinks: vec![step],
+            ..PipelineConfig::default()
+        };
+        let buffer = config.buffer.clone();
+        let read_before = config.read_before;
+        let (tx, rx) = mpsc::channel();
+        let note = format!("{label}中...");
+        std::thread::spawn(move || {
+            let frame = decode_full_res(preview, buffer.as_ref(), read_before);
+            let pipeline = resolve_pipeline(host.as_deref(), &pipeline_cfg);
+            let result = marin_capture::send_with(&frame, &meta, &options, &pipeline).map(|sent| {
+                for f in &sent.plugin_failures {
+                    eprintln!("marin: plugin step {} failed: {}", f.step, f.error);
+                }
+                if let Some(first) = sent.plugin_failures.first() {
+                    return format!("{label} 失敗: {}", first.error);
+                }
+                println!("capture: sent via {label} pts={}", frame.pts.ticks());
+                format!("{label} 完了")
+            });
+            let _ = tx.send(result.map_err(|e| e.to_string()));
+        });
+        self.saving = Some(rx);
+        self.note = Some(note);
     }
 
     /// Renders with plugins and copies to clipboard without saving a file.
@@ -229,9 +276,11 @@ pub struct CaptureWindow {
     loading: Option<PendingReload>,
     settings_open: bool,
     capture_fields: CaptureFields,
+    plugin_forms: PluginForms,
+    enrich: EnrichTracker,
     scroll_accum: f32,
-    /// Redraws when settings change from any window.
-    _prefs: Subscription,
+    /// Redraws when settings or installed plugins change from any window.
+    _observers: [Subscription; 2],
     /// Refreshes the timeshift buffer bar once a second as broadcast data arrives.
     _ticker: Task<()>,
 }
@@ -284,8 +333,16 @@ impl CaptureWindow {
                     loading: None,
                     settings_open: false,
                     capture_fields: CaptureFields::new(cx),
+                    plugin_forms: PluginForms::new(),
+                    enrich: EnrichTracker::new(),
                     scroll_accum: 0.0,
-                    _prefs: cx.observe_global::<Prefs>(|_, cx| cx.notify()),
+                    _observers: [
+                        cx.observe_global::<Prefs>(|_, cx| cx.notify()),
+                        cx.observe_global::<Plugins>(|this: &mut Self, cx| {
+                            this.plugin_forms.clear();
+                            cx.notify();
+                        }),
+                    ],
                     _ticker: ticker,
                 }
             });
@@ -481,6 +538,27 @@ impl CaptureWindow {
             cx.notify();
         }
     }
+
+    fn send_to_sink(&mut self, step: StepRef, label: String, cx: &mut Context<Self>) {
+        if let Some(picker) = &mut self.picker {
+            picker.send_to_sink(step, label, &self.config, cx);
+            cx.notify();
+        }
+    }
+
+    fn current_program_info(&self) -> ProgramInfo {
+        let broadcast_time = self
+            .picker
+            .as_ref()
+            .and_then(|p| p.session.broadcast_time(p.selected))
+            .or(self.config.meta.broadcast_time)
+            .map(|t| crate::jst::rfc3339(t.as_millisecond()));
+        ProgramInfo {
+            name: self.config.meta.program.clone(),
+            service: self.config.meta.service.clone(),
+            broadcast_time,
+        }
+    }
     fn render_timeshift_bar(&self, timeline: Timeline, cx: &mut Context<Self>) -> gpui::Div {
         let settings = prefs::get(cx);
         let seek_step_secs = i64::from(settings.clamped_seek_step_secs());
@@ -639,8 +717,44 @@ impl CaptureWindow {
             )
     }
 
-    fn render_settings_drawer(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn render_settings_drawer(&self, program: &ProgramInfo, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let marin = self.config.marin.clone();
+        let processors = plugin_ui::render_world_cards(
+            "cap-proc",
+            World::Processor,
+            "画像処理プラグイン（透過ロゴ除去・色味調整など）がインストールされていません。",
+            |this: &Self| &this.plugin_forms,
+            |this: &mut Self| &mut this.plugin_forms,
+            self,
+            cx,
+        );
+        let sinks = plugin_ui::render_world_cards(
+            "cap-sink",
+            World::Sink,
+            "送信プラグイン（Send to Eagle など）がインストールされていません。",
+            |this: &Self| &this.plugin_forms,
+            |this: &mut Self| &mut this.plugin_forms,
+            self,
+            cx,
+        );
+        let enrichers = plugin_ui::render_world_cards(
+            "cap-enrich",
+            World::Enricher,
+            "番組情報プラグイン（しょぼいカレンダーなど）がインストールされていません。",
+            |this: &Self| &this.plugin_forms,
+            |this: &mut Self| &mut this.plugin_forms,
+            self,
+            cx,
+        );
+        let enrich_card = self.enrich.render_card(
+            "cap-enrich-refresh",
+            program,
+            cx.listener(|this, _, _, cx| {
+                this.enrich.invalidate();
+                cx.notify();
+            }),
+        );
+
         div()
             .id("capture-settings-drawer")
             .w(px(420.))
@@ -682,8 +796,48 @@ impl CaptureWindow {
                     .gap(px(18.))
                     .child(prefs_ui::capture_section(&self.capture_fields, cx))
                     .child(
+                        div()
+                            .pt(px(12.))
+                            .border_t_1()
+                            .border_color(theme::c(BORDER))
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(theme::section_label("画像処理（色味・透過ロゴ）"))
+                            .child(processors),
+                    )
+                    .child(
+                        div()
+                            .pt(px(12.))
+                            .border_t_1()
+                            .border_color(theme::c(BORDER))
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(theme::section_label("送信先（Send to Eagle 等）"))
+                            .child(
+                                div()
+                                    .text_size(px(CAPTION))
+                                    .text_color(theme::c(TEXT_3))
+                                    .child("有効にすると下部に専用ボタンが表示されます。一時ファイル経由で送信するためローカル保存先と二重保存になりません。"),
+                            )
+                            .child(sinks),
+                    )
+                    .child(
+                        div()
+                            .pt(px(12.))
+                            .border_t_1()
+                            .border_color(theme::c(BORDER))
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(theme::section_label("番組情報・作品名補完（しょぼかる等）"))
+                            .child(enrich_card)
+                            .child(enrichers),
+                    )
+                    .child(
                         div().pt(px(8.)).border_t_1().border_color(theme::c(BORDER)).child(
-                            theme::button("capture-open-full-settings", "ファイル名・詳細設定を開く", Some(Icon::Settings), false)
+                            theme::button("capture-open-full-settings", "ファイル名・プラグイン管理を開く", Some(Icon::Settings), false)
                                 .w_full()
                                 .on_click(move |_, _, cx: &mut App| {
                                     SettingsWindow::open_category(marin.clone(), Category::FileName, cx);
@@ -702,6 +856,17 @@ impl Render for CaptureWindow {
             window.request_animation_frame();
         }
         let buffer_timeline = self.current_buffer_timeline();
+        let program_info = self.current_program_info();
+        self.enrich.poll(
+            plugins::host(cx).as_ref(),
+            &prefs::get(cx).pipeline.enrichers,
+            &program_info,
+            plugins::settings_generation(),
+        );
+        if self.enrich.is_loading() {
+            window.request_animation_frame();
+        }
+        let enrich_pill = self.enrich.render_pill();
 
         let Some(picker) = &mut self.picker else {
             return div().size_full().bg(theme::c(0x090A0EFF)).into_any_element();
@@ -776,6 +941,7 @@ impl Render for CaptureWindow {
                         .child("読み込み中..."),
                 )
             })
+            .children(enrich_pill)
             .children(note.map(|n| {
                 let color = if n.contains("失敗") { WARN } else { ACCENT };
                 div().text_size(px(SMALL)).text_color(theme::c(color)).child(SharedString::from(n))
@@ -907,6 +1073,30 @@ impl Render for CaptureWindow {
                 .inset_0(),
             );
 
+        let host = plugins::host(cx);
+        let sink_buttons: Vec<_> = settings
+            .pipeline
+            .sinks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, step)| {
+                let label = host
+                    .as_ref()
+                    .and_then(|h| h.manifest(&step.plugin))
+                    .and_then(|m| m.extension(&step.extension))
+                    .map(|e| e.label.clone())?;
+                let step_clone = step.clone();
+                let label_clone = label.clone();
+                Some(
+                    theme::button(("picker-sink", i), label, Some(Icon::Sink), false)
+                        .when(busy, |d| d.opacity(0.5))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.send_to_sink(step_clone.clone(), label_clone.clone(), cx);
+                        })),
+                )
+            })
+            .collect();
+
         let rel_label = format_rel_time(rel_ticks);
         let rel_color = if rel_ticks == 0 { TEXT_2 } else { ACCENT };
         let bottom_bar = div()
@@ -974,6 +1164,7 @@ impl Render for CaptureWindow {
                             .when(busy, |d| d.opacity(0.5))
                             .on_click(cx.listener(|this, _, _, cx| this.copy_only(cx))),
                     )
+                    .children(sink_buttons)
                     .child(
                         theme::button("picker-save", save_label, Some(Icon::Save), true)
                             .when(busy, |d| d.opacity(0.5))
@@ -982,7 +1173,7 @@ impl Render for CaptureWindow {
             );
 
         let timeshift_bar = buffer_timeline.map(|t| self.render_timeshift_bar(t, cx));
-        let settings_drawer = self.settings_open.then(|| self.render_settings_drawer(cx));
+        let settings_drawer = self.settings_open.then(|| self.render_settings_drawer(&program_info, cx));
 
         let controls = div()
             .flex_none()

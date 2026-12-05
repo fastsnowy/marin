@@ -9,7 +9,7 @@ use std::sync::mpsc::{self, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{AnyElement, App, ClickEvent, Div, FontWeight, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, ClickEvent, Div, FontWeight, MouseButton, Window, div, prelude::*, px};
 use marin_plugin_host::types::{Corner, OverlayItem, PanelView, ProgramInfo};
 use marin_plugin_host::{Host, PipelineConfig};
 
@@ -40,6 +40,9 @@ pub struct UiPlugins {
     overlays: Vec<OverlayItem>,
     panels: Vec<PanelView>,
     last_poll: Option<Instant>,
+    last_settings_gen: u64,
+    last_overlay_steps: Vec<marin_plugin_host::StepRef>,
+    last_panel_steps: Vec<marin_plugin_host::StepRef>,
     in_flight: Option<mpsc::Receiver<PollOutput>>,
 }
 
@@ -55,12 +58,16 @@ impl UiPlugins {
             overlays: Vec::new(),
             panels: Vec::new(),
             last_poll: None,
+            last_settings_gen: 0,
+            last_overlay_steps: Vec::new(),
+            last_panel_steps: Vec::new(),
             in_flight: None,
         }
     }
 
-    /// Collects any completed background poll and, when enabled and due (at most 1 Hz),
-    /// dispatches a new non-blocking poll on a worker thread.
+    /// Collects any completed background poll and, when enabled and due (at most 1 Hz, or
+    /// immediately when enabled steps or plugin settings changed), dispatches a new non-blocking
+    /// poll on a worker thread.
     ///
     /// Returns `true` if the cached overlay or panel state changed.
     pub fn poll(
@@ -69,6 +76,7 @@ impl UiPlugins {
         config: &PipelineConfig,
         program: &ProgramInfo,
         elapsed_ms: u64,
+        settings_gen: u64,
     ) -> bool {
         let mut changed = false;
 
@@ -98,6 +106,8 @@ impl UiPlugins {
                 self.panels.clear();
                 changed = true;
             }
+            self.last_overlay_steps.clear();
+            self.last_panel_steps.clear();
             return changed;
         }
 
@@ -105,9 +115,14 @@ impl UiPlugins {
             return changed;
         }
 
-        if self
-            .last_poll
-            .is_some_and(|last| last.elapsed() < POLL_INTERVAL)
+        let config_changed = settings_gen != self.last_settings_gen
+            || config.overlays != self.last_overlay_steps
+            || config.panels != self.last_panel_steps;
+
+        if !config_changed
+            && self
+                .last_poll
+                .is_some_and(|last| last.elapsed() < POLL_INTERVAL)
         {
             return changed;
         }
@@ -116,6 +131,9 @@ impl UiPlugins {
             return changed;
         };
 
+        self.last_settings_gen = settings_gen;
+        self.last_overlay_steps = config.overlays.clone();
+        self.last_panel_steps = config.panels.clone();
         let overlay_steps = config.overlays.clone();
         let panel_steps = config.panels.clone();
         let program = program.clone();
@@ -255,6 +273,7 @@ impl UiPlugins {
     pub fn render_plugin_panel(
         &self,
         on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
     ) -> Option<AnyElement> {
         if self.panels.is_empty() {
             return None;
@@ -273,6 +292,7 @@ impl UiPlugins {
             .map(|view| render_panel_card(view, show_card_titles));
 
         let panel = theme::panel()
+            .id("plugin-panel")
             .absolute()
             .top(px(TOP_CLEARANCE))
             .right(px(EDGE_MARGIN))
@@ -281,6 +301,8 @@ impl UiPlugins {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .on_hover(on_hover)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .flex_none()
@@ -443,11 +465,11 @@ mod tests {
             accent_rgba: None,
         });
         let config = PipelineConfig::default();
-        assert!(ui.poll(None, &config, &empty_program(), 0));
+        assert!(ui.poll(None, &config, &empty_program(), 0, 0));
         assert!(!ui.has_overlays());
         assert!(!ui.has_panels());
         assert!(ui.in_flight.is_none());
-        assert!(!ui.poll(None, &config, &empty_program(), 1_000));
+        assert!(!ui.poll(None, &config, &empty_program(), 1_000, 0));
     }
 
     #[test]
@@ -457,7 +479,7 @@ mod tests {
             overlays: vec!["dev.marin.program-hud/hud".parse().unwrap()],
             ..PipelineConfig::default()
         };
-        assert!(!ui.poll(None, &config, &empty_program(), 5_000));
+        assert!(!ui.poll(None, &config, &empty_program(), 5_000, 0));
         assert!(ui.in_flight.is_none());
     }
 }

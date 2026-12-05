@@ -2,11 +2,24 @@
 //! only); captures resolve the pipeline on their save thread, which is when plugins compile.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 
 use gpui::{App, Global};
 use marin_plugin_host::install::Installer;
-use marin_plugin_host::{Host, HostConfig, Manifest, PipelineConfig, StepRef, World};
+use marin_plugin_host::{Host, HostConfig, Manifest, PipelineConfig, PluginId, StepRef, World};
+
+static SETTINGS_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic generation bumped whenever any plugin's settings change, so UI pollers and
+/// enricher caches re-run immediately.
+pub fn settings_generation() -> u64 {
+    SETTINGS_GEN.load(Ordering::Relaxed)
+}
+
+pub fn bump_settings_generation() {
+    SETTINGS_GEN.fetch_add(1, Ordering::Relaxed);
+}
 
 /// An app global, shared by the player and the settings window.
 pub enum Plugins {
@@ -120,6 +133,15 @@ pub fn toggle(config: &mut PipelineConfig, manifest: &Manifest, step: StepRef) {
         }
         None => list.push(step),
     }
+}
+
+/// Removes every step belonging to `id` from all pipeline stages (used on uninstall).
+pub fn remove_plugin_steps(config: &mut PipelineConfig, id: &PluginId) {
+    config.processors.retain(|s| s.plugin != *id);
+    config.enrichers.retain(|s| s.plugin != *id);
+    config.sinks.retain(|s| s.plugin != *id);
+    config.overlays.retain(|s| s.plugin != *id);
+    config.panels.retain(|s| s.plugin != *id);
 }
 
 /// Moves a step one place earlier (`-1`) or later (`1`) in its stage.

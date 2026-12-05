@@ -6,8 +6,33 @@ use std::time::{Duration, Instant};
 /// How long the controls stay after the pointer stops moving (default).
 #[cfg(test)]
 pub const IDLE_HIDE: Duration = Duration::from_millis(2500);
+/// How long the controls stay after the pointer leaves the window, to absorb transient
+/// client/non-client boundary transitions on Windows without flickering.
+pub const LEAVE_HIDE: Duration = Duration::from_millis(180);
 /// How long the controls take to fade in or out.
 const FADE: Duration = Duration::from_millis(200);
+
+/// Per-region hover state for the player chrome and floating drawers so unmounting one region
+/// or crossing between two regions cannot leave hover stuck on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HoverZones {
+    pub top: bool,
+    pub bottom: bool,
+    pub channels: bool,
+    pub tracks: bool,
+    pub overlay_menu: bool,
+    pub plugin_panel: bool,
+}
+
+impl HoverZones {
+    pub fn any(&self) -> bool {
+        self.top || self.bottom || self.channels || self.tracks || self.overlay_menu || self.plugin_panel
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
 
 /// The hover controls (top and bottom bars, traffic lights, cursor). Pointer movement shows them;
 /// they hide after `idle_hide` unless something holds them up.
@@ -63,6 +88,20 @@ impl Chrome {
             return false;
         }
         if now < until {
+            return false;
+        }
+        self.hide(now);
+        true
+    }
+
+    /// Hides the controls shortly after the pointer leaves the window, unless a modal control
+    /// (pause, drag, or open panel) holds them open.
+    pub fn tick_leave(&mut self, now: Instant, unhovered_since: Option<Instant>, modal_held: bool) -> bool {
+        if self.state == Visibility::Hidden || modal_held {
+            return false;
+        }
+        let Some(since) = unhovered_since else { return false };
+        if now.saturating_duration_since(since) < LEAVE_HIDE {
             return false;
         }
         self.hide(now);
@@ -190,5 +229,31 @@ mod tests {
         c.pointer_moved(t0);
         assert!(!c.tick(t0 + hide - MS, false));
         assert!(c.tick(t0 + hide, false));
+    }
+
+    #[test]
+    fn leaving_the_window_hides_after_grace_period_unless_modal_held() {
+        let t0 = Instant::now();
+        let mut c = Chrome::hidden(t0);
+        c.pointer_moved(t0);
+        let left = t0 + 100 * MS;
+        assert!(!c.tick_leave(left + LEAVE_HIDE - MS, Some(left), false));
+        assert!(c.shown());
+        assert!(!c.tick_leave(left + LEAVE_HIDE, Some(left), true));
+        assert!(c.shown());
+        assert!(c.tick_leave(left + LEAVE_HIDE, Some(left), false));
+        assert!(!c.shown());
+    }
+
+    #[test]
+    fn hover_zones_tracks_regions_independently() {
+        let mut z = HoverZones::default();
+        assert!(!z.any());
+        z.top = true;
+        z.bottom = true;
+        z.top = false;
+        assert!(z.any());
+        z.clear();
+        assert!(!z.any());
     }
 }
