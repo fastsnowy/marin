@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Generates marin's macOS (.icns) and Windows (.ico) app icons (Shonan Horizon palette).
+"""Generates marin's macOS (.icns) and Windows (.ico) app icons ("Piercing" mark).
 
-Blends sunlit blonde (#FFF2B8 -> #FFD27D), cherry-rose pink (#FF6699), and marin's
-ocean accent blue (#3DB2FF -> #125399) inside an Apple-proportioned continuous-corner squircle.
+A hoop earring with a pearl stud on a choker-black ground. The hoop runs the
+blonde -> cherry-rose -> ocean-blue gradient (#FFE9A8 -> #FF6296 -> #3DB2FF),
+drawn inside an Apple-proportioned continuous-corner squircle.
 """
 
 from __future__ import annotations
@@ -17,38 +18,47 @@ import tempfile
 import zlib
 from pathlib import Path
 
-STOPS = (
-    (0.00, (255.0, 244.0, 190.0)),  # #FFF4BE champagne blonde
-    (0.28, (255.0, 210.0, 125.0)),  # #FFD27D honey gold
-    (0.51, (255.0, 98.0, 150.0)),   # #FF6296 cherry-rose pink
-    (0.75, (61.0, 178.0, 255.0)),   # #3DB2FF marin accent blue
-    (1.00, (18.0, 83.0, 153.0)),    # #125399 deep ocean blue
+Rgb = tuple[float, float, float]
+Stops = tuple[tuple[float, Rgb], ...]
+
+# Scene coordinates are 0..100 across the squircle body.
+GROUND: Stops = (
+    (0.00, (42.0, 30.0, 46.0)),     # #2A1E2E
+    (1.00, (14.0, 11.0, 18.0)),     # #0E0B12
+)
+HOOP_CX, HOOP_CY, HOOP_R, HOOP_W = 50.0, 53.0, 25.0, 8.5
+HOOP: Stops = (
+    (0.00, (255.0, 233.0, 168.0)),  # #FFE9A8 blonde
+    (0.50, (255.0, 98.0, 150.0)),   # #FF6296 cherry-rose
+    (1.00, (61.0, 178.0, 255.0)),   # #3DB2FF ocean blue
+)
+# Stud sits on the hoop at 45 degrees up-right; shaded from a light source up-left.
+STUD_CX = HOOP_CX + HOOP_R * math.cos(math.radians(45.0))
+STUD_CY = HOOP_CY - HOOP_R * math.sin(math.radians(45.0))
+STUD_R = 7.5
+STUD_LIGHT = (STUD_CX - STUD_R * 0.24, STUD_CY - STUD_R * 0.30, STUD_R * 1.4)  # x, y, radius
+STUD: Stops = (
+    (0.00, (255.0, 255.0, 255.0)),
+    (0.60, (255.0, 227.0, 238.0)),  # #FFE3EE
+    (1.00, (255.0, 156.0, 192.0)),  # #FF9CC0
 )
 
 
-def sample_smooth_stops(t: float) -> tuple[float, float, float]:
-    if t <= 0.0:
-        return STOPS[0][1]
-    if t >= 1.0:
-        return STOPS[-1][1]
-    for i in range(len(STOPS) - 1):
-        t0, c0 = STOPS[i]
-        t1, c1 = STOPS[i + 1]
+def sample_stops(stops: Stops, t: float) -> Rgb:
+    if t <= stops[0][0]:
+        return stops[0][1]
+    for (t0, c0), (t1, c1) in zip(stops, stops[1:]):
         if t <= t1:
-            u = (t - t0) / (t1 - t0)
-            # Blend 65% linear + 35% smoothstep for C1-gentle transitions without plateauing
-            k = 0.65 * u + 0.35 * (u * u * (3.0 - 2.0 * u))
+            k = (t - t0) / (t1 - t0)
             return (
                 c0[0] + (c1[0] - c0[0]) * k,
                 c0[1] + (c1[1] - c0[1]) * k,
                 c0[2] + (c1[2] - c0[2]) * k,
             )
-    return STOPS[-1][1]
+    return stops[-1][1]
 
 
-def blend_over(
-    dst: tuple[float, float, float], src: tuple[float, float, float], alpha: float
-) -> tuple[float, float, float]:
+def blend_over(dst: Rgb, src: Rgb, alpha: float) -> Rgb:
     if alpha <= 0.0:
         return dst
     inv = 1.0 - alpha
@@ -59,12 +69,9 @@ def blend_over(
     )
 
 
-def falloff(d: float) -> float:
-    """C1-smooth radial falloff (zero derivative at center and outer radius -> no Mach bands)."""
-    if d >= 1.0:
-        return 0.0
-    x = 1.0 - d * d
-    return x * x
+def coverage(sd_units: float, px_per_unit: float) -> float:
+    """Analytic anti-aliasing: signed distance in scene units -> pixel coverage."""
+    return max(0.0, min(1.0, 0.5 - sd_units * px_per_unit))
 
 
 def sd_apple_squircle(dx: float, dy: float, half_size: float) -> float:
@@ -86,36 +93,27 @@ def sd_apple_squircle(dx: float, dy: float, half_size: float) -> float:
     return out + inside - r
 
 
-def surface_color(u: float, v: float, rim_dist_px: float, size: int) -> tuple[float, float, float]:
-    # Diagonal projection from (0.20, 0.00) to (0.80, 1.00) -> vector (0.60, 1.00), |d|^2 = 1.36
-    t = ((u - 0.20) * 0.60 + v * 1.00) / 1.36
-    rgb = sample_smooth_stops(t)
+def surface_color(u: float, v: float, rim_dist_px: float, span_px: float) -> Rgb:
+    x = u * 100.0
+    y = v * 100.0
+    ppu = span_px / 100.0
 
-    # Radial glow 1: warm rose horizon bloom at (0.76, 0.36), r = 0.68
-    d1 = math.hypot(u - 0.76, v - 0.36) / 0.68
-    if d1 < 1.0:
-        rgb = blend_over(rgb, (255.0, 90.0, 150.0), 0.68 * falloff(d1))
+    rgb = sample_stops(GROUND, v)
 
-    # Radial glow 2: luminous turquoise sea bloom at (0.24, 0.88), r = 0.68
-    d2 = math.hypot(u - 0.24, v - 0.88) / 0.68
-    if d2 < 1.0:
-        rgb = blend_over(rgb, (68.0, 200.0, 255.0), 0.68 * falloff(d2))
+    # Diagonal gradient across the hoop's bounding box, top-left to bottom-right
+    t = ((x - (HOOP_CX - HOOP_R)) + (y - (HOOP_CY - HOOP_R))) / (4.0 * HOOP_R)
+    hoop_sd = abs(math.hypot(x - HOOP_CX, y - HOOP_CY) - HOOP_R) - HOOP_W * 0.5
+    rgb = blend_over(rgb, sample_stops(HOOP, min(1.0, max(0.0, t))), coverage(hoop_sd, ppu))
 
-    # Soft top light & subtle bottom depth (smooth curve, no hard crease)
-    if v < 0.16:
-        s_top = 1.0 - v / 0.16
-        rgb = blend_over(rgb, (255.0, 255.0, 255.0), 0.28 * (s_top * s_top))
-    elif v > 0.84:
-        s_bot = (v - 0.84) / 0.16
-        rgb = blend_over(rgb, (6.0, 22.0, 48.0), 0.18 * (s_bot * s_bot))
+    lx, ly, lr = STUD_LIGHT
+    stud = sample_stops(STUD, math.hypot(x - lx, y - ly) / lr)
+    rgb = blend_over(rgb, stud, coverage(math.hypot(x - STUD_CX, y - STUD_CY) - STUD_R, ppu))
 
     # Crisp 1px-equivalent inner glass rim highlight
-    border_w = max(1.0, size * 0.009)
+    border_w = max(1.0, span_px * 0.011)
     if rim_dist_px > -border_w:
         rim_t = max(0.0, min(1.0, 1.0 + rim_dist_px / border_w))
-        rim_t = rim_t * rim_t
-        rim_alpha = (0.34 * (1.0 - v) + 0.14 * v) * rim_t
-        rgb = blend_over(rgb, (255.0, 255.0, 255.0), rim_alpha)
+        rgb = blend_over(rgb, (255.0, 255.0, 255.0), 0.22 * rim_t * rim_t)
 
     return rgb
 
@@ -179,7 +177,7 @@ def render_rgba(size: int, body_ratio: float, with_shadow: bool) -> bytes:
             if fg_a > 0.0:
                 u = min(1.0, max(0.0, (dx + half) * inv_span))
                 vv = min(1.0, max(0.0, v))
-                r, g, b = surface_color(u, vv, dist, size)
+                r, g, b = surface_color(u, vv, dist, 2.0 * half)
                 scale = fg_a / out_a
                 r *= scale
                 g *= scale
