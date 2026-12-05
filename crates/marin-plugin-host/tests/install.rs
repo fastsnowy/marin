@@ -1,12 +1,17 @@
 //! Installing and uninstalling plugins from local `.zip` archives and GitHub links, while
 //! keeping direct folder/file placement readable for local development.
 
-use std::io::Write;
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
-use marin_plugin_host::install::{Installer, looks_like_plugin};
+use marin_plugin_host::install::{
+    GithubEndpoints, InstallSource, InstallSourceKind, Installer, UpdateStatus, looks_like_plugin,
+};
 use marin_plugin_host::types::ProgramInfo;
-use marin_plugin_host::{Host, HostConfig, PipelineConfig};
+use marin_plugin_host::{Host, HostConfig, PipelineConfig, PluginId};
 
 const TS_ENRICHER: &str = r#"/* @marin-plugin
 id = "dev.test.ts-tag"
@@ -222,7 +227,10 @@ fn empty_zip_and_non_zip_or_non_github_sources_are_rejected() {
     // A zip without any plugin reports that clearly.
     let empty_zip = root.join("nothing.zip");
     std::fs::write(&empty_zip, zip_of(&[("index.js", "export const x = 1;")])).unwrap();
-    let e = installer.stage_path(&empty_zip).err().expect("nothing found");
+    let e = installer
+        .stage_path(&empty_zip)
+        .err()
+        .expect("nothing found");
     assert!(e.0.contains("no marin plugin found"), "{e}");
 
     // Local folders and standalone files are rejected by stage_path (direct placement is read by Host::load).
@@ -264,7 +272,11 @@ fn uninstall_removes_folder_and_single_file_plugins_and_optionally_data() {
 
     let installer = Installer::new(&config);
     let staged = installer.stage_path(&zip_path).unwrap();
-    let all: Vec<_> = staged.plugins.iter().map(|p| p.manifest.id.clone()).collect();
+    let all: Vec<_> = staged
+        .plugins
+        .iter()
+        .map(|p| p.manifest.id.clone())
+        .collect();
     installer.commit(staged, &all).unwrap();
 
     let hud_id: marin_plugin_host::PluginId = "dev.test.hud".to_string().try_into().unwrap();
@@ -284,11 +296,325 @@ fn uninstall_removes_folder_and_single_file_plugins_and_optionally_data() {
     // Uninstall single-file plugin while preserving data.
     assert!(installer.uninstall(&tag_id, false).unwrap());
     assert!(!config.plugins_dir.join("dev.test.ts-tag.ts").exists());
-    assert!(config.data_dir.join("dev.test.ts-tag/settings.json").is_file());
+    assert!(
+        config
+            .data_dir
+            .join("dev.test.ts-tag/settings.json")
+            .is_file()
+    );
 
     // Uninstalling an already-removed plugin is a clean no-op.
     assert!(!installer.uninstall(&hud_id, true).unwrap());
 
     let host = load(config);
     assert_eq!(host.manifests().count(), 0);
+}
+
+fn ts_enricher(version: &str) -> String {
+    TS_ENRICHER.replace("version = \"0.1.0\"", &format!("version = \"{version}\""))
+}
+
+fn id(s: &str) -> PluginId {
+    s.to_string().try_into().unwrap()
+}
+
+/// A local stand-in for api.github.com, codeload.github.com and raw.githubusercontent.com:
+/// answers GET requests from `files` (keyed by path and query) and records each request.
+struct MockGithub {
+    base: String,
+    files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl MockGithub {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let files: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::default();
+        let requests: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (served, seen) = (files.clone(), requests.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                }
+                let target = line.split_whitespace().nth(1).unwrap_or("").to_owned();
+                seen.lock().unwrap().push(target.clone());
+                let body = served.lock().unwrap().get(&target).cloned();
+                let (status, body) = match body {
+                    Some(b) => ("200 OK", b),
+                    None => ("404 Not Found", b"not found".to_vec()),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(&body).unwrap();
+            }
+        });
+        MockGithub {
+            base,
+            files,
+            requests,
+        }
+    }
+
+    fn endpoints(&self) -> GithubEndpoints {
+        GithubEndpoints {
+            api: format!("{}/api", self.base),
+            codeload: format!("{}/codeload", self.base),
+            raw: format!("{}/raw", self.base),
+        }
+    }
+
+    fn serve(&self, path: &str, body: Vec<u8>) {
+        self.files.lock().unwrap().insert(path.to_owned(), body);
+    }
+
+    /// Serves a release list whose newest release is `tag`, with `zip` as its plugin asset.
+    fn release(&self, tag: &str, zip: Vec<u8>) {
+        let asset = format!("/assets/{tag}/marin-plugins.zip");
+        let list = serde_json::json!([{
+            "tag_name": tag,
+            "draft": false,
+            "prerelease": false,
+            "assets": [{ "browser_download_url": format!("{}{asset}", self.base) }],
+            "zipball_url": format!("{}/api/repos/o/r/zipball/{tag}", self.base),
+        }]);
+        self.serve(
+            "/api/repos/o/r/releases?per_page=20",
+            serde_json::to_vec(&list).unwrap(),
+        );
+        self.serve(&asset, zip);
+    }
+
+    fn take_requests(&self) -> Vec<String> {
+        std::mem::take(&mut *self.requests.lock().unwrap())
+    }
+}
+
+fn install_all(installer: &Installer, link: &str) -> Vec<PluginId> {
+    let staged = installer.stage_url(link).unwrap();
+    assert!(staged.problems.is_empty(), "{:?}", staged.problems);
+    let all: Vec<_> = staged
+        .plugins
+        .iter()
+        .map(|p| p.manifest.id.clone())
+        .collect();
+    installer.commit(staged, &all).unwrap()
+}
+
+#[test]
+fn a_release_install_records_its_source_and_checks_the_release_tag_first() {
+    let (_root, config) = fresh("update-release");
+    let gh = MockGithub::start();
+    let release = |hud: &str, tag: &str| {
+        zip_of(&[
+            ("hud/plugin.toml", &folder_manifest(hud)),
+            ("hud/main.ts", FOLDER_MAIN),
+            ("tag.ts", &ts_enricher(tag)),
+        ])
+    };
+    gh.release("v1", release("0.1.0", "0.1.0"));
+    let installer = Installer::new(&config).with_github_endpoints(gh.endpoints());
+
+    let link = "https://github.com/o/r/releases";
+    let mut done = install_all(&installer, link);
+    done.sort();
+    assert_eq!(done, [id("dev.test.hud"), id("dev.test.ts-tag")]);
+    assert_eq!(
+        installer.read_source(&id("dev.test.hud")),
+        Some(InstallSource {
+            url: link.into(),
+            kind: InstallSourceKind::GithubRelease,
+            owner: Some("o".into()),
+            repo: Some("r".into()),
+            git_ref: None,
+            subpath: None,
+            release_tag: Some("v1".into()),
+            installed_version: "0.1.0".into(),
+        })
+    );
+    assert!(
+        config
+            .data_dir
+            .join("dev.test.ts-tag/source.json")
+            .is_file()
+    );
+    gh.take_requests();
+
+    // Same tag: answered from the release list alone, one request for both plugins.
+    let installed = [
+        (id("dev.test.hud"), "0.1.0".to_string()),
+        (id("dev.test.ts-tag"), "0.1.0".to_string()),
+    ];
+    let statuses = installer.check_updates(&installed);
+    for (_, status) in &statuses {
+        assert_eq!(status.as_ref().unwrap(), &UpdateStatus::UpToDate);
+    }
+    assert_eq!(gh.take_requests(), ["/api/repos/o/r/releases?per_page=20"]);
+
+    // v2 bumps only the HUD: the zip is downloaded once and only the HUD is offered.
+    gh.release("v2", release("0.2.0", "0.1.0"));
+    let statuses = installer.check_updates(&installed);
+    assert_eq!(statuses[0].0, id("dev.test.hud"));
+    assert_eq!(
+        statuses[0].1.as_ref().unwrap(),
+        &UpdateStatus::Available {
+            latest_version: "0.2.0".into(),
+            release_tag: Some("v2".into()),
+            source_url: "https://github.com/o/r/releases".into(),
+        }
+    );
+    assert_eq!(statuses[1].1.as_ref().unwrap(), &UpdateStatus::UpToDate);
+    assert_eq!(
+        gh.take_requests(),
+        [
+            "/api/repos/o/r/releases?per_page=20",
+            "/assets/v2/marin-plugins.zip"
+        ]
+    );
+
+    // Updating from the offered link keeps settings and storage and rewrites source.json.
+    let hud = id("dev.test.hud");
+    let host = load(config.clone());
+    host.set_settings(&hud, serde_json::json!({ "kept": true }))
+        .unwrap();
+    drop(host);
+    let storage = config.data_dir.join("dev.test.hud/storage");
+    std::fs::create_dir_all(&storage).unwrap();
+    std::fs::write(storage.join("cache"), "x").unwrap();
+    let UpdateStatus::Available { source_url, .. } = statuses[0].1.as_ref().unwrap() else {
+        unreachable!()
+    };
+    let staged = installer.stage_url(source_url).unwrap();
+    installer
+        .commit(staged, std::slice::from_ref(&hud))
+        .unwrap();
+    let source = installer.read_source(&hud).unwrap();
+    assert_eq!(source.release_tag.as_deref(), Some("v2"));
+    assert_eq!(source.installed_version, "0.2.0");
+    assert_eq!(source.url, "https://github.com/o/r/releases");
+    let host = load(config.clone());
+    assert_eq!(
+        host.manifest(&hud).unwrap().version,
+        semver::Version::new(0, 2, 0)
+    );
+    assert_eq!(
+        host.settings(&hud).unwrap(),
+        serde_json::json!({ "kept": true })
+    );
+    assert!(storage.join("cache").is_file());
+    drop(host);
+
+    // A newer tag without a version bump is not offered again.
+    let installed = [
+        (hud.clone(), "0.2.0".to_string()),
+        (id("dev.test.ts-tag"), "0.1.0".to_string()),
+    ];
+    for (_, status) in installer.check_updates(&installed) {
+        assert_eq!(status.unwrap(), UpdateStatus::UpToDate);
+    }
+}
+
+#[test]
+fn a_repo_install_is_checked_against_its_default_branch_and_local_installs_are_unsupported() {
+    let (root, config) = fresh("update-repo");
+    let gh = MockGithub::start();
+    let archive = |version: &str| {
+        zip_of(&[
+            ("r2-main/plugins/hud/plugin.toml", &folder_manifest(version)),
+            ("r2-main/plugins/hud/main.ts", FOLDER_MAIN),
+        ])
+    };
+    gh.serve("/codeload/o/r2/zip/HEAD", archive("0.1.0"));
+    let installer = Installer::new(&config).with_github_endpoints(gh.endpoints());
+    let hud = id("dev.test.hud");
+    assert_eq!(install_all(&installer, "o/r2"), std::slice::from_ref(&hud));
+    let source = installer.read_source(&hud).unwrap();
+    assert_eq!(source.kind, InstallSourceKind::GithubRepo);
+    assert_eq!(source.url, "o/r2");
+    assert_eq!(source.release_tag, None);
+
+    // A plugin from a local zip and one placed by hand have no source to check.
+    let zip_path = root.join("tag.zip");
+    std::fs::write(&zip_path, zip_of(&[("tag.ts", TS_ENRICHER)])).unwrap();
+    let staged = installer.stage_path(&zip_path).unwrap();
+    installer.commit(staged, &[id("dev.test.ts-tag")]).unwrap();
+    assert_eq!(installer.read_source(&id("dev.test.ts-tag")), None);
+
+    let installed = [
+        (hud.clone(), "0.1.0".to_string()),
+        (id("dev.test.ts-tag"), "0.1.0".to_string()),
+        (id("dev.test.by-hand"), "1.0.0".to_string()),
+    ];
+    gh.take_requests();
+    let statuses = installer.check_updates(&installed);
+    let only: Vec<_> = statuses.into_iter().map(|(_, s)| s.unwrap()).collect();
+    assert_eq!(
+        only,
+        [
+            UpdateStatus::UpToDate,
+            UpdateStatus::Unsupported,
+            UpdateStatus::Unsupported
+        ]
+    );
+    assert_eq!(gh.take_requests(), ["/codeload/o/r2/zip/HEAD"]);
+
+    gh.serve("/codeload/o/r2/zip/HEAD", archive("0.3.0"));
+    assert_eq!(
+        installer.check_updates(&installed[..1])[0]
+            .1
+            .as_ref()
+            .unwrap(),
+        &UpdateStatus::Available {
+            latest_version: "0.3.0".into(),
+            release_tag: None,
+            source_url: "https://github.com/o/r2".into(),
+        }
+    );
+
+    // A failed check is reported per plugin.
+    gh.files.lock().unwrap().clear();
+    let e = installer.check_updates(&installed[..1])[0]
+        .1
+        .clone()
+        .unwrap_err();
+    assert!(e.0.contains("HTTP 404"), "{e}");
+
+    // Reinstalling from a local zip drops the link, and uninstalling with data removes it.
+    let staged = installer
+        .stage_path(&{
+            let p = root.join("hud.zip");
+            std::fs::write(
+                &p,
+                zip_of(&[
+                    ("hud/plugin.toml", &folder_manifest("0.1.0")),
+                    ("hud/main.ts", FOLDER_MAIN),
+                ]),
+            )
+            .unwrap();
+            p
+        })
+        .unwrap();
+    installer
+        .commit(staged, std::slice::from_ref(&hud))
+        .unwrap();
+    assert_eq!(installer.read_source(&hud), None);
+
+    gh.serve("/codeload/o/r2/zip/HEAD", archive("0.1.0"));
+    install_all(&installer, "o/r2");
+    assert!(installer.read_source(&hud).is_some());
+    assert!(installer.uninstall(&hud, true).unwrap());
+    assert!(!config.data_dir.join("dev.test.hud").exists());
+    assert_eq!(installer.read_source(&hud), None);
 }

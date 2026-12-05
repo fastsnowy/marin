@@ -1,5 +1,6 @@
-//! Capture with plugins on fixtures/sample.ts: the example components from plugins/ run in
-//! the save pipeline at the stages the host assigns them.
+//! Capture with plugins on fixtures/sample.ts: the bundled plugins from plugins/ and the
+//! test-only plugins from marin-plugin-host's tests/support/fixtures.rs run in the save
+//! pipeline at the stages the host assigns them.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -13,6 +14,9 @@ use marin_core::VideoFrame;
 use marin_image::RenderOptions;
 use marin_plugin_host::{Host, HostConfig, PipelineConfig};
 
+#[path = "../../marin-plugin-host/tests/support/fixtures.rs"]
+mod fixtures;
+
 fn fixture_session_frame() -> VideoFrame {
     let ts_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sample.ts");
     let ts = std::fs::read(&ts_path).expect("run scripts/make-fixture.sh first");
@@ -20,7 +24,8 @@ fn fixture_session_frame() -> VideoFrame {
     // just opened, so a shared path makes the second test's delete fail.
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("marin-capture-plugins-{}-{n}", std::process::id()));
+    let path =
+        std::env::temp_dir().join(format!("marin-capture-plugins-{}-{n}", std::process::id()));
     let packets = (ts.len() / marin_ts::PACKET_LEN + 1) as u64;
     let (mut w, buf) = marin_buffer::create(&path, NonZeroU64::new(packets).unwrap()).unwrap();
     ts.chunks(50_000).for_each(|c| w.append(c).unwrap());
@@ -33,8 +38,8 @@ fn fixture_session_frame() -> VideoFrame {
     s.frames[s.selected].clone()
 }
 
-/// Root of a fresh test folder with the named example plugins installed, built by
-/// scripts/build-plugins.sh.
+/// Root of a fresh test folder with the named plugins installed: a name in [`fixtures`] is
+/// written from there, any other is built by scripts/build-plugins.sh.
 fn host_with(test: &str, plugins: &[&str], edit: impl Fn(String) -> String) -> (Host, PathBuf) {
     let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("capture-{test}"));
     let _ = std::fs::remove_dir_all(&root);
@@ -49,6 +54,10 @@ fn host_with(test: &str, plugins: &[&str], edit: impl Fn(String) -> String) -> (
     assert!(ok.success(), "scripts/build-plugins.sh failed");
     let installed = root.join("plugins");
     for name in plugins {
+        if let Some(fixture) = fixtures::by_name(name) {
+            fixture.write_with(&installed, &edit);
+            continue;
+        }
         std::fs::create_dir_all(installed.join(name)).unwrap();
         for entry in std::fs::read_dir(built.join(name)).unwrap() {
             let from = entry.unwrap().path();
@@ -74,7 +83,7 @@ fn read_png(path: &Path) -> (Vec<u8>, serde_json::Value) {
     (rgb, serde_json::from_str(&text).unwrap())
 }
 
-/// What frame-filters' blank-rect does to its default rectangle [1200, 40, 200, 100].
+/// What the frame-filters fixture's blank-rect does to its default rectangle [1200, 40, 200, 100].
 fn blank_default_rect(frame: &mut VideoFrame) {
     for (i, plane) in frame.planes.iter_mut().enumerate() {
         let (value, s) = if i == 0 { (16, 0) } else { (128, 1) };
@@ -90,7 +99,7 @@ fn the_yuv_processor_runs_before_rgb_conversion_and_the_rgb_one_after() {
     let (host, root) = host_with("stages", &["frame-filters"], |t| t);
     let config: PipelineConfig = toml::from_str(
         // Listed RGB first on purpose: the stage, not the list order, puts blank-rect first.
-        r#"processors = ["dev.marin.frame-filters/invert", "dev.marin.frame-filters/blank-rect"]"#,
+        r#"processors = ["dev.marin.test.frame-filters/invert", "dev.marin.test.frame-filters/blank-rect"]"#,
     )
     .unwrap();
     let (pipeline, errors) = host.pipeline(&config);
@@ -215,7 +224,7 @@ fn mock_sink() -> (u16, Seen) {
 fn enrichers_name_the_capture_and_sinks_get_the_saved_file() {
     let frame = fixture_session_frame();
     let (port, seen) = mock_sink();
-    let (host, root) = host_with("enrich-send", &["episode-enricher", "eagle-sink"], |t| {
+    let (host, root) = host_with("enrich-send", &["episode", "eagle-sink"], |t| {
         t.replace("localhost:41595", "127.0.0.1")
     });
     let sink = "dev.marin.eagle-sink".to_string().try_into().unwrap();
@@ -223,7 +232,7 @@ fn enrichers_name_the_capture_and_sinks_get_the_saved_file() {
     host.set_settings(&sink, serde_json::json!({ "url": url }))
         .unwrap();
     let config: PipelineConfig = toml::from_str(
-        r#"enrichers = ["dev.marin.episode-enricher/episode"]
+        r#"enrichers = ["dev.marin.test.episode/episode"]
            sinks = ["dev.marin.eagle-sink/add-from-path"]"#,
     )
     .unwrap();
@@ -279,7 +288,7 @@ fn enrichers_name_the_capture_and_sinks_get_the_saved_file() {
 fn send_with_sends_via_temp_file_and_cleans_up_without_duplicate_save() {
     let frame = fixture_session_frame();
     let (port, seen) = mock_sink();
-    let (host, _root) = host_with("send-only", &["episode-enricher", "eagle-sink"], |t| {
+    let (host, _root) = host_with("send-only", &["episode", "eagle-sink"], |t| {
         t.replace("localhost:41595", "127.0.0.1")
     });
     let sink = "dev.marin.eagle-sink".to_string().try_into().unwrap();
@@ -287,7 +296,7 @@ fn send_with_sends_via_temp_file_and_cleans_up_without_duplicate_save() {
     host.set_settings(&sink, serde_json::json!({ "url": url }))
         .unwrap();
     let config: PipelineConfig = toml::from_str(
-        r#"enrichers = ["dev.marin.episode-enricher/episode"]
+        r#"enrichers = ["dev.marin.test.episode/episode"]
            sinks = ["dev.marin.eagle-sink/add-from-path"]"#,
     )
     .unwrap();
@@ -351,19 +360,11 @@ fn eagle_sink_reports_json_error_payload_on_http_200() {
     let url = format!("http://127.0.0.1:{port}/api/item/addFromPath");
     host.set_settings(&sink, serde_json::json!({ "url": url }))
         .unwrap();
-    let config: PipelineConfig = toml::from_str(
-        r#"sinks = ["dev.marin.eagle-sink/add-from-path"]"#,
-    )
-    .unwrap();
+    let config: PipelineConfig =
+        toml::from_str(r#"sinks = ["dev.marin.eagle-sink/add-from-path"]"#).unwrap();
     let (pipeline, errors) = host.pipeline(&config);
     assert!(errors.is_empty(), "{errors:?}");
-    let sent = send_with(
-        &frame,
-        &Meta::default(),
-        &SaveOptions::default(),
-        &pipeline,
-    )
-    .unwrap();
+    let sent = send_with(&frame, &Meta::default(), &SaveOptions::default(), &pipeline).unwrap();
     assert_eq!(sent.plugin_failures.len(), 1);
     assert!(
         sent.plugin_failures[0].error.to_string().contains("ENOENT"),

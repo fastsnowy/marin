@@ -10,6 +10,10 @@
 //! For local development, plugins can also be placed directly in the plugins folder as
 //! `<plugins dir>/<name>/plugin.toml` or `<plugins dir>/<name>.{js,ts}` and loaded by [`Host`].
 //! [`Installer::uninstall`] removes any installed plugin by id.
+//!
+//! A plugin installed from a link gets `<data dir>/<id>/source.json` ([`InstallSource`]), which
+//! [`Installer::check_updates`] reads to compare the installed version with the one the link
+//! offers now.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -17,6 +21,8 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
 
 use crate::manifest::{self, Manifest, PluginId};
 use crate::{HostConfig, typescript};
@@ -31,7 +37,7 @@ const MAX_DEPTH: usize = 6;
 /// Largest single-file plugin read while looking for its manifest header.
 const MAX_SCRIPT: u64 = 8 << 20;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct InstallError(pub String);
 
 impl fmt::Display for InstallError {
@@ -48,6 +54,80 @@ fn fail<T>(m: impl Into<String>) -> Result<T, InstallError> {
 
 fn io(what: &Path) -> impl Fn(std::io::Error) -> InstallError + '_ {
     move |e| InstallError(format!("{}: {e}", what.display()))
+}
+
+/// Name of the file under `<data dir>/<id>/` that records where a plugin was installed from.
+const SOURCE_FILE: &str = "source.json";
+
+/// What kind of link a plugin was installed from.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallSourceKind {
+    /// `.../releases`, `.../releases/latest` or `.../releases/tag/<tag>`.
+    GithubRelease,
+    /// `https://github.com/owner/repo` or `owner/repo`: the default branch.
+    GithubRepo,
+    /// `.../tree/<ref>/<path>`.
+    GithubTree,
+    /// `.../blob/<ref>/<file>` or `.../raw/<ref>/<file>`.
+    GithubBlob,
+    /// A fixed file such as `.../releases/download/...` or `.../archive/...`. Not checked for
+    /// updates.
+    Direct,
+}
+
+/// Where an installed plugin came from, saved as `<data dir>/<id>/source.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InstallSource {
+    /// The link as the user entered it.
+    pub url: String,
+    pub kind: InstallSourceKind,
+    pub owner: Option<String>,
+    pub repo: Option<String>,
+    /// The branch, tag or commit of a tree or blob link.
+    pub git_ref: Option<String>,
+    /// The folder of a tree link or the file of a blob link.
+    pub subpath: Option<String>,
+    /// The release the plugin was downloaded from, for a releases link.
+    pub release_tag: Option<String>,
+    /// The manifest version that was installed.
+    pub installed_version: String,
+}
+
+/// Result of [`Installer::check_updates`] for one plugin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateStatus {
+    UpToDate,
+    /// The link offers a higher version. Stage `source_url` with [`Installer::stage_url`] to
+    /// update.
+    Available {
+        latest_version: String,
+        release_tag: Option<String>,
+        source_url: String,
+    },
+    /// Installed from a local file or a fixed download link, so there is nothing to check.
+    Unsupported,
+}
+
+/// Where GitHub links are fetched from. Tests point these at a local server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubEndpoints {
+    /// Releases API, `https://api.github.com`.
+    pub api: String,
+    /// Branch and tag archives, `https://codeload.github.com`.
+    pub codeload: String,
+    /// Single files, `https://raw.githubusercontent.com`.
+    pub raw: String,
+}
+
+impl Default for GithubEndpoints {
+    fn default() -> Self {
+        GithubEndpoints {
+            api: "https://api.github.com".into(),
+            codeload: "https://codeload.github.com".into(),
+            raw: "https://raw.githubusercontent.com".into(),
+        }
+    }
 }
 
 /// Whether a file in the plugins folder is loaded as a single-file plugin: `.js`, `.mjs`, `.ts`
@@ -84,6 +164,9 @@ pub struct Staged {
     pub plugins: Vec<StagedPlugin>,
     /// Plugin-looking entries that cannot be installed, as `path: reason`.
     pub problems: Vec<String>,
+    /// The link this was staged from, `None` for a local file. `installed_version` is filled in
+    /// per plugin by [`Installer::commit`].
+    origin: Option<InstallSource>,
 }
 
 impl Drop for Staged {
@@ -114,6 +197,7 @@ pub struct Installer {
     staging_dir: PathBuf,
     app_version: semver::Version,
     http: ureq::Agent,
+    github: GithubEndpoints,
 }
 
 impl Installer {
@@ -132,7 +216,19 @@ impl Installer {
             staging_dir: config.plugins_dir.with_file_name("plugin-staging"),
             app_version: config.app_version.clone(),
             http,
+            github: GithubEndpoints::default(),
         }
+    }
+
+    /// Fetches GitHub links from `github` instead of GitHub itself.
+    pub fn with_github_endpoints(mut self, github: GithubEndpoints) -> Self {
+        let trim = |s: String| s.trim_end_matches('/').to_owned();
+        self.github = GithubEndpoints {
+            api: trim(github.api),
+            codeload: trim(github.codeload),
+            raw: trim(github.raw),
+        };
+        self
     }
 
     pub fn plugins_dir(&self) -> &Path {
@@ -156,7 +252,10 @@ impl Installer {
         }
         let bytes = std::fs::read(path).map_err(io(path))?;
         if !is_zip(&bytes) {
-            return fail(format!("{} は .zip アーカイブではありません", path.display()));
+            return fail(format!(
+                "{} は .zip アーカイブではありません",
+                path.display()
+            ));
         }
         let mut staged = self.new_staging(path.display().to_string())?;
         let src = staged.root.join("src");
@@ -171,13 +270,29 @@ impl Installer {
     /// (`.../blob/<branch>/<file>.js`), or its releases (`.../releases`, `.../releases/tag/<tag>`,
     /// `.../releases/download/...`).
     pub fn stage_url(&self, input: &str) -> Result<Staged, InstallError> {
-        let plan = resolve(input)?;
-        let (url, subdir) = match plan {
+        let Resolved { fetch, mut source } = resolve(input, &self.github)?;
+        let (url, subdir) = match fetch {
             Fetch::Direct { url, subdir } => (url, subdir),
-            Fetch::GithubRelease { api } => (self.release_asset(&api)?, None),
+            Fetch::GithubRelease { api } => {
+                let (url, tag) = self.release_asset(&api)?;
+                source.release_tag = tag;
+                (url, None)
+            }
         };
-        let bytes = self.download(&url)?;
-        let mut staged = self.new_staging(url.clone())?;
+        self.stage_download(&url, subdir, source)
+    }
+
+    /// Downloads `url` into a new staging folder: a zip is unpacked and searched (below
+    /// `subdir` if given), anything else is one plugin file.
+    fn stage_download(
+        &self,
+        url: &str,
+        subdir: Option<String>,
+        source: InstallSource,
+    ) -> Result<Staged, InstallError> {
+        let bytes = self.download(url)?;
+        let mut staged = self.new_staging(url.to_owned())?;
+        staged.origin = Some(source);
         let src = staged.root.join("src");
         std::fs::create_dir_all(&src).map_err(io(&src))?;
         let search = if is_zip(&bytes) {
@@ -194,7 +309,7 @@ impl Installer {
                 }
             }
         } else {
-            let name = file_name_for(&url, &bytes)?;
+            let name = file_name_for(url, &bytes)?;
             std::fs::write(src.join(&name), &bytes).map_err(io(&src))?;
             src
         };
@@ -203,8 +318,8 @@ impl Installer {
     }
 
     /// Removes an installed plugin (folder or single file) by id. When `remove_data` is true,
-    /// its settings and storage under `data_dir/<id>` are also deleted. Returns `Ok(true)` if
-    /// the plugin existed and was removed.
+    /// its settings, storage and `source.json` under `data_dir/<id>` are also deleted. Returns
+    /// `Ok(true)` if the plugin existed and was removed.
     pub fn uninstall(&self, id: &PluginId, remove_data: bool) -> Result<bool, InstallError> {
         let installed = self.installed();
         let Some(entry) = installed.get(id.as_str()) else {
@@ -228,6 +343,9 @@ impl Installer {
 
     /// Moves the staged plugins with these ids into the plugins folder. Stops at the first one
     /// that fails; the ones before it stay installed and the failed one is rolled back.
+    ///
+    /// Settings and storage are kept. `source.json` is rewritten for a plugin staged from a
+    /// link and removed for one staged from a local file.
     pub fn commit(&self, staged: Staged, ids: &[PluginId]) -> Result<Vec<PluginId>, InstallError> {
         std::fs::create_dir_all(&self.plugins_dir).map_err(io(&self.plugins_dir))?;
         let installed = self.installed();
@@ -273,8 +391,122 @@ impl Installer {
                 return Err(partial(e.0, &done));
             }
             done.push(id.clone());
+            if let Err(e) = self.write_source(staged.origin.as_ref(), &plugin.manifest) {
+                return Err(partial(e.0, &done));
+            }
         }
         Ok(done)
+    }
+
+    fn source_path(&self, id: &PluginId) -> PathBuf {
+        self.data_dir.join(id.as_str()).join(SOURCE_FILE)
+    }
+
+    fn write_source(
+        &self,
+        origin: Option<&InstallSource>,
+        manifest: &Manifest,
+    ) -> Result<(), InstallError> {
+        let path = self.source_path(&manifest.id);
+        let Some(origin) = origin else {
+            return match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io(&path)(e)),
+                _ => Ok(()),
+            };
+        };
+        let source = InstallSource {
+            installed_version: manifest.version.to_string(),
+            ..origin.clone()
+        };
+        let dir = path.parent().unwrap_or(&self.data_dir);
+        std::fs::create_dir_all(dir).map_err(io(dir))?;
+        let json = serde_json::to_vec_pretty(&source)
+            .map_err(|e| InstallError(format!("{}: {e}", path.display())))?;
+        std::fs::write(&path, json).map_err(io(&path))
+    }
+
+    /// Where an installed plugin came from, if it was installed from a link.
+    pub fn read_source(&self, id: &PluginId) -> Option<InstallSource> {
+        let bytes = std::fs::read(self.source_path(id)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    /// Checks each `(id, installed version)` against the link it was installed from. Plugins
+    /// without `source.json` or from a fixed link are [`UpdateStatus::Unsupported`]. Plugins
+    /// from the same link share one remote check. Results come in the order of `installed`.
+    ///
+    /// A releases link is checked against the newest release (see [`newest_release`]), even
+    /// when a specific tag was installed. When that release's tag is the one installed, the
+    /// plugin is up to date and nothing is downloaded; otherwise its zip is staged and read.
+    /// An update is available only when the remote manifest version is higher than the
+    /// installed one, so a new tag that does not bump the version is not offered again.
+    pub fn check_updates(
+        &self,
+        installed: &[(PluginId, String)],
+    ) -> Vec<(PluginId, Result<UpdateStatus, InstallError>)> {
+        let mut results: Vec<Option<Result<UpdateStatus, InstallError>>> =
+            installed.iter().map(|_| None).collect();
+        // Link to check, then the indexes into `installed` that share it.
+        let mut groups: Vec<(String, Vec<(usize, InstallSource)>)> = Vec::new();
+        for (i, (id, _)) in installed.iter().enumerate() {
+            let Some((url, source)) = self
+                .read_source(id)
+                .and_then(|s| Some((update_url(&s)?, s)))
+            else {
+                results[i] = Some(Ok(UpdateStatus::Unsupported));
+                continue;
+            };
+            match groups.iter_mut().find(|(u, _)| *u == url) {
+                Some((_, members)) => members.push((i, source)),
+                None => groups.push((url, vec![(i, source)])),
+            }
+        }
+        for (url, members) in &groups {
+            let latest = self.fetch_latest(url, members);
+            for (i, source) in members {
+                let (id, version) = &installed[*i];
+                results[*i] = Some(match &latest {
+                    Err(e) => Err(e.clone()),
+                    Ok(latest) => latest.status(id, version, source, url),
+                });
+            }
+        }
+        installed
+            .iter()
+            .zip(results)
+            .map(|((id, _), r)| (id.clone(), r.unwrap_or(Ok(UpdateStatus::Unsupported))))
+            .collect()
+    }
+
+    /// One remote check for every plugin installed from `url`.
+    fn fetch_latest(
+        &self,
+        url: &str,
+        members: &[(usize, InstallSource)],
+    ) -> Result<Latest, InstallError> {
+        let Resolved { fetch, mut source } = resolve(url, &self.github)?;
+        match fetch {
+            Fetch::GithubRelease { api } => {
+                let (zip, tag) = self.release_asset(&api)?;
+                let all_current =
+                    tag.is_some() && members.iter().all(|(_, s)| s.release_tag == tag);
+                if all_current {
+                    return Ok(Latest {
+                        staged: None,
+                        release_tag: tag,
+                    });
+                }
+                source.release_tag = tag.clone();
+                Ok(Latest {
+                    staged: Some(self.stage_download(&zip, None, source)?),
+                    release_tag: tag,
+                })
+            }
+            Fetch::Direct { url, subdir } => Ok(Latest {
+                staged: Some(self.stage_download(&url, subdir, source)?),
+                release_tag: None,
+            }),
+        }
     }
 
     /// Ids of the plugins in the plugins folder and where they are, read without the full
@@ -326,6 +558,7 @@ impl Installer {
             source,
             plugins: Vec::new(),
             problems: Vec::new(),
+            origin: None,
         })
     }
 
@@ -356,8 +589,9 @@ impl Installer {
         Ok(bytes)
     }
 
-    /// `api` names one release, or lists them (then see [`newest_release`]).
-    fn release_asset(&self, api: &str) -> Result<String, InstallError> {
+    /// The zip to download and the release's tag. `api` names one release, or lists them (then
+    /// see [`newest_release`]).
+    fn release_asset(&self, api: &str) -> Result<(String, Option<String>), InstallError> {
         let bytes = self.download(api)?;
         let body: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|e| InstallError(format!("{api}: {e}")))?;
@@ -369,8 +603,9 @@ impl Installer {
         } else {
             &body
         };
+        let tag = release["tag_name"].as_str().map(str::to_owned);
         match pick_release_zip(release) {
-            Some(url) => Ok(url),
+            Some(url) => Ok((url, tag)),
             None => fail(format!("{api}: the release has no zip")),
         }
     }
@@ -446,6 +681,77 @@ impl Installer {
     }
 }
 
+/// What a link offers now, shared by the plugins installed from it.
+struct Latest {
+    /// `None` when the newest release is the one every plugin in the group was installed from.
+    staged: Option<Staged>,
+    release_tag: Option<String>,
+}
+
+impl Latest {
+    fn status(
+        &self,
+        id: &PluginId,
+        installed: &str,
+        source: &InstallSource,
+        url: &str,
+    ) -> Result<UpdateStatus, InstallError> {
+        if self.release_tag.is_some() && source.release_tag == self.release_tag {
+            return Ok(UpdateStatus::UpToDate);
+        }
+        let Some(staged) = &self.staged else {
+            return Ok(UpdateStatus::UpToDate);
+        };
+        let installed = semver::Version::parse(installed)
+            .map_err(|e| InstallError(format!("{id}: installed version {installed}: {e}")))?;
+        let Some(remote) = staged.plugins.iter().find(|p| &p.manifest.id == id) else {
+            let mut msg = format!("{id} is not in {url}");
+            if !staged.problems.is_empty() {
+                msg += &format!(" ({})", staged.problems.join("; "));
+            }
+            return fail(msg);
+        };
+        let latest = &remote.manifest.version;
+        if *latest > installed {
+            Ok(UpdateStatus::Available {
+                latest_version: latest.to_string(),
+                release_tag: self.release_tag.clone(),
+                source_url: url.to_owned(),
+            })
+        } else {
+            Ok(UpdateStatus::UpToDate)
+        }
+    }
+}
+
+/// The GitHub link to check a source against, which is also the link to stage the update from:
+/// the same repository, folder or file, and for releases the newest one. `None` for a fixed
+/// link.
+fn update_url(source: &InstallSource) -> Option<String> {
+    let base = format!(
+        "https://github.com/{}/{}",
+        source.owner.as_deref()?,
+        source.repo.as_deref()?
+    );
+    match source.kind {
+        InstallSourceKind::GithubRepo => Some(base),
+        InstallSourceKind::GithubRelease => Some(format!("{base}/releases")),
+        InstallSourceKind::GithubTree => {
+            let r = source.git_ref.as_deref()?;
+            Some(match source.subpath.as_deref() {
+                Some(sub) => format!("{base}/tree/{r}/{sub}"),
+                None => format!("{base}/tree/{r}"),
+            })
+        }
+        InstallSourceKind::GithubBlob => Some(format!(
+            "{base}/blob/{}/{}",
+            source.git_ref.as_deref()?,
+            source.subpath.as_deref()?
+        )),
+        InstallSourceKind::Direct => None,
+    }
+}
+
 /// The newest stable release in a GitHub release list (newest first), else the newest
 /// pre-release, ignoring internal dependency releases (`ffmpeg-*`). GitHub's own
 /// `releases/latest` skips pre-releases, so a project with only pre-releases would have nothing
@@ -455,7 +761,11 @@ fn newest_release(list: &serde_json::Value) -> Option<&serde_json::Value> {
         .as_array()?
         .iter()
         .filter(|r| !r["draft"].as_bool().unwrap_or(false))
-        .filter(|r| !r["tag_name"].as_str().is_some_and(|t| t.starts_with("ffmpeg-")))
+        .filter(|r| {
+            !r["tag_name"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("ffmpeg-"))
+        })
         .collect();
     published
         .iter()
@@ -665,7 +975,14 @@ enum Fetch {
     GithubRelease { api: String },
 }
 
-fn resolve(input: &str) -> Result<Fetch, InstallError> {
+/// A link resolved to what to download and what to record about it.
+struct Resolved {
+    fetch: Fetch,
+    /// `installed_version` is empty; `release_tag` is filled in once the release is known.
+    source: InstallSource,
+}
+
+fn resolve(input: &str, gh: &GithubEndpoints) -> Result<Resolved, InstallError> {
     let input = input.trim();
     if input.is_empty() {
         return fail("enter a URL");
@@ -694,7 +1011,6 @@ fn resolve(input: &str) -> Result<Fetch, InstallError> {
     if !matches!(url.scheme(), "http" | "https") {
         return fail(format!("{text}: only http and https links work"));
     }
-    let direct = |url: String| Ok(Fetch::Direct { url, subdir: None });
     if !matches!(url.host_str(), Some("github.com" | "www.github.com")) {
         return fail(format!(
             "{text}: GitHub のリンクのみ対応しています (https://github.com/owner/repo または owner/repo)"
@@ -708,16 +1024,31 @@ fn resolve(input: &str) -> Result<Fetch, InstallError> {
         return fail(format!("{text} is not a GitHub repository link"));
     };
     let repo = repo.trim_end_matches(".git");
-    let codeload = |r: &str| format!("https://codeload.github.com/{owner}/{repo}/zip/{r}");
+    let source = |kind, git_ref: Option<&str>, subpath: Option<String>| InstallSource {
+        url: input.to_owned(),
+        kind,
+        owner: Some((*owner).to_owned()),
+        repo: Some(repo.to_owned()),
+        git_ref: git_ref.map(str::to_owned),
+        subpath,
+        release_tag: None,
+        installed_version: String::new(),
+    };
+    let codeload = |r: &str| format!("{}/{owner}/{repo}/zip/{r}", gh.codeload);
     // An empty tail lists the releases.
     let api = |tail: &str| Fetch::GithubRelease {
         api: match tail {
-            "" => format!("https://api.github.com/repos/{owner}/{repo}/releases?per_page=20"),
-            t => format!("https://api.github.com/repos/{owner}/{repo}/releases/{t}"),
+            "" => format!("{}/repos/{owner}/{repo}/releases?per_page=20", gh.api),
+            t => format!("{}/repos/{owner}/{repo}/releases/{t}", gh.api),
         },
     };
+    let resolved = |fetch, source| Ok(Resolved { fetch, source });
+    let direct = |url: String| Fetch::Direct { url, subdir: None };
     match rest {
-        [] => direct(codeload("HEAD")),
+        [] => resolved(
+            direct(codeload("HEAD")),
+            source(InstallSourceKind::GithubRepo, None, None),
+        ),
         ["tree", r, sub @ ..] => {
             for part in sub {
                 if !matches!(
@@ -727,18 +1058,34 @@ fn resolve(input: &str) -> Result<Fetch, InstallError> {
                     return fail(format!("{text}: bad folder path"));
                 }
             }
-            Ok(Fetch::Direct {
-                url: codeload(r),
-                subdir: (!sub.is_empty()).then(|| sub.join("/")),
-            })
+            let subdir = (!sub.is_empty()).then(|| sub.join("/"));
+            resolved(
+                Fetch::Direct {
+                    url: codeload(r),
+                    subdir: subdir.clone(),
+                },
+                source(InstallSourceKind::GithubTree, Some(r), subdir),
+            )
         }
-        ["blob" | "raw", r, file @ ..] if !file.is_empty() => direct(format!(
-            "https://raw.githubusercontent.com/{owner}/{repo}/{r}/{}",
-            file.join("/")
-        )),
-        ["releases"] | ["releases", "latest"] => Ok(api("")),
-        ["releases", "tag", tag] => Ok(api(&format!("tags/{tag}"))),
-        ["releases", "download", ..] | ["archive", ..] => direct(url.to_string()),
+        ["blob" | "raw", r, file @ ..] if !file.is_empty() => {
+            let file = file.join("/");
+            resolved(
+                direct(format!("{}/{owner}/{repo}/{r}/{file}", gh.raw)),
+                source(InstallSourceKind::GithubBlob, Some(r), Some(file)),
+            )
+        }
+        ["releases"] | ["releases", "latest"] => resolved(
+            api(""),
+            source(InstallSourceKind::GithubRelease, None, None),
+        ),
+        ["releases", "tag", tag] => resolved(
+            api(&format!("tags/{tag}")),
+            source(InstallSourceKind::GithubRelease, None, None),
+        ),
+        ["releases", "download", ..] | ["archive", ..] => resolved(
+            direct(url.to_string()),
+            source(InstallSourceKind::Direct, None, None),
+        ),
         _ => fail(format!(
             "{text}: use the repository, a tree/blob link, or a releases link"
         )),
@@ -756,9 +1103,16 @@ mod tests {
         }
     }
 
+    fn r(s: &str) -> Fetch {
+        resolve(s, &GithubEndpoints::default()).unwrap().fetch
+    }
+
+    fn rejected(s: &str) -> bool {
+        resolve(s, &GithubEndpoints::default()).is_err()
+    }
+
     #[test]
     fn github_links_resolve_to_archives_raw_files_and_releases() {
-        let r = |s| resolve(s).unwrap();
         assert_eq!(
             r("https://github.com/o/r"),
             direct("https://codeload.github.com/o/r/zip/HEAD", None)
@@ -796,8 +1150,82 @@ mod tests {
         );
         let asset = "https://github.com/o/r/releases/download/v1/p.zip";
         assert_eq!(r(asset), direct(asset, None));
-        assert!(resolve("https://example.com/p.js").is_err());
-        assert!(resolve("https://example.com/p.zip").is_err());
+        assert!(rejected("https://example.com/p.js"));
+        assert!(rejected("https://example.com/p.zip"));
+    }
+
+    #[test]
+    fn links_record_their_source_and_check_against_a_canonical_link() {
+        let source = |s| resolve(s, &GithubEndpoints::default()).unwrap().source;
+        let check = |s| update_url(&source(s));
+
+        let repo = source(" o/r.git ");
+        assert_eq!(repo.url, "o/r.git");
+        assert_eq!(repo.kind, InstallSourceKind::GithubRepo);
+        assert_eq!(
+            (repo.owner.as_deref(), repo.repo.as_deref()),
+            (Some("o"), Some("r"))
+        );
+        assert_eq!(
+            check("github.com/o/r").as_deref(),
+            Some("https://github.com/o/r")
+        );
+
+        let tree = source("https://github.com/o/r/tree/main/plugins/hud");
+        assert_eq!(tree.kind, InstallSourceKind::GithubTree);
+        assert_eq!(tree.git_ref.as_deref(), Some("main"));
+        assert_eq!(tree.subpath.as_deref(), Some("plugins/hud"));
+        assert_eq!(
+            check("https://github.com/o/r/tree/main/plugins/hud/").as_deref(),
+            Some("https://github.com/o/r/tree/main/plugins/hud")
+        );
+
+        let blob = source("https://github.com/o/r/raw/v1/x/p.ts");
+        assert_eq!(blob.kind, InstallSourceKind::GithubBlob);
+        assert_eq!(
+            update_url(&blob).as_deref(),
+            Some("https://github.com/o/r/blob/v1/x/p.ts")
+        );
+
+        // A pinned tag is checked against the newest release.
+        for link in [
+            "https://github.com/o/r/releases/latest",
+            "https://github.com/o/r/releases/tag/v1.2",
+        ] {
+            assert_eq!(source(link).kind, InstallSourceKind::GithubRelease);
+            assert_eq!(
+                check(link).as_deref(),
+                Some("https://github.com/o/r/releases")
+            );
+        }
+
+        let asset = source("https://github.com/o/r/releases/download/v1/p.zip");
+        assert_eq!(asset.kind, InstallSourceKind::Direct);
+        assert_eq!(update_url(&asset), None);
+    }
+
+    #[test]
+    fn endpoints_redirect_every_github_host() {
+        let gh = GithubEndpoints {
+            api: "http://127.0.0.1:1/api".into(),
+            codeload: "http://127.0.0.1:1/codeload".into(),
+            raw: "http://127.0.0.1:1/raw".into(),
+        };
+        let r = |s| resolve(s, &gh).unwrap().fetch;
+        assert_eq!(
+            r("o/r"),
+            direct("http://127.0.0.1:1/codeload/o/r/zip/HEAD", None)
+        );
+        assert_eq!(
+            r("https://github.com/o/r/blob/main/p.js"),
+            direct("http://127.0.0.1:1/raw/o/r/main/p.js", None)
+        );
+        assert_eq!(
+            r("https://github.com/o/r/releases"),
+            Fetch::GithubRelease {
+                api: "http://127.0.0.1:1/api/repos/o/r/releases?per_page=20".into()
+            }
+        );
     }
 
     #[test]
@@ -848,11 +1276,11 @@ mod tests {
 
     #[test]
     fn non_links_and_odd_github_pages_are_refused() {
-        assert!(resolve("").is_err());
-        assert!(resolve("not a url").is_err());
-        assert!(resolve("ftp://example.com/p.zip").is_err());
-        assert!(resolve("https://github.com/o").is_err());
-        assert!(resolve("https://github.com/o/r/issues").is_err());
+        assert!(rejected(""));
+        assert!(rejected("not a url"));
+        assert!(rejected("ftp://example.com/p.zip"));
+        assert!(rejected("https://github.com/o"));
+        assert!(rejected("https://github.com/o/r/issues"));
     }
 
     #[test]
