@@ -73,7 +73,7 @@ pub enum StreamKind {
 }
 
 impl StreamKind {
-    fn classify(stream_type: u8, component_tag: Option<u8>) -> Self {
+    pub(crate) fn classify(stream_type: u8, component_tag: Option<u8>) -> Self {
         match (stream_type, component_tag) {
             (0x01 | 0x02, _) => Self::Video(VideoCodec::Mpeg2),
             (0x1B, _) => Self::Video(VideoCodec::H264),
@@ -212,7 +212,7 @@ fn long_section_body(s: &[u8], table_id: u8) -> Option<&[u8]> {
     ok.then(|| &s[8..s.len() - 4])
 }
 
-fn find_descriptor(mut d: &[u8], tag: u8) -> Option<&[u8]> {
+pub(crate) fn find_descriptor(mut d: &[u8], tag: u8) -> Option<&[u8]> {
     while d.len() >= 2 {
         let len = usize::from(d[1]);
         let body = d.get(2..2 + len)?;
