@@ -365,6 +365,13 @@ mod tests {
         assert!(!p.allows_host("example.com", Some(443)));
         assert!(!p.allows_host("evilexample.com", Some(443)));
         assert!(p.allows_host("api.test", Some(80)));
+        let v6 = parse_with(
+            r#"capture = true
+            hosts = ["[::1]:8080"]"#,
+        )
+        .unwrap();
+        assert!(v6.permissions.allows_host("[::1]", Some(8080)));
+        assert!(!v6.permissions.allows_host("[::1]", Some(80)));
         assert!(
             parse_with(
                 r#"capture = true

@@ -16,3 +16,7 @@ label = "Loop forever"
 [[extension]]
 id = "hog"
 label = "Eat memory"
+
+[[extension]]
+id = "noop"
+label = "Return the frame unchanged"

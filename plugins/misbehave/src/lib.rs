@@ -1,5 +1,5 @@
 //! Test fixture for the host's isolation: `panic` traps, `spin` never returns, `hog` grows
-//! memory until refused. All take rgb8.
+//! memory until refused, `noop` returns the frame as is. All take rgb8.
 
 use std::hint::black_box;
 

@@ -155,3 +155,92 @@ pub(crate) fn http_agent(timeout: std::time::Duration) -> ureq::Agent {
         .build()
         .into()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::PluginInfo;
+
+    fn state(test: &str, permissions: &str) -> State {
+        let dir =
+            std::env::temp_dir().join(format!("marin-host-api-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let text = format!(
+            r#"id = "dev.example.t"
+            name = "T"
+            version = "0.1.0"
+            app_min_version = "0.1.0"
+            wasm = "t.wasm"
+            world = "enricher"
+            [[extension]]
+            id = "e"
+            label = "E"
+            [permissions]
+            program = true
+            {permissions}"#
+        );
+        let manifest = crate::manifest::parse(&text, &dir, &semver::Version::new(0, 1, 0)).unwrap();
+        State::for_test(PluginInfo {
+            manifest,
+            data_dir: dir,
+            http: http_agent(std::time::Duration::from_secs(1)),
+        })
+    }
+
+    #[test]
+    fn storage_is_denied_without_the_permission() {
+        let mut s = state("storage-denied", "");
+        assert_eq!(
+            s.storage_set("k".into(), b"v".to_vec()),
+            Err(StorageError::Denied)
+        );
+        assert_eq!(s.storage_get("k".into()), Err(StorageError::Denied));
+        assert!(s.denied.is_some());
+        assert!(!s.plugin.data_dir.exists(), "nothing was written");
+    }
+
+    #[test]
+    fn storage_round_trips_and_checks_keys_and_sizes() {
+        let mut s = state("storage-ok", "storage = true");
+        assert_eq!(s.storage_get("count".into()), Ok(None));
+        assert_eq!(s.storage_set("count".into(), b"3".to_vec()), Ok(()));
+        assert_eq!(s.storage_get("count".into()), Ok(Some(b"3".to_vec())));
+        for bad in ["", "../escape", ".hidden", "a/b"] {
+            assert!(
+                matches!(
+                    s.storage_set(bad.into(), vec![]),
+                    Err(StorageError::Invalid(_))
+                ),
+                "{bad:?}"
+            );
+        }
+        let big = vec![0; MAX_VALUE + 1];
+        assert!(matches!(
+            s.storage_set("big".into(), big),
+            Err(StorageError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn http_to_an_unlisted_host_or_scheme_never_leaves_the_host() {
+        let mut s = state("http", r#"hosts = ["127.0.0.1:9"]"#);
+        let req = |url: &str| Request {
+            method: Method::Get,
+            url: url.into(),
+            headers: vec![],
+            body: None,
+        };
+        assert!(matches!(
+            s.http_request(req("http://127.0.0.2:9/")),
+            Err(HttpError::Denied(h)) if h == "127.0.0.2:9"
+        ));
+        assert!(matches!(
+            s.http_request(req("http://127.0.0.1:10/")),
+            Err(HttpError::Denied(_))
+        ));
+        assert!(matches!(
+            s.http_request(req("ftp://127.0.0.1:9/x")),
+            Err(HttpError::InvalidRequest(_))
+        ));
+    }
+}

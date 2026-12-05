@@ -43,6 +43,7 @@ pub mod wit {
             world: "sink-plugin",
             path: "../../wit",
             with: { "marin:plugin/types": super::processor::marin::plugin::types },
+            additional_derives: [PartialEq, Eq],
         });
     }
     pub mod enricher {
