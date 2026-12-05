@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 
 use gpui::{App, Global};
+use marin_source::{RecorderClient, RecorderKind};
 
 use crate::state::{self, Settings};
 
@@ -35,6 +36,27 @@ pub fn capture_dir(cx: &App) -> PathBuf {
 /// Where recordings go: the saved folder, else `record::default_dir`.
 pub fn record_dir(cx: &App) -> PathBuf {
     get(cx).record_dir.clone().unwrap_or_else(crate::record::default_dir)
+}
+
+/// Builds a `RecorderClient` when an external recording server is configured and valid.
+pub fn recorder_client(cx: &App) -> Option<RecorderClient> {
+    let s = get(cx);
+    if s.recorder_kind == RecorderKind::None {
+        return None;
+    }
+    let url = s.recorder_url.as_deref()?.trim();
+    if url.is_empty() {
+        return None;
+    }
+    RecorderClient::new(s.recorder_kind, url).ok()
+}
+
+/// Effective caption font family (`caption_font`, else `ui_font`, else OS default).
+pub fn effective_caption_font(s: &Settings) -> Option<&str> {
+    s.caption_font
+        .as_deref()
+        .filter(|f| !f.trim().is_empty())
+        .or_else(|| s.ui_font.as_deref().filter(|f| !f.trim().is_empty()))
 }
 
 /// Whether `--out` decides the capture folder for this run.

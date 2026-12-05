@@ -66,6 +66,8 @@ icons! {
     ChevronRight => "chevron-right",
     ChevronsLeft => "chevrons-left",
     ChevronsRight => "chevrons-right",
+    RadioTower => "radio-tower",
+    ListFilter => "list-filter",
 }
 
 pub struct Assets;
