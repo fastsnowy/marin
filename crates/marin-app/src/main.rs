@@ -3,10 +3,12 @@
 //! Usage: `marin [--out DIR] [FILE.ts]` or
 //! `marin [--out DIR] --mirakurun http://host:40772 [--service NAME_OR_ID]`.
 //!
-//! Space pauses, Up/Down switch channels, C opens the capture picker on the frame on screen.
-//! Without --service a Mirakurun starts on the service watched last, else the first one.
+//! Space pauses, Up/Down switch channels, C opens the capture picker on the frame on screen,
+//! G opens the programme guide (arrows and PgUp/PgDn scroll, Home goes to now, Tab switches
+//! GR/BS/CS, A emphasises anime, Esc or G returns). Without --service a Mirakurun starts on the service watched last, else the first one.
 
 mod feed;
+mod grid;
 mod jst;
 mod meter;
 mod picker;
@@ -28,6 +30,7 @@ use marin_guide::Guide;
 use marin_source::{BaseUrl, Client, Service};
 
 use feed::Feed;
+use grid::{GuideView, Scroll};
 use jst::now_ms;
 use meter::Meter;
 use picker::{Move, Picker};
@@ -35,6 +38,7 @@ use tune::{Source, Tuned};
 use video::{Picture, fit};
 
 actions!(marin, [TogglePause, PrevChannel, NextChannel, Capture, PrevFrame, NextFrame, BackSecond, ForwardSecond, SaveFrame, CloseCapture]);
+actions!(guide, [OpenGuide, CloseGuide, GuideUp, GuideDown, GuidePageUp, GuidePageDown, GuideLeft, GuideRight, GuideNow, NextBand, ToggleAnime]);
 
 /// How far either side of the shown frame a capture session decodes.
 const CAPTURE_WINDOW: Duration = Duration::from_secs(1);
@@ -112,6 +116,8 @@ enum Mode {
     /// C was pressed; the session around the frame on screen decodes on a background thread.
     Opening { rx: mpsc::Receiver<Result<Session, marin_capture::Error>> },
     Picking(Picker),
+    /// The programme guide fills the window; playback goes on behind it.
+    Guide(GuideView),
 }
 
 struct Marin {
@@ -129,6 +135,8 @@ struct Marin {
     /// Process start. Startup log lines say how long after it they happened.
     launched: Instant,
     first_shown: bool,
+    /// The guide's アニメのみ強調 toggle, kept while the guide is closed.
+    anime_emphasis: bool,
 }
 
 impl Marin {
@@ -315,6 +323,7 @@ const PANEL_WIDTH: f32 = 260.;
 
 impl Render for Marin {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let frame_start = Instant::now();
         self.poll_tuning();
         self.poll_capture();
         if let Origin::Mirakurun(live) = &mut self.origin {
@@ -371,6 +380,9 @@ impl Render for Marin {
             .when_some(self.status.clone(), |d, status| {
                 d.child(div().absolute().top_2().left_2().px_2().py_1().bg(rgb(0x000000)).text_color(rgb(0xf0f0f0)).text_sm().child(status))
             });
+        self.tick_guide_meter();
+        let guide = self.render_guide(frame_start, window, cx);
+        let in_guide = guide.is_some();
         let info = self.info_line();
         let video = div().flex_1().min_w_0().h_full().flex().flex_col().child(video).children(info);
         div()
@@ -379,6 +391,7 @@ impl Render for Marin {
             .flex_row()
             .bg(gpui::black())
             .track_focus(&self.focus)
+            .key_context(if in_guide { "Guide" } else { "Player" })
             .on_action(cx.listener(|this, _: &TogglePause, _, _| {
                 if let (Mode::Watching, Some(t)) = (&this.mode, &this.tuned) {
                     t.player.set_paused(!t.player.is_paused());
@@ -398,8 +411,19 @@ impl Render for Marin {
                 }
             }))
             .on_action(cx.listener(|this, _: &CloseCapture, window, _| this.close_capture(window)))
-            .children(self.channel_list(cx))
-            .child(video)
+            .on_action(cx.listener(|this, _: &OpenGuide, window, _| this.open_guide(window)))
+            .on_action(cx.listener(|this, _: &CloseGuide, _, _| this.close_guide()))
+            .on_action(cx.listener(|this, _: &GuideUp, window, _| this.guide_scroll(Scroll::Minutes(-30.), window)))
+            .on_action(cx.listener(|this, _: &GuideDown, window, _| this.guide_scroll(Scroll::Minutes(30.), window)))
+            .on_action(cx.listener(|this, _: &GuidePageUp, window, _| this.guide_scroll(Scroll::Page(-1.), window)))
+            .on_action(cx.listener(|this, _: &GuidePageDown, window, _| this.guide_scroll(Scroll::Page(1.), window)))
+            .on_action(cx.listener(|this, _: &GuideLeft, window, _| this.guide_scroll(Scroll::Columns(-1.), window)))
+            .on_action(cx.listener(|this, _: &GuideRight, window, _| this.guide_scroll(Scroll::Columns(1.), window)))
+            .on_action(cx.listener(|this, _: &GuideNow, window, _| this.guide_scroll(Scroll::Now, window)))
+            .on_action(cx.listener(|this, _: &NextBand, _, _| this.next_band()))
+            .on_action(cx.listener(|this, _: &ToggleAnime, _, _| this.toggle_anime()))
+            .children(guide)
+            .when(!in_guide, |d| d.children(self.channel_list(cx)).child(video))
     }
 }
 
@@ -456,17 +480,31 @@ fn main() {
     });
     let width = if matches!(origin, Origin::Mirakurun(_)) { 960. + PANEL_WIDTH } else { 960. };
     gpui_platform::application().run(move |cx: &mut App| {
+        let player = Some("Player");
+        let guide = Some("Guide");
         cx.bind_keys([
-            KeyBinding::new("space", TogglePause, None),
-            KeyBinding::new("up", PrevChannel, None),
-            KeyBinding::new("down", NextChannel, None),
-            KeyBinding::new("c", Capture, None),
-            KeyBinding::new("left", PrevFrame, None),
-            KeyBinding::new("right", NextFrame, None),
-            KeyBinding::new("pageup", BackSecond, None),
-            KeyBinding::new("pagedown", ForwardSecond, None),
-            KeyBinding::new("enter", SaveFrame, None),
-            KeyBinding::new("escape", CloseCapture, None),
+            KeyBinding::new("space", TogglePause, player),
+            KeyBinding::new("up", PrevChannel, player),
+            KeyBinding::new("down", NextChannel, player),
+            KeyBinding::new("c", Capture, player),
+            KeyBinding::new("left", PrevFrame, player),
+            KeyBinding::new("right", NextFrame, player),
+            KeyBinding::new("pageup", BackSecond, player),
+            KeyBinding::new("pagedown", ForwardSecond, player),
+            KeyBinding::new("enter", SaveFrame, player),
+            KeyBinding::new("escape", CloseCapture, player),
+            KeyBinding::new("g", OpenGuide, player),
+            KeyBinding::new("g", CloseGuide, guide),
+            KeyBinding::new("escape", CloseGuide, guide),
+            KeyBinding::new("up", GuideUp, guide),
+            KeyBinding::new("down", GuideDown, guide),
+            KeyBinding::new("pageup", GuidePageUp, guide),
+            KeyBinding::new("pagedown", GuidePageDown, guide),
+            KeyBinding::new("left", GuideLeft, guide),
+            KeyBinding::new("right", GuideRight, guide),
+            KeyBinding::new("home", GuideNow, guide),
+            KeyBinding::new("tab", NextBand, guide),
+            KeyBinding::new("a", ToggleAnime, guide),
         ]);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         let bounds = Bounds::centered(None, size(px(width), px(540.)), cx);
@@ -479,7 +517,7 @@ fn main() {
             cx.new(|cx| {
                 let focus = cx.focus_handle();
                 window.focus(&focus, cx);
-                let mut marin = Marin { origin, out_dir, mode: Mode::Watching, tuned: None, tuning: None, status: None, current: None, focus, meter: Meter::new(), launched, first_shown: false };
+                let mut marin = Marin { origin, out_dir, mode: Mode::Watching, tuned: None, tuning: None, status: None, current: None, focus, meter: Meter::new(), launched, first_shown: false, anime_emphasis: false };
                 marin.tune(window);
                 marin
             })

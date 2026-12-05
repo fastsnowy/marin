@@ -22,6 +22,31 @@ pub fn hhmm(t: Millis) -> String {
     format!("{:02}:{:02}", m / 60, m % 60)
 }
 
+pub fn hour(t: Millis) -> Millis {
+    minute_of_day(t) / 60
+}
+
+/// `12/5(土)`.
+pub fn date(t: Millis) -> String {
+    const WEEKDAYS: [&str; 7] = ["木", "金", "土", "日", "月", "火", "水"];
+    let days = (t + OFFSET).div_euclid(24 * HOUR);
+    let (_, month, day) = civil_from_days(days);
+    format!("{month}/{day}({})", WEEKDAYS[days.rem_euclid(7) as usize])
+}
+
+/// Howard Hinnant's days-to-civil: (year, month, day) of days since 1970-01-01.
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(month <= 2), month, day)
+}
+
 /// Whole minutes left until `end`, rounded up, so a programme shows "残り1分" until it ends.
 pub fn minutes_left(now: Millis, end: Millis) -> Millis {
     (end - now + MINUTE - 1).div_euclid(MINUTE).max(0)
@@ -33,10 +58,12 @@ mod tests {
 
     #[test]
     fn formats_in_jst() {
-        // 2026-12-05T12:34:00Z is 21:34 JST; 15:00Z is midnight JST.
+        // 2026-12-05T12:34:00Z is 21:34 JST on Saturday 12/5; 15:00Z is 00:00 JST on Sunday 12/6.
         let t = 1_796_474_040_000;
         assert_eq!(hhmm(t), "21:34");
-        assert_eq!(hhmm(t + 2 * HOUR + 26 * MINUTE), "00:00");
+        assert_eq!(date(t), "12/5(土)");
+        let midnight = t + 2 * HOUR + 26 * MINUTE;
+        assert_eq!((hhmm(midnight), date(midnight)), ("00:00".into(), "12/6(日)".into()));
         assert_eq!(minutes_left(t, t + 90_001), 2);
     }
 }
