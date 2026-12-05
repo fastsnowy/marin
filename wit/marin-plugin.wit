@@ -141,6 +141,37 @@ interface enricher {
     enrich: func(id: string, program: program-info) -> result<enrichment, string>;
 }
 
+/// Draws corner overlays on top of the player.
+interface overlay {
+    use types.{program-info};
+
+    enum corner { top-left, top-right, bottom-left, bottom-right }
+
+    record overlay-item {
+        corner: corner,
+        text: string,
+        subtext: option<string>,
+        accent-rgba: option<u32>,
+    }
+
+    render: func(id: string, program: program-info, elapsed-ms: u64) -> result<list<overlay-item>, string>;
+}
+
+/// Renders a floating side panel in the player UI.
+interface panel {
+    use types.{program-info};
+
+    record panel-row { label: string, value: string }
+
+    record panel-view {
+        title: string,
+        rows: list<panel-row>,
+        body: option<string>,
+    }
+
+    render: func(id: string, program: program-info) -> result<panel-view, string>;
+}
+
 /// A pure image filter. No marin host imports: it cannot log, store or reach the network.
 world processor-plugin {
     /// The host calls this once per instance, before any other export, with the user's
@@ -165,5 +196,20 @@ world enricher-plugin {
     export enricher;
 }
 
-// TODO(overlay, panel, commands): worlds for UI extension points. They wait for the
-// redesigned app UI. See docs/plugins.md, "Not yet".
+world overlay-plugin {
+    import host;
+    /// The host calls this once per instance, before any other export, with the user's
+    /// settings as a JSON object ("{}" when none are set).
+    export configure: func(settings: string) -> result<_, string>;
+    export overlay;
+}
+
+world panel-plugin {
+    import host;
+    /// The host calls this once per instance, before any other export, with the user's
+    /// settings as a JSON object ("{}" when none are set).
+    export configure: func(settings: string) -> result<_, string>;
+    export panel;
+}
+
+// TODO(commands): world for command palette extension points. See docs/plugins.md, "Not yet".

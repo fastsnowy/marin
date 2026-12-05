@@ -64,6 +64,10 @@ pub struct PipelineConfig {
     pub enrichers: Vec<StepRef>,
     #[serde(default)]
     pub sinks: Vec<StepRef>,
+    #[serde(default)]
+    pub overlays: Vec<StepRef>,
+    #[serde(default)]
+    pub panels: Vec<StepRef>,
 }
 
 /// A config entry that could not join the pipeline. The rest of the pipeline still runs.

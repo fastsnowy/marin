@@ -13,7 +13,7 @@ use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 use crate::manifest::{ExtensionId, Manifest, World};
 use crate::wit::types::{Capture, Enrichment, Frame, PixelFormat, ProgramInfo};
-use crate::wit::{enricher, processor, sink};
+use crate::wit::{enricher, overlay, panel, processor, sink};
 use crate::{CallError, Limits};
 
 /// The epoch ticker's period, so deadlines are accurate to about this much.
@@ -152,6 +152,8 @@ enum Bindings {
     Processor(processor::ProcessorPlugin),
     Sink(sink::SinkPlugin),
     Enricher(enricher::EnricherPlugin),
+    Overlay(overlay::OverlayPlugin),
+    Panel(panel::PanelPlugin),
 }
 
 struct Live {
@@ -255,6 +257,54 @@ impl Plugin {
         })
     }
 
+    pub(crate) fn render_overlay(
+        &self,
+        ext: &ExtensionId,
+        program: &ProgramInfo,
+        elapsed_ms: u64,
+    ) -> Result<Vec<overlay::OverlayItem>, CallError> {
+        let blank = ProgramInfo {
+            name: None,
+            service: None,
+            broadcast_time: None,
+        };
+        let prog = if self.info.manifest.permissions.program {
+            program
+        } else {
+            &blank
+        };
+        self.call(self.runtime.limits.call_time, |store, b| match b {
+            Bindings::Overlay(o) => {
+                o.marin_plugin_overlay()
+                    .call_render(store, ext.as_str(), prog, elapsed_ms)
+            }
+            _ => Ok(Err(world_mismatch())),
+        })
+    }
+
+    pub(crate) fn render_panel(
+        &self,
+        ext: &ExtensionId,
+        program: &ProgramInfo,
+    ) -> Result<panel::PanelView, CallError> {
+        let blank = ProgramInfo {
+            name: None,
+            service: None,
+            broadcast_time: None,
+        };
+        let prog = if self.info.manifest.permissions.program {
+            program
+        } else {
+            &blank
+        };
+        self.call(self.runtime.limits.call_time, |store, b| match b {
+            Bindings::Panel(p) => p
+                .marin_plugin_panel()
+                .call_render(store, ext.as_str(), prog),
+            _ => Ok(Err(world_mismatch())),
+        })
+    }
+
     /// Runs `f` against the live instance with a fresh deadline. A trap drops the instance, so
     /// the next call starts from a clean one.
     fn call<R>(
@@ -328,12 +378,22 @@ impl Plugin {
                 enricher::EnricherPlugin::instantiate(&mut store, &component, &rt.host_linker)
                     .map_err(load)?,
             ),
+            World::Overlay => Bindings::Overlay(
+                overlay::OverlayPlugin::instantiate(&mut store, &component, &rt.host_linker)
+                    .map_err(load)?,
+            ),
+            World::Panel => Bindings::Panel(
+                panel::PanelPlugin::instantiate(&mut store, &component, &rt.host_linker)
+                    .map_err(load)?,
+            ),
         };
         let settings = slot.settings.as_str();
         let configured = match &bindings {
             Bindings::Processor(b) => b.call_configure(&mut store, settings),
             Bindings::Sink(b) => b.call_configure(&mut store, settings),
             Bindings::Enricher(b) => b.call_configure(&mut store, settings),
+            Bindings::Overlay(b) => b.call_configure(&mut store, settings),
+            Bindings::Panel(b) => b.call_configure(&mut store, settings),
         };
         match configured {
             Ok(Ok(())) => Ok(Live { store, bindings }),

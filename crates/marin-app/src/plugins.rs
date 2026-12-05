@@ -74,6 +74,8 @@ pub fn steps_mut(config: &mut PipelineConfig, world: World) -> &mut Vec<StepRef>
         World::Processor => &mut config.processors,
         World::Enricher => &mut config.enrichers,
         World::Sink => &mut config.sinks,
+        World::Overlay => &mut config.overlays,
+        World::Panel => &mut config.panels,
     }
 }
 
@@ -82,6 +84,8 @@ pub fn steps(config: &PipelineConfig, world: World) -> &[StepRef] {
         World::Processor => &config.processors,
         World::Enricher => &config.enrichers,
         World::Sink => &config.sinks,
+        World::Overlay => &config.overlays,
+        World::Panel => &config.panels,
     }
 }
 
@@ -108,6 +112,8 @@ pub fn world_label(world: World) -> &'static str {
         World::Processor => "画像処理",
         World::Enricher => "番組情報",
         World::Sink => "送信",
+        World::Overlay => "オーバーレイ",
+        World::Panel => "パネル",
     }
 }
 
