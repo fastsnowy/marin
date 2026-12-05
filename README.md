@@ -23,15 +23,11 @@ macOS / Windows 対応の Mirakurun TV 視聴・アニメフレームキャプ�
 
 ### macOS (Apple Silicon)
 
-1. `marin-macos-arm64.tar.gz` をダウンロードして展開し、`marin.app` を `/Applications` に移動します。
-2. FFmpeg 共有ライブラリが必要なため、未導入の場合は Homebrew でインストールします。
-   ```bash
-   brew install ffmpeg
-   ```
-3. `marin.app` を起動します。
+1. `marin-macos-arm64.tar.gz` をダウンロードして展開し、`marin.app` を `/Applications` に移動します（必要な FFmpeg ライブラリを同梱・Ad-hoc 署名済み）。
+2. `marin.app` を起動します。
 
 > [!NOTE]
-> 未署名ビルドのため初回起動時に Gatekeeper の警告が出る場合は、右クリック →「開く」または `xattr -dr com.apple.quarantine /Applications/marin.app` を実行してください。
+> Apple Developer ID による公証を行っていないため、初回起動時に Gatekeeper の警告が出る場合は右クリック →「開く」または `xattr -dr com.apple.quarantine /Applications/marin.app` を実行してください。配布物は GitHub Artifact Attestation と `SHA256SUMS.txt` で検証できます。
 
 ### Windows (x86_64)
 
