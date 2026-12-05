@@ -27,7 +27,7 @@ macOS / Windows 対応の Mirakurun TV 視聴・アニメフレームキャプ�
 2. `marin.app` を起動します。
 
 > [!NOTE]
-> Apple Developer ID による公証を行っていないため、初回起動時に Gatekeeper の警告が出る場合は右クリック →「開く」または `xattr -dr com.apple.quarantine /Applications/marin.app` を実行してください。配布物は GitHub Artifact Attestation と `SHA256SUMS.txt` で検証できます。
+> Apple Developer ID による公証を行っていないため、初回起動時に Gatekeeper の警告が出る場合は右クリック →「開く」または `xattr -dr com.apple.quarantine /Applications/marin.app` を実行してください。配布物は `SHA256SUMS.txt` で検証できます。
 
 ### Windows (x86_64)
 
