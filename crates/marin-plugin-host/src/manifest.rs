@@ -67,6 +67,8 @@ pub enum World {
     Processor,
     Sink,
     Enricher,
+    Overlay,
+    Panel,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]

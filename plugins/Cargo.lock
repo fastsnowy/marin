@@ -163,6 +163,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "program-hud"
+version = "0.1.0"
+dependencies = [
+ "marin-plugin",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"

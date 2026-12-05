@@ -56,6 +56,30 @@ pub mod wit {
             },
         });
     }
+    pub mod overlay {
+        wasmtime::component::bindgen!({
+            world: "overlay-plugin",
+            path: "../../wit",
+            with: {
+                "marin:plugin/types": super::processor::marin::plugin::types,
+                "marin:plugin/host": super::sink::marin::plugin::host,
+            },
+            additional_derives: [PartialEq, Eq],
+        });
+        pub use exports::marin::plugin::overlay::{Corner, OverlayItem};
+    }
+    pub mod panel {
+        wasmtime::component::bindgen!({
+            world: "panel-plugin",
+            path: "../../wit",
+            with: {
+                "marin:plugin/types": super::processor::marin::plugin::types,
+                "marin:plugin/host": super::sink::marin::plugin::host,
+            },
+            additional_derives: [PartialEq, Eq],
+        });
+        pub use exports::marin::plugin::panel::{PanelRow, PanelView};
+    }
     /// The records shared by every world.
     pub use processor::marin::plugin::types;
 }
@@ -322,10 +346,74 @@ impl Host {
                         Ok(_) => errors.push(ResolveError::NoFormat(step.clone())),
                         Err(e) => errors.push(ResolveError::Call(step.clone(), e)),
                     },
+                    World::Overlay | World::Panel => {}
                 }
             }
         }
         (pipeline, errors)
+    }
+
+    /// Runs every configured overlay extension in order and collects all returned items.
+    /// Failures are skipped and returned so the remaining overlays still render.
+    pub fn render_overlays(
+        &self,
+        steps: &[StepRef],
+        program: &wit::types::ProgramInfo,
+        elapsed_ms: u64,
+    ) -> (Vec<wit::overlay::OverlayItem>, Vec<Failure>) {
+        let mut items = Vec::new();
+        let mut failures = Vec::new();
+        for step in steps {
+            let plugin = match self.resolve(step, World::Overlay) {
+                Ok(p) => p,
+                Err(e) => {
+                    failures.push(Failure {
+                        step: step.clone(),
+                        error: CallError::Load(e.to_string()),
+                    });
+                    continue;
+                }
+            };
+            match plugin.render_overlay(&step.extension, program, elapsed_ms) {
+                Ok(mut out) => items.append(&mut out),
+                Err(error) => failures.push(Failure {
+                    step: step.clone(),
+                    error,
+                }),
+            }
+        }
+        (items, failures)
+    }
+
+    /// Runs every configured panel extension in order and collects all returned panel views.
+    /// Failures are skipped and returned so the remaining panels still render.
+    pub fn render_panels(
+        &self,
+        steps: &[StepRef],
+        program: &wit::types::ProgramInfo,
+    ) -> (Vec<wit::panel::PanelView>, Vec<Failure>) {
+        let mut views = Vec::new();
+        let mut failures = Vec::new();
+        for step in steps {
+            let plugin = match self.resolve(step, World::Panel) {
+                Ok(p) => p,
+                Err(e) => {
+                    failures.push(Failure {
+                        step: step.clone(),
+                        error: CallError::Load(e.to_string()),
+                    });
+                    continue;
+                }
+            };
+            match plugin.render_panel(&step.extension, program) {
+                Ok(view) => views.push(view),
+                Err(error) => failures.push(Failure {
+                    step: step.clone(),
+                    error,
+                }),
+            }
+        }
+        (views, failures)
     }
 
     fn resolve(&self, step: &StepRef, listed_as: World) -> Result<Arc<Plugin>, ResolveError> {

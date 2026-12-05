@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 
 use marin_core::{ColorInfo, Plane, Pts90k, VideoFrame};
 use marin_image::RgbImage;
+use marin_plugin_host::wit::overlay::Corner;
 use marin_plugin_host::wit::types::{Capture, CaptureMeta, ProgramInfo};
-use marin_plugin_host::{CallError, Host, HostConfig, Limits, Pipeline, PipelineConfig};
+use marin_plugin_host::{CallError, Host, HostConfig, Limits, Pipeline, PipelineConfig, StepRef};
 
 /// The example plugins, built once per test run.
 fn built() -> &'static Path {
@@ -471,4 +472,49 @@ fn host_settings_reads_and_persists_plugin_settings() {
     // Reloading from disk returns the persisted settings.
     let host2 = load(config);
     assert_eq!(host2.settings(&id).unwrap(), val);
+}
+
+#[test]
+fn program_hud_overlay_renders_program_and_elapsed_with_settings() {
+    let config = install("overlay-hud", &["program-hud"], |_, t| t);
+    let host = load(config);
+    let id = "dev.marin.program-hud".to_string().try_into().unwrap();
+    host.set_settings(
+        &id,
+        serde_json::json!({ "corner": "bottom-left", "show_elapsed": true }),
+    )
+    .unwrap();
+    let steps: Vec<StepRef> = vec!["dev.marin.program-hud/hud".parse().unwrap()];
+    let program = ProgramInfo {
+        name: Some("灯台守のマリン #7".into()),
+        service: Some("マリンテレビ".into()),
+        broadcast_time: Some("2026-12-05T21:00:05.000+09:00".into()),
+    };
+    let (items, failures) = host.render_overlays(&steps, &program, 125_000);
+    assert!(failures.is_empty(), "{failures:?}");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].corner, Corner::BottomLeft);
+    assert_eq!(items[0].text, "灯台守のマリン #7");
+    assert_eq!(items[0].subtext.as_deref(), Some("マリンテレビ · 02:05"));
+    assert!(items[0].accent_rgba.is_some());
+}
+
+#[test]
+fn overlay_without_program_permission_receives_blanked_program_info() {
+    let config = install("overlay-no-program", &["program-hud"], |_, t| {
+        t.replace("program = true", "program = false")
+    });
+    let host = load(config);
+    let steps: Vec<StepRef> = vec!["dev.marin.program-hud/hud".parse().unwrap()];
+    let program = ProgramInfo {
+        name: Some("秘密の番組".into()),
+        service: Some("マリンテレビ".into()),
+        broadcast_time: Some("2026-12-05T21:00:05.000+09:00".into()),
+    };
+    let (items, failures) = host.render_overlays(&steps, &program, 65_000);
+    assert!(failures.is_empty(), "{failures:?}");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].corner, Corner::TopRight);
+    assert_eq!(items[0].text, "01:05");
+    assert_eq!(items[0].subtext, None);
 }

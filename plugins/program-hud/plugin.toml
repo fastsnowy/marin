@@ -1,0 +1,14 @@
+id = "dev.marin.program-hud"
+name = "番組HUDオーバーレイ"
+version = "0.1.0"
+app_min_version = "0.1.0"
+wasm = "program_hud.wasm"
+world = "overlay"
+settings_schema = "settings.schema.json"
+
+[permissions]
+program = true
+
+[[extension]]
+id = "hud"
+label = "番組名・経過時間バッジ"

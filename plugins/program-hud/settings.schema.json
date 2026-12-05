@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "corner": {
+      "type": "string",
+      "title": "表示位置 (top-left/top-right/bottom-left/bottom-right)",
+      "default": "top-right"
+    },
+    "show_elapsed": {
+      "type": "boolean",
+      "title": "経過時間を表示",
+      "default": true
+    }
+  }
+}

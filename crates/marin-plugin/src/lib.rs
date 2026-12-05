@@ -62,5 +62,35 @@ pub mod enricher {
     });
 }
 
+/// `overlay-plugin`: draws corner overlays on top of the player, may use the host.
+pub mod overlay {
+    wit_bindgen::generate!({
+        world: "overlay-plugin",
+        path: "../../wit",
+        pub_export_macro: true,
+        export_macro_name: "export_overlay",
+        default_bindings_module: "marin_plugin::overlay",
+        with: {
+            "marin:plugin/types@0.1.0": crate::processor::marin::plugin::types,
+            "marin:plugin/host@0.1.0": crate::sink::marin::plugin::host,
+        },
+    });
+}
+
+/// `panel-plugin`: renders a floating side panel in the player, may use the host.
+pub mod panel {
+    wit_bindgen::generate!({
+        world: "panel-plugin",
+        path: "../../wit",
+        pub_export_macro: true,
+        export_macro_name: "export_panel",
+        default_bindings_module: "marin_plugin::panel",
+        with: {
+            "marin:plugin/types@0.1.0": crate::processor::marin::plugin::types,
+            "marin:plugin/host@0.1.0": crate::sink::marin::plugin::host,
+        },
+    });
+}
+
 /// The data shapes shared by every world.
 pub use processor::marin::plugin::types;
