@@ -94,4 +94,13 @@ cargo test --workspace               # tests read the fixtures above
 
 ## License
 
-MIT OR Apache-2.0
+marin's source code is licensed under either of
+
+- [Apache License, Version 2.0](LICENSE-APACHE)
+- [MIT License](LICENSE-MIT)
+
+at your option.
+
+The release builds bundle FFmpeg shared libraries built with `--enable-gpl --enable-version3` (Homebrew's `ffmpeg` on macOS, BtbN's `gpl-shared` build on Windows), together with the libraries they link, such as x264 and x265. FFmpeg in these builds is licensed under the GPL-3.0-or-later, so a release package as a whole is distributed under the GPL v3 terms. The FFmpeg source is available at <https://ffmpeg.org/download.html>.
+
+The Lucide icons in `crates/marin-app/assets/icons` are under the [ISC License](crates/marin-app/assets/icons/LICENSE), and the vendored sucrase bundle is described in [`crates/marin-plugin-host/vendor/README.md`](crates/marin-plugin-host/vendor/README.md).
