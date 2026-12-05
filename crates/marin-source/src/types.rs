@@ -77,6 +77,9 @@ pub struct Service {
     #[serde(rename = "type")]
     pub service_type: u8,
     pub logo_id: Option<i64>,
+    /// Whether `GET /api/services/{id}/logo` has a picture.
+    #[serde(default)]
+    pub has_logo_data: bool,
     pub remote_control_key_id: Option<u8>,
     pub channel: Option<Channel>,
 }

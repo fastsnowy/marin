@@ -1,6 +1,7 @@
 //! A fake Mirakurun serving services, programs, tuners, events and a looping TS stream.
 //! Wire shapes follow Mirakurun's `api.d.ts` and `src/Mirakurun/api/*`.
 
+mod logo;
 pub mod ts;
 
 use std::collections::HashMap;
@@ -84,6 +85,7 @@ pub fn router(config: Config, ts: TsSource) -> Router {
     Router::new()
         .route("/api/services", get(services))
         .route("/api/services/{id}/stream", get(stream))
+        .route("/api/services/{id}/logo", get(logo))
         .route("/api/programs", get(programs))
         .route("/api/tuners", get(tuners))
         .route("/api/events/stream", get(events))
@@ -94,15 +96,15 @@ pub async fn serve(listener: TcpListener, app: Router) -> std::io::Result<()> {
     axum::serve(listener, app).await
 }
 
-fn service_json(s: &ServiceConfig) -> Value {
+fn service_json((index, s): (usize, &ServiceConfig)) -> Value {
     json!({
         "id": s.item_id(),
         "serviceId": s.service_id,
         "networkId": s.network_id,
         "name": s.name,
         "type": 1,
-        "logoId": -1,
-        "hasLogoData": false,
+        "logoId": index,
+        "hasLogoData": true,
         "remoteControlKeyId": s.remote_control_key_id,
         "epgReady": true,
         "epgUpdatedAt": now_ms(),
@@ -131,6 +133,7 @@ async fn services(State(st): State<Arc<AppState>>) -> impl IntoResponse {
         st.config
             .services
             .iter()
+            .enumerate()
             .map(service_json)
             .collect::<Vec<_>>(),
     )
@@ -227,6 +230,18 @@ fn program_json(s: &ServiceConfig, slot: &SlotConfig, start: u64, duration: u64)
         fields.extend(content);
     }
     program
+}
+
+/// `GET /api/services/{id}/logo`: a generated PNG, as Mirakurun serves the logo it received.
+async fn logo(State(st): State<Arc<AppState>>, Path(id): Path<u64>) -> Response {
+    match st.config.services.iter().position(|s| s.item_id() == id) {
+        Some(index) => ([(header::CONTENT_TYPE, "image/png")], logo::png(index)).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({ "code": 404, "reason": "Not Found" })),
+        )
+            .into_response(),
+    }
 }
 
 /// `decode` and `X-Mirakurun-Priority` are accepted and ignored: the file is already decoded.
