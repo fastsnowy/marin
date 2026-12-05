@@ -59,9 +59,6 @@ use video::{Picture, fit};
 actions!(marin, [TogglePause, PrevChannel, NextChannel, Capture, PrevFrame, NextFrame, BackSecond, ForwardSecond, SaveFrame, CloseCapture]);
 actions!(guide, [OpenGuide, CloseGuide, GuideUp, GuideDown, GuidePageUp, GuidePageDown, GuideLeft, GuideRight, GuideNow, NextBand, ToggleAnime, OpenSearch, SearchNext, CloseSearch]);
 
-/// How far either side of the shown frame a capture session decodes.
-const CAPTURE_WINDOW: Duration = Duration::from_secs(1);
-
 /// What the window plays from. Only a Mirakurun has channels to switch between.
 pub enum Origin {
     File(PathBuf),
@@ -182,10 +179,11 @@ impl Marin {
             state::save_last_service(live.client.base(), live.service.id);
         }
         let source = self.origin.source();
+        let buffer_bytes = u64::from(self.settings.clamped_timeshift_buffer_mb()) * (1 << 20);
         println!("tune: start {} at {} ms after launch, {} ms after the request", source.describe(), self.launched.elapsed().as_millis(), requested.elapsed().as_millis());
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(Tuned::start(source));
+            let _ = tx.send(Tuned::start(source, buffer_bytes));
         });
         self.tuning = Some(rx);
         self.status = Some("選局中...".into());
@@ -312,9 +310,10 @@ impl Marin {
         let target = Target { pts: current.pts, read_before: tuned.head.read_position.load(Ordering::Acquire) };
         println!("capture: shown pts={} read_before={}", target.pts.ticks(), target.read_before);
         let buffer = tuned.buffer.clone();
+        let capture_window = Duration::from_millis(u64::from(self.settings.clamped_capture_window_ms()));
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(marin_capture::open_session(&buffer, target, CAPTURE_WINDOW));
+            let _ = tx.send(marin_capture::open_session(&buffer, target, capture_window));
         });
         self.opening_capture = Some((meta, rx));
     }

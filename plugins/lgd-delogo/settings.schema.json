@@ -5,6 +5,7 @@
   "properties": {
     "lgd_base64": {
       "type": "string",
+      "format": "file-base64",
       "title": ".lgd ファイル (Base64)",
       "default": ""
     },

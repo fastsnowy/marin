@@ -45,6 +45,14 @@ impl From<Format> for marin_capture::Format {
     }
 }
 
+pub const DEFAULT_TIMESHIFT_BUFFER_MB: u32 = 1024;
+pub const MIN_TIMESHIFT_BUFFER_MB: u32 = 256;
+pub const MAX_TIMESHIFT_BUFFER_MB: u32 = 8192;
+
+pub const DEFAULT_CAPTURE_WINDOW_MS: u32 = 1000;
+pub const MIN_CAPTURE_WINDOW_MS: u32 = 250;
+pub const MAX_CAPTURE_WINDOW_MS: u32 = 5000;
+
 /// Everything the settings panel changes. A missing or unreadable file gives the defaults.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -56,13 +64,36 @@ pub struct Settings {
     pub format: Format,
     pub volume: f32,
     pub muted: bool,
+    /// Timeshift ring buffer size in MiB (clamped to `256..=8192`).
+    pub timeshift_buffer_mb: u32,
+    /// Half-width of the capture decode window in milliseconds (clamped to `250..=5000`).
+    pub capture_window_ms: u32,
     /// The plugin extensions that run on a capture, in order per stage.
     pub pipeline: PipelineConfig,
 }
 
+impl Settings {
+    pub fn clamped_timeshift_buffer_mb(&self) -> u32 {
+        self.timeshift_buffer_mb.clamp(MIN_TIMESHIFT_BUFFER_MB, MAX_TIMESHIFT_BUFFER_MB)
+    }
+
+    pub fn clamped_capture_window_ms(&self) -> u32 {
+        self.capture_window_ms.clamp(MIN_CAPTURE_WINDOW_MS, MAX_CAPTURE_WINDOW_MS)
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
-        Settings { mirakurun: None, capture_dir: None, format: Format::Png, volume: 1.0, muted: false, pipeline: PipelineConfig::default() }
+        Settings {
+            mirakurun: None,
+            capture_dir: None,
+            format: Format::Png,
+            volume: 1.0,
+            muted: false,
+            timeshift_buffer_mb: DEFAULT_TIMESHIFT_BUFFER_MB,
+            capture_window_ms: DEFAULT_CAPTURE_WINDOW_MS,
+            pipeline: PipelineConfig::default(),
+        }
     }
 }
 
@@ -116,11 +147,36 @@ mod tests {
 
     #[test]
     fn settings_round_trip_and_missing_fields_take_defaults() {
-        let mut s = Settings { format: Format::Jpeg, volume: 0.4, ..Settings::default() };
+        let mut s = Settings {
+            format: Format::Jpeg,
+            volume: 0.4,
+            timeshift_buffer_mb: 2048,
+            capture_window_ms: 2000,
+            ..Settings::default()
+        };
         s.pipeline.processors.push("dev.example.filters/invert".parse().unwrap());
         let text = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<Settings>(&text).unwrap(), s);
         let partial: Settings = serde_json::from_str(r#"{"format":"jpeg"}"#).unwrap();
         assert_eq!(partial, Settings { format: Format::Jpeg, ..Settings::default() });
+        assert_eq!(partial.timeshift_buffer_mb, DEFAULT_TIMESHIFT_BUFFER_MB);
+        assert_eq!(partial.capture_window_ms, DEFAULT_CAPTURE_WINDOW_MS);
+    }
+
+    #[test]
+    fn settings_defaults_and_clamping() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.timeshift_buffer_mb, 1024);
+        assert_eq!(defaults.capture_window_ms, 1000);
+        assert_eq!(defaults.clamped_timeshift_buffer_mb(), 1024);
+        assert_eq!(defaults.clamped_capture_window_ms(), 1000);
+
+        let low = Settings { timeshift_buffer_mb: 16, capture_window_ms: 50, ..Settings::default() };
+        assert_eq!(low.clamped_timeshift_buffer_mb(), 256);
+        assert_eq!(low.clamped_capture_window_ms(), 250);
+
+        let high = Settings { timeshift_buffer_mb: 32768, capture_window_ms: 60000, ..Settings::default() };
+        assert_eq!(high.clamped_timeshift_buffer_mb(), 8192);
+        assert_eq!(high.clamped_capture_window_ms(), 5000);
     }
 }
