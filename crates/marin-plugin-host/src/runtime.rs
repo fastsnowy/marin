@@ -48,9 +48,18 @@ impl Runtime {
         std::thread::Builder::new()
             .name("marin-plugin-epoch".into())
             .spawn(move || {
+                // The epoch follows the clock, not the number of sleeps: a sleep can run long
+                // (macOS stretches them under load), and counting sleeps would stretch every
+                // deadline by the same factor.
+                let start = std::time::Instant::now();
+                let mut epoch = 0;
                 while alive.strong_count() > 0 {
                     std::thread::sleep(TICK);
-                    ticking.increment_epoch();
+                    let due = start.elapsed().as_nanos() / TICK.as_nanos();
+                    while epoch < due {
+                        ticking.increment_epoch();
+                        epoch += 1;
+                    }
                 }
             })?;
         Ok(Arc::new(Runtime {
@@ -85,6 +94,23 @@ pub(crate) struct PluginInfo {
     /// `<data dir>/<plugin id>`.
     pub(crate) data_dir: PathBuf,
     pub(crate) http: ureq::Agent,
+}
+
+#[cfg(test)]
+impl State {
+    /// A store's data without a store, for calling host functions directly.
+    pub(crate) fn for_test(info: PluginInfo) -> Self {
+        let stderr = MemoryOutputPipe::new(STDERR_KEEP);
+        State {
+            wasi: WasiCtx::builder().build(),
+            table: ResourceTable::new(),
+            stderr,
+            plugin: Arc::new(info),
+            memory_cap: 0,
+            hit_memory_cap: false,
+            denied: None,
+        }
+    }
 }
 
 impl WasiView for State {
