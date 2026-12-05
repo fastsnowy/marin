@@ -3326,6 +3326,8 @@ name = "marin-caption"
 version = "0.1.0"
 dependencies = [
  "encoding_rs",
+ "marin-core",
+ "marin-ts",
 ]
 
 [[package]]
