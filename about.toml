@@ -3,7 +3,7 @@
 targets = ["aarch64-apple-darwin", "x86_64-pc-windows-msvc"]
 ignore-dev-dependencies = true
 ignore-build-dependencies = true
-# marin's own crates are covered by LICENSE-MIT and LICENSE-APACHE.
+# marin's own crates are covered by LICENSE.
 private = { ignore = true }
 accepted = [
     "Apache-2.0",

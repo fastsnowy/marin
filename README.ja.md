@@ -96,10 +96,7 @@ cargo test --workspace               # 上で作ったフィクスチャを使�
 
 ## ライセンス
 
-marin のソースコードは、次のどちらかのライセンスを選んで利用できます。
-
-- [Apache License, Version 2.0](LICENSE-APACHE)
-- [MIT License](LICENSE-MIT)
+marin のソースコードは [MIT License](LICENSE) で公開しています。
 
 リリース版のアーカイブには FFmpeg 9.1 の共有ライブラリも入っています。これは [`scripts/build-ffmpeg.sh`](scripts/build-ffmpeg.sh) で `--disable-gpl --disable-nonfree` を指定し、外部ライブラリなしでビルドしたものです。そのため同梱の FFmpeg は LGPL-2.1-or-later で、自分でビルドしたライブラリに差し替えられます。ライセンス文書は各アーカイブの `licenses/`（macOS では `marin.app/Contents/Resources/licenses`）にあります。marin のライセンス、FFmpeg のライセンスとソース tarball の URL・SHA-256、marin に組み込まれた Rust クレートなどサードパーティコードの通知が含まれます。
 

@@ -34,7 +34,7 @@ require() {
 
 case "$kind" in
   plugins)
-    require "$work" LICENSE-MIT LICENSE-APACHE
+    require "$work" LICENSE
     ok="license files present"
     ;;
   app)
@@ -42,7 +42,7 @@ case "$kind" in
     if [[ -z "$licenses" ]]; then
       fail "no licenses directory"
     else
-      require "$licenses" README.txt LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.txt \
+      require "$licenses" README.txt LICENSE THIRD-PARTY-NOTICES.txt \
         ffmpeg/COPYING.LGPLv2.1 ffmpeg/LICENSE.md ffmpeg/SOURCE.txt lucide/LICENSE sucrase/sucrase.txt
     fi
 

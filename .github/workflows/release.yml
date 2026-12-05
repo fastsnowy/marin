@@ -259,7 +259,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp LICENSE-MIT LICENSE-APACHE plugins/dist/
+          cp LICENSE plugins/dist/
           (cd plugins/dist && zip -r ../../dist/marin-plugins.zip .)
 
       - name: Upload plugins artifact
