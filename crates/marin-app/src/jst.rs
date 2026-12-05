@@ -59,6 +59,14 @@ pub fn rfc3339(t: Millis) -> String {
     format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}+09:00")
 }
 
+/// `2026-12-05 2134`, for file names.
+pub fn file_stamp(t: Millis) -> String {
+    let jst = t + OFFSET;
+    let (year, month, day) = civil_from_days(jst.div_euclid(24 * HOUR));
+    let m = minute_of_day(t);
+    format!("{year:04}-{month:02}-{day:02} {:02}{:02}", m / 60, m % 60)
+}
+
 /// Whole minutes left until `end`, rounded up, so a programme shows "残り1分" until it ends.
 pub fn minutes_left(now: Millis, end: Millis) -> Millis {
     (end - now + MINUTE - 1).div_euclid(MINUTE).max(0)
@@ -75,8 +83,10 @@ mod tests {
         assert_eq!(hhmm(t), "21:34");
         assert_eq!(date(t), "12/5(土)");
         assert_eq!(rfc3339(t), "2026-12-05T21:34:00+09:00");
+        assert_eq!(file_stamp(t), "2026-12-05 2134");
         let midnight = t + 2 * HOUR + 26 * MINUTE;
         assert_eq!((hhmm(midnight), date(midnight)), ("00:00".into(), "12/6(日)".into()));
+        assert_eq!(file_stamp(midnight), "2026-12-06 0000");
         assert_eq!(minutes_left(t, t + 90_001), 2);
     }
 }

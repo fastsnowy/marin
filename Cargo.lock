@@ -3305,6 +3305,7 @@ dependencies = [
  "marin-media",
  "marin-plugin-host",
  "marin-source",
+ "marin-ts",
  "objc2-app-kit 0.3.2",
  "serde",
  "serde_json",

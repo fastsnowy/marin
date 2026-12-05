@@ -31,6 +31,9 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["NSCurs
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_UI_WindowsAndMessaging"] }
 
+[dev-dependencies]
+marin-ts = { path = "../marin-ts" }
+
 [[bin]]
 name = "marin"
 path = "src/main.rs"

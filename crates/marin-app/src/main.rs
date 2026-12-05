@@ -28,6 +28,7 @@ mod plugin_ui;
 mod plugins;
 mod prefs;
 mod prefs_ui;
+mod record;
 mod search;
 mod settings;
 mod setup;

@@ -433,7 +433,7 @@ pub fn copy_to_clipboard(image: &RgbImage) -> Result<(), Error> {
 }
 
 /// Makes `name` safe as a file name on macOS and Windows.
-pub(crate) fn sanitize(name: &str) -> String {
+pub fn sanitize(name: &str) -> String {
     let cleaned: String = name
         .chars()
         .map(|c| {
