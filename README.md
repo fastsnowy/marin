@@ -13,7 +13,7 @@ English | [日本語](README.ja.md)
 A desktop app for watching TV from a Mirakurun server and capturing anime frames straight from the broadcast stream, frame-exact and without stopping playback.
 
 > [!NOTE]
-> marin is a viewer. It needs a Mirakurun server with a tuner on your network, and it does not record. The macOS build is ad-hoc signed, not notarized.
+> marin is a viewer. It needs a Mirakurun server with a tuner on your network. It records only the channel you are watching, while you watch; there is no scheduled recording. The macOS build is ad-hoc signed, not notarized.
 
 | Area | Implementation |
 |---|---|
@@ -21,6 +21,7 @@ A desktop app for watching TV from a Mirakurun server and capturing anime frames
 | Source | Mirakurun REST, TS stream and SSE events (`reqwest`, rustls with ring) |
 | Timeshift | Disk ring buffer of 512 MB–4 GB with a PTS / TOT index; seek back while live |
 | Capture | Separate window over the buffer, one-field steps on a filmstrip, BT.709 limited-range to RGB, Lanczos to 1920×1080, PNG with iTXt metadata or JPEG, copy to clipboard |
+| Recording | The record button (or `R`) saves the channel's MPEG-TS to a `.ts` file, from the frame on screen until you stop or change channel. It copies the timeshift buffer, so it uses no second tuner stream. Files go to `~/Movies/marin` (macOS) or `~/Videos/marin`, named `YYYY-MM-DD HHMM <station> <program>.ts`. Optionally stops when the program on air at the start ends (settings → キャプチャ → 番組終了で録画を停止) |
 | Guide | GR / BS / CS, live updates over SSE, presets (on air, anime, new series), genre filter, IME-aware search |
 | UI | GPUI, frameless full-bleed video, hover controls, mouse first with keyboard shortcuts |
 | Plugins | One `.js` or `.ts` file run in embedded QuickJS; frame processors, metadata enrichers, sinks, overlays, panels; permission manifest; install from a URL, zip or drag and drop |
@@ -52,6 +53,7 @@ Everything works with the mouse. Moving it over the video shows the controls.
 | `Space` | Play / pause |
 | `↑` / `↓` | Previous / next channel |
 | `C` | Open the capture window (playback continues) |
+| `R` | Start / stop recording |
 | `G` | Open / close the guide (`/` search, `Tab` band, `Home` now) |
 | `←` / `→` | Capture: one field back / forward (`PgUp` / `PgDn` ±1 s, `Enter` save and copy) |
 | `Esc` | Close panels, settings, capture window |
