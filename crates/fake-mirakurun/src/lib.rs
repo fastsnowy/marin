@@ -52,11 +52,22 @@ pub struct TunerConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct AudioConfig {
+    pub component_type: u8,
+    pub component_tag: u8,
+    pub is_main: bool,
+    pub sampling_rate: u32,
+    pub langs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct SlotConfig {
     pub name: String,
     pub description: String,
     pub minutes: u32,
     pub genre: [u8; 2],
+    #[serde(default)]
+    pub audios: Vec<AudioConfig>,
 }
 
 impl Config {
@@ -201,6 +212,20 @@ fn program_json(s: &ServiceConfig, slot: &SlotConfig, start: u64, duration: u64)
     let event_id = (start / 60_000 % 65_535) as u16;
     let id = s.item_id() * 100_000 + u64::from(event_id);
     let [lv1, lv2] = slot.genre;
+    let audios = if slot.audios.is_empty() {
+        json!([{
+            "componentType": 3, "componentTag": 16, "isMain": true,
+            "samplingRate": 48000, "langs": ["jpn"]
+        }])
+    } else {
+        json!(slot.audios.iter().map(|a| json!({
+            "componentType": a.component_type,
+            "componentTag": a.component_tag,
+            "isMain": a.is_main,
+            "samplingRate": a.sampling_rate,
+            "langs": a.langs,
+        })).collect::<Vec<_>>())
+    };
     let mut program = json!({
         "id": id,
         "eventId": event_id,
@@ -210,10 +235,7 @@ fn program_json(s: &ServiceConfig, slot: &SlotConfig, start: u64, duration: u64)
         "duration": duration,
         "isFree": true,
         "video": { "type": "mpeg2", "resolution": "1080i", "streamContent": 1, "componentType": 179 },
-        "audios": [{
-            "componentType": 3, "componentTag": 16, "isMain": true,
-            "samplingRate": 48000, "langs": ["jpn"]
-        }],
+        "audios": audios,
     });
     let content = match s.shares {
         Some(main) => json!({

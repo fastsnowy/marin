@@ -213,16 +213,32 @@ impl Guide {
             {
                 sources.insert(
                     p.id,
-                    (p.name.clone(), p.description.clone(), p.genres.clone()),
+                    (
+                        p.name.clone(),
+                        p.description.clone(),
+                        p.genres.clone(),
+                        p.video.clone(),
+                        p.audios.clone(),
+                    ),
                 );
             }
         }
         for &c in &columns {
             for p in &mut self.programs[c] {
-                let Some(source) = p.shared_with().and_then(|id| sources.get(&id)) else {
+                let Some((name, description, genres, video, audios)) =
+                    p.shared_with().and_then(|id| sources.get(&id))
+                else {
                     continue;
                 };
-                (p.name, p.description, p.genres) = source.clone();
+                p.name = name.clone();
+                p.description = description.clone();
+                p.genres = genres.clone();
+                if p.video.is_none() {
+                    p.video = video.clone();
+                }
+                if p.audios.is_empty() {
+                    p.audios = audios.clone();
+                }
             }
         }
     }
