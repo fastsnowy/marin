@@ -1,7 +1,8 @@
 //! marin: plays an MPEG-TS file or a Mirakurun service in a frameless GPUI window.
 //!
 //! Usage: `marin [--out DIR] [FILE.ts]` or
-//! `marin [--out DIR] --mirakurun http://host:40772 [--service NAME_OR_ID]`.
+//! `marin [--out DIR] --mirakurun http://host:40772 [--service NAME_OR_ID]`. With neither, it plays
+//! the saved Mirakurun, or opens the setup window when there is none or it does not answer.
 //!
 //! Mouse-first controls appear on hover; keyboard shortcuts remain available: Space pauses,
 //! Up/Down switch channels, C opens the capture picker, G opens the programme guide, Esc closes
@@ -23,6 +24,7 @@ mod prefs;
 mod prefs_ui;
 mod search;
 mod settings;
+mod setup;
 mod state;
 mod theme;
 mod timeshift;
@@ -38,7 +40,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyWindowHandle, App, Bounds, Context, Corners, ExternalPaths, FocusHandle, KeyBinding, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Render,
+    App, Bounds, Context, Corners, ExternalPaths, FocusHandle, KeyBinding, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Render,
     Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, canvas, div, point, prelude::*, px, size,
 };
 use marin_buffer::RingBuffer;
@@ -57,6 +59,7 @@ use picker::{CaptureConfig, CaptureWindow};
 use plugins::Plugins;
 use prefs::Prefs;
 use settings::SettingsWindow;
+use setup::SetupWindow;
 use state::Settings;
 use timeshift::{Goal, Timeline};
 use tune::{Playhead, Source, Tuned};
@@ -608,6 +611,7 @@ impl Render for Marin {
     }
 }
 
+#[derive(Default)]
 struct Args {
     mirakurun: Option<String>,
     service: Option<String>,
@@ -616,7 +620,7 @@ struct Args {
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut args = Args { mirakurun: None, service: None, out: None, file: None };
+    let mut args = Args::default();
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut value = || it.next().ok_or(format!("{arg} needs a value"));
@@ -631,7 +635,7 @@ fn parse_args() -> Result<Args, String> {
     Ok(args)
 }
 
-fn connect_mirakurun(url: &str, want_service: Option<&str>, launched: Instant) -> Result<(Live, Logos), String> {
+pub fn connect_mirakurun(url: &str, want_service: Option<&str>, launched: Instant) -> Result<(Live, Logos), String> {
     let client = Client::new(BaseUrl::parse(url).map_err(|e| e.to_string())?);
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
     let services = runtime.block_on(client.services()).map_err(|e| e.to_string())?;
@@ -664,141 +668,176 @@ fn should_reconnect(wanted: &BaseUrl, playing: Option<&BaseUrl>) -> bool {
     playing != Some(wanted)
 }
 
-fn open_origin(args: &Args, settings: &Settings, launched: Instant) -> Result<(Origin, Logos), String> {
+/// What the app opens first.
+enum Start {
+    Play(Origin, Logos),
+    /// No source on the command line and none saved, or the saved Mirakurun did not answer
+    /// (the error).
+    Setup(Option<String>),
+}
+
+/// A source given on the command line must open; a failure there ends the run, so check scripts
+/// fail fast. A saved Mirakurun that fails opens the setup window instead.
+fn start(args: &Args, settings: &Settings, launched: Instant) -> Result<Start, String> {
     if let Some(url) = &args.mirakurun {
         let (live, logos) = connect_mirakurun(url, args.service.as_deref(), launched)?;
-        return Ok((Origin::Mirakurun(Box::new(live)), logos));
+        return Ok(Start::Play(Origin::Mirakurun(Box::new(live)), logos));
     }
     if let Some(file) = &args.file {
-        return Ok((Origin::File(file.clone()), Logos::none()));
+        return Ok(Start::Play(Origin::File(file.clone()), Logos::none()));
     }
-    if let Some(url) = &settings.mirakurun {
-        let (live, logos) = connect_mirakurun(url, args.service.as_deref(), launched)?;
-        return Ok((Origin::Mirakurun(Box::new(live)), logos));
+    let Some(url) = &settings.mirakurun else { return Ok(Start::Setup(None)) };
+    Ok(match connect_mirakurun(url, args.service.as_deref(), launched) {
+        Ok((live, logos)) => Start::Play(Origin::Mirakurun(Box::new(live)), logos),
+        Err(e) => {
+            eprintln!("marin: {url}: {e}");
+            Start::Setup(Some(format!("保存されている {url} に接続できませんでした: {e}")))
+        }
+    })
+}
+
+/// Opens the player window on `origin` and starts tuning.
+pub fn open_player(origin: Origin, logos: Logos, launched: Instant, cx: &mut App) {
+    let channel_band = match &origin {
+        Origin::Mirakurun(live) => Band::of(&live.service),
+        Origin::File(_) => Band::GR,
+    };
+    let bounds = Bounds::centered(None, size(px(1120.), px(630.)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: None,
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(14.), px(20.))),
+        }),
+        // Video keeps its frame rate while the settings, a capture or another app has focus.
+        inactive_frame_interval: None,
+        ..Default::default()
+    };
+    let opened = cx.open_window(options, |window, cx| {
+        cx.new(|cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            let now = Instant::now();
+            let mut marin = Marin {
+                origin,
+                ui_plugins: UiPlugins::new(),
+                plugin_panel_open: false,
+                logos,
+                mode: Mode::Watching,
+                tuned: None,
+                tuning: None,
+                seeking: None,
+                opening_capture: None,
+                status: None,
+                current: None,
+                focus,
+                meter: Meter::new(),
+                launched,
+                first_shown: false,
+                guide_filter: Filter::default(),
+                chrome: Chrome::hidden(now),
+                hover_controls: false,
+                channels_open: false,
+                channel_band,
+                dragging_seek: false,
+                scrub_fraction: None,
+                seek_bounds: Rc::default(),
+                dragging_volume: false,
+                volume_bounds: Rc::default(),
+                seen_mirakurun: prefs::get(cx).mirakurun.clone(),
+                _prefs: cx.observe_global_in::<Prefs>(window, |this: &mut Marin, window, cx| this.prefs_changed(window, cx)),
+            };
+            marin.tune(window, cx);
+            marin
+        })
+    });
+    if let Err(e) = opened {
+        eprintln!("marin: open player window failed: {e}");
+        cx.quit();
+        return;
     }
-    Ok((Origin::File("fixtures/sample.ts".into()), Logos::none()))
+    cx.activate(true);
+}
+
+fn bind_keys(cx: &mut App) {
+    let player = Some("Player");
+    let capture = Some("Capture");
+    let guide = Some("Guide && !Search");
+    let search = Some("Search");
+    cx.bind_keys([
+        KeyBinding::new("space", TogglePause, player),
+        KeyBinding::new("up", PrevChannel, player),
+        KeyBinding::new("down", NextChannel, player),
+        KeyBinding::new("c", Capture, player),
+        KeyBinding::new("escape", CloseCapture, player),
+        KeyBinding::new("escape", settings::CloseSettings, Some("SettingsWindow")),
+        KeyBinding::new("enter", setup::Start, Some("Setup")),
+        KeyBinding::new("left", PrevFrame, capture),
+        KeyBinding::new("right", NextFrame, capture),
+        KeyBinding::new("pageup", BackSecond, capture),
+        KeyBinding::new("pagedown", ForwardSecond, capture),
+        KeyBinding::new("enter", SaveFrame, capture),
+        KeyBinding::new("escape", CloseCapture, capture),
+        KeyBinding::new("g", OpenGuide, player),
+        KeyBinding::new("g", CloseGuide, guide),
+        KeyBinding::new("escape", CloseGuide, guide),
+        KeyBinding::new("up", GuideUp, guide),
+        KeyBinding::new("down", GuideDown, guide),
+        KeyBinding::new("pageup", GuidePageUp, guide),
+        KeyBinding::new("pagedown", GuidePageDown, guide),
+        KeyBinding::new("left", GuideLeft, guide),
+        KeyBinding::new("right", GuideRight, guide),
+        KeyBinding::new("home", GuideNow, guide),
+        KeyBinding::new("tab", NextBand, guide),
+        KeyBinding::new("a", ToggleAnime, guide),
+        KeyBinding::new("/", OpenSearch, guide),
+        KeyBinding::new("enter", SearchNext, Some("Guide && Search")),
+        KeyBinding::new("escape", CloseSearch, Some("Guide && Search")),
+        KeyBinding::new("backspace", search::Backspace, search),
+        KeyBinding::new(if cfg!(target_os = "macos") { "cmd-v" } else { "ctrl-v" }, search::Paste, search),
+    ]);
 }
 
 fn main() {
     let launched = Instant::now();
     let settings = state::load_settings();
-    let (origin, logos, out_override) = parse_args()
-        .and_then(|args| {
-            let (origin, logos) = open_origin(&args, &settings, launched)?;
-            Ok((origin, logos, args.out))
-        })
+    let (start, out_override) = parse_args()
+        .and_then(|args| Ok((start(&args, &settings, launched)?, args.out)))
         .unwrap_or_else(|e| {
             eprintln!("marin: {e}");
             std::process::exit(1);
         });
-    let channel_band = match &origin {
-        Origin::Mirakurun(live) => Band::of(&live.service),
-        Origin::File(_) => Band::GR,
-    };
     let plugins = Plugins::load();
     gpui_platform::application().with_assets(icons::Assets).run(move |cx: &mut App| {
         prefs::init(settings, out_override, cx);
         cx.set_global(plugins);
-        let player = Some("Player");
-        let capture = Some("Capture");
-        let guide = Some("Guide && !Search");
-        let search = Some("Search");
-        cx.bind_keys([
-            KeyBinding::new("space", TogglePause, player),
-            KeyBinding::new("up", PrevChannel, player),
-            KeyBinding::new("down", NextChannel, player),
-            KeyBinding::new("c", Capture, player),
-            KeyBinding::new("escape", CloseCapture, player),
-            KeyBinding::new("escape", settings::CloseSettings, Some("SettingsWindow")),
-            KeyBinding::new("left", PrevFrame, capture),
-            KeyBinding::new("right", NextFrame, capture),
-            KeyBinding::new("pageup", BackSecond, capture),
-            KeyBinding::new("pagedown", ForwardSecond, capture),
-            KeyBinding::new("enter", SaveFrame, capture),
-            KeyBinding::new("escape", CloseCapture, capture),
-            KeyBinding::new("g", OpenGuide, player),
-            KeyBinding::new("g", CloseGuide, guide),
-            KeyBinding::new("escape", CloseGuide, guide),
-            KeyBinding::new("up", GuideUp, guide),
-            KeyBinding::new("down", GuideDown, guide),
-            KeyBinding::new("pageup", GuidePageUp, guide),
-            KeyBinding::new("pagedown", GuidePageDown, guide),
-            KeyBinding::new("left", GuideLeft, guide),
-            KeyBinding::new("right", GuideRight, guide),
-            KeyBinding::new("home", GuideNow, guide),
-            KeyBinding::new("tab", NextBand, guide),
-            KeyBinding::new("a", ToggleAnime, guide),
-            KeyBinding::new("/", OpenSearch, guide),
-            KeyBinding::new("enter", SearchNext, search),
-            KeyBinding::new("escape", CloseSearch, search),
-            KeyBinding::new("backspace", search::Backspace, search),
-            KeyBinding::new(if cfg!(target_os = "macos") { "cmd-v" } else { "ctrl-v" }, search::Paste, search),
-        ]);
-        let bounds = Bounds::centered(None, size(px(1120.), px(630.)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: None,
-                appears_transparent: true,
-                traffic_light_position: Some(point(px(14.), px(20.))),
-            }),
-            // Video keeps its frame rate while the settings, a capture or another app has focus.
-            inactive_frame_interval: None,
-            ..Default::default()
-        };
-        let opened = cx.open_window(options, |window, cx| {
-            cx.new(|cx| {
-                let focus = cx.focus_handle();
-                window.focus(&focus, cx);
-                let now = Instant::now();
-                let mut marin = Marin {
-                    origin,
-                    ui_plugins: UiPlugins::new(),
-                    plugin_panel_open: false,
-                    logos,
-                    mode: Mode::Watching,
-                    tuned: None,
-                    tuning: None,
-                    seeking: None,
-                    opening_capture: None,
-                    status: None,
-                    current: None,
-                    focus,
-                    meter: Meter::new(),
-                    launched,
-                    first_shown: false,
-                    guide_filter: Filter::default(),
-                    chrome: Chrome::hidden(now),
-                    hover_controls: false,
-                    channels_open: false,
-                    channel_band,
-                    dragging_seek: false,
-                    scrub_fraction: None,
-                    seek_bounds: Rc::default(),
-                    dragging_volume: false,
-                    volume_bounds: Rc::default(),
-                    seen_mirakurun: prefs::get(cx).mirakurun.clone(),
-                    _prefs: cx.observe_global_in::<Prefs>(window, |this: &mut Marin, window, cx| this.prefs_changed(window, cx)),
-                };
-                marin.tune(window, cx);
-                marin
-            })
-        });
-        let main_window = opened.expect("open window");
-        let main_window_id = AnyWindowHandle::from(main_window).window_id();
-        cx.on_window_closed(move |cx, closed_id| {
-            if closed_id == main_window_id || cx.windows().is_empty() {
+        bind_keys(cx);
+        // The run ends with the player, or with the setup window when it closes without one.
+        cx.on_window_closed(|cx, _| {
+            let running = cx.windows().iter().any(|w| w.downcast::<Marin>().is_some() || w.downcast::<SetupWindow>().is_some());
+            if !running {
                 cx.quit();
             }
         })
         .detach();
-        cx.activate(true);
+        match start {
+            Start::Play(origin, logos) => open_player(origin, logos, launched, cx),
+            Start::Setup(error) => SetupWindow::open(error, launched, cx),
+        }
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_opens_setup_when_no_source_is_configured() {
+        let args = Args::default();
+        let settings = Settings::default();
+        assert!(matches!(start(&args, &settings, Instant::now()), Ok(Start::Setup(None))));
+    }
 
     #[test]
     fn should_reconnect_compares_against_the_server_playing() {
