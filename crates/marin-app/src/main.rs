@@ -76,8 +76,24 @@ use tune::{Playhead, Source, Tuned};
 use ui_plugins::UiPlugins;
 use video::{Picture, fit};
 
-actions!(marin, [TogglePause, PrevChannel, NextChannel, Capture, ClosePanel, PrevFrame, NextFrame, BackSecond, ForwardSecond, SaveFrame, CloseCapture]);
+actions!(marin, [TogglePause, PrevChannel, NextChannel, Capture, ClosePanel, PrevFrame, NextFrame, BackSecond, ForwardSecond, SaveFrame, CopyFrame, CloseCapture]);
 actions!(guide, [OpenGuide, CloseGuide, GuideUp, GuideDown, GuidePageUp, GuidePageDown, GuideLeft, GuideRight, GuideNow, NextBand, ToggleAnime, OpenSearch, SearchNext, CloseSearch]);
+
+/// Dispatched by a user-assigned shortcut in the capture window to send the selected frame to a
+/// specific sink plugin (e.g. Send to Eagle) without writing a duplicate local file.
+#[derive(Clone, Debug, PartialEq, Eq, gpui::Action)]
+#[action(namespace = marin, no_json)]
+pub struct SendToSink {
+    pub step: marin_plugin_host::StepRef,
+}
+
+/// Dispatched by a user-assigned shortcut to toggle a plugin extension (processor, enricher,
+/// overlay, or panel) on or off in the active pipeline.
+#[derive(Clone, Debug, PartialEq, Eq, gpui::Action)]
+#[action(namespace = marin, no_json)]
+pub struct TogglePluginStep {
+    pub step: marin_plugin_host::StepRef,
+}
 
 /// What the window plays from. Only a Mirakurun has channels to switch between.
 pub enum Origin {
@@ -302,6 +318,28 @@ impl Marin {
             s.volume = frac;
             s.muted = frac <= 0.001;
         });
+    }
+
+    pub fn handle_toggle_plugin_step(&mut self, step: &marin_plugin_host::StepRef, cx: &mut Context<Self>) {
+        let Some(manifest) = plugins::host(cx).and_then(|h| h.manifest(&step.plugin).cloned()) else {
+            return;
+        };
+        if !matches!(manifest.world, marin_plugin_host::World::Overlay | marin_plugin_host::World::Panel) {
+            return;
+        }
+        let mut enabled_after = false;
+        prefs::edit(cx, |s| {
+            plugins::toggle(&mut s.pipeline, &manifest, step.clone());
+            enabled_after = plugins::steps(&s.pipeline, manifest.world).contains(step);
+        });
+        if manifest.world == marin_plugin_host::World::Panel {
+            self.plugin_panel_open = enabled_after;
+            if self.plugin_panel_open {
+                self.tracks_open = false;
+                self.channels_open = false;
+                self.overlay_menu_open = false;
+            }
+        }
     }
 
     pub fn open_settings(&mut self, cx: &mut Context<Self>) {
@@ -664,6 +702,7 @@ impl Render for Marin {
             .on_action(cx.listener(|this, _: &PrevChannel, window, cx| this.step_channel(-1, window, cx)))
             .on_action(cx.listener(|this, _: &NextChannel, window, cx| this.step_channel(1, window, cx)))
             .on_action(cx.listener(|this, _: &Capture, _, cx| this.capture(cx)))
+            .on_action(cx.listener(|this, ev: &TogglePluginStep, _, cx| this.handle_toggle_plugin_step(&ev.step, cx)))
             .on_action(cx.listener(|this, _: &ClosePanel, _, _| {
                 if this.tracks_open {
                     this.tracks_open = false;

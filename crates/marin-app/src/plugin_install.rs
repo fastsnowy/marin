@@ -192,7 +192,10 @@ impl SettingsWindow {
             let _ = this.update(cx, |this, cx| {
                 let state = match result {
                     Ok(true) => {
-                        prefs::edit(cx, |s| plugins::remove_plugin_steps(&mut s.pipeline, &id));
+                        prefs::edit(cx, |s| {
+                            plugins::remove_plugin_steps(&mut s.pipeline, &id);
+                            s.plugin_keys.retain(|step, _| step.plugin != id);
+                        });
                         plugins::reload(cx);
                         State::Note(format!("「{name}」をアンインストールしました。"), false)
                     }

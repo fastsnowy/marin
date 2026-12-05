@@ -32,7 +32,7 @@ use crate::theme::{
 };
 use crate::timeshift::{self, Timeline};
 use crate::video::{Picture, fit, picture_of};
-use crate::{BackSecond, CloseCapture, ForwardSecond, NextFrame, PrevFrame, SaveFrame};
+use crate::{BackSecond, CloseCapture, CopyFrame, ForwardSecond, NextFrame, PrevFrame, SaveFrame, SendToSink, TogglePluginStep};
 
 /// Number of evenly spaced thumbnails rendered in the filmstrip track.
 const FILMSTRIP_COUNT: usize = 10;
@@ -544,6 +544,35 @@ impl CaptureWindow {
             picker.send_to_sink(step, label, &self.config, cx);
             cx.notify();
         }
+    }
+
+    fn handle_send_to_sink(&mut self, step: &StepRef, cx: &mut Context<Self>) {
+        let label = plugins::host(cx)
+            .and_then(|h| h.manifest(&step.plugin).and_then(|m| m.extension(&step.extension)).map(|e| e.label.clone()))
+            .unwrap_or_else(|| step.to_string());
+        self.send_to_sink(step.clone(), label, cx);
+    }
+
+    fn handle_toggle_plugin_step(&mut self, step: &StepRef, cx: &mut Context<Self>) {
+        let Some((manifest, ext_label)) = plugins::host(cx).and_then(|h| {
+            let m = h.manifest(&step.plugin)?;
+            let label = m.extension(&step.extension)?.label.clone();
+            Some((m.clone(), label))
+        }) else {
+            return;
+        };
+        if !matches!(manifest.world, World::Processor | World::Enricher) {
+            return;
+        }
+        let mut enabled_after = false;
+        prefs::edit(cx, |s| {
+            plugins::toggle(&mut s.pipeline, &manifest, step.clone());
+            enabled_after = plugins::steps(&s.pipeline, manifest.world).contains(step);
+        });
+        if let Some(picker) = &mut self.picker {
+            picker.note = Some(format!("{ext_label}: {}", if enabled_after { "ON" } else { "OFF" }));
+        }
+        cx.notify();
     }
 
     fn current_program_info(&self) -> ProgramInfo {
@@ -1074,6 +1103,7 @@ impl Render for CaptureWindow {
             );
 
         let host = plugins::host(cx);
+        let os = cx.platform_info().os;
         let sink_buttons: Vec<_> = settings
             .pipeline
             .sinks
@@ -1085,10 +1115,25 @@ impl Render for CaptureWindow {
                     .and_then(|h| h.manifest(&step.plugin))
                     .and_then(|m| m.extension(&step.extension))
                     .map(|e| e.label.clone())?;
+                let shortcut = crate::keymap::effective_plugin_keys(settings, step)
+                    .first()
+                    .map(|k| crate::keymap::format_key(k, os));
                 let step_clone = step.clone();
                 let label_clone = label.clone();
                 Some(
                     theme::button(("picker-sink", i), label, Some(Icon::Sink), false)
+                        .when_some(shortcut, |d, key| {
+                            d.child(
+                                div()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(theme::c(0xFFFFFF18))
+                                    .text_size(px(CAPTION))
+                                    .text_color(theme::c(TEXT_2))
+                                    .child(SharedString::from(key)),
+                            )
+                        })
                         .when(busy, |d| d.opacity(0.5))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.send_to_sink(step_clone.clone(), label_clone.clone(), cx);
@@ -1219,6 +1264,9 @@ impl Render for CaptureWindow {
             .on_action(cx.listener(|this, _: &BackSecond, _, cx| this.step(Move::Second(-1), cx)))
             .on_action(cx.listener(|this, _: &ForwardSecond, _, cx| this.step(Move::Second(1), cx)))
             .on_action(cx.listener(|this, _: &SaveFrame, _, cx| this.save(cx)))
+            .on_action(cx.listener(|this, _: &CopyFrame, _, cx| this.copy_only(cx)))
+            .on_action(cx.listener(|this, ev: &SendToSink, _, cx| this.handle_send_to_sink(&ev.step, cx)))
+            .on_action(cx.listener(|this, ev: &TogglePluginStep, _, cx| this.handle_toggle_plugin_step(&ev.step, cx)))
             .on_action(cx.listener(|this, _: &CloseCapture, window, _| this.close(window)))
             .child(top_bar)
             .child(

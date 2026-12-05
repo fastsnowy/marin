@@ -19,7 +19,7 @@ use marin_source::BaseUrl;
 use crate::Marin;
 use crate::enrich::EnrichTracker;
 use crate::icons::Icon;
-use crate::keymap::{self, Command};
+use crate::keymap::{self, BindingTarget};
 use crate::plugin_install::InstallPanel;
 use crate::plugin_ui::{self, PluginForms};
 use crate::plugins::{self, Plugins};
@@ -86,8 +86,8 @@ pub struct SettingsWindow {
     template_field: Entity<SearchField>,
     connection: Probe,
     capture: CaptureFields,
-    /// When set, the next key-down in the settings window becomes a binding for this command.
-    recording: Option<Command>,
+    /// When set, the next key-down in the settings window becomes a binding for this target.
+    recording: Option<BindingTarget>,
     plugin_forms: PluginForms,
     confirm_uninstall: Option<PluginId>,
     enrich: EnrichTracker,
@@ -232,7 +232,7 @@ impl SettingsWindow {
     }
 
     fn on_capture_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(cmd) = self.recording else { return };
+        let Some(target) = self.recording.clone() else { return };
         cx.stop_propagation();
         window.prevent_default();
         if ev.keystroke.key.is_empty() {
@@ -244,12 +244,21 @@ impl SettingsWindow {
             return;
         }
         let raw = ev.keystroke.unparse(cx.platform_info().os);
-        prefs::edit(cx, |s| {
-            let mut keys = keymap::effective_keys(s, cmd);
-            if !keys.contains(&raw) {
-                keys.push(raw);
+        prefs::edit(cx, |s| match &target {
+            BindingTarget::Command(cmd) => {
+                let mut keys = keymap::effective_keys(s, *cmd);
+                if !keys.contains(&raw) {
+                    keys.push(raw);
+                }
+                keymap::set_keys(s, *cmd, keys);
             }
-            keymap::set_keys(s, cmd, keys);
+            BindingTarget::Plugin(step) => {
+                let mut keys = keymap::effective_plugin_keys(s, step);
+                if !keys.contains(&raw) {
+                    keys.push(raw);
+                }
+                keymap::set_plugin_keys(s, step.clone(), keys);
+            }
         });
         self.recording = None;
         cx.notify();
@@ -729,9 +738,10 @@ impl SettingsWindow {
 
     fn render_keyboard(&self, cx: &mut Context<Self>) -> gpui::Div {
         let os = cx.platform_info().os;
-        let settings = prefs::get(cx);
-        let all_conflicts = keymap::conflicts(settings, os);
-        let has_any_override = !settings.keys.is_empty();
+        let settings = prefs::get(cx).clone();
+        let host = plugins::host(cx);
+        let all_conflicts = keymap::conflicts(&settings, host.as_deref(), os);
+        let has_any_override = !settings.keys.is_empty() || !settings.plugin_keys.is_empty();
 
         let header = div()
             .flex()
@@ -750,185 +760,310 @@ impl SettingsWindow {
                     theme::button("keys-reset-all", "すべてデフォルトに戻す", Some(Icon::Back), false)
                         .h(px(28.))
                         .px(px(10.))
-                        .on_click(|_, _, cx: &mut App| prefs::edit(cx, |s| s.keys.clear())),
+                        .on_click(|_, _, cx: &mut App| {
+                            prefs::edit(cx, |s| {
+                                s.keys.clear();
+                                s.plugin_keys.clear();
+                            })
+                        }),
                 )
             });
 
-        let groups = keymap::GROUPS.iter().map(|&group_name| {
-            let rows = keymap::COMMANDS.iter().filter(|s| s.group == group_name).map(|spec| {
-                let cmd = spec.command;
-                let keys = keymap::effective_keys(settings, cmd);
-                let overridden = keymap::is_overridden(settings, cmd);
-                let recording_this = self.recording == Some(cmd);
-                let row_conflicts = all_conflicts.get(&cmd);
-
-                let chips = keys.iter().enumerate().map(|(idx, raw)| {
-                    let display = keymap::format_key(raw, os);
-                    let conflicted = row_conflicts.is_some_and(|list| list.iter().any(|(k, _)| k == raw));
-                    let raw_to_remove = raw.clone();
-                    div()
-                        .id(("key-chip", (cmd as usize) * 32 + idx))
-                        .flex_none()
-                        .h(px(26.))
-                        .pl(px(9.))
-                        .pr(px(5.))
-                        .rounded(px(R_SM))
-                        .border_1()
-                        .bg(theme::c(if conflicted { 0xFFB34024 } else { FILL }))
-                        .border_color(theme::c(if conflicted { WARN } else { BORDER }))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.))
-                        .text_size(px(SMALL))
-                        .text_color(theme::c(if conflicted { WARN } else { TEXT }))
-                        .child(SharedString::from(display))
-                        .child(
-                            div()
-                                .id(("key-del", (cmd as usize) * 32 + idx))
-                                .size(px(16.))
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(|d| d.bg(theme::c(FILL_HOVER)))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(move |_, _, cx: &mut App| {
-                                    let remove = raw_to_remove.clone();
-                                    prefs::edit(cx, |s| {
-                                        let mut cur = keymap::effective_keys(s, cmd);
-                                        cur.retain(|k| k != &remove);
-                                        keymap::set_keys(s, cmd, cur);
-                                    });
-                                })
-                                .child(theme::icon(Icon::Close, 10., TEXT_2)),
+        let groups: Vec<_> = keymap::GROUPS
+            .iter()
+            .map(|&group_name| {
+                let rows: Vec<_> = keymap::COMMANDS
+                    .iter()
+                    .filter(|s| s.group == group_name)
+                    .map(|spec| {
+                        let cmd = spec.command;
+                        let target = BindingTarget::Command(cmd);
+                        let keys = keymap::effective_keys(&settings, cmd);
+                        let overridden = keymap::is_overridden(&settings, cmd);
+                        let row_conflicts = all_conflicts.get(&target);
+                        self.render_key_row(
+                            cmd as usize,
+                            spec.label.to_owned(),
+                            None,
+                            None,
+                            target,
+                            keys,
+                            overridden,
+                            row_conflicts,
+                            os,
+                            cx,
                         )
-                });
-
-                let add_control = if recording_this {
-                    div()
-                        .id(("key-rec", cmd as usize))
-                        .flex_none()
-                        .h(px(26.))
-                        .px(px(10.))
-                        .rounded(px(R_SM))
-                        .bg(theme::c(theme::ACCENT_SOFT))
-                        .border_1()
-                        .border_color(theme::c(ACCENT))
-                        .flex()
-                        .items_center()
-                        .text_size(px(SMALL))
-                        .text_color(theme::c(TEXT))
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.recording = None;
-                            cx.notify();
-                        }))
-                        .child("キーを押してください…")
-                } else {
-                    div()
-                        .id(("key-add", cmd as usize))
-                        .flex_none()
-                        .h(px(26.))
-                        .px(px(9.))
-                        .rounded(px(R_SM))
-                        .bg(theme::c(FILL))
-                        .border_1()
-                        .border_color(theme::c(BORDER))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(BODY))
-                        .text_color(theme::c(TEXT_2))
-                        .cursor_pointer()
-                        .hover(|d| d.bg(theme::c(FILL_HOVER)).text_color(theme::c(TEXT)))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.recording = Some(cmd);
-                            window.focus(&this.focus, cx);
-                            cx.notify();
-                        }))
-                        .child("+")
-                };
-
-                let conflict_note = row_conflicts.map(|list| {
-                    let msg = list
-                        .iter()
-                        .map(|(k, others)| {
-                            let names: Vec<&str> = others.iter().map(|c| keymap::spec(*c).label).collect();
-                            format!("{} が「{}」と競合しています", keymap::format_key(k, os), names.join("・"))
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" / ");
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.))
-                        .text_size(px(CAPTION))
-                        .text_color(theme::c(WARN))
-                        .child(theme::icon(Icon::Alert, 12., WARN))
-                        .child(SharedString::from(msg))
-                });
+                    })
+                    .collect();
 
                 div()
-                    .py(px(8.))
-                    .px(px(10.))
-                    .rounded(px(R_SM))
-                    .bg(theme::c(0xFFFFFF05))
-                    .border_1()
-                    .border_color(theme::c(if row_conflicts.is_some() { WARN } else { BORDER }))
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(12.))
-                            .child(div().text_size(px(BODY)).text_color(theme::c(TEXT)).child(spec.label))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .justify_end()
-                                    .gap(px(6.))
-                                    .children(chips)
-                                    .when(keys.is_empty() && !recording_this, |d| {
-                                        d.child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).child("未割り当て"))
-                                    })
-                                    .child(add_control)
-                                    .when(overridden, |d| {
-                                        d.child(
-                                            theme::icon_button(("key-reset", cmd as usize), Icon::Back, 24.)
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                                .on_click(move |_, _, cx: &mut App| {
-                                                    prefs::edit(cx, |s| {
-                                                        s.keys.remove(&cmd);
-                                                    });
-                                                }),
-                                        )
-                                    }),
-                            ),
-                    )
-                    .children(conflict_note)
-            });
+                    .child(theme::section_label(group_name))
+                    .children(rows)
+            })
+            .collect();
 
+        let plugin_cmds = keymap::plugin_commands(host.as_deref());
+        let plugin_section = (!plugin_cmds.is_empty()).then(|| {
+            let rows: Vec<_> = plugin_cmds
+                .into_iter()
+                .enumerate()
+                .map(|(i, pc)| {
+                    let target = BindingTarget::Plugin(pc.step.clone());
+                    let keys = keymap::effective_plugin_keys(&settings, &pc.step);
+                    let overridden = !keys.is_empty();
+                    let row_conflicts = all_conflicts.get(&target);
+                    self.render_key_row(
+                        10_000 + i,
+                        pc.label,
+                        Some(pc.plugin_name),
+                        Some(pc.context_label),
+                        target,
+                        keys,
+                        overridden,
+                        row_conflicts,
+                        os,
+                        cx,
+                    )
+                })
+                .collect();
             div()
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .child(theme::section_label(group_name))
+                .child(theme::section_label("プラグイン"))
                 .children(rows)
         });
 
-        div().flex().flex_col().gap(px(16.)).child(header).children(groups)
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(header)
+            .children(groups)
+            .children(plugin_section)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_key_row(
+        &self,
+        row_id: usize,
+        label: String,
+        subtitle: Option<String>,
+        context_badge: Option<&'static str>,
+        target: BindingTarget,
+        keys: Vec<String>,
+        overridden: bool,
+        row_conflicts: Option<&Vec<(String, Vec<String>)>>,
+        os: gpui::OperatingSystem,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let recording_this = self.recording.as_ref() == Some(&target);
+
+        let chips: Vec<_> = keys.iter().enumerate().map(|(idx, raw)| {
+            let display = keymap::format_key(raw, os);
+            let conflicted = row_conflicts.is_some_and(|list| list.iter().any(|(k, _)| k == raw));
+            let raw_to_remove = raw.clone();
+            let del_target = target.clone();
+            div()
+                .id(("key-chip", row_id * 32 + idx))
+                .flex_none()
+                .h(px(26.))
+                .pl(px(9.))
+                .pr(px(5.))
+                .rounded(px(R_SM))
+                .border_1()
+                .bg(theme::c(if conflicted { 0xFFB34024 } else { FILL }))
+                .border_color(theme::c(if conflicted { WARN } else { BORDER }))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .text_size(px(SMALL))
+                .text_color(theme::c(if conflicted { WARN } else { TEXT }))
+                .child(SharedString::from(display))
+                .child(
+                    div()
+                        .id(("key-del", row_id * 32 + idx))
+                        .size(px(16.))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|d| d.bg(theme::c(FILL_HOVER)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx: &mut App| {
+                            let remove = raw_to_remove.clone();
+                            let t = del_target.clone();
+                            prefs::edit(cx, |s| match t {
+                                BindingTarget::Command(cmd) => {
+                                    let mut cur = keymap::effective_keys(s, cmd);
+                                    cur.retain(|k| k != &remove);
+                                    keymap::set_keys(s, cmd, cur);
+                                }
+                                BindingTarget::Plugin(step) => {
+                                    let mut cur = keymap::effective_plugin_keys(s, &step);
+                                    cur.retain(|k| k != &remove);
+                                    keymap::set_plugin_keys(s, step, cur);
+                                }
+                            });
+                        })
+                        .child(theme::icon(Icon::Close, 10., TEXT_2)),
+                )
+        })
+        .collect();
+
+        let rec_target = target.clone();
+        let add_control = if recording_this {
+            div()
+                .id(("key-rec", row_id))
+                .flex_none()
+                .h(px(26.))
+                .px(px(10.))
+                .rounded(px(R_SM))
+                .bg(theme::c(theme::ACCENT_SOFT))
+                .border_1()
+                .border_color(theme::c(ACCENT))
+                .flex()
+                .items_center()
+                .text_size(px(SMALL))
+                .text_color(theme::c(TEXT))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.recording = None;
+                    cx.notify();
+                }))
+                .child("キーを押してください…")
+        } else {
+            div()
+                .id(("key-add", row_id))
+                .flex_none()
+                .h(px(26.))
+                .px(px(9.))
+                .rounded(px(R_SM))
+                .bg(theme::c(FILL))
+                .border_1()
+                .border_color(theme::c(BORDER))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(BODY))
+                .text_color(theme::c(TEXT_2))
+                .cursor_pointer()
+                .hover(|d| d.bg(theme::c(FILL_HOVER)).text_color(theme::c(TEXT)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.recording = Some(rec_target.clone());
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                }))
+                .child("+")
+        };
+
+        let conflict_note = row_conflicts.map(|list| {
+            let msg = list
+                .iter()
+                .map(|(k, others)| format!("{} が「{}」と競合しています", keymap::format_key(k, os), others.join("・")))
+                .collect::<Vec<_>>()
+                .join(" / ");
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.))
+                .text_size(px(CAPTION))
+                .text_color(theme::c(WARN))
+                .child(theme::icon(Icon::Alert, 12., WARN))
+                .child(SharedString::from(msg))
+        });
+
+        let reset_target = target;
+        let label_col = div()
+            .min_w_0()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().text_size(px(BODY)).text_color(theme::c(TEXT)).truncate().child(SharedString::from(label)))
+                    .when_some(context_badge, |d, ctx_label| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded_full()
+                                .bg(theme::c(FILL))
+                                .text_size(px(CAPTION))
+                                .text_color(theme::c(TEXT_3))
+                                .child(ctx_label),
+                        )
+                    }),
+            )
+            .when_some(subtitle, |d, sub| {
+                d.child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).truncate().child(SharedString::from(sub)))
+            });
+
+        div()
+            .py(px(8.))
+            .px(px(10.))
+            .rounded(px(R_SM))
+            .bg(theme::c(0xFFFFFF05))
+            .border_1()
+            .border_color(theme::c(if row_conflicts.is_some() { WARN } else { BORDER }))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(label_col)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(6.))
+                            .children(chips)
+                            .when(keys.is_empty() && !recording_this, |d| {
+                                d.child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).child("未割り当て"))
+                            })
+                            .child(add_control)
+                            .when(overridden, |d| {
+                                d.child(
+                                    theme::icon_button(("key-reset", row_id), Icon::Back, 24.)
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                        .on_click(move |_, _, cx: &mut App| {
+                                            let t = reset_target.clone();
+                                            prefs::edit(cx, |s| match t {
+                                                BindingTarget::Command(cmd) => {
+                                                    s.keys.remove(&cmd);
+                                                }
+                                                BindingTarget::Plugin(step) => {
+                                                    s.plugin_keys.remove(&step);
+                                                }
+                                            });
+                                        }),
+                                )
+                            }),
+                    ),
+            )
+            .children(conflict_note)
     }
 }
 

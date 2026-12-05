@@ -15,7 +15,7 @@ use crate::runtime::Plugin;
 use crate::types::{Capture, CaptureMeta, Enrichment, Frame, PixelFormat, Plane, ProgramInfo};
 
 /// One extension of one plugin, written `plugin-id/extension-id` in config files.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct StepRef {
     pub plugin: PluginId,
