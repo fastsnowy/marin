@@ -5,7 +5,7 @@
 #
 #   scripts/build-plugins.sh [--fixtures] [out]    (default out: plugins/dist)
 #
-# --fixtures also lays out test-only plugins (misbehave), which the host tests use.
+# --fixtures also lays out test-only plugins (misbehave, frame-filters), which the host tests use.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 fixtures=0
@@ -20,7 +20,7 @@ mkdir -p "$out"
 for manifest in "$root"/plugins/*/plugin.toml; do
   dir="$(dirname "$manifest")"
   name="$(basename "$dir")"
-  if [[ "$name" == "misbehave" && $fixtures == 0 ]]; then
+  if [[ ( "$name" == "misbehave" || "$name" == "frame-filters" ) && $fixtures == 0 ]]; then
     continue
   fi
   entry="$(sed -n 's/^entry *= *"\(.*\)"/\1/p' "$manifest")"

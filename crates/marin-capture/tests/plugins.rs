@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use marin_capture::{Format, Meta, SaveOptions, Target, open_session, save, save_with};
+use marin_capture::{Format, Meta, SaveOptions, Target, open_session, save, save_with, send_with};
 use marin_core::VideoFrame;
 use marin_image::RenderOptions;
 use marin_plugin_host::{Host, HostConfig, PipelineConfig};
@@ -42,6 +42,7 @@ fn host_with(test: &str, plugins: &[&str], edit: impl Fn(String) -> String) -> (
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/build-plugins.sh");
     let ok = Command::new("bash")
         .arg(script)
+        .arg("--fixtures")
         .arg(&built)
         .status()
         .unwrap();
@@ -256,6 +257,67 @@ fn enrichers_name_the_capture_and_sinks_get_the_saved_file() {
     let (body, existed) = &seen[0];
     assert_eq!(body["path"], saved.path.to_str().unwrap());
     assert!(existed, "the file was on disk when the sink ran");
+    assert_eq!(
+        body["tags"],
+        serde_json::json!(["新番組", "灯台守のマリン"])
+    );
+}
+
+#[test]
+fn send_with_sends_via_temp_file_and_cleans_up_without_duplicate_save() {
+    let frame = fixture_session_frame();
+    let (port, seen) = mock_sink();
+    let (host, _root) = host_with("send-only", &["episode-enricher", "eagle-sink"], |t| {
+        t.replace("localhost:41595", "127.0.0.1")
+    });
+    let sink = "dev.marin.eagle-sink".to_string().try_into().unwrap();
+    let url = format!("http://127.0.0.1:{port}/api/item/addFromPath");
+    host.set_settings(&sink, serde_json::json!({ "url": url }))
+        .unwrap();
+    let config: PipelineConfig = toml::from_str(
+        r#"enrichers = ["dev.marin.episode-enricher/episode"]
+           sinks = ["dev.marin.eagle-sink/add-from-path"]"#,
+    )
+    .unwrap();
+    let (pipeline, errors) = host.pipeline(&config);
+    assert!(errors.is_empty(), "{errors:?}");
+    let meta = Meta {
+        program: Some("[新]灯台守のマリン #7「霧の夜に」".into()),
+        service: Some("マリンテレビ".into()),
+        ..Meta::default()
+    };
+    let sent = send_with(
+        &frame,
+        &meta,
+        &SaveOptions {
+            format: Format::Png,
+            ..SaveOptions::default()
+        },
+        &pipeline,
+    )
+    .unwrap();
+    assert!(
+        sent.plugin_failures.is_empty(),
+        "{:?}",
+        sent.plugin_failures
+    );
+    assert_eq!(sent.meta.work.as_deref(), Some("灯台守のマリン"));
+    assert_eq!(sent.meta.episode.as_deref(), Some("7"));
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let (body, existed) = &seen[0];
+    assert!(existed, "temp file existed on disk while the sink ran");
+    let sent_path = Path::new(body["path"].as_str().unwrap());
+    assert!(!sent_path.exists(), "temp file was removed after send");
+    assert!(
+        body["name"]
+            .as_str()
+            .unwrap()
+            .starts_with("灯台守のマリン_"),
+        "eagle item name uses enriched work name: {:?}",
+        body["name"]
+    );
     assert_eq!(
         body["tags"],
         serde_json::json!(["新番組", "灯台守のマリン"])

@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use jiff::Timestamp;
 use jiff::tz::{Offset, TimeZone};
@@ -127,6 +128,16 @@ pub struct Saved {
     /// The metadata as written, after enrichers filled it.
     pub meta: Meta,
     /// Plugin steps that failed. The capture was saved without them.
+    pub plugin_failures: Vec<Failure>,
+}
+
+/// Outcome of [`send_with`], which sends a capture to sink plugins via a temporary file without
+/// writing to the user's capture folder.
+pub struct Sent {
+    pub image: RgbImage,
+    /// The metadata as sent, after enrichers filled it.
+    pub meta: Meta,
+    /// Plugin steps that failed.
     pub plugin_failures: Vec<Failure>,
 }
 
@@ -255,6 +266,109 @@ pub fn save_with(
     }));
     Ok(Saved {
         path,
+        image,
+        meta,
+        plugin_failures: failures,
+    })
+}
+
+/// Runs enrichers and processors, encodes the frame to a temporary file (named using
+/// `options.template`'s file name so sinks receive a clean item name), invokes the pipeline's
+/// sinks, and removes the temporary file before returning. Nothing is written to the user's
+/// capture directory, avoiding duplicate saves for library sinks such as Eagle.
+pub fn send_with(
+    frame: &VideoFrame,
+    meta: &Meta,
+    options: &SaveOptions,
+    pipeline: &Pipeline,
+) -> Result<Sent, Error> {
+    let mut failures = Vec::new();
+    let mut meta = meta.clone();
+    if !pipeline.is_empty() {
+        let (found, failed) = pipeline.enrich(&ProgramInfo {
+            name: meta.program.clone(),
+            service: meta.service.clone(),
+            broadcast_time: meta.broadcast_time.map(time),
+        });
+        failures.extend(failed);
+        meta.work = meta.work.or(found.work);
+        meta.episode = meta.episode.or(found.episode);
+        for tag in found.tags {
+            if !meta.tags.contains(&tag) {
+                meta.tags.push(tag);
+            }
+        }
+    }
+
+    let (image, failed) = render_with(frame, options, pipeline)?;
+    failures.extend(failed);
+
+    let captured = Timestamp::now();
+    let rel = file_name(&meta, frame.pts, captured, options.format, &options.template);
+    let leaf = rel
+        .file_name()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(format!("capture.{}", options.format.extension())));
+
+    let json = json!({
+        "format": "marin-capture/1",
+        "work": meta.work,
+        "episode": meta.episode,
+        "tags": meta.tags,
+        "program": meta.program,
+        "service": meta.service,
+        "source": meta.source,
+        "pts90k": frame.pts.ticks(),
+        "broadcast_time": meta.broadcast_time.map(time),
+        "captured_at": time(captured),
+        "size": [image.width, image.height],
+        "source_size": [frame.width, frame.height],
+        "deinterlace": "bwdif send_field",
+    });
+    let quality = options.jpeg_quality.clamp(MIN_JPEG_QUALITY, MAX_JPEG_QUALITY);
+    let data = match options.format {
+        Format::Png => marin_image::encode_png(&image, &json.to_string()),
+        Format::Jpeg => marin_image::encode_jpeg(&image, quality),
+    }
+    .map_err(Error::Image)?;
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let temp_dir = std::env::temp_dir().join(format!(
+        "marin-sink-{}-{}",
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&temp_dir).map_err(Error::Io)?;
+    struct TempCleanup(PathBuf);
+    impl Drop for TempCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = TempCleanup(temp_dir.clone());
+    let path = std::path::absolute(temp_dir.join(leaf)).map_err(Error::Io)?;
+    std::fs::write(&path, &data).map_err(Error::Io)?;
+
+    failures.extend(pipeline.send(&Capture {
+        path: path.to_string_lossy().into_owned(),
+        mime: options.format.mime().into(),
+        data,
+        meta: CaptureMeta {
+            work: meta.work.clone(),
+            episode: meta.episode.clone(),
+            tags: meta.tags.clone(),
+            program: meta.program.clone(),
+            service: meta.service.clone(),
+            source: meta.source.clone(),
+            pts90k: frame.pts.ticks(),
+            broadcast_time: meta.broadcast_time.map(time),
+            captured_at: time(captured),
+            width: image.width,
+            height: image.height,
+        },
+    }));
+
+    Ok(Sent {
         image,
         meta,
         plugin_failures: failures,
