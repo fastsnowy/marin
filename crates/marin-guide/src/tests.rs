@@ -198,6 +198,23 @@ fn shared_events_read_as_their_main_programme() {
 }
 
 #[test]
+fn main_programme_that_lists_its_subchannel_and_itself_stays_the_source() {
+    // A real main channel's event lists every sharing service, itself included.
+    let mut main = program(MAIN, 0, 30, "気象情報", 0);
+    main.related_items = serde_json::from_value(json!([
+        { "type": "shared", "serviceId": MAIN, "eventId": main.event_id },
+        { "type": "shared", "serviceId": SUB, "eventId": main.event_id },
+    ]))
+    .unwrap();
+    let g = Guide::new(
+        vec![service(MAIN, 1), service(SUB, 1)],
+        vec![main, shared(SUB, 0, 30, MAIN)],
+    );
+    assert_eq!(name(g.now_next(id(MAIN), T0).now), Some("気象情報"));
+    assert_eq!(name(g.now_next(id(SUB), T0).now), Some("気象情報"));
+}
+
+#[test]
 fn created_programme_replaces_those_it_overlaps() {
     let mut g = guide();
     let special = program(MAIN, 20, 60, "臨時ニュース", 0);

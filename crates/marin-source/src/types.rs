@@ -160,14 +160,20 @@ impl Program {
     }
 
     /// The event this one shares its content with. A subchannel simulcasting its main channel
-    /// carries no name or description of its own, only this link.
+    /// carries no name or description of its own, only this link. The main channel's event lists
+    /// every sharing service including itself, so a programme that lists itself is the main one
+    /// and shares with nothing.
     pub fn shared_with(&self) -> Option<ProgramId> {
-        let item = self
+        let mut shared = self
             .related_items
             .iter()
-            .find(|r| r.kind == RelatedKind::Shared)?;
-        let network = item.network_id.unwrap_or(self.network_id);
-        Some(ProgramId::new(network, item.service_id, item.event_id))
+            .filter(|r| r.kind == RelatedKind::Shared)
+            .map(|r| {
+                let network = r.network_id.unwrap_or(self.network_id);
+                ProgramId::new(network, r.service_id, r.event_id)
+            });
+        let first = shared.next()?;
+        (first != self.id && shared.all(|id| id != self.id)).then_some(first)
     }
 }
 
@@ -307,6 +313,12 @@ mod tests {
         assert_eq!(p.shared_with(), Some(ProgramId(40023145294)));
         assert_eq!(p.service_item_id(), ServiceItemId(400232));
         assert_eq!(ProgramId::new(p.network_id, p.service_id, p.event_id), p.id);
+        // The main channel's copy lists itself and the subchannel: it shares with nothing.
+        let main: Program = serde_json::from_str(
+            r#"{"id":327360102425407,"eventId":25407,"serviceId":1024,"networkId":32736,"startAt":0,"duration":1,"isFree":true,"name":"気象情報","relatedItems":[{"type":"shared","serviceId":1024,"eventId":25407},{"type":"shared","serviceId":1025,"eventId":25407}]}"#,
+        )
+        .unwrap();
+        assert_eq!(main.shared_with(), None);
     }
 
     #[test]

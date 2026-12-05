@@ -61,6 +61,7 @@ fn main() {
     let programs: Vec<Program> = serde_json::from_slice(&programs_json).expect("programs parse");
     let parse_ms = start.elapsed().as_secs_f64() * 1e3;
     let (n_services, n_programs) = (services.len(), programs.len());
+    let nameless_in = programs.iter().filter(|p| p.name.is_none()).count();
 
     let parsed = LIVE.load(Ordering::Relaxed) - base;
     let start = Instant::now();
@@ -123,6 +124,12 @@ fn main() {
         held / n_programs.max(1) as isize,
         mib(parsed)
     );
+    let nameless = ids
+        .iter()
+        .flat_map(|&id| guide.programs(id))
+        .filter(|p| p.name.is_none())
+        .count();
+    println!("nameless after resolving shared events: {nameless} (input had {nameless_in})");
     println!("now_next for all {} services: {now_next:.1} us", ids.len());
     println!("window [now, now+3h) for all services: {window:.1} us, {cells} programs");
     println!("search \"ニュース\": {search:.0} us; anime-only search: {anime:.0} us");
