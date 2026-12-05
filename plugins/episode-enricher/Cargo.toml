@@ -1,0 +1,12 @@
+[package]
+name = "episode-enricher"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+marin-plugin.workspace = true
+regex-lite = "0.1.7"

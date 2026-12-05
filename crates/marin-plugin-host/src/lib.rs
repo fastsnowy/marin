@@ -1,0 +1,356 @@
+//! marin's plugin host. Plugins are WebAssembly components (wasm32-wasip2) that implement one
+//! world of `wit/marin-plugin.wit`. The host finds them in a plugins folder, checks each
+//! `plugin.toml`, compiles and instantiates a plugin on first use, and runs it under limits:
+//! a memory cap, a wall-clock deadline per call, no filesystem, no sockets, and host functions
+//! that only do what the manifest's `[permissions]` allow. A trap fails that one call; the
+//! host and every other plugin carry on.
+//!
+//! The data shapes:
+//! - [`Manifest`]: a parsed `plugin.toml`.
+//! - [`wit::types`]: what crosses the boundary (frame, capture meta, program info), generated
+//!   from the WIT so host and plugins share one definition.
+//! - [`Host`]: the registry of loaded plugins, keyed by [`PluginId`].
+//! - [`Pipeline`]: the steps that run on a capture, resolved from a [`PipelineConfig`].
+
+mod host_api;
+mod manifest;
+mod pipeline;
+mod runtime;
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+pub use manifest::{Extension, ExtensionId, Manifest, ManifestError, Permissions, PluginId, World};
+pub use pipeline::{Failure, Pipeline, PipelineConfig, ResolveError, StepRef};
+
+use pipeline::Step;
+use runtime::{Plugin, PluginInfo, Runtime};
+
+/// Bindings generated from `wit/marin-plugin.wit`.
+pub mod wit {
+    pub mod processor {
+        wasmtime::component::bindgen!({
+            world: "processor-plugin",
+            path: "../../wit",
+            additional_derives: [PartialEq, Eq],
+        });
+    }
+    pub mod sink {
+        wasmtime::component::bindgen!({
+            world: "sink-plugin",
+            path: "../../wit",
+            with: { "marin:plugin/types": super::processor::marin::plugin::types },
+            additional_derives: [PartialEq, Eq],
+        });
+    }
+    pub mod enricher {
+        wasmtime::component::bindgen!({
+            world: "enricher-plugin",
+            path: "../../wit",
+            with: {
+                "marin:plugin/types": super::processor::marin::plugin::types,
+                "marin:plugin/host": super::sink::marin::plugin::host,
+            },
+        });
+    }
+    /// The records shared by every world.
+    pub use processor::marin::plugin::types;
+}
+
+/// Per-instance and per-call limits.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// Largest linear memory a plugin may grow to.
+    pub memory_bytes: usize,
+    /// Deadline for instantiate + configure, and for each processor and enricher call.
+    pub call_time: Duration,
+    /// Deadline for each sink call, HTTP time included.
+    pub sink_time: Duration,
+    /// Deadline for one `http-request`.
+    pub http_timeout: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            memory_bytes: 256 << 20,
+            call_time: Duration::from_secs(2),
+            sink_time: Duration::from_secs(30),
+            http_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HostConfig {
+    /// One folder per plugin, each holding `plugin.toml` and its component.
+    pub plugins_dir: PathBuf,
+    /// `<data_dir>/<plugin id>/` holds the plugin's `settings.json` and `storage/`.
+    pub data_dir: PathBuf,
+    /// Compared with each manifest's `app_min_version`.
+    pub app_version: semver::Version,
+    pub limits: Limits,
+}
+
+impl HostConfig {
+    pub fn new(plugins_dir: PathBuf, data_dir: PathBuf) -> Self {
+        HostConfig {
+            plugins_dir,
+            data_dir,
+            app_version: env!("CARGO_PKG_VERSION")
+                .parse()
+                .expect("crate version is semver"),
+            limits: Limits::default(),
+        }
+    }
+
+    /// `~/Library/Application Support/marin/{plugins,plugin-data}` on macOS,
+    /// `%APPDATA%\marin\{plugins,plugin-data}` on Windows, the XDG data folder elsewhere.
+    pub fn platform_default() -> Option<Self> {
+        let env = |k| std::env::var_os(k).map(PathBuf::from);
+        let base = if cfg!(target_os = "macos") {
+            env("HOME")?.join("Library/Application Support")
+        } else if cfg!(windows) {
+            env("APPDATA")?
+        } else {
+            env("XDG_DATA_HOME").or_else(|| Some(env("HOME")?.join(".local/share")))?
+        };
+        let marin = base.join("marin");
+        Some(Self::new(marin.join("plugins"), marin.join("plugin-data")))
+    }
+}
+
+/// Why one call into a plugin failed.
+#[derive(Debug)]
+pub enum CallError {
+    /// Compiling, instantiating or configuring the component failed.
+    Load(String),
+    /// The plugin tried something its manifest does not allow, then failed.
+    Denied(String),
+    /// The call ran past its deadline and was stopped.
+    Timeout,
+    /// The plugin tried to grow its memory past the cap.
+    OutOfMemory,
+    /// The plugin trapped, for example by panicking.
+    Trap(String),
+    /// The plugin returned an error.
+    Plugin(String),
+    /// The plugin returned a frame that breaks the processor contract.
+    BadOutput(String),
+}
+
+impl fmt::Display for CallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CallError::Load(e) => write!(f, "could not start: {e}"),
+            CallError::Denied(what) => write!(f, "permission denied: {what}"),
+            CallError::Timeout => f.write_str("stopped: ran past its time limit"),
+            CallError::OutOfMemory => f.write_str("stopped: hit its memory limit"),
+            CallError::Trap(e) => write!(f, "crashed: {e}"),
+            CallError::Plugin(e) => write!(f, "failed: {e}"),
+            CallError::BadOutput(e) => write!(f, "bad output: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for CallError {}
+
+/// A plugin folder that did not load.
+#[derive(Debug)]
+pub struct LoadError {
+    pub dir: PathBuf,
+    pub reason: String,
+}
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.dir.display(), self.reason)
+    }
+}
+
+/// The registry of loaded plugins. Cheap to share behind an `Arc`; calls into different
+/// plugins run in parallel, calls into one plugin take turns.
+pub struct Host {
+    runtime: Arc<Runtime>,
+    data_dir: PathBuf,
+    plugins: BTreeMap<PluginId, Arc<Plugin>>,
+}
+
+impl Host {
+    /// Reads every `<plugins_dir>/*/plugin.toml`. Folders that fail come back as errors;
+    /// the rest load. A missing plugins folder means no plugins. Nothing is compiled yet.
+    pub fn load(config: HostConfig) -> wasmtime::Result<(Host, Vec<LoadError>)> {
+        let runtime = Runtime::new(config.limits)?;
+        let http = host_api::http_agent(config.limits.http_timeout);
+        let mut host = Host {
+            runtime,
+            data_dir: config.data_dir.clone(),
+            plugins: BTreeMap::new(),
+        };
+        let mut errors = Vec::new();
+        let mut dirs: Vec<PathBuf> = match std::fs::read_dir(&config.plugins_dir) {
+            Ok(entries) => entries
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.is_dir())
+                .collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                errors.push(LoadError {
+                    dir: config.plugins_dir.clone(),
+                    reason: e.to_string(),
+                });
+                Vec::new()
+            }
+        };
+        dirs.sort();
+        for dir in dirs {
+            match host.load_one(&dir, &config, http.clone()) {
+                Ok(()) => {}
+                Err(reason) => errors.push(LoadError { dir, reason }),
+            }
+        }
+        Ok((host, errors))
+    }
+
+    fn load_one(
+        &mut self,
+        dir: &Path,
+        config: &HostConfig,
+        http: ureq::Agent,
+    ) -> Result<(), String> {
+        let path = dir.join("plugin.toml");
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("plugin.toml: {e}"))?;
+        let manifest =
+            manifest::parse(&text, dir, &config.app_version).map_err(|e| e.to_string())?;
+        if !manifest.wasm.is_file() {
+            return Err(format!("{} is missing", manifest.wasm.display()));
+        }
+        if self.plugins.contains_key(&manifest.id) {
+            return Err(format!(
+                "{} is already loaded from another folder",
+                manifest.id
+            ));
+        }
+        let data_dir = self.data_dir.join(manifest.id.as_str());
+        let settings = match std::fs::read_to_string(data_dir.join("settings.json")) {
+            Ok(text) => settings_text(
+                serde_json::from_str(&text)
+                    .map_err(|e| format!("{}: {e}", data_dir.join("settings.json").display()))?,
+            )?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "{}".to_string(),
+            Err(e) => return Err(e.to_string()),
+        };
+        let id = manifest.id.clone();
+        let info = PluginInfo {
+            manifest,
+            data_dir,
+            http,
+        };
+        self.plugins.insert(
+            id,
+            Arc::new(Plugin::new(info, settings, self.runtime.clone())),
+        );
+        Ok(())
+    }
+
+    pub fn manifests(&self) -> impl Iterator<Item = &Manifest> {
+        self.plugins.values().map(|p| p.manifest())
+    }
+
+    pub fn manifest(&self, id: &PluginId) -> Option<&Manifest> {
+        self.plugins.get(id).map(|p| p.manifest())
+    }
+
+    /// Compiles and instantiates a plugin now, so its first real call is not the slow one.
+    pub fn warm(&self, id: &PluginId) -> Result<(), CallError> {
+        self.plugin(id)?.warm()
+    }
+
+    /// Replaces a plugin's settings (a JSON object), saves them to its `settings.json`, and
+    /// restarts it on its next call so `configure` sees them.
+    pub fn set_settings(&self, id: &PluginId, settings: serde_json::Value) -> Result<(), String> {
+        let plugin = self.plugin(id).map_err(|e| e.to_string())?;
+        let text = settings_text(settings)?;
+        let dir = &plugin.info.data_dir;
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("settings.json"), &text).map_err(|e| e.to_string())?;
+        plugin.set_settings(text);
+        Ok(())
+    }
+
+    /// Resolves `config` against the loaded plugins. Processors are asked which formats they
+    /// take (which instantiates them) and placed at the earliest stage they accept. Entries
+    /// that fail are skipped and returned; the rest form the pipeline.
+    pub fn pipeline(&self, config: &PipelineConfig) -> (Pipeline, Vec<ResolveError>) {
+        use wit::types::PixelFormat;
+        let mut pipeline = Pipeline::default();
+        let mut errors = Vec::new();
+        let lists = [
+            (World::Processor, &config.processors),
+            (World::Enricher, &config.enrichers),
+            (World::Sink, &config.sinks),
+        ];
+        for (world, steps) in lists {
+            for step in steps {
+                let plugin = match self.resolve(step, world) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        errors.push(e);
+                        continue;
+                    }
+                };
+                let s = Step {
+                    step: step.clone(),
+                    plugin,
+                };
+                match world {
+                    World::Enricher => pipeline.enrichers.push(s),
+                    World::Sink => pipeline.sinks.push(s),
+                    World::Processor => match s.plugin.accepts(&step.extension) {
+                        Ok(f) if f.contains(&PixelFormat::Yuv420p) => pipeline.yuv.push(s),
+                        Ok(f) if f.contains(&PixelFormat::Rgb8) => pipeline.rgb.push(s),
+                        Ok(_) => errors.push(ResolveError::NoFormat(step.clone())),
+                        Err(e) => errors.push(ResolveError::Call(step.clone(), e)),
+                    },
+                }
+            }
+        }
+        (pipeline, errors)
+    }
+
+    fn resolve(&self, step: &StepRef, listed_as: World) -> Result<Arc<Plugin>, ResolveError> {
+        let plugin = self
+            .plugins
+            .get(&step.plugin)
+            .ok_or_else(|| ResolveError::UnknownPlugin(step.clone()))?;
+        let m = plugin.manifest();
+        if m.extension(&step.extension).is_none() {
+            return Err(ResolveError::UnknownExtension(step.clone()));
+        }
+        if m.world != listed_as {
+            return Err(ResolveError::WrongWorld {
+                step: step.clone(),
+                listed_as,
+                is: m.world,
+            });
+        }
+        Ok(plugin.clone())
+    }
+
+    fn plugin(&self, id: &PluginId) -> Result<&Arc<Plugin>, CallError> {
+        self.plugins
+            .get(id)
+            .ok_or_else(|| CallError::Load(format!("{id} is not loaded")))
+    }
+}
+
+fn settings_text(settings: serde_json::Value) -> Result<String, String> {
+    if settings.is_object() {
+        Ok(settings.to_string())
+    } else {
+        Err("settings must be a JSON object".into())
+    }
+}
