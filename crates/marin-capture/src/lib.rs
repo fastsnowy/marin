@@ -16,9 +16,9 @@ use marin_ts::{IndexEntry, StreamIndex};
 
 pub use jiff::Timestamp;
 pub use save::{
-    DEFAULT_JPEG_QUALITY, Format, MAX_JPEG_QUALITY, MIN_JPEG_QUALITY, Meta, OutputSize,
-    SaveOptions, Saved, Sent, copy_to_clipboard, default_dir, file_name, render_with, sanitize,
-    save, save_with, send_with,
+    DEFAULT_JPEG_QUALITY, DEFAULT_SINK_TEMP_TTL, Format, MAX_JPEG_QUALITY, MIN_JPEG_QUALITY, Meta,
+    OutputSize, SaveOptions, Saved, Sent, cleanup_stale_sink_files, copy_to_clipboard, default_dir,
+    file_name, render_with, sanitize, save, save_with, send_with,
 };
 pub use template::{DEFAULT_TEMPLATE, DEFAULT_TIME_FMT, NameTemplate, TemplateError};
 

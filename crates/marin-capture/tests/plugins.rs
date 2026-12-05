@@ -169,8 +169,8 @@ fn the_yuv_processor_runs_before_rgb_conversion_and_the_rgb_one_after() {
 /// Each request's JSON body, and whether the file it names existed when it arrived.
 type Seen = Arc<Mutex<Vec<(serde_json::Value, bool)>>>;
 
-/// Answers 200 to every request and records it.
-fn mock_sink() -> (u16, Seen) {
+/// Answers 200 with `response_body` to every request and records it.
+fn mock_sink_with(response_body: &'static str) -> (u16, Seen) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -195,12 +195,20 @@ fn mock_sink() -> (u16, Seen) {
             let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
             let existed = Path::new(body["path"].as_str().unwrap()).is_file();
             record.lock().unwrap().push((body, existed));
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-                .unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
         }
     });
     (port, seen)
+}
+
+/// Answers 200 to every request and records it.
+fn mock_sink() -> (u16, Seen) {
+    mock_sink_with(r#"{"status":"success"}"#)
 }
 
 #[test]
@@ -255,7 +263,11 @@ fn enrichers_name_the_capture_and_sinks_get_the_saved_file() {
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
     let (body, existed) = &seen[0];
-    assert_eq!(body["path"], saved.path.to_str().unwrap());
+    let sent_path = Path::new(body["path"].as_str().unwrap());
+    assert_eq!(
+        std::fs::canonicalize(sent_path).unwrap(),
+        std::fs::canonicalize(&saved.path).unwrap()
+    );
     assert!(existed, "the file was on disk when the sink ran");
     assert_eq!(
         body["tags"],
@@ -309,7 +321,10 @@ fn send_with_sends_via_temp_file_and_cleans_up_without_duplicate_save() {
     let (body, existed) = &seen[0];
     assert!(existed, "temp file existed on disk while the sink ran");
     let sent_path = Path::new(body["path"].as_str().unwrap());
-    assert!(!sent_path.exists(), "temp file was removed after send");
+    assert!(
+        sent_path.is_file(),
+        "temp file stays briefly on disk so async sinks like Eagle can finish copying"
+    );
     assert!(
         body["name"]
             .as_str()
@@ -322,4 +337,43 @@ fn send_with_sends_via_temp_file_and_cleans_up_without_duplicate_save() {
         body["tags"],
         serde_json::json!(["新番組", "灯台守のマリン"])
     );
+    let _ = std::fs::remove_dir_all(sent_path.parent().unwrap());
+}
+
+#[test]
+fn eagle_sink_reports_json_error_payload_on_http_200() {
+    let frame = fixture_session_frame();
+    let (port, seen) = mock_sink_with(r#"{"status":"error","message":"ENOENT: no such file"}"#);
+    let (host, _root) = host_with("eagle-json-err", &["eagle-sink"], |t| {
+        t.replace("localhost:41595", "127.0.0.1")
+    });
+    let sink = "dev.marin.eagle-sink".to_string().try_into().unwrap();
+    let url = format!("http://127.0.0.1:{port}/api/item/addFromPath");
+    host.set_settings(&sink, serde_json::json!({ "url": url }))
+        .unwrap();
+    let config: PipelineConfig = toml::from_str(
+        r#"sinks = ["dev.marin.eagle-sink/add-from-path"]"#,
+    )
+    .unwrap();
+    let (pipeline, errors) = host.pipeline(&config);
+    assert!(errors.is_empty(), "{errors:?}");
+    let sent = send_with(
+        &frame,
+        &Meta::default(),
+        &SaveOptions::default(),
+        &pipeline,
+    )
+    .unwrap();
+    assert_eq!(sent.plugin_failures.len(), 1);
+    assert!(
+        sent.plugin_failures[0].error.to_string().contains("ENOENT"),
+        "expected ENOENT error, got: {}",
+        sent.plugin_failures[0].error
+    );
+    let seen = seen.lock().unwrap();
+    if let Some((body, _)) = seen.first()
+        && let Some(p) = body["path"].as_str().and_then(|s| Path::new(s).parent())
+    {
+        let _ = std::fs::remove_dir_all(p);
+    }
 }
