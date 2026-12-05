@@ -32,6 +32,17 @@ key() {
     -e "delay 0.2" -e "tell application \"System Events\" to key code $2" > /dev/null
 }
 
+# press <pid> <key code> <log> <pattern>: presses until one more log line matches the pattern,
+# up to 3 tries. Another app taking focus can swallow a key, so every press is confirmed.
+press() {
+  local before; before=$(grep -c "$4" "$3" || true)
+  for _ in 1 2 3; do
+    key "$1" "$2"
+    for _ in $(seq 30); do [ "$(grep -c "$4" "$3" || true)" -gt "$before" ] && return 0; sleep 0.1; done
+  done
+  echo "key code $2 got no '$4' in $3" >&2; return 1
+}
+
 # Key codes.
 K_C=8; K_SPACE=49; K_RETURN=36; K_ESCAPE=53; K_LEFT=123; K_RIGHT=124; K_DOWN=125; K_UP=126; K_PAGEUP=116; K_PAGEDOWN=121
 

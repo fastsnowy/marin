@@ -12,7 +12,7 @@ use marin_core::{Plane, VideoFrame};
 use crate::video::{Picture, fit, picture_of};
 
 /// Neighbours shown each side of the selection in the strip.
-const STRIP_SIDE: usize = 4;
+const STRIP_SIDE: usize = 3;
 /// Thumbnails take every Nth pixel: 1440x1080 becomes 360x270.
 const THUMB_STEP: usize = 4;
 /// One second at 59.94 fields per second, in 90 kHz ticks.
@@ -101,7 +101,7 @@ impl Picker {
         }
         if let Some(Ok(result)) = self.saving.as_ref().map(|rx| rx.try_recv()) {
             self.note = Some(match result {
-                Ok(path) => format!("saved and copied: {}", path.display()),
+                Ok(path) => format!("saved and copied {}", path.file_name().unwrap_or_default().to_string_lossy()),
                 Err(e) => {
                     eprintln!("marin: capture: {e}");
                     format!("save failed: {e}")
@@ -118,8 +118,8 @@ impl Picker {
             let picture = &self.thumbs[&i];
             let image = (picture.image.clone(), picture.aspect);
             div()
-                .w(px(160.))
-                .h(px(90.))
+                .w(px(128.))
+                .h(px(72.))
                 .flex_none()
                 .border_2()
                 .border_color(if i == self.selected { rgb(0x4a90e2) } else { rgb(0x202020) })
@@ -135,11 +135,13 @@ impl Picker {
         );
         div()
             .flex_1()
+            .min_w_0()
+            .overflow_hidden()
             .h_full()
             .flex()
             .flex_col()
-            .child(div().flex_1().child(image_canvas(preview)))
-            .child(div().h(px(100.)).flex_none().flex().flex_row().justify_center().items_center().gap_1().bg(rgb(0x101010)).children(thumbs))
+            .child(div().flex_1().min_h_0().child(image_canvas(preview)))
+            .child(div().h(px(84.)).flex_none().overflow_hidden().flex().flex_row().justify_center().items_center().gap_1().bg(rgb(0x101010)).children(thumbs))
             .child(div().px_2().py_1().bg(rgb(0x101010)).text_color(rgb(0xd0d0d0)).text_xs().child(status))
     }
 }

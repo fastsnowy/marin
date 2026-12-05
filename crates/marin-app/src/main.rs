@@ -171,6 +171,7 @@ impl Marin {
     fn close_capture(&mut self, window: &mut Window) {
         if let Mode::Picking(picker) = std::mem::replace(&mut self.mode, Mode::Watching) {
             picker.close(window);
+            println!("capture: closed");
         }
         self.resume();
     }
@@ -261,6 +262,7 @@ impl Render for Marin {
         let watching = picking.is_none();
         let video = div()
             .flex_1()
+            .min_w_0()
             .h_full()
             .relative()
             .flex()
