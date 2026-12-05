@@ -1,18 +1,23 @@
-//! The guide's search field: one line of text typed at its end, with IME composition (marked
-//! text) so Japanese can be entered. Enter and Esc are handled by the guide, which owns it.
+//! Single-line text input with IME composition (marked text) so Japanese can be entered.
+//! Used for the guide's search field and the settings panel's URL / folder fields.
 
 use std::ops::Range;
 
 use gpui::{
-    Bounds, Context, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Pixels, Point, Render, SharedString, UTF16Selection,
-    Window, actions, canvas, div, prelude::*, px, rgb,
+    Bounds, Context, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Pixels, Point, Render, SharedString, UTF16Selection, Window,
+    actions, canvas, div, prelude::*, px,
 };
+
+use crate::theme::{self, BODY, BORDER, FILL, R_SM, TEXT, TEXT_3};
 
 actions!(search, [Backspace]);
 
 pub struct SearchField {
     focus: FocusHandle,
     text: String,
+    placeholder: SharedString,
+    leading: Option<SharedString>,
+    width: Option<f32>,
     /// The IME composition, a byte range of `text`. Text is always typed at the end, so the
     /// caret sits after it.
     marked: Option<Range<usize>>,
@@ -20,7 +25,18 @@ pub struct SearchField {
 
 impl SearchField {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        Self { focus: cx.focus_handle(), text: String::new(), marked: None }
+        Self { focus: cx.focus_handle(), text: String::new(), placeholder: "番組を検索...".into(), leading: None, width: Some(220.), marked: None }
+    }
+
+    pub fn with_initial(text: impl Into<String>, placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
+        Self {
+            focus: cx.focus_handle(),
+            text: text.into(),
+            placeholder: placeholder.into(),
+            leading: None,
+            width: None,
+            marked: None,
+        }
     }
 
     pub fn focus_handle(&self) -> FocusHandle {
@@ -124,33 +140,49 @@ impl EntityInputHandler for SearchField {
 }
 
 impl Render for SearchField {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (committed, composing) = match &self.marked {
             Some(m) => (self.text[..m.start].to_owned(), self.text[m.clone()].to_owned()),
             None => (self.text.clone(), String::new()),
         };
+        let focused = self.focus.is_focused(window);
+        let empty = self.text.is_empty();
         let entity: Entity<Self> = cx.entity();
         let focus = self.focus.clone();
+        let focus_click = self.focus.clone();
         div()
+            .id("text-input")
             .key_context("Search")
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::backspace))
+            .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
+                window.focus(&focus_click, cx);
+            })
             .relative()
-            .w(px(220.))
-            .h(px(26.))
-            .px_2()
+            .when_some(self.width, |d, w| d.w(px(w)))
+            .when(self.width.is_none(), |d| d.w_full())
+            .h(px(30.))
+            .px(px(10.))
             .flex()
             .flex_row()
             .items_center()
-            .rounded_md()
-            .bg(rgb(0x0c0c0c))
+            .gap(px(4.))
+            .overflow_hidden()
+            .rounded(px(R_SM))
+            .bg(theme::c(FILL))
             .border_1()
-            .border_color(rgb(0x4a6fa5))
-            .text_sm()
-            .child(div().text_color(rgb(0x808080)).mr_1().child("/"))
-            .child(SharedString::from(committed))
-            .child(div().underline().child(SharedString::from(composing)))
-            .child(div().w(px(1.)).h(px(16.)).bg(rgb(0xf0f0f0)))
+            .border_color(theme::c(if focused { theme::ACCENT } else { BORDER }))
+            .text_size(px(BODY))
+            .text_color(theme::c(TEXT))
+            .cursor_text()
+            .children(self.leading.clone().map(|l| div().text_color(theme::c(TEXT_3)).child(l)))
+            .when(empty && !focused, |d| d.child(div().text_color(theme::c(TEXT_3)).truncate().child(self.placeholder.clone())))
+            .when(!empty || focused, |d| {
+                d.child(SharedString::from(committed))
+                    .child(div().underline().child(SharedString::from(composing)))
+                    .when(focused, |d| d.child(div().w(px(1.5)).h(px(15.)).bg(theme::c(TEXT))))
+                    .when(empty && focused, |d| d.child(div().text_color(theme::c(TEXT_3)).truncate().child(self.placeholder.clone())))
+            })
             .child(
                 canvas(|_, _, _| {}, move |bounds, (), window, cx| window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx))
                     .absolute()

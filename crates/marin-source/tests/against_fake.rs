@@ -41,6 +41,19 @@ async fn services_parse_with_channels_and_consistent_ids() {
 }
 
 #[tokio::test]
+async fn services_with_logo_data_serve_a_png_logo() {
+    let client = spawn_fake().await;
+    let service = client.services().await.unwrap().remove(0);
+    assert!(service.has_logo_data);
+    let png = client.logo(service.id).await.unwrap();
+    assert_eq!(&png[1..4], b"PNG");
+    assert!(matches!(
+        client.logo(marin_source::ServiceItemId(1)).await,
+        Err(marin_source::Error::Status { .. })
+    ));
+}
+
+#[tokio::test]
 async fn programs_of_every_service_come_in_one_request() {
     let client = spawn_fake().await;
     let services = client.services().await.unwrap();

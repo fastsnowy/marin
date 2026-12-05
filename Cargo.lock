@@ -1781,6 +1781,7 @@ dependencies = [
  "bytes",
  "clap",
  "futures-util",
+ "png",
  "serde",
  "serde_json",
  "tokio",
@@ -3589,8 +3590,13 @@ dependencies = [
  "marin-core",
  "marin-guide",
  "marin-media",
+ "marin-plugin-host",
  "marin-source",
+ "objc2-app-kit 0.3.2",
+ "serde",
+ "serde_json",
  "tokio",
+ "windows 0.62.2",
  "yuvutils-rs",
 ]
 

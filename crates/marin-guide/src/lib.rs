@@ -12,6 +12,10 @@ use marin_source::{
     Event, EventData, EventType, NetworkId, Program, ProgramId, Service, ServiceItemId,
 };
 
+mod filter;
+
+pub use filter::{Band, Filter, Genre, GenreSet, Preset};
+
 /// Unix time in milliseconds, as Mirakurun sends it.
 pub type Millis = i64;
 
@@ -27,15 +31,6 @@ pub struct Guide {
 pub struct NowNext<'a> {
     pub now: Option<&'a Program>,
     pub next: Option<&'a Program>,
-}
-
-/// Which programmes a search matches.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Filter<'a> {
-    /// Matched against the name, ignoring ASCII case and full-width/half-width differences.
-    /// Empty matches every name.
-    pub text: &'a str,
-    pub anime_only: bool,
 }
 
 impl Guide {
@@ -136,25 +131,26 @@ impl Guide {
         self.programs(service_of(id)).iter().find(|p| p.id == id)
     }
 
-    /// The next programme matching `filter` that has not ended by `from`, in order of start time
-    /// and then of service. With `after`, the first match after that programme, wrapping around
-    /// to the first match when there is none after it.
+    /// The next programme in the filter's band that matches it and has not ended by `from`, in
+    /// order of start time and then of service. With `after`, the first match after that
+    /// programme, wrapping around to the first match when there is none after it.
     pub fn search(
         &self,
-        filter: Filter,
+        filter: &Filter,
         from: Millis,
         after: Option<ProgramId>,
     ) -> Option<&Program> {
-        let needle = fold(filter.text);
         let key = |p: &Program| (p.start_at, self.column[&p.service_item_id()]);
         let after = after.and_then(|id| self.find(id)).map(key);
         let mut first = None;
         let mut next = None;
-        for p in self.programs.iter().flatten() {
-            if p.end_at() <= from || (filter.anime_only && !p.is_anime()) {
-                continue;
-            }
-            if !needle.is_empty() && !p.name.as_deref().is_some_and(|n| fold(n).contains(&needle)) {
+        let band = self
+            .services
+            .iter()
+            .zip(&self.programs)
+            .filter(|(s, _)| Band::of(s) == filter.band);
+        for p in band.flat_map(|(_, list)| list) {
+            if p.end_at() <= from || !filter.matches(p, from) {
                 continue;
             }
             let k = key(p);

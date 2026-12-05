@@ -1,0 +1,521 @@
+//! Frameless player overlay: hover top bar, bottom playback/timeshift/volume bar, and the
+//! right-side channel drawer with service logos and programme progress.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use gpui::{
+    AnyElement, Bounds, Context, Corners, FontWeight, MouseButton, Pixels, RenderImage, SharedString, Window, WindowControlArea, canvas, div,
+    prelude::*, px,
+};
+use marin_guide::Band;
+
+use crate::icons::Icon;
+use crate::jst::{self, now_ms};
+use crate::model::Playback;
+use crate::theme::{self, ACCENT, BODY, BORDER, CAPTION, FILL, FILL_ACTIVE, FILL_HOVER, LIVE, R_MD, R_SM, SMALL, TEXT, TEXT_2, TEXT_3, TITLE};
+use crate::timeshift::{self, Goal, Timeline};
+use crate::{GuideState, Marin, Origin};
+
+const DRAWER_W: f32 = 310.;
+/// Left padding on macOS to clear the traffic-light window buttons in a frameless titlebar.
+const TRAFFIC_LIGHT_PAD: f32 = if cfg!(target_os = "macos") { 78. } else { 16. };
+
+impl Marin {
+    /// Hover top and bottom bars, faded by `Chrome::opacity`.
+    pub fn render_chrome(&self, now: Instant, timeline: Option<Timeline>, fullscreen: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let opacity = self.chrome.opacity(now);
+        if opacity <= 0.01 {
+            return None;
+        }
+        let top = self.render_top_bar(cx);
+        let bottom = self.render_bottom_bar(timeline, fullscreen, cx);
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .opacity(opacity)
+                .flex()
+                .flex_col()
+                .justify_between()
+                .child(top)
+                .child(bottom)
+                .into_any_element(),
+        )
+    }
+
+    fn render_top_bar(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let now = now_ms();
+        let (logo, title, subtitle) = match &self.origin {
+            Origin::File(path) => (
+                None,
+                path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "ファイル再生".into()),
+                String::new(),
+            ),
+            Origin::Mirakurun(live) => {
+                let logo = self.logos.get(live.service.id);
+                let on = live.guide.now_next(live.service.id, now);
+                let sub = match (on.now, &live.guide_state) {
+                    (Some(p), _) => format!(
+                        "{}–{}  {}  (残り{}分)",
+                        jst::hhmm(p.start_at),
+                        jst::hhmm(p.end_at()),
+                        p.name.as_deref().unwrap_or("(番組名なし)"),
+                        jst::minutes_left(now, p.end_at())
+                    ),
+                    (None, GuideState::Loading) => "番組情報を読み込み中...".into(),
+                    (None, GuideState::Failed(e)) => format!("番組情報エラー: {e}"),
+                    (None, GuideState::Ready) => "番組情報なし".into(),
+                };
+                (logo, live.service.name.clone(), sub)
+            }
+        };
+
+        div()
+            .id("top-bar")
+            .flex_none()
+            .h(px(56.))
+            .pl(px(TRAFFIC_LIGHT_PAD))
+            .pr(px(16.))
+            .bg(theme::c(0x0B0C10CC))
+            .border_b_1()
+            .border_color(theme::c(0xFFFFFF0D))
+            .window_control_area(WindowControlArea::Drag)
+            .on_hover(cx.listener(|this, hovered, _, _| {
+                this.hover_controls = *hovered;
+            }))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(12.))
+            .children(logo.map(|img| logo_box(img, 36., 22.)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .child(div().text_size(px(BODY)).font_weight(FontWeight::SEMIBOLD).text_color(theme::c(TEXT)).truncate().child(title))
+                    .when(!subtitle.is_empty(), |d| {
+                        d.child(div().text_size(px(SMALL)).text_color(theme::c(TEXT_2)).truncate().child(subtitle))
+                    }),
+            )
+            .when_some(self.status.clone(), |d, s| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .px(px(10.))
+                        .py(px(4.))
+                        .rounded_full()
+                        .bg(theme::c(FILL))
+                        .text_size(px(CAPTION))
+                        .text_color(theme::c(TEXT_2))
+                        .child(s),
+                )
+            })
+    }
+
+    fn render_bottom_bar(&self, timeline: Option<Timeline>, fullscreen: bool, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let paused = self.tuned.as_ref().is_some_and(|t| t.head.player.is_paused());
+        let is_live_source = self.tuned.as_ref().is_some_and(|t| t.live);
+        let at_live = self.tuned.as_ref().is_none_or(|t| t.head.mode == Playback::Live);
+        let has_mirakurun = matches!(self.origin, Origin::Mirakurun(_));
+
+        let seek_bar = self.render_seek_bar(timeline, cx);
+
+        let live_pill = if is_live_source {
+            let label: SharedString = if at_live {
+                "LIVE".into()
+            } else {
+                let behind = timeline.map(|t| timeshift::behind_label(t.behind())).unwrap_or_else(|| "-0:00".into());
+                format!("LIVE に戻る ({behind})").into()
+            };
+            Some(
+                div()
+                    .id("live-pill")
+                    .flex_none()
+                    .h(px(26.))
+                    .px(px(10.))
+                    .rounded_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .text_size(px(CAPTION))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .when(at_live, |d| d.bg(theme::c(0xFF453A2E)).text_color(theme::c(TEXT)))
+                    .when(!at_live, |d| d.bg(theme::c(FILL)).text_color(theme::c(TEXT_2)).hover(|d| d.bg(theme::c(FILL_HOVER)).text_color(theme::c(TEXT))))
+                    .on_click(cx.listener(|this, _, _, _| {
+                        this.seek_timeshift(Goal::Live);
+                    }))
+                    .child(div().size(px(7.)).rounded_full().bg(theme::c(if at_live { LIVE } else { TEXT_3 })))
+                    .child(label),
+            )
+        } else {
+            None
+        };
+
+        let vol = if self.settings.muted { 0.0 } else { self.settings.volume };
+        let vol_icon = if self.settings.muted || vol <= 0.001 {
+            Icon::Muted
+        } else if vol < 0.5 {
+            Icon::VolumeLow
+        } else {
+            Icon::Volume
+        };
+
+        let volume_bounds = self.volume_bounds.clone();
+        let volume_slider = div()
+            .id("volume-slider")
+            .w(px(76.))
+            .h(px(28.))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &gpui::MouseDownEvent, _, _| {
+                this.dragging_volume = true;
+                this.set_volume_from_x(ev.position.x);
+            }))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(4.))
+                    .rounded_full()
+                    .bg(theme::c(0xFFFFFF2E))
+                    .child(div().h_full().w(gpui::relative(vol.clamp(0.0, 1.0))).rounded_full().bg(theme::c(TEXT)))
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, (), _, _| {
+                                volume_bounds.set(Some(bounds));
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    ),
+            );
+
+        let left_controls = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .child(theme::icon_button("btn-play", if paused { Icon::Play } else { Icon::Pause }, 34.).on_click(cx.listener(|this, _, _, _| {
+                this.toggle_pause();
+            })))
+            .child(theme::icon_button("btn-back10", Icon::Back, 30.).on_click(cx.listener(|this, _, _, _| {
+                this.seek_relative(-10 * timeshift::SECOND);
+            })))
+            .child(theme::icon_button("btn-fwd10", Icon::Forward, 30.).on_click(cx.listener(|this, _, _, _| {
+                this.seek_relative(10 * timeshift::SECOND);
+            })))
+            .children(live_pill)
+            .child(div().w(px(6.)))
+            .child(theme::icon_button("btn-mute", vol_icon, 30.).on_click(cx.listener(|this, _, _, _| {
+                this.toggle_mute();
+            })))
+            .child(volume_slider);
+
+        let right_controls = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .when(has_mirakurun, |d| {
+                d.child(
+                    theme::icon_button("btn-channels", Icon::Channels, 32.)
+                        .when(self.channels_open, |b| b.bg(theme::c(FILL_ACTIVE)))
+                        .on_click(cx.listener(|this, _, _, _| {
+                            this.channels_open = !this.channels_open;
+                            if this.channels_open {
+                                this.settings_panel = None;
+                            }
+                        })),
+                )
+                .child(theme::icon_button("btn-guide", Icon::Guide, 32.).on_click(cx.listener(|this, _, window, _| {
+                    this.open_guide(window);
+                })))
+            })
+            .child(theme::icon_button("btn-capture", Icon::Camera, 32.).on_click(cx.listener(|this, _, _, _| {
+                this.capture();
+            })))
+            .child(theme::icon_button("btn-settings", Icon::Settings, 32.).on_click(cx.listener(|this, _, _, cx| {
+                this.open_settings(cx);
+            })))
+            .child(
+                theme::icon_button("btn-fullscreen", if fullscreen { Icon::Minimize } else { Icon::Maximize }, 32.).on_click(cx.listener(|_, _, window, _| {
+                    window.toggle_fullscreen();
+                })),
+            );
+
+        div()
+            .id("bottom-bar")
+            .flex_none()
+            .px(px(16.))
+            .pt(px(8.))
+            .pb(px(12.))
+            .bg(theme::c(0x0B0C10D8))
+            .border_t_1()
+            .border_color(theme::c(0xFFFFFF0D))
+            .on_hover(cx.listener(|this, hovered, _, _| {
+                this.hover_controls = *hovered;
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .children(seek_bar)
+            .child(div().flex().flex_row().items_center().justify_between().child(left_controls).child(right_controls))
+    }
+
+    fn render_seek_bar(&self, timeline: Option<Timeline>, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+        let t = timeline?;
+        let oldest_frac = t.fraction(t.oldest);
+        let at_frac = self.scrub_fraction.unwrap_or_else(|| t.fraction(t.at));
+        let seek_bounds = self.seek_bounds.clone();
+        Some(
+            div()
+                .id("seek-bar")
+                .w_full()
+                .h(px(18.))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &gpui::MouseDownEvent, _, _| {
+                    this.dragging_seek = true;
+                    this.update_scrub_from_x(ev.position.x);
+                }))
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(px(4.))
+                        .rounded_full()
+                        .bg(theme::c(0xFFFFFF20))
+                        // Buffered span
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(gpui::relative(oldest_frac))
+                                .right_0()
+                                .rounded_full()
+                                .bg(theme::c(0xFFFFFF38)),
+                        )
+                        // Played portion inside buffered span
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(gpui::relative(oldest_frac))
+                                .w(gpui::relative((at_frac - oldest_frac).max(0.0)))
+                                .rounded_full()
+                                .bg(theme::c(ACCENT)),
+                        )
+                        // Thumb dot
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(-4.))
+                                .left(gpui::relative(at_frac))
+                                .ml(px(-6.))
+                                .size(px(12.))
+                                .rounded_full()
+                                .bg(theme::c(0xFFFFFFFF))
+                                .shadow(vec![theme::shadow(0x00000080, 1., 4.)]),
+                        )
+                        .child(
+                            canvas(
+                                |_, _, _| {},
+                                move |bounds, (), _, _| {
+                                    seek_bounds.set(Some(bounds));
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        ),
+                ),
+        )
+    }
+
+    /// Right-sliding channel panel with logos, current programme, and progress bar.
+    pub fn render_channel_drawer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.channels_open {
+            return None;
+        }
+        let Origin::Mirakurun(live) = &self.origin else { return None };
+        let now = now_ms();
+        let band = self.channel_band;
+
+        let band_tabs = theme::segmented(Band::ALL.into_iter().map(|b| {
+            (
+                div()
+                    .id(("ch-band", b as usize))
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        this.channel_band = b;
+                    }))
+                    .child(b.label()),
+                b == band,
+            )
+        }));
+
+        let rows = live
+            .guide
+            .services()
+            .iter()
+            .filter(|s| Band::of(s) == band)
+            .enumerate()
+            .map(|(i, service)| {
+                let selected = service.id == live.service.id;
+                let logo = self.logos.get(service.id);
+                let on = live.guide.now_next(service.id, now).now;
+                let prog_name: SharedString = on.and_then(|p| p.name.clone()).unwrap_or_default().into();
+                let progress = on.map(|p| {
+                    let dur = (p.end_at() - p.start_at).max(1) as f32;
+                    ((now - p.start_at) as f32 / dur).clamp(0.0, 1.0)
+                });
+                let target = service.clone();
+                div()
+                    .id(("ch-row", i))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(R_MD))
+                    .cursor_pointer()
+                    .when(selected, |d| d.bg(theme::c(theme::ACCENT_SOFT)).border_1().border_color(theme::c(0x3DB2FF66)))
+                    .when(!selected, |d| d.hover(|d| d.bg(theme::c(FILL_HOVER))))
+                    .on_click(cx.listener(move |this, _, window, _| {
+                        this.select_service(target.clone(), window);
+                    }))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.))
+                            .children(logo.map(|img| logo_box(img, 36., 22.)))
+                            .when(self.logos.get(service.id).is_none(), |d| {
+                                d.child(
+                                    div()
+                                        .w(px(36.))
+                                        .h(px(22.))
+                                        .flex_none()
+                                        .rounded(px(4.))
+                                        .bg(theme::c(FILL))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(theme::icon(Icon::Channels, 12., TEXT_3)),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(BODY))
+                                            .font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                            .text_color(theme::c(TEXT))
+                                            .truncate()
+                                            .child(SharedString::from(service.name.clone())),
+                                    )
+                                    .when(!prog_name.is_empty(), |d| {
+                                        d.child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_2)).truncate().child(prog_name))
+                                    }),
+                            ),
+                    )
+                    .when_some(progress, |d, frac| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .h(px(2.5))
+                                .rounded_full()
+                                .bg(theme::c(0xFFFFFF1A))
+                                .child(div().h_full().w(gpui::relative(frac)).rounded_full().bg(theme::c(if selected { ACCENT } else { TEXT_3 }))),
+                        )
+                    })
+            });
+
+        Some(
+            theme::panel()
+                .id("channel-drawer")
+                .absolute()
+                .top(px(64.))
+                .right(px(12.))
+                .bottom(px(88.))
+                .w(px(DRAWER_W))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .on_hover(cx.listener(|this, hovered, _, _| {
+                    this.hover_controls = *hovered;
+                }))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(14.))
+                        .py(px(12.))
+                        .border_b_1()
+                        .border_color(theme::c(BORDER))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(div().text_size(px(TITLE)).font_weight(FontWeight::SEMIBOLD).child("チャンネル"))
+                                .child(theme::icon_button("ch-close", Icon::Close, 28.).on_click(cx.listener(|this, _, _, _| {
+                                    this.channels_open = false;
+                                }))),
+                        )
+                        .child(band_tabs),
+                )
+                .child(
+                    div()
+                        .id("ch-list")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .p(px(8.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .children(rows),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+pub fn logo_box(image: Arc<RenderImage>, w: f32, h: f32) -> gpui::Div {
+    div()
+        .w(px(w))
+        .h(px(h))
+        .flex_none()
+        .rounded(px(R_SM - 2.))
+        .overflow_hidden()
+        .bg(theme::c(0xFFFFFF10))
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds: Bounds<Pixels>, (), window: &mut Window, _| {
+                    let _ = window.paint_image(bounds, bounds, Corners::default(), image.clone(), 0, false);
+                },
+            )
+            .size_full(),
+        )
+}

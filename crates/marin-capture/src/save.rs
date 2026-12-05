@@ -16,6 +16,35 @@ use crate::Error;
 
 /// Capture output size: broadcast HD at square pixels.
 const SIZE: (u32, u32) = (1920, 1080);
+/// JPEG quality. High enough that line art shows no ringing at 1:1.
+const JPEG_QUALITY: u8 = 95;
+
+/// The file format of a saved capture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Format {
+    /// Lossless, with the capture metadata in an iTXt chunk.
+    #[default]
+    Png,
+    /// Smaller files at quality 95 (4:4:4). JPEG has no place for the metadata, so it is left
+    /// out; sinks still receive it.
+    Jpeg,
+}
+
+impl Format {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Format::Png => "png",
+            Format::Jpeg => "jpg",
+        }
+    }
+
+    pub fn mime(self) -> &'static str {
+        match self {
+            Format::Png => "image/png",
+            Format::Jpeg => "image/jpeg",
+        }
+    }
+}
 
 /// What is known about a capture besides its pixels.
 #[derive(Clone, Debug, Default)]
@@ -67,9 +96,9 @@ fn jst() -> TimeZone {
     TimeZone::fixed(Offset::constant(9))
 }
 
-/// `{title}/{title}_{time:%Y%m%d_%H%M%S}_{pts_ms}.png`, relative to the output folder. The time
-/// is the broadcast time when known, else `captured`.
-pub fn file_name(meta: &Meta, pts: Pts90k, captured: Timestamp) -> PathBuf {
+/// `{title}/{title}_{time:%Y%m%d_%H%M%S}_{pts_ms}.{ext}`, relative to the output folder. The
+/// time is the broadcast time when known, else `captured`.
+pub fn file_name(meta: &Meta, pts: Pts90k, captured: Timestamp, format: Format) -> PathBuf {
     let title = meta.title();
     let time = meta
         .broadcast_time
@@ -78,13 +107,13 @@ pub fn file_name(meta: &Meta, pts: Pts90k, captured: Timestamp) -> PathBuf {
         .strftime("%Y%m%d_%H%M%S")
         .to_string();
     let pts_ms = pts.ticks() / (Pts90k::HZ / 1000);
-    PathBuf::from(&title).join(format!("{title}_{time}_{pts_ms}.png"))
+    PathBuf::from(&title).join(format!("{title}_{time}_{pts_ms}.{}", format.extension()))
 }
 
 /// Renders `frame` at 1920x1080 through marin-image and writes it under `dir` as a PNG whose
 /// iTXt chunk `marin` holds the metadata as JSON.
 pub fn save(frame: &VideoFrame, meta: &Meta, dir: &Path) -> Result<Saved, Error> {
-    save_with(frame, meta, dir, &Pipeline::default())
+    save_with(frame, meta, dir, Format::Png, &Pipeline::default())
 }
 
 /// [`save`] with plugins, in this order:
@@ -93,7 +122,7 @@ pub fn save(frame: &VideoFrame, meta: &Meta, dir: &Path) -> Result<Saved, Error>
 /// 2. yuv420p processors run on the decoded frame;
 /// 3. the frame is converted to RGB and resized to 1920x1080;
 /// 4. rgb8 processors run on that image;
-/// 5. the PNG is written;
+/// 5. the file is written in `format`;
 /// 6. sinks receive the written file and its metadata.
 ///
 /// A failing plugin step is skipped and reported in [`Saved::plugin_failures`]; only I/O and
@@ -102,6 +131,7 @@ pub fn save_with(
     frame: &VideoFrame,
     meta: &Meta,
     dir: &Path,
+    format: Format,
     pipeline: &Pipeline,
 ) -> Result<Saved, Error> {
     let mut failures = Vec::new();
@@ -122,28 +152,12 @@ pub fn save_with(
         }
     }
 
-    let filtered;
-    let frame = if pipeline.has_yuv_processors() {
-        let mut f = frame.clone();
-        failures.extend(pipeline.process_yuv(&mut f));
-        filtered = f;
-        &filtered
-    } else {
-        frame
-    };
-    let mut image = marin_image::render(
-        frame,
-        &RenderOptions {
-            crop: None,
-            size: Some(SIZE),
-        },
-    )
-    .map_err(Error::Image)?;
-    failures.extend(pipeline.process_rgb(&mut image));
+    let (image, failed) = render_with(frame, pipeline)?;
+    failures.extend(failed);
 
     let captured = Timestamp::now();
-    let path =
-        std::path::absolute(dir.join(file_name(&meta, frame.pts, captured))).map_err(Error::Io)?;
+    let path = std::path::absolute(dir.join(file_name(&meta, frame.pts, captured, format)))
+        .map_err(Error::Io)?;
     let json = json!({
         "format": "marin-capture/1",
         "work": meta.work,
@@ -159,14 +173,18 @@ pub fn save_with(
         "source_size": [frame.width, frame.height],
         "deinterlace": "bwdif send_field",
     });
-    let png = marin_image::encode_png(&image, &json.to_string()).map_err(Error::Image)?;
+    let data = match format {
+        Format::Png => marin_image::encode_png(&image, &json.to_string()),
+        Format::Jpeg => marin_image::encode_jpeg(&image, JPEG_QUALITY),
+    }
+    .map_err(Error::Image)?;
     std::fs::create_dir_all(path.parent().expect("file_name has a folder")).map_err(Error::Io)?;
-    std::fs::write(&path, &png).map_err(Error::Io)?;
+    std::fs::write(&path, &data).map_err(Error::Io)?;
 
     failures.extend(pipeline.send(&Capture {
         path: path.to_string_lossy().into_owned(),
-        mime: "image/png".into(),
-        data: png,
+        mime: format.mime().into(),
+        data,
         meta: CaptureMeta {
             work: meta.work.clone(),
             episode: meta.episode.clone(),
@@ -187,6 +205,34 @@ pub fn save_with(
         meta,
         plugin_failures: failures,
     })
+}
+
+/// Steps 2 to 4 of [`save_with`]: the 1920x1080 image a save would write, for copying it
+/// without saving. Failed processors are skipped and returned.
+pub fn render_with(
+    frame: &VideoFrame,
+    pipeline: &Pipeline,
+) -> Result<(RgbImage, Vec<Failure>), Error> {
+    let mut failures = Vec::new();
+    let filtered;
+    let frame = if pipeline.has_yuv_processors() {
+        let mut f = frame.clone();
+        failures.extend(pipeline.process_yuv(&mut f));
+        filtered = f;
+        &filtered
+    } else {
+        frame
+    };
+    let mut image = marin_image::render(
+        frame,
+        &RenderOptions {
+            crop: None,
+            size: Some(SIZE),
+        },
+    )
+    .map_err(Error::Image)?;
+    failures.extend(pipeline.process_rgb(&mut image));
+    Ok((image, failures))
 }
 
 /// RFC 3339 in JST with milliseconds.
@@ -249,7 +295,12 @@ mod tests {
             broadcast_time: Some("2026-12-05T12:00:01.5Z".parse().unwrap()),
             ..Meta::default()
         };
-        let name = file_name(&meta, Pts90k::new(900_090), Timestamp::UNIX_EPOCH);
+        let name = file_name(
+            &meta,
+            Pts90k::new(900_090),
+            Timestamp::UNIX_EPOCH,
+            Format::Png,
+        );
         assert_eq!(
             name,
             PathBuf::from(
@@ -266,12 +317,12 @@ mod tests {
         };
         let captured: Timestamp = "2026-12-05T00:00:00Z".parse().unwrap();
         assert_eq!(
-            file_name(&meta, Pts90k::new(90), captured),
+            file_name(&meta, Pts90k::new(90), captured, Format::Png),
             PathBuf::from("BS_CS_ 1/BS_CS_ 1_20261205_090000_1.png")
         );
         assert_eq!(
-            file_name(&Meta::default(), Pts90k::new(0), captured),
-            PathBuf::from("marin/marin_20261205_090000_0.png")
+            file_name(&Meta::default(), Pts90k::new(0), captured, Format::Jpeg),
+            PathBuf::from("marin/marin_20261205_090000_0.jpg")
         );
     }
 }

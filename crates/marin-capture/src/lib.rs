@@ -13,7 +13,9 @@ use marin_buffer::{AtEnd, ReadError, RingBuffer};
 use marin_core::{Pts90k, VideoFrame};
 use marin_ts::{IndexEntry, StreamIndex};
 
-pub use save::{Meta, Saved, copy_to_clipboard, default_dir, file_name, save, save_with};
+pub use save::{
+    Format, Meta, Saved, copy_to_clipboard, default_dir, file_name, render_with, save, save_with,
+};
 
 /// The frame to capture.
 #[derive(Clone, Copy, Debug)]

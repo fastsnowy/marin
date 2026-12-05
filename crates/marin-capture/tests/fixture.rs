@@ -7,7 +7,8 @@ use std::process::Command;
 use std::time::Duration;
 
 use marin_buffer::{RingBuffer, Writer};
-use marin_capture::{Error, Meta, Session, Target, file_name, open_session, save};
+use marin_capture::{Error, Format, Meta, Session, Target, file_name, open_session, save, save_with};
+use marin_plugin_host::Pipeline;
 use marin_core::{Pts90k, VideoFrame};
 use marin_ts::PACKET_LEN;
 
@@ -219,6 +220,18 @@ fn saving_writes_ffmpegs_1920_render_of_the_field_with_its_metadata() {
     );
     assert!(expected >= 45.0);
     assert!(previous < expected - 3.0 && next < expected - 3.0);
+
+    let jpeg = save_with(
+        &s.frames[s.selected],
+        &saved.meta,
+        &dir,
+        Format::Jpeg,
+        &Pipeline::default(),
+    )
+    .unwrap();
+    assert_eq!(jpeg.path.extension().unwrap(), "jpg");
+    let bytes = std::fs::read(&jpeg.path).unwrap();
+    assert_eq!(bytes[..3], [0xFF, 0xD8, 0xFF]);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -296,7 +309,7 @@ fn a_stream_with_a_tot_dates_the_field_and_names_the_file_by_it() {
         broadcast_time: Some(time),
         ..Meta::default()
     };
-    let name = file_name(&meta, target, jiff::Timestamp::UNIX_EPOCH);
+    let name = file_name(&meta, target, jiff::Timestamp::UNIX_EPOCH, marin_capture::Format::Png);
     let want = format!("マリンテレビ_20261205_210005_{}.png", target.ticks() / 90);
     assert_eq!(name.file_name().unwrap().to_str().unwrap(), want);
 }

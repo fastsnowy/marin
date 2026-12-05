@@ -22,7 +22,7 @@ use std::fmt;
 use std::io::{self, Read};
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -97,6 +97,8 @@ struct Counters {
 pub(crate) struct Shared<T> {
     stop: Arc<AtomicBool>,
     paused: AtomicBool,
+    /// Output gain as `f32` bits: 0 is silent, 1 plays the samples as decoded.
+    volume: AtomicU32,
     /// Set once the UI has taken the first frame, so the clock starts when the window shows it
     /// rather than while the window is still opening.
     viewer_ready: AtomicBool,
@@ -127,6 +129,7 @@ impl<T: Send + 'static> Player<T> {
         let shared = Arc::new(Shared {
             stop,
             paused: AtomicBool::new(false),
+            volume: AtomicU32::new(1f32.to_bits()),
             viewer_ready: AtomicBool::new(false),
             startup,
             packets: PacketQueue::default(),
@@ -156,6 +159,11 @@ impl<T> Player<T> {
 
     pub fn is_paused(&self) -> bool {
         self.shared.paused.load(Ordering::Relaxed)
+    }
+
+    /// Output gain, clamped to 0..=1. Takes effect on the next audio callback.
+    pub fn set_volume(&self, volume: f32) {
+        self.shared.volume.store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 
     /// PTS of the audio sample being heard now. `None` until playback starts.

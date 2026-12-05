@@ -102,6 +102,17 @@ impl Client {
         self.get_json(self.base.endpoint("programs")).await
     }
 
+    /// The service's logo as Mirakurun stores it: a PNG, usually 64x36. Only services with
+    /// `has_logo_data` have one.
+    pub async fn logo(&self, service: ServiceItemId) -> Result<Bytes> {
+        let url = self.base.endpoint(&format!("services/{service}/logo"));
+        let response = send(self.http.get(url.clone()), &url).await?;
+        response
+            .bytes()
+            .await
+            .map_err(|source| Error::Body { url, source })
+    }
+
     pub async fn tuners(&self) -> Result<Vec<TunerDevice>> {
         self.get_json(self.base.endpoint("tuners")).await
     }

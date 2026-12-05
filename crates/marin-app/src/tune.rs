@@ -1,11 +1,14 @@
-//! A tuned source: a receive thread fills a ring buffer, and the player follows the buffer.
-//! Files go through the buffer too, so capture reads the same way for both.
+//! A tuned source: a receive thread fills a ring buffer, and a playhead plays from it. Files go
+//! through the buffer too, so capture and timeshift read the same way for both.
+//!
+//! Timeshift replaces the playhead: a new player opens on the buffer at a keyframe, while the
+//! receive thread keeps writing. The old player plays on until the new one has opened.
 
 use std::io::Read;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -14,6 +17,7 @@ use marin_buffer::{AtEnd, RingBuffer, Writer};
 use marin_media::{Mark, Player, Startup};
 use marin_source::{Client, Service};
 
+use crate::model::Playback;
 use crate::video::{Picture, picture_of};
 
 /// About 1 GiB: eight minutes of terrestrial HD. The file is sparse until written.
@@ -36,11 +40,32 @@ impl Source {
     }
 }
 
-pub struct Tuned {
-    pub buffer: RingBuffer,
+/// A player reading the buffer from some offset on.
+pub struct Playhead {
     pub player: Player<Picture>,
     /// The buffer offset the player has read up to. Every frame on screen was read before it.
     pub read_position: Arc<AtomicU64>,
+    pub mode: Playback,
+}
+
+impl Playhead {
+    /// Opens a player on the buffer at `at`, which should be a keyframe. Blocks until the player
+    /// has read the PMT, which the buffer prepends to a stream opened past offset 0.
+    pub fn open(buffer: &RingBuffer, at: u64, mode: Playback, startup: Startup) -> Result<Self, String> {
+        let stream = buffer.stream(at, AtEnd::Follow).map_err(|e| format!("buffer: {e}"))?;
+        let read_position = stream.position();
+        let player = Player::open(stream, startup, |frame| picture_of(&frame)).map_err(|e| format!("player: {e}"))?;
+        Ok(Playhead { player, read_position, mode })
+    }
+}
+
+pub struct Tuned {
+    pub buffer: RingBuffer,
+    pub head: Playhead,
+    /// Whether the source has a live edge to return to. A file is pumped in as it is read.
+    pub live: bool,
+    /// The read position the file pump paces itself by: the current playhead's.
+    pace: Arc<Mutex<Arc<AtomicU64>>>,
     _receiver: Receiver,
 }
 
@@ -56,15 +81,17 @@ impl Tuned {
         let (writer, buffer) = marin_buffer::create(&std::env::temp_dir().join(name), packets).map_err(|e| format!("buffer: {e}"))?;
         let stream = buffer.stream(0, AtEnd::Follow).map_err(|e| format!("buffer: {e}"))?;
         let read_position = stream.position();
+        let pace = Arc::new(Mutex::new(read_position.clone()));
         let stop = Arc::new(AtomicBool::new(false));
         let describe = source.describe();
+        let live = matches!(source, Source::Mirakurun { .. });
         let thread = {
-            let (stop, read_position, startup) = (stop.clone(), read_position.clone(), startup.clone());
+            let (stop, pace, startup) = (stop.clone(), pace.clone(), startup.clone());
             std::thread::Builder::new()
                 .name("marin-receive".into())
                 .spawn(move || {
                     let result = match &source {
-                        Source::File(path) => pump_file(path, writer, &stop, &read_position),
+                        Source::File(path) => pump_file(path, writer, &stop, &pace),
                         Source::Mirakurun { client, service } => receive_stream(client, service, writer, &stop, &startup),
                     };
                     if let Err(e) = result {
@@ -77,7 +104,13 @@ impl Tuned {
         let receiver = Receiver { stop, thread: Some(thread) };
         let player = Player::open(stream, startup, |frame| picture_of(&frame)).map_err(|e| format!("player: {e}"))?;
         println!("tune: {describe} opened in {} ms", started.elapsed().as_millis());
-        Ok(Tuned { buffer, player, read_position, _receiver: receiver })
+        Ok(Tuned { buffer, head: Playhead { player, read_position, mode: Playback::Live }, live, pace, _receiver: receiver })
+    }
+
+    /// Swaps in a playhead opened on this buffer; the old player stops as it drops.
+    pub fn replace_head(&mut self, head: Playhead) {
+        *self.pace.lock().unwrap_or_else(PoisonError::into_inner) = head.read_position.clone();
+        self.head = head;
     }
 }
 
@@ -98,13 +131,14 @@ impl Drop for Receiver {
 }
 
 /// Copies the file into the buffer as the player reads it, at most half the buffer ahead, so the
-/// half behind the player stays available for capture.
-fn pump_file(path: &std::path::Path, mut writer: Writer, stop: &AtomicBool, read_position: &AtomicU64) -> Result<(), String> {
+/// half behind the player stays available for capture and rewinding.
+fn pump_file(path: &std::path::Path, mut writer: Writer, stop: &AtomicBool, pace: &Mutex<Arc<AtomicU64>>) -> Result<(), String> {
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let buffer = writer.buffer();
     let mut chunk = vec![0; 188 * 1024];
     while !stop.load(Ordering::Acquire) {
-        if buffer.retained().end.saturating_sub(read_position.load(Ordering::Acquire)) > buffer.capacity() / 2 {
+        let read = pace.lock().unwrap_or_else(PoisonError::into_inner).load(Ordering::Acquire);
+        if buffer.retained().end.saturating_sub(read) > buffer.capacity() / 2 {
             std::thread::sleep(Duration::from_millis(10));
             continue;
         }
