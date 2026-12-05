@@ -1,6 +1,8 @@
 //! Types shared by every marin crate. Kept dependency-free so the UI, media, TS and image crates
 //! agree on one shape for time and pictures.
 
+pub mod chapter;
+
 use std::time::Duration;
 
 /// MPEG-TS presentation timestamp: 90 kHz ticks, 33 bits, wraps about every 26.5 hours.

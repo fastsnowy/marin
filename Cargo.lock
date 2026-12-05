@@ -3406,6 +3406,7 @@ dependencies = [
  "bytes",
  "fake-mirakurun",
  "futures-util",
+ "marin-core",
  "reqwest",
  "rustls",
  "serde",
