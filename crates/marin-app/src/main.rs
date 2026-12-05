@@ -708,7 +708,7 @@ impl Render for Marin {
         if self.notice.as_ref().is_some_and(|(_, at)| at.elapsed() > NOTICE_FOR) {
             self.notice = None;
         }
-        let corner = watching.then(|| self.render_corner(cx)).flatten();
+        let corner = watching.then(|| self.render_corner()).flatten();
 
         let key_ctx = if in_guide { "Guide" } else { "Player" };
 

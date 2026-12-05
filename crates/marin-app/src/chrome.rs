@@ -46,30 +46,36 @@ impl Marin {
         )
     }
 
-    /// Pills in the top right corner, below the top bar: the recording, which stays when the
-    /// controls hide and stops when clicked, a notice, and a capture being prepared.
-    pub fn render_corner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The recording in the top bar: elapsed time and, when armed, the programme-end stop time.
+    /// It hides with the controls. Clicking it stops the recording.
+    fn render_record_pill(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+        let r = self.recording.as_ref()?;
         let stop_at = record::stop_at(prefs::get(cx).record_stop_at_program_end, self.recording_program_end());
-        let recording = self.recording.as_ref().map(|r| {
-            let label: SharedString = match stop_at {
-                _ if r.is_stopping() => "保存中...".into(),
-                Some(end) => format!("録画中 {} · {} で停止", record::elapsed_label(r.elapsed()), jst::hhmm(end)).into(),
-                None => format!("録画中 {}", record::elapsed_label(r.elapsed())).into(),
-            };
+        let label: SharedString = match stop_at {
+            _ if r.is_stopping() => "保存中...".into(),
+            Some(end) => format!("録画中 {} · {} で停止", record::elapsed_label(r.elapsed()), jst::hhmm(end)).into(),
+            None => format!("録画中 {}", record::elapsed_label(r.elapsed())).into(),
+        };
+        Some(
             corner_pill()
+                .flex_none()
                 .id("record-pill")
                 .cursor_pointer()
                 .hover(|d| d.border_color(theme::c(LIVE)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_recording(cx)))
                 .child(div().size(px(8.)).rounded_full().bg(theme::c(LIVE)))
-                .child(label)
-        });
+                .child(label),
+        )
+    }
+
+    /// Pills in the top right corner, below the top bar: a notice and a capture being prepared.
+    pub fn render_corner(&self) -> Option<AnyElement> {
         let notice = self.notice.as_ref().map(|(text, _)| {
             corner_pill().max_w(px(520.)).child(theme::icon(Icon::Check, 13., ACCENT)).child(div().min_w_0().truncate().child(SharedString::from(text.clone())))
         });
         let capture = self.opening_capture.is_some().then(|| corner_pill().child(theme::icon(Icon::Camera, 13., ACCENT)).child("キャプチャを準備中..."));
-        if recording.is_none() && notice.is_none() && capture.is_none() {
+        if notice.is_none() && capture.is_none() {
             return None;
         }
         Some(
@@ -81,7 +87,6 @@ impl Marin {
                 .flex_col()
                 .items_end()
                 .gap(px(6.))
-                .children(recording)
                 .children(notice)
                 .children(capture)
                 .into_any_element(),
@@ -135,6 +140,7 @@ impl Marin {
                         d.child(div().text_size(px(SMALL)).text_color(theme::c(TEXT_2)).truncate().child(subtitle))
                     }),
             )
+            .children(self.render_record_pill(cx))
             .children(self.enrich.render_pill())
             .when_some(self.status.clone(), |d, s| {
                 d.child(
