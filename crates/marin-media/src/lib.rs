@@ -15,10 +15,12 @@
 
 mod output;
 mod pipeline;
+mod startup;
 mod sync;
 
 use std::fmt;
-use std::io::Read;
+use std::io::{self, Read};
+use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
@@ -26,6 +28,7 @@ use std::time::Instant;
 
 use ffmpeg_next as ffmpeg;
 pub use marin_core::{Pts90k, VideoFrame};
+pub use startup::{Mark, Startup};
 pub use sync::Due;
 
 use output::{AudioQueue, Output};
@@ -94,9 +97,10 @@ struct Counters {
 pub(crate) struct Shared<T> {
     stop: Arc<AtomicBool>,
     paused: AtomicBool,
-    /// Set once a frame is queued and the UI has asked for one, so the clock starts when the
-    /// window can show the first frame rather than while it is still opening.
+    /// Set once the UI has taken the first frame, so the clock starts when the window shows it
+    /// rather than while the window is still opening.
     viewer_ready: AtomicBool,
+    startup: Startup,
     packets: PacketQueue,
     frames: FrameQueue<T>,
     audio: AudioQueue,
@@ -112,14 +116,11 @@ pub struct Player<T> {
 
 impl<T: Send + 'static> Player<T> {
     /// Starts playing an MPEG-TS byte stream. `present` runs on the video thread for every
-    /// deinterlaced frame, in presentation order. Probing the stream blocks until enough of it
-    /// has been read.
-    pub fn open(input: impl Read + Send + 'static, present: impl FnMut(VideoFrame) -> T + Send + 'static) -> Result<Self, Error> {
+    /// deinterlaced frame, in presentation order. Blocks until the PMT has been read.
+    pub fn open(input: impl Read + Send + 'static, startup: Startup, present: impl FnMut(VideoFrame) -> T + Send + 'static) -> Result<Self, Error> {
         ffmpeg::init()?;
         let stop = Arc::new(AtomicBool::new(false));
-        let io = ffmpeg::format::context::StreamIo::from_read(input)?;
-        let interrupt = stop.clone();
-        let input = ffmpeg::format::input_from_stream_with_interrupt(io, None, None, move || interrupt.load(Ordering::Relaxed))?;
+        let input = open_input(input, stop.clone(), Some(&startup))?;
         let video = pipeline::select_video(&input)?;
         let audio = pipeline::select_audio(&input)?;
         let out = Output::open_default()?;
@@ -127,6 +128,7 @@ impl<T: Send + 'static> Player<T> {
             stop,
             paused: AtomicBool::new(false),
             viewer_ready: AtomicBool::new(false),
+            startup,
             packets: PacketQueue::default(),
             frames: FrameQueue::new(FRAME_QUEUE),
             audio: out.queue(),
@@ -162,14 +164,21 @@ impl<T> Player<T> {
     }
 
     /// The frame to show now, if one came due since the last call.
+    ///
+    /// The first frame is shown as soon as it is decoded and held until the clock reaches it. The
+    /// clock starts at the first audio sample, which on a live stream comes 0.3-0.9 s of PTS
+    /// before the first keyframe, so waiting for the frame to come due left the window black.
     pub fn frame_for_display(&self) -> Option<Due<T>> {
-        let Some(clock) = self.shared.clock.at(Instant::now()) else {
-            if self.shared.frames.len() > 0 {
-                self.shared.viewer_ready.store(true, Ordering::Release);
-            }
-            return None;
-        };
-        self.shared.frames.take_due(clock)
+        if !self.shared.viewer_ready.load(Ordering::Acquire) {
+            let (at, frame) = self.shared.frames.take_first()?;
+            self.shared.viewer_ready.store(true, Ordering::Release);
+            self.shared.startup.mark_with(Mark::FirstShown, format_args!("pts={}", at.pts.ticks()));
+            return Some(Due { pts: at.pts, clock: None, epoch: at.epoch, frame, dropped: 0 });
+        }
+        let clock = self.shared.clock.at(Instant::now())?;
+        let due = self.shared.frames.take_due(clock)?;
+        self.shared.startup.mark_with(Mark::FirstDue, format_args!("pts={} clock={}", due.pts.ticks(), clock.pts.ticks()));
+        Some(due)
     }
 
     pub fn stats(&self) -> Stats {
@@ -188,12 +197,65 @@ impl<T> Player<T> {
 /// Decodes the video of an MPEG-TS byte stream to the frames playback would show: the same
 /// decoder and bwdif setup, one frame per field, a restart at each jump back. `each` gets every
 /// frame in presentation order and returns `false` to stop. Plays nothing and decodes no audio.
-/// Probing the stream reads ahead before the first frame comes out.
 pub fn decode_video(input: impl Read + Send + 'static, each: impl FnMut(VideoFrame) -> bool) -> Result<(), Error> {
     ffmpeg::init()?;
-    let io = ffmpeg::format::context::StreamIo::from_read(input)?;
-    let input = ffmpeg::format::input_from_stream(io, None, None)?;
+    let input = open_input(input, Arc::default(), None)?;
     Ok(pipeline::decode_video(input, each)?)
+}
+
+/// Opens the container, which reads up to the PMT. Reads end once `stop` is set.
+///
+/// There is no `avformat_find_stream_info`: the PMT already gives each stream's codec, the
+/// decoders take sizes and sample rates from the bitstream, and on ISDB the probe never finishes
+/// early because the DSM-CC data streams (type 0x0D) have no codec. It read 5 MB of payload,
+/// about three seconds of broadcast, before every tune.
+fn open_input(input: impl Read + Send + 'static, stop: Arc<AtomicBool>, startup: Option<&Startup>) -> Result<ffmpeg::format::context::Input, ffmpeg::Error> {
+    let read = Arc::new(AtomicU64::new(0));
+    let mut io = ffmpeg::format::context::StreamIo::from_read(Counted { input, stop, read: read.clone() })?;
+    let mark = |m| {
+        if let Some(s) = startup {
+            s.mark_with(m, format_args!("bytes={}", read.load(Ordering::Relaxed)));
+        }
+    };
+    // SAFETY: the context owns no I/O of its own (AVFMT_FLAG_CUSTOM_IO), `io` outlives it inside
+    // the returned `Input`, and avformat_open_input frees the context when it fails.
+    unsafe {
+        let mut ctx = ffmpeg::ffi::avformat_alloc_context();
+        if ctx.is_null() {
+            return Err(ffmpeg::Error::Other { errno: ffmpeg::ffi::ENOMEM });
+        }
+        (*ctx).pb = io.as_mut_ptr();
+        (*ctx).flags |= ffmpeg::ffi::AVFMT_FLAG_CUSTOM_IO;
+        // Streams the PMT leaves without a codec (ARIB captions, data carousels) are probed from
+        // their packets, and every packet read meanwhile is held back until 5 MB have queued:
+        // about three seconds of broadcast with no picture. Nothing here plays them.
+        (*ctx).max_probe_packets = 0;
+        let r = ffmpeg::ffi::avformat_open_input(&mut ctx, ptr::null(), ptr::null(), ptr::null_mut());
+        if r < 0 {
+            return Err(r.into());
+        }
+        mark(Mark::Opened);
+        Ok(ffmpeg::format::context::Input::wrap_with_custom_io(ctx, io))
+    }
+}
+
+/// The player's input: counts the bytes read and ends once `stop` is set, so a demuxer waiting on
+/// a live stream returns.
+struct Counted<R> {
+    input: R,
+    stop: Arc<AtomicBool>,
+    read: Arc<AtomicU64>,
+}
+
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.stop.load(Ordering::Relaxed) {
+            return Ok(0);
+        }
+        let n = self.input.read(buf)?;
+        self.read.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
 }
 
 impl<T> Drop for Player<T> {

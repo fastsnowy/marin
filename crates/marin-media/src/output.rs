@@ -8,6 +8,7 @@ use std::time::Instant;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use marin_core::Pts90k;
 
+use crate::startup::Mark;
 use crate::sync::{Anchor, Stamp};
 use crate::{Error, Shared};
 
@@ -96,6 +97,7 @@ impl Output {
             .build_output_stream::<f32, _, _>(
                 self.config,
                 move |out, info| {
+                    shared.startup.mark(Mark::AudioDevice);
                     let ts = info.timestamp();
                     let latency = ts.playback.duration_since(ts.callback);
                     shared.stats.latency_us.store(latency.as_micros() as u64, Ordering::Relaxed);
@@ -109,6 +111,7 @@ impl Output {
                     }
                     // Keep the previous anchor when nothing played, so the clock holds at its end.
                     if let Some((start, frames)) = shared.audio.fill(out) {
+                        shared.startup.mark_with(Mark::ClockStarted, format_args!("pts={}", start.pts.ticks()));
                         let end = start.pts.add_ticks(shared.audio.frames_to_ticks(frames));
                         shared.clock.set(Anchor { start, at: Instant::now() + latency, end });
                     }

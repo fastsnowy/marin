@@ -84,7 +84,8 @@ const DROP_SLACK_TICKS: i64 = 360;
 pub struct Due<T> {
     pub pts: Pts90k,
     /// The clock reading the frame was picked against; `pts.since(clock)` is the A/V offset.
-    pub clock: Pts90k,
+    /// `None` for the first frame, which is shown before the clock starts.
+    pub clock: Option<Pts90k>,
     /// PTS jumps back the stream made before this frame. The A/V offset is measured within one.
     pub epoch: u32,
     pub frame: T,
@@ -144,7 +145,7 @@ impl<T> FrameQueue<T> {
                 dropped += 1;
             }
             let (at, frame) = f.queue.pop_front().expect("front checked above");
-            Some(Due { pts: at.pts, clock: clock.pts, epoch: at.epoch, frame, dropped })
+            Some(Due { pts: at.pts, clock: Some(clock.pts), epoch: at.epoch, frame, dropped })
         } else {
             None
         };
@@ -154,6 +155,15 @@ impl<T> FrameQueue<T> {
             self.space.notify_one();
         }
         result
+    }
+
+    /// Removes and returns the oldest frame whether or not it is due.
+    pub fn take_first(&self) -> Option<(Stamp, T)> {
+        let first = self.frames.lock().unwrap().queue.pop_front();
+        if first.is_some() {
+            self.space.notify_one();
+        }
+        first
     }
 
     pub fn len(&self) -> usize {
@@ -221,6 +231,18 @@ mod tests {
         let due = q.take_due(at(1, start + 100)).unwrap();
         assert_eq!((due.frame, due.epoch, due.dropped), ('c', 1, 1));
         assert!(q.take_due(at(1, start + 200)).is_none());
+    }
+
+    #[test]
+    fn the_first_frame_can_be_taken_before_it_is_due_and_the_rest_wait_for_the_clock() {
+        let q = FrameQueue::new(8);
+        let stop = AtomicBool::new(false);
+        assert!(q.take_first().is_none());
+        assert!(q.push(at(0, 90_000), 'a', &stop));
+        assert!(q.push(at(0, 91_502), 'b', &stop));
+        assert_eq!(q.take_first(), Some((at(0, 90_000), 'a')));
+        assert!(q.take_due(at(0, 60_000)).is_none());
+        assert_eq!(q.take_due(at(0, 91_502)).unwrap().frame, 'b');
     }
 
     #[test]
