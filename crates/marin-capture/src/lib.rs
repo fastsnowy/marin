@@ -9,11 +9,12 @@ mod template;
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use jiff::{SignedDuration, Timestamp};
+use jiff::SignedDuration;
 use marin_buffer::{AtEnd, ReadError, RingBuffer};
 use marin_core::{Plane, Pts90k, VideoFrame};
 use marin_ts::{IndexEntry, StreamIndex};
 
+pub use jiff::Timestamp;
 pub use save::{
     DEFAULT_JPEG_QUALITY, Format, MAX_JPEG_QUALITY, MIN_JPEG_QUALITY, Meta, OutputSize,
     SaveOptions, Saved, copy_to_clipboard, default_dir, file_name, render_with, save, save_with,

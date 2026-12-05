@@ -9,10 +9,17 @@ use gpui::{App, Div, Entity, PathPromptOptions, SharedString, div, prelude::*, p
 use crate::icons::Icon;
 use crate::prefs;
 use crate::search::SearchField;
-use crate::state::Format;
-use crate::theme::{self, CAPTION, SMALL, TEXT_2, TEXT_3, WARN};
+use crate::state::{CaptureSize, Format, MAX_JPEG_QUALITY, MIN_JPEG_QUALITY};
+use crate::theme::{self, CAPTION, SMALL, TEXT, TEXT_2, TEXT_3, WARN};
 
 const CAPTURE_WINDOW_PRESETS: &[(u32, &str)] = &[(500, "±0.5秒"), (1000, "±1.0秒"), (2000, "±2.0秒"), (3000, "±3.0秒")];
+const JPEG_QUALITY_PRESETS: &[u8] = &[70, 80, 90, 95, 100];
+const CAPTURE_SIZE_CHOICES: &[(CaptureSize, &str)] = &[
+    (CaptureSize::Fhd, "1920×1080"),
+    (CaptureSize::Hd, "1280×720"),
+    (CaptureSize::Uhd, "3840×2160"),
+    (CaptureSize::Source, "ソース解像度"),
+];
 
 /// The text fields of the capture section, owned by the view that shows it.
 #[derive(Clone)]
@@ -34,10 +41,13 @@ impl CaptureFields {
     }
 }
 
-/// Save format, decode range and save folder.
+/// Save format, JPEG quality, output size, copy-on-save, decode range and save folder.
 pub fn capture_section(fields: &CaptureFields, cx: &App) -> Div {
     let settings = prefs::get(cx);
     let format = settings.format;
+    let jpeg_quality = settings.clamped_jpeg_quality();
+    let capture_size = settings.capture_size;
+    let copy_on_save = settings.copy_on_save;
     let window_ms = settings.clamped_capture_window_ms();
     let format_control = theme::segmented([Format::Png, Format::Jpeg].map(|f| {
         let label = match f {
@@ -46,6 +56,56 @@ pub fn capture_section(fields: &CaptureFields, cx: &App) -> Div {
         };
         (div().id(label).on_click(move |_, _, cx: &mut App| prefs::edit(cx, |s| s.format = f)).child(label), format == f)
     }));
+    let quality_control = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .child(theme::segmented(JPEG_QUALITY_PRESETS.iter().map(|&q| {
+            (
+                div()
+                    .id(("jpg-q", q as usize))
+                    .on_click(move |_, _, cx: &mut App| prefs::edit(cx, |s| s.jpeg_quality = q))
+                    .child(format!("{q}")),
+                jpeg_quality == q,
+            )
+        })))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.))
+                .child(
+                    theme::button("jpg-q-dec", "−", None, false)
+                        .h(px(26.))
+                        .px(px(8.))
+                        .on_click(move |_, _, cx: &mut App| {
+                            prefs::edit(cx, |s| s.jpeg_quality = s.clamped_jpeg_quality().saturating_sub(5).max(MIN_JPEG_QUALITY));
+                        }),
+                )
+                .child(div().w(px(30.)).text_center().text_size(px(SMALL)).text_color(theme::c(TEXT)).child(format!("{jpeg_quality}")))
+                .child(
+                    theme::button("jpg-q-inc", "+", None, false)
+                        .h(px(26.))
+                        .px(px(8.))
+                        .on_click(move |_, _, cx: &mut App| {
+                            prefs::edit(cx, |s| s.jpeg_quality = s.clamped_jpeg_quality().saturating_add(5).min(MAX_JPEG_QUALITY));
+                        }),
+                ),
+        );
+    let size_control = theme::segmented(CAPTURE_SIZE_CHOICES.iter().map(|&(sz, text)| {
+        (
+            div()
+                .id(("cap-size", sz as usize))
+                .on_click(move |_, _, cx: &mut App| prefs::edit(cx, |s| s.capture_size = sz))
+                .child(text),
+            capture_size == sz,
+        )
+    }));
+    let copy_control = theme::switch("cap-copy-on-save", copy_on_save).on_click(move |_, _, cx: &mut App| {
+        prefs::edit(cx, |s| s.copy_on_save = !s.copy_on_save);
+    });
     let window_control = theme::segmented(CAPTURE_WINDOW_PRESETS.iter().map(|&(ms, label)| {
         (
             div().id(("cap-win", ms as usize)).on_click(move |_, _, cx: &mut App| prefs::edit(cx, |s| s.capture_window_ms = ms)).child(label),
@@ -61,6 +121,9 @@ pub fn capture_section(fields: &CaptureFields, cx: &App) -> Div {
         .flex_col()
         .gap(px(16.))
         .child(setting_row("保存形式", format_control))
+        .when(format == Format::Jpeg, |d| d.child(setting_row("JPEG 品質 (50–100)", quality_control)))
+        .child(setting_row("出力サイズ", size_control))
+        .child(setting_row("保存時にクリップボードへコピー", copy_control))
         .child(setting_row("前後デコード範囲", window_control))
         .child(
             div()

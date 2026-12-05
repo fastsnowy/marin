@@ -4,12 +4,15 @@
 //! the player's window.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
     App, Context, Entity, ExternalPaths, FocusHandle, FontWeight, PathPromptOptions, Render, SharedString, Subscription, Task, TitlebarOptions,
     WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions, actions, div, point, prelude::*, px, size,
 };
+use marin_capture::{DEFAULT_TEMPLATE, Format, Meta, NameTemplate, Timestamp};
+use marin_core::Pts90k;
 use marin_plugin_host::{Manifest, Permissions, PluginId, StepRef, World};
 use marin_source::BaseUrl;
 
@@ -32,17 +35,19 @@ pub enum Category {
     Connection,
     Playback,
     Capture,
+    FileName,
     Plugins,
 }
 
 impl Category {
-    const ALL: [Category; 4] = [Category::Connection, Category::Playback, Category::Capture, Category::Plugins];
+    const ALL: [Category; 5] = [Category::Connection, Category::Playback, Category::Capture, Category::FileName, Category::Plugins];
 
     fn label(self) -> &'static str {
         match self {
             Category::Connection => "接続",
             Category::Playback => "再生・タイムシフト",
             Category::Capture => "キャプチャ",
+            Category::FileName => "ファイル名",
             Category::Plugins => "プラグイン",
         }
     }
@@ -52,6 +57,7 @@ impl Category {
             Category::Connection => Icon::Network,
             Category::Playback => Icon::Play,
             Category::Capture => Icon::Camera,
+            Category::FileName => Icon::FilePlus,
             Category::Plugins => Icon::Plugin,
         }
     }
@@ -98,11 +104,13 @@ pub struct SettingsWindow {
     /// Read for the timeshift buffer's state, never updated from here.
     marin: WeakEntity<Marin>,
     mirakurun_field: Entity<SearchField>,
+    buffer_dir_field: Entity<SearchField>,
+    template_field: Entity<SearchField>,
     connection: Probe,
     capture: CaptureFields,
     plugin_forms: HashMap<PluginId, PluginSettingsForm>,
     pub(crate) install: InstallPanel,
-    _observers: [Subscription; 2],
+    _observers: [Subscription; 3],
     /// Redraws the playback page once a second, as the timeshift buffer fills.
     _ticker: Task<()>,
 }
@@ -116,6 +124,22 @@ const TIMESHIFT_PRESETS: &[(u32, &str)] = &[
     (1024, "1 GB (約8分)"),
     (2048, "2 GB (約16分)"),
     (4096, "4 GB (約32分)"),
+];
+
+const SEEK_STEP_PRESETS: &[(u32, &str)] = &[(5, "5秒"), (10, "10秒"), (15, "15秒"), (30, "30秒"), (60, "60秒")];
+const CONTROLS_HIDE_PRESETS: &[(u32, &str)] = &[(1500, "1.5秒"), (2500, "2.5秒"), (5000, "5秒"), (10000, "10秒")];
+
+const TEMPLATE_CHIPS: &[(&str, &str)] = &[
+    ("{title}", "タイトル"),
+    ("{work}", "作品名"),
+    ("{episode}", "話数"),
+    ("{program}", "番組名"),
+    ("{service}", "放送局"),
+    ("{time:%Y%m%d_%H%M%S}", "放送時刻"),
+    ("{captured:%Y%m%d_%H%M%S}", "撮影時刻"),
+    ("{pts_ms}", "PTS(ms)"),
+    ("{pts}", "PTS"),
+    ("/", "フォルダ"),
 ];
 
 impl SettingsWindow {
@@ -153,8 +177,21 @@ impl SettingsWindow {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let playing = marin.upgrade().and_then(|m| m.read(cx).live().map(|l| l.client.base().to_string()));
-        let mirakurun = prefs::get(cx).mirakurun.clone().or(playing).unwrap_or_default();
+        let settings = prefs::get(cx);
+        let mirakurun = settings.mirakurun.clone().or(playing).unwrap_or_default();
+        let buffer_dir = settings.buffer_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+        let template_initial = settings.file_name_template.clone();
         let mirakurun_field = cx.new(|cx| SearchField::with_initial(mirakurun, "http://localhost:40772", cx));
+        let buffer_dir_field = cx.new(|cx| SearchField::with_initial(buffer_dir, std::env::temp_dir().display().to_string(), cx));
+        let template_field = cx.new(|cx| SearchField::with_initial(template_initial, DEFAULT_TEMPLATE, cx));
+        let template_obs = cx.observe(&template_field, |this, field, cx| {
+            let raw = field.read(cx).query().to_owned();
+            if NameTemplate::parse(&raw).is_ok() {
+                prefs::edit(cx, |s| s.file_name_template = raw);
+            }
+            let _ = this;
+            cx.notify();
+        });
         let ticker = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
@@ -173,6 +210,8 @@ impl SettingsWindow {
             focus,
             marin,
             mirakurun_field,
+            buffer_dir_field,
+            template_field,
             connection: Probe::Idle,
             capture: CaptureFields::new(cx),
             plugin_forms: HashMap::new(),
@@ -184,6 +223,7 @@ impl SettingsWindow {
                     this.plugin_forms.clear();
                     cx.notify();
                 }),
+                template_obs,
             ],
             _ticker: ticker,
         }
@@ -293,12 +333,52 @@ impl SettingsWindow {
             .child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).child("接続を確認してから保存し、プレーヤーをこの Mirakurun に切り替えます。"))
     }
 
-    fn render_playback(&self, cx: &App) -> gpui::Div {
-        let selected_mb = prefs::get(cx).clamped_timeshift_buffer_mb();
+    fn apply_buffer_dir(&self, cx: &mut App) {
+        let raw = self.buffer_dir_field.read(cx).query().trim().to_owned();
+        prefs::edit(cx, |s| s.buffer_dir = (!raw.is_empty()).then(|| PathBuf::from(raw)));
+    }
+
+    fn browse_buffer_dir(&self, cx: &mut App) {
+        let field = self.buffer_dir_field.clone();
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("タイムシフトバッファ保存先フォルダを選択".into()),
+        });
+        cx.spawn(async move |cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            cx.update(|cx| {
+                field.update(cx, |f, cx| f.set_text(path.display().to_string(), cx));
+                prefs::edit(cx, |s| s.buffer_dir = Some(path));
+            });
+        })
+        .detach();
+    }
+
+    fn render_playback(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let settings = prefs::get(cx);
+        let selected_mb = settings.clamped_timeshift_buffer_mb();
+        let seek_step = settings.clamped_seek_step_secs();
+        let hide_ms = settings.clamped_controls_hide_ms();
+        let in_use_buf = settings.resolved_buffer_dir().display().to_string();
         let buffer_control = theme::segmented(TIMESHIFT_PRESETS.iter().map(|&(mb, label)| {
             (
                 div().id(("ts-buf", mb as usize)).on_click(move |_, _, cx: &mut App| prefs::edit(cx, |s| s.timeshift_buffer_mb = mb)).child(label),
                 selected_mb == mb,
+            )
+        }));
+        let seek_control = theme::segmented(SEEK_STEP_PRESETS.iter().map(|&(secs, label)| {
+            (
+                div().id(("seek-step", secs as usize)).on_click(move |_, _, cx: &mut App| prefs::edit(cx, |s| s.seek_step_secs = secs)).child(label),
+                seek_step == secs,
+            )
+        }));
+        let hide_control = theme::segmented(CONTROLS_HIDE_PRESETS.iter().map(|&(ms, label)| {
+            (
+                div().id(("ctrl-hide", ms as usize)).on_click(move |_, _, cx: &mut App| prefs::edit(cx, |s| s.controls_hide_ms = ms)).child(label),
+                hide_ms == ms,
             )
         }));
         let retained = self.marin.upgrade().and_then(|marin| {
@@ -311,22 +391,176 @@ impl SettingsWindow {
         div()
             .flex()
             .flex_col()
-            .gap(px(8.))
-            .child(prefs_ui::label("タイムシフトバッファ容量"))
-            .child(div().flex().flex_row().child(buffer_control))
-            .child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).child("次回選局から反映されます"))
-            .children(retained.map(|text| {
+            .gap(px(18.))
+            .child(
                 div()
-                    .mt(px(8.))
-                    .p(px(10.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(prefs_ui::label("タイムシフトバッファ容量"))
+                    .child(div().flex().flex_row().child(buffer_control))
+                    .child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).child("次回選局から反映されます"))
+                    .children(retained.map(|text| {
+                        div()
+                            .mt(px(4.))
+                            .p(px(10.))
+                            .rounded(px(R_SM))
+                            .bg(theme::c(FILL))
+                            .border_1()
+                            .border_color(theme::c(BORDER))
+                            .text_size(px(SMALL))
+                            .text_color(theme::c(TEXT_2))
+                            .child(text)
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(prefs_ui::label("タイムシフトバッファ保存先"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().flex_1().min_w_0().child(self.buffer_dir_field.clone()))
+                            .child(
+                                theme::button("buffer-dir-browse", "参照...", Some(Icon::FolderOpen), false)
+                                    .on_click(cx.listener(|this, _, _, cx| this.browse_buffer_dir(cx))),
+                            )
+                            .child(
+                                theme::button("buffer-dir-apply", "適用", Some(Icon::Check), true)
+                                    .on_click(cx.listener(|this, _, _, cx| this.apply_buffer_dir(cx))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(CAPTION))
+                            .text_color(theme::c(TEXT_3))
+                            .truncate()
+                            .child(format!("使用中: {in_use_buf}（次回選局から反映）")),
+                    ),
+            )
+            .child(prefs_ui::setting_row("シーク移動幅（戻る・進む）", seek_control))
+            .child(prefs_ui::setting_row("操作バー自動非表示", hide_control))
+    }
+
+    fn preview_meta(&self, cx: &App) -> Meta {
+        if let Some(marin) = self.marin.upgrade() {
+            let meta = marin.read(cx).origin.capture_meta();
+            if meta.program.is_some() || meta.service.is_some() {
+                return Meta {
+                    work: meta.work.or_else(|| meta.program.clone()),
+                    episode: meta.episode.or_else(|| Some("1".into())),
+                    broadcast_time: meta.broadcast_time.or_else(|| Some(Timestamp::now())),
+                    ..meta
+                };
+            }
+        }
+        Meta {
+            work: Some("灯台守のマリン".into()),
+            episode: Some("7".into()),
+            program: Some("灯台守のマリン #7「霧の夜に」".into()),
+            service: Some("マリンテレビ".into()),
+            broadcast_time: Some(Timestamp::now()),
+            ..Meta::default()
+        }
+    }
+
+    fn render_filename(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let raw = self.template_field.read(cx).query().to_owned();
+        let parsed = NameTemplate::parse(&raw);
+        let format: Format = prefs::get(cx).format.into();
+        let preview_meta = self.preview_meta(cx);
+        let now = Timestamp::now();
+        let is_default = raw == DEFAULT_TEMPLATE;
+
+        let chips = TEMPLATE_CHIPS.iter().enumerate().map(|(i, &(token, desc))| {
+            let field = self.template_field.clone();
+            theme::chip(("tpl-chip", i), format!("{token} ({desc})"), false).on_click(move |_, _, cx: &mut App| {
+                field.update(cx, |f, cx| f.append(token, cx));
+            })
+        });
+
+        let preview_box = match &parsed {
+            Ok(tpl) => {
+                let rel = tpl.render(&preview_meta, Pts90k::new(900_090), now, format).display().to_string();
+                div()
+                    .p(px(12.))
                     .rounded(px(R_SM))
                     .bg(theme::c(FILL))
                     .border_1()
                     .border_color(theme::c(BORDER))
-                    .text_size(px(SMALL))
-                    .text_color(theme::c(TEXT_2))
-                    .child(text)
-            }))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).child("保存パスのプレビュー"))
+                    .child(div().text_size(px(BODY)).text_color(theme::c(TEXT)).child(SharedString::from(rel)))
+            }
+            Err(err) => div()
+                .p(px(12.))
+                .rounded(px(R_SM))
+                .bg(theme::c(0xFFB34014))
+                .border_1()
+                .border_color(theme::c(WARN))
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(8.))
+                .text_size(px(SMALL))
+                .text_color(theme::c(WARN))
+                .child(theme::icon(Icon::Alert, 14., WARN))
+                .child(div().flex_1().min_w_0().child(SharedString::from(format!("{err}（有効なテンプレートになるまで保存されません）")))),
+        };
+
+        let reset_field = self.template_field.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(prefs_ui::label("ファイル名テンプレート"))
+                            .when(!is_default, |d| {
+                                d.child(
+                                    theme::button("tpl-reset", "デフォルトに戻す", Some(Icon::Back), false)
+                                        .h(px(26.))
+                                        .px(px(10.))
+                                        .on_click(move |_, _, cx: &mut App| {
+                                            reset_field.update(cx, |f, cx| f.set_text(DEFAULT_TEMPLATE, cx));
+                                            prefs::edit(cx, |s| s.file_name_template = DEFAULT_TEMPLATE.to_owned());
+                                        }),
+                                )
+                            }),
+                    )
+                    .child(self.template_field.clone())
+                    .child(
+                        div()
+                            .text_size(px(CAPTION))
+                            .text_color(theme::c(TEXT_3))
+                            .child("拡張子 (.png / .jpg) は保存形式に応じて自動で付きます。/ でサブフォルダを分けられます。"),
+                    ),
+            )
+            .child(preview_box)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(prefs_ui::label("クリックして変数を追加"))
+                    .child(div().flex().flex_row().flex_wrap().gap(px(6.)).children(chips)),
+            )
     }
 }
 
@@ -336,6 +570,7 @@ impl Render for SettingsWindow {
             Category::Connection => self.render_connection(cx),
             Category::Playback => self.render_playback(cx),
             Category::Capture => prefs_ui::capture_section(&self.capture, cx),
+            Category::FileName => self.render_filename(cx),
             Category::Plugins => self.render_plugins_section(cx),
         };
         let title = div()
