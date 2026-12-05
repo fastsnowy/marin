@@ -96,4 +96,11 @@ cargo test --workspace               # 上で作ったフィクスチャを使�
 
 ## ライセンス
 
-MIT OR Apache-2.0
+marin のソースコードは、次のどちらかのライセンスを選んで利用できます。
+
+- [Apache License, Version 2.0](LICENSE-APACHE)
+- [MIT License](LICENSE-MIT)
+
+リリース版には、`--enable-gpl --enable-version3` でビルドされた FFmpeg の共有ライブラリと、それがリンクする x264 や x265 などのライブラリを同梱しています（macOS は Homebrew の `ffmpeg`、Windows は BtbN の `gpl-shared` ビルド）。このビルドの FFmpeg は GPL-3.0-or-later なので、リリースパッケージ全体は GPL v3 の条件で配布されます。FFmpeg のソースは <https://ffmpeg.org/download.html> から入手できます。
+
+`crates/marin-app/assets/icons` の Lucide アイコンは [ISC License](crates/marin-app/assets/icons/LICENSE) です。同梱の sucrase については [`crates/marin-plugin-host/vendor/README.md`](crates/marin-plugin-host/vendor/README.md) を参照してください。
