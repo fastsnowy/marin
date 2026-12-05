@@ -413,7 +413,11 @@ impl Marin {
         self.live()?.guide.find(id).and_then(record::program_end)
     }
 
-    fn poll_recording(&mut self, cx: &App) {
+    /// Stops the recording at the programme's end and reaps a finished one. Rendering calls it every
+    /// frame. A minimized or hidden window gets no frames, so a one-second timer started in
+    /// `open_player` calls it too. The timer alone is not enough: its wake-ups on the main thread
+    /// were seen to lag by over ten seconds while the window renders every frame.
+    fn poll_recording(&mut self, cx: &mut Context<Self>) {
         let (end, enabled) = (self.recording_program_end(), prefs::get(cx).record_stop_at_program_end);
         if let Some(recording) = self.recording.as_mut().filter(|r| !r.is_stopping())
             && record::should_stop(now_ms(), end, enabled)
@@ -434,6 +438,7 @@ impl Marin {
             }
             Err(e) => self.status = Some(format!("録画エラー: {e}")),
         }
+        cx.notify();
     }
 
     pub fn seek_relative(&mut self, delta: i64) {
@@ -984,6 +989,15 @@ pub fn open_player(origin: Origin, logos: Logos, launched: Instant, cx: &mut App
                 ],
             };
             marin.tune(window, cx);
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    if this.update(cx, |this, cx| this.poll_recording(cx)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
             marin
         })
     });
