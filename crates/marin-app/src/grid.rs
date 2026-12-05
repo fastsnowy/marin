@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, Context, Entity, FontWeight, Hsla, ScrollEvent, SharedString, Size, Window, WindowControlArea, canvas, div, prelude::*, px, rgb,
+    AnyElement, Context, Entity, FontWeight, Hsla, ScrollEvent, SharedString, Size, Window, canvas, div, prelude::*, px, rgb,
 };
 use marin_guide::{Band, Filter, Genre, Guide, Millis, Preset};
 use marin_source::{Program, ProgramId, Service};
@@ -27,7 +27,6 @@ pub const GUTTER_W: f32 = 46.;
 pub const COL_W: f32 = 154.;
 pub const PX_PER_MIN: f32 = 3.;
 const DETAILS_W: f32 = 330.;
-const TRAFFIC_LIGHT_PAD: f32 = if cfg!(target_os = "macos") { 78. } else { 14. };
 
 trait NextBand {
     fn next(self) -> Band;
@@ -500,7 +499,7 @@ impl Marin {
             .children(layer);
 
         let genre_bar_open = view.genre_bar_open;
-        let toolbar = self.guide_toolbar(cx);
+        let toolbar = self.guide_toolbar(window, cx);
         let genre_bar = genre_bar_open.then(|| self.guide_genre_bar(cx));
         let details = selected.map(|p| self.details(p, cx));
         let painted = match &self.mode {
@@ -554,7 +553,7 @@ impl Marin {
         m.since = Instant::now();
     }
 
-    fn guide_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn guide_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let band = self.guide_filter.band;
         let top = match &self.mode {
             Mode::Guide(v) => v.top,
@@ -596,15 +595,8 @@ impl Marin {
                 }
             }));
 
-        div()
+        let leading = div()
             .flex_none()
-            .h(px(TOOLBAR_H))
-            .pl(px(TRAFFIC_LIGHT_PAD))
-            .pr(px(14.))
-            .bg(theme::c(SURFACE))
-            .border_b_1()
-            .border_color(theme::c(BORDER))
-            .window_control_area(WindowControlArea::Drag)
             .flex()
             .flex_row()
             .items_center()
@@ -626,9 +618,20 @@ impl Marin {
                     this.open_search(window, cx);
                 })))
             })
-            .when(missed, |d| d.child(div().text_size(px(SMALL)).text_color(theme::c(WARN)).child("見つかりません")))
-            .child(div().flex_1())
-            .children(state.map(|s| div().text_size(px(SMALL)).text_color(theme::c(WARN)).truncate().child(s)))
+            .when(missed, |d| d.child(div().text_size(px(SMALL)).text_color(theme::c(WARN)).child("見つかりません")));
+        let content = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .justify_end()
+            .children(state.map(|s| div().min_w_0().text_size(px(SMALL)).text_color(theme::c(WARN)).truncate().child(s)));
+        let trailing = div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
             .child(
                 div()
                     .id("guide-now-btn")
@@ -645,7 +648,13 @@ impl Marin {
                     .on_click(cx.listener(|this, _, window, _| this.guide_scroll(Scroll::Now, window)))
                     .child(SharedString::from(format!("{} {}", jst::date(top), jst::hhmm(now_ms())))),
             )
-            .child(theme::icon_button("guide-close", Icon::Close, 30.).on_click(cx.listener(|this, _, _, _| this.close_guide())))
+            .child(theme::icon_button("guide-close", Icon::Close, 30.).on_click(cx.listener(|this, _, _, _| this.close_guide())));
+
+        theme::title_bar("guide-toolbar", window, Some(leading.into_any_element()), content, Some(trailing.into_any_element()))
+            .h(px(TOOLBAR_H))
+            .bg(theme::c(SURFACE))
+            .border_b_1()
+            .border_color(theme::c(BORDER))
     }
 
     fn guide_genre_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {

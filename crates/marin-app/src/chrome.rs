@@ -5,8 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, Bounds, Context, Corners, FontWeight, MouseButton, Pixels, RenderImage, SharedString, Window, WindowControlArea, canvas, div,
-    prelude::*, px,
+    AnyElement, Bounds, Context, Corners, FontWeight, MouseButton, Pixels, RenderImage, SharedString, Window, canvas, div, prelude::*, px,
 };
 use marin_guide::Band;
 
@@ -18,18 +17,16 @@ use crate::timeshift::{self, Goal, Timeline};
 use crate::{GuideState, Marin, Origin};
 
 const DRAWER_W: f32 = 310.;
-/// Left padding on macOS to clear the traffic-light window buttons in a frameless titlebar.
-const TRAFFIC_LIGHT_PAD: f32 = if cfg!(target_os = "macos") { 78. } else { 16. };
 
 impl Marin {
     /// Hover top and bottom bars, faded by `Chrome::opacity`.
-    pub fn render_chrome(&self, now: Instant, timeline: Option<Timeline>, fullscreen: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub fn render_chrome(&self, now: Instant, timeline: Option<Timeline>, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let opacity = self.chrome.opacity(now);
         if opacity <= 0.01 {
             return None;
         }
-        let top = self.render_top_bar(cx);
-        let bottom = self.render_bottom_bar(timeline, fullscreen, cx);
+        let top = self.render_top_bar(window, cx);
+        let bottom = self.render_bottom_bar(timeline, window.is_fullscreen(), cx);
         Some(
             div()
                 .absolute()
@@ -44,7 +41,7 @@ impl Marin {
         )
     }
 
-    fn render_top_bar(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn render_top_bar(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let now = now_ms();
         let (logo, title, subtitle) = match &self.origin {
             Origin::File(path) => (
@@ -71,19 +68,9 @@ impl Marin {
             }
         };
 
-        div()
-            .id("top-bar")
-            .flex_none()
-            .h(px(56.))
-            .pl(px(TRAFFIC_LIGHT_PAD))
-            .pr(px(16.))
-            .bg(theme::c(0x0B0C10CC))
-            .border_b_1()
-            .border_color(theme::c(0xFFFFFF0D))
-            .window_control_area(WindowControlArea::Drag)
-            .on_hover(cx.listener(|this, hovered, _, _| {
-                this.hover_controls = *hovered;
-            }))
+        let content = div()
+            .flex_1()
+            .min_w_0()
             .flex()
             .flex_row()
             .items_center()
@@ -113,7 +100,16 @@ impl Marin {
                         .text_color(theme::c(TEXT_2))
                         .child(s),
                 )
-            })
+            });
+        // The bar holds the caption buttons on Windows, so hovering them keeps the controls up.
+        theme::title_bar("top-bar", window, None, content, None)
+            .h(px(56.))
+            .bg(theme::c(0x0B0C10CC))
+            .border_b_1()
+            .border_color(theme::c(0xFFFFFF0D))
+            .on_hover(cx.listener(|this, hovered, _, _| {
+                this.hover_controls = *hovered;
+            }))
     }
 
     fn render_bottom_bar(&self, timeline: Option<Timeline>, fullscreen: bool, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {

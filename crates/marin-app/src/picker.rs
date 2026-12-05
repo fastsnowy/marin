@@ -10,7 +10,7 @@ use std::sync::{Arc, mpsc};
 
 use gpui::{
     App, Bounds, Context, Corners, FocusHandle, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollDelta,
-    ScrollEvent, SharedString, TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowOptions, canvas, div, point, prelude::*, px, size,
+    ScrollEvent, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions, canvas, div, point, prelude::*, px, size,
 };
 use marin_buffer::RingBuffer;
 use marin_capture::{Format, Meta, Session, Target};
@@ -30,8 +30,6 @@ const THUMB_TARGET_WIDTH: usize = 360;
 const SECOND_TICKS: i64 = 90_000;
 /// Pixel threshold for smooth trackpad scroll to nudge by one frame.
 const SCROLL_STEP_PX: f32 = 18.0;
-/// Left padding on macOS to clear the traffic-light window buttons in a frameless titlebar.
-const TRAFFIC_LIGHT_PAD: f32 = if cfg!(target_os = "macos") { 78. } else { 16. };
 
 /// Configuration snapshotted from the main player when a capture window opens.
 pub struct CaptureConfig {
@@ -366,49 +364,37 @@ impl Render for CaptureWindow {
                 .child(fill_image_canvas(image))
         });
 
-        let top_bar = div()
-            .flex_none()
-            .h(px(44.))
-            .pl(px(TRAFFIC_LIGHT_PAD))
-            .pr(px(14.))
-            .bg(theme::c(0x0B0C10E6))
-            .border_b_1()
-            .border_color(theme::c(BORDER))
-            .window_control_area(WindowControlArea::Drag)
+        let title = div()
+            .flex_1()
+            .min_w_0()
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
-            .gap(px(12.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(theme::icon(Icon::Camera, 16., ACCENT))
-                    .child(div().flex_none().text_size(px(BODY)).font_weight(FontWeight::SEMIBOLD).text_color(theme::c(TEXT)).child("キャプチャ"))
-                    .when_some(subtitle, |d, sub| {
-                        d.child(div().flex_1().min_w_0().text_size(px(SMALL)).text_color(theme::c(TEXT_2)).truncate().child(sub))
-                    }),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.))
-                    .children(note.map(|n| {
-                        let color = if n.contains("失敗") { WARN } else { ACCENT };
-                        div().text_size(px(SMALL)).text_color(theme::c(color)).child(SharedString::from(n))
-                    }))
-                    .child(theme::icon_button("picker-close", Icon::Close, 28.).on_click(cx.listener(|this, _, window, _| {
-                        this.close(window);
-                    }))),
-            );
+            .gap(px(10.))
+            .child(theme::icon(Icon::Camera, 16., ACCENT))
+            .child(div().flex_none().text_size(px(BODY)).font_weight(FontWeight::SEMIBOLD).text_color(theme::c(TEXT)).child("キャプチャ"))
+            .when_some(subtitle, |d, sub| d.child(div().flex_1().min_w_0().text_size(px(SMALL)).text_color(theme::c(TEXT_2)).truncate().child(sub)));
+        // Windows has its own close caption button at the end of the bar.
+        let trailing = div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.))
+            .children(note.map(|n| {
+                let color = if n.contains("失敗") { WARN } else { ACCENT };
+                div().text_size(px(SMALL)).text_color(theme::c(color)).child(SharedString::from(n))
+            }))
+            .when(!cfg!(windows), |d| {
+                d.child(theme::icon_button("picker-close", Icon::Close, 28.).on_click(cx.listener(|this, _, window, _| {
+                    this.close(window);
+                })))
+            });
+        let top_bar = theme::title_bar("capture-top-bar", window, None, title, Some(trailing.into_any_element()))
+            .h(px(44.))
+            .bg(theme::c(0x0B0C10E6))
+            .border_b_1()
+            .border_color(theme::c(BORDER));
 
         let show_origin_label = origin_frac > 0.12 && origin_frac < 0.88;
         let time_ruler = div()

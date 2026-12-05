@@ -37,6 +37,8 @@ icons! {
     Maximize => "maximize",
     Minimize => "minimize",
     Close => "x",
+    Minus => "minus",
+    Square => "square",
     ChevronDown => "chevron-down",
     Save => "save",
     Copy => "copy",

@@ -456,9 +456,8 @@ impl Render for Marin {
         let upload = self.meter.upload.clone();
         let watching = !in_guide;
         let timeline = watching.then(|| self.current_timeline()).flatten();
-        let fullscreen = window.is_fullscreen();
         let overlay_layer = watching.then(|| self.ui_plugins.render_overlays()).flatten();
-        let chrome_overlay = watching.then(|| self.render_chrome(frame_start, timeline, fullscreen, cx)).flatten();
+        let chrome_overlay = watching.then(|| self.render_chrome(frame_start, timeline, window, cx)).flatten();
         let drawer = watching.then(|| self.render_channel_drawer(cx)).flatten();
         let plugin_drawer = (watching && self.plugin_panel_open)
             .then(|| self.ui_plugins.render_plugin_panel(cx.listener(|this, _, _, _| this.plugin_panel_open = false)))
