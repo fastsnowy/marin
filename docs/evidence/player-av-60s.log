@@ -1,62 +1,64 @@
-t=   1.0s pts=2.401 clock=2.408 av_ms=-7.8 av_min=-12.2 av_max=-7.2 shown=57 dropped=2 dropped_total=2 decoded=67 decode_ms=1.69 convert_ms=0.90 upload_ms=2.61 vq=8 aq_ms=1141 out_latency_ms=13.7
-t=   2.0s pts=3.419 clock=3.425 av_ms=-6.8 av_min=-10.2 av_max=-6.2 shown=61 dropped=0 dropped_total=2 decoded=60 decode_ms=3.01 convert_ms=1.25 upload_ms=4.04 vq=7 aq_ms=1184 out_latency_ms=13.7
-t=   3.0s pts=4.436 clock=4.442 av_ms=-5.7 av_min=-9.0 av_max=-5.1 shown=61 dropped=0 dropped_total=2 decoded=62 decode_ms=3.01 convert_ms=1.34 upload_ms=4.12 vq=8 aq_ms=1130 out_latency_ms=13.7
-t=   4.1s pts=5.454 clock=5.458 av_ms=-4.8 av_min=-9.4 av_max=-4.2 shown=61 dropped=0 dropped_total=2 decoded=61 decode_ms=3.34 convert_ms=1.36 upload_ms=4.04 vq=8 aq_ms=1184 out_latency_ms=13.7
-t=   5.1s pts=6.472 clock=6.475 av_ms=-3.7 av_min=-6.9 av_max=-3.2 shown=61 dropped=0 dropped_total=2 decoded=61 decode_ms=3.01 convert_ms=1.28 upload_ms=4.17 vq=8 aq_ms=1130 out_latency_ms=13.7
-t=   6.1s pts=7.489 clock=7.492 av_ms=-2.7 av_min=-5.9 av_max=-2.1 shown=61 dropped=0 dropped_total=2 decoded=61 decode_ms=3.24 convert_ms=1.37 upload_ms=4.19 vq=8 aq_ms=1173 out_latency_ms=13.7
-t=   7.1s pts=8.490 clock=8.492 av_ms=-1.7 av_min=-4.8 av_max=-1.2 shown=60 dropped=0 dropped_total=2 decoded=60 decode_ms=3.16 convert_ms=1.33 upload_ms=4.26 vq=8 aq_ms=1130 out_latency_ms=13.7
-t=   8.1s pts=9.508 clock=9.508 av_ms=-0.7 av_min=-1.6 av_max=-0.1 shown=61 dropped=0 dropped_total=2 decoded=61 decode_ms=3.03 convert_ms=1.34 upload_ms=4.13 vq=8 aq_ms=1184 out_latency_ms=13.7
-t=   9.1s pts=10.492 clock=10.509 av_ms=-14.8 av_min=-19.8 av_max=-0.1 shown=59 dropped=0 dropped_total=2 decoded=59 decode_ms=3.19 convert_ms=1.47 upload_ms=3.97 vq=8 aq_ms=1141 out_latency_ms=13.7
-t=  10.1s pts=11.510 clock=11.525 av_ms=-15.4 av_min=-18.5 av_max=-14.8 shown=61 dropped=0 dropped_total=2 decoded=61 decode_ms=3.12 convert_ms=1.35 upload_ms=4.18 vq=8 aq_ms=1194 out_latency_ms=13.7
-t=  11.1s pts=12.528 clock=12.542 av_ms=-14.4 av_min=-17.4 av_max=-13.8 shown=61 dropped=0 dropped_total=2 decoded=61 decode_ms=3.17 convert_ms=1.41 upload_ms=4.09 vq=8 aq_ms=1141 out_latency_ms=13.7
-t=  12.2s pts=13.545 clock=13.558 av_ms=-13.3 av_min=-16.6 av_max=-12.8 shown=61 dropped=0 dropped_total=2 decoded=60 decode_ms=3.17 convert_ms=1.33 upload_ms=4.19 vq=7 aq_ms=1184 out_latency_ms=13.7
-t=  13.2s pts=14.563 clock=14.575 av_ms=-12.3 av_min=-13.2 av_max=-11.7 shown=61 dropped=0 dropped_total=2 decoded=61 decode_ms=3.20 convert_ms=1.31 upload_ms=4.17 vq=7 aq_ms=1130 out_latency_ms=13.7
-t=  14.2s pts=15.581 clock=15.594 av_ms=-11.3 av_min=-13.4 av_max=-10.7 shown=61 dropped=0 dropped_total=2 decoded=61 decode_ms=3.53 convert_ms=1.39 upload_ms=4.46 vq=7 aq_ms=1184 out_latency_ms=13.7
-t=  15.2s pts=16.599 clock=16.608 av_ms=-10.4 av_min=-16.8 av_max=-9.7 shown=59 dropped=2 dropped_total=4 decoded=61 decode_ms=3.62 convert_ms=1.31 upload_ms=4.78 vq=7 aq_ms=1130 out_latency_ms=13.7
-t=  16.2s pts=17.600 clock=17.608 av_ms=-9.3 av_min=-15.2 av_max=-6.9 shown=55 dropped=5 dropped_total=9 decoded=61 decode_ms=3.01 convert_ms=1.40 upload_ms=4.58 vq=8 aq_ms=1088 out_latency_ms=13.7
-t=  17.2s pts=18.617 clock=18.625 av_ms=-8.3 av_min=-11.2 av_max=-7.7 shown=61 dropped=0 dropped_total=9 decoded=61 decode_ms=3.00 convert_ms=1.30 upload_ms=4.09 vq=8 aq_ms=1130 out_latency_ms=13.7
-t=  18.2s pts=19.635 clock=19.642 av_ms=-7.2 av_min=-9.8 av_max=-6.6 shown=61 dropped=0 dropped_total=9 decoded=61 decode_ms=2.88 convert_ms=1.25 upload_ms=4.11 vq=8 aq_ms=1184 out_latency_ms=13.7
-t=  19.3s pts=20.653 clock=20.658 av_ms=-6.2 av_min=-8.6 av_max=-5.6 shown=61 dropped=0 dropped_total=9 decoded=61 decode_ms=3.28 convert_ms=1.29 upload_ms=4.05 vq=8 aq_ms=1130 out_latency_ms=13.7
-t=  20.3s pts=21.670 clock=21.675 av_ms=-5.2 av_min=-8.0 av_max=-4.6 shown=61 dropped=0 dropped_total=9 decoded=61 decode_ms=3.22 convert_ms=1.32 upload_ms=4.08 vq=8 aq_ms=1184 out_latency_ms=13.7
-t=  21.3s pts=22.688 clock=22.692 av_ms=-4.2 av_min=-7.0 av_max=-3.6 shown=61 dropped=0 dropped_total=9 decoded=61 decode_ms=2.95 convert_ms=1.27 upload_ms=4.00 vq=8 aq_ms=1120 out_latency_ms=13.7
-t=  22.3s pts=23.706 clock=23.708 av_ms=-3.2 av_min=-5.4 av_max=-2.6 shown=61 dropped=0 dropped_total=9 decoded=61 decode_ms=3.32 convert_ms=1.41 upload_ms=4.12 vq=8 aq_ms=1173 out_latency_ms=13.7
-t=  23.3s pts=24.723 clock=24.725 av_ms=-2.1 av_min=-5.3 av_max=-1.5 shown=61 dropped=0 dropped_total=9 decoded=61 decode_ms=3.06 convert_ms=1.32 upload_ms=4.15 vq=8 aq_ms=1120 out_latency_ms=13.7
-t=  24.3s pts=25.741 clock=25.742 av_ms=-1.1 av_min=-5.0 av_max=-0.5 shown=61 dropped=0 dropped_total=9 decoded=60 decode_ms=3.03 convert_ms=1.29 upload_ms=4.12 vq=7 aq_ms=1162 out_latency_ms=13.7
-t=  25.4s pts=26.742 clock=26.758 av_ms=-8.2 av_min=-18.9 av_max=-0.0 shown=60 dropped=0 dropped_total=9 decoded=61 decode_ms=2.98 convert_ms=1.27 upload_ms=4.03 vq=8 aq_ms=1109 out_latency_ms=13.7
-t=  26.4s pts=27.760 clock=27.775 av_ms=-15.7 av_min=-20.5 av_max=-5.1 shown=60 dropped=1 dropped_total=10 decoded=61 decode_ms=3.15 convert_ms=1.36 upload_ms=4.08 vq=8 aq_ms=1162 out_latency_ms=13.7
-t=  27.4s pts=28.777 clock=28.792 av_ms=-14.8 av_min=-17.9 av_max=-14.2 shown=61 dropped=0 dropped_total=10 decoded=61 decode_ms=2.93 convert_ms=1.30 upload_ms=4.00 vq=8 aq_ms=1098 out_latency_ms=13.7
-t=  28.4s pts=29.795 clock=29.808 av_ms=-13.8 av_min=-16.4 av_max=-13.2 shown=61 dropped=0 dropped_total=10 decoded=61 decode_ms=3.01 convert_ms=1.32 upload_ms=4.00 vq=8 aq_ms=1152 out_latency_ms=13.7
-t=  29.4s pts=30.813 clock=30.825 av_ms=-12.7 av_min=-15.1 av_max=-12.2 shown=61 dropped=0 dropped_total=10 decoded=61 decode_ms=3.07 convert_ms=1.32 upload_ms=4.14 vq=8 aq_ms=1098 out_latency_ms=13.7
-t=  30.4s pts=31.830 clock=31.842 av_ms=-11.7 av_min=-13.7 av_max=-11.1 shown=61 dropped=0 dropped_total=10 decoded=61 decode_ms=2.96 convert_ms=1.27 upload_ms=4.07 vq=8 aq_ms=1141 out_latency_ms=13.7
-t=  31.5s pts=32.848 clock=32.858 av_ms=-10.7 av_min=-13.2 av_max=-10.1 shown=61 dropped=0 dropped_total=10 decoded=61 decode_ms=3.04 convert_ms=1.32 upload_ms=4.03 vq=8 aq_ms=1088 out_latency_ms=13.7
-t=  32.5s pts=33.849 clock=33.859 av_ms=-9.6 av_min=-10.7 av_max=-9.1 shown=60 dropped=0 dropped_total=10 decoded=59 decode_ms=3.05 convert_ms=1.31 upload_ms=4.00 vq=7 aq_ms=1152 out_latency_ms=13.7
-t=  33.5s pts=34.867 clock=34.875 av_ms=-8.6 av_min=-9.1 av_max=-8.1 shown=61 dropped=0 dropped_total=10 decoded=62 decode_ms=3.15 convert_ms=1.33 upload_ms=4.22 vq=8 aq_ms=1205 out_latency_ms=13.7
-t=  34.5s pts=35.884 clock=35.892 av_ms=-7.7 av_min=-9.9 av_max=-7.1 shown=61 dropped=0 dropped_total=10 decoded=61 decode_ms=3.24 convert_ms=1.31 upload_ms=4.15 vq=8 aq_ms=1152 out_latency_ms=13.7
-t=  35.5s pts=36.902 clock=36.908 av_ms=-6.6 av_min=-7.1 av_max=-6.1 shown=61 dropped=0 dropped_total=10 decoded=61 decode_ms=3.15 convert_ms=1.35 upload_ms=4.32 vq=8 aq_ms=1194 out_latency_ms=13.7
-t=  36.5s pts=37.920 clock=37.925 av_ms=-5.7 av_min=-11.9 av_max=-5.0 shown=59 dropped=2 dropped_total=12 decoded=61 decode_ms=3.55 convert_ms=1.46 upload_ms=3.86 vq=8 aq_ms=1141 out_latency_ms=13.7
-t=  37.5s pts=38.938 clock=38.942 av_ms=-4.6 av_min=-7.8 av_max=-4.0 shown=61 dropped=0 dropped_total=12 decoded=61 decode_ms=3.04 convert_ms=1.34 upload_ms=4.15 vq=8 aq_ms=1194 out_latency_ms=13.7
-t=  38.6s pts=39.955 clock=39.958 av_ms=-3.6 av_min=-8.6 av_max=-3.0 shown=61 dropped=0 dropped_total=12 decoded=60 decode_ms=3.05 convert_ms=1.32 upload_ms=4.10 vq=7 aq_ms=1141 out_latency_ms=13.7
-t=  39.6s pts=40.973 clock=40.975 av_ms=-2.5 av_min=-3.0 av_max=-2.0 shown=61 dropped=0 dropped_total=12 decoded=62 decode_ms=3.00 convert_ms=1.29 upload_ms=4.11 vq=8 aq_ms=1184 out_latency_ms=13.7
-t=  40.6s pts=41.991 clock=41.992 av_ms=-1.5 av_min=-4.2 av_max=-1.0 shown=61 dropped=0 dropped_total=12 decoded=61 decode_ms=3.06 convert_ms=1.31 upload_ms=4.06 vq=8 aq_ms=1130 out_latency_ms=13.7
-t=  41.6s pts=42.992 clock=43.008 av_ms=-1.4 av_min=-16.7 av_max=-0.0 shown=60 dropped=0 dropped_total=12 decoded=60 decode_ms=3.25 convert_ms=1.32 upload_ms=4.05 vq=8 aq_ms=1184 out_latency_ms=13.7
-t=  42.6s pts=44.009 clock=44.025 av_ms=-16.2 av_min=-18.8 av_max=-15.6 shown=61 dropped=0 dropped_total=12 decoded=61 decode_ms=3.15 convert_ms=1.40 upload_ms=4.20 vq=8 aq_ms=1120 out_latency_ms=13.7
-t=  43.6s pts=45.010 clock=45.025 av_ms=-15.1 av_min=-16.6 av_max=-14.6 shown=60 dropped=0 dropped_total=12 decoded=60 decode_ms=3.39 convert_ms=1.37 upload_ms=4.24 vq=8 aq_ms=1184 out_latency_ms=13.7
-t=  44.6s pts=46.028 clock=46.042 av_ms=-14.2 av_min=-18.3 av_max=-13.5 shown=61 dropped=0 dropped_total=12 decoded=61 decode_ms=3.19 convert_ms=1.39 upload_ms=4.22 vq=8 aq_ms=1130 out_latency_ms=13.7
-t=  45.7s pts=47.046 clock=47.058 av_ms=-13.1 av_min=-14.5 av_max=-12.5 shown=61 dropped=0 dropped_total=12 decoded=61 decode_ms=2.95 convert_ms=1.34 upload_ms=4.21 vq=8 aq_ms=1184 out_latency_ms=13.7
-t=  46.7s pts=48.063 clock=48.075 av_ms=-12.1 av_min=-13.1 av_max=-11.6 shown=61 dropped=0 dropped_total=12 decoded=61 decode_ms=3.14 convert_ms=1.40 upload_ms=4.20 vq=8 aq_ms=1130 out_latency_ms=13.7
-t=  47.7s pts=49.081 clock=49.092 av_ms=-11.1 av_min=-14.0 av_max=-10.6 shown=61 dropped=0 dropped_total=12 decoded=61 decode_ms=3.20 convert_ms=1.38 upload_ms=4.29 vq=8 aq_ms=1173 out_latency_ms=13.7
-t=  48.7s pts=50.099 clock=50.108 av_ms=-10.1 av_min=-13.2 av_max=-9.5 shown=61 dropped=0 dropped_total=12 decoded=61 decode_ms=3.30 convert_ms=1.39 upload_ms=4.20 vq=8 aq_ms=1120 out_latency_ms=13.7
-t=  49.7s pts=51.116 clock=51.125 av_ms=-9.1 av_min=-9.6 av_max=-8.5 shown=61 dropped=0 dropped_total=12 decoded=61 decode_ms=3.08 convert_ms=1.40 upload_ms=4.26 vq=8 aq_ms=1173 out_latency_ms=13.7
-t=  50.7s pts=52.134 clock=52.142 av_ms=-8.1 av_min=-10.8 av_max=-7.4 shown=61 dropped=0 dropped_total=12 decoded=61 decode_ms=3.22 convert_ms=1.37 upload_ms=4.12 vq=8 aq_ms=1109 out_latency_ms=13.7
-t=  51.8s pts=53.152 clock=53.158 av_ms=-7.0 av_min=-9.7 av_max=-6.5 shown=61 dropped=0 dropped_total=12 decoded=61 decode_ms=3.10 convert_ms=1.36 upload_ms=4.17 vq=8 aq_ms=1162 out_latency_ms=13.7
-t=  52.8s pts=54.169 clock=54.175 av_ms=-6.1 av_min=-8.6 av_max=-5.5 shown=61 dropped=0 dropped_total=12 decoded=61 decode_ms=3.33 convert_ms=1.42 upload_ms=4.15 vq=8 aq_ms=1109 out_latency_ms=13.7
-t=  53.8s pts=55.187 clock=55.192 av_ms=-5.1 av_min=-8.9 av_max=-4.4 shown=61 dropped=0 dropped_total=12 decoded=61 decode_ms=3.08 convert_ms=1.41 upload_ms=4.11 vq=8 aq_ms=1152 out_latency_ms=13.7
-t=  54.8s pts=56.205 clock=56.208 av_ms=-4.4 av_min=-14.4 av_max=-3.4 shown=61 dropped=0 dropped_total=12 decoded=61 decode_ms=3.62 convert_ms=1.33 upload_ms=4.49 vq=8 aq_ms=1098 out_latency_ms=13.7
-t=  55.8s pts=57.206 clock=57.208 av_ms=-3.0 av_min=-5.6 av_max=-2.4 shown=60 dropped=0 dropped_total=12 decoded=60 decode_ms=3.29 convert_ms=1.40 upload_ms=4.06 vq=8 aq_ms=1162 out_latency_ms=13.7
-t=  56.8s pts=58.223 clock=58.225 av_ms=-1.9 av_min=-2.5 av_max=-1.4 shown=61 dropped=0 dropped_total=12 decoded=61 decode_ms=2.99 convert_ms=1.35 upload_ms=4.16 vq=8 aq_ms=1109 out_latency_ms=13.7
-t=  57.8s pts=59.241 clock=59.242 av_ms=-1.0 av_min=-3.8 av_max=-0.4 shown=61 dropped=0 dropped_total=12 decoded=61 decode_ms=3.15 convert_ms=1.33 upload_ms=4.17 vq=8 aq_ms=1162 out_latency_ms=13.7
-t=  58.9s pts=60.242 clock=60.258 av_ms=-10.8 av_min=-18.1 av_max=-0.1 shown=60 dropped=0 dropped_total=12 decoded=60 decode_ms=3.00 convert_ms=1.33 upload_ms=3.99 vq=8 aq_ms=1162 out_latency_ms=13.7
-t=  59.9s pts=61.260 clock=61.275 av_ms=-15.5 av_min=-16.1 av_max=-15.0 shown=61 dropped=0 dropped_total=12 decoded=61 decode_ms=3.12 convert_ms=1.53 upload_ms=4.20 vq=8 aq_ms=149 out_latency_ms=13.7
-t=  60.9s pts=61.410 clock=61.444 av_ms=-14.9 av_min=-15.1 av_max=-14.9 shown=9 dropped=0 dropped_total=12 decoded=1 decode_ms=0.00 convert_ms=1.21 upload_ms=4.52 vq=0 aq_ms=0 out_latency_ms=13.7
-t=  61.9s pts=61.410 clock=61.444 av_ms=NaN av_min=NaN av_max=NaN shown=0 dropped=0 dropped_total=12 decoded=0 decode_ms=0.00 convert_ms=0.00 upload_ms=NaN vq=0 aq_ms=0 out_latency_ms=13.7
-# lines=60 av_ms_range=[-20.5, +0.0] lines_over_40ms=0 shown=3584 dropped_total=12 mean_decode_ms=3.07 mean_convert_ms=1.34 mean_upload_ms=4.13 rss_mb_10s=170 rss_growth_mb=+1
+tune: start fixtures/long.ts
+tune: fixtures/long.ts opened in 69 ms
+t=   1.0s pts=2.301 clock=2.314 epoch=0 av_ms=-12.7 av_min=-16.5 av_max=-12.1 shown=53 dropped=0 dropped_total=0 decoded=60 decode_ms=1.97 convert_ms=1.08 upload_ms=3.11 vq=7 aq_ms=1130 out_latency_ms=13.7
+t=   2.0s pts=3.319 clock=3.330 epoch=0 av_ms=-11.7 av_min=-12.3 av_max=-11.1 shown=61 dropped=0 dropped_total=0 decoded=61 decode_ms=2.96 convert_ms=1.28 upload_ms=4.02 vq=7 aq_ms=1173 out_latency_ms=13.7
+t=   3.0s pts=4.336 clock=4.346 epoch=0 av_ms=-10.7 av_min=-12.1 av_max=-10.1 shown=61 dropped=0 dropped_total=0 decoded=62 decode_ms=2.79 convert_ms=1.36 upload_ms=3.95 vq=8 aq_ms=1120 out_latency_ms=13.7
+t=   4.1s pts=5.354 clock=5.363 epoch=0 av_ms=-9.8 av_min=-11.7 av_max=-9.1 shown=61 dropped=0 dropped_total=0 decoded=61 decode_ms=3.01 convert_ms=1.47 upload_ms=4.20 vq=8 aq_ms=1173 out_latency_ms=13.7
+t=   5.1s pts=6.372 clock=6.380 epoch=0 av_ms=-8.6 av_min=-9.4 av_max=-8.1 shown=61 dropped=0 dropped_total=0 decoded=61 decode_ms=2.76 convert_ms=1.47 upload_ms=3.75 vq=8 aq_ms=1109 out_latency_ms=13.7
+t=   6.1s pts=7.389 clock=7.397 epoch=0 av_ms=-7.6 av_min=-8.1 av_max=-7.1 shown=61 dropped=0 dropped_total=0 decoded=61 decode_ms=2.95 convert_ms=1.39 upload_ms=4.08 vq=8 aq_ms=1162 out_latency_ms=13.7
+t=   7.1s pts=8.407 clock=8.413 epoch=0 av_ms=-6.6 av_min=-7.7 av_max=-6.1 shown=61 dropped=0 dropped_total=0 decoded=61 decode_ms=2.95 convert_ms=1.33 upload_ms=4.16 vq=8 aq_ms=1109 out_latency_ms=13.7
+t=   8.1s pts=9.425 clock=9.430 epoch=0 av_ms=-5.6 av_min=-6.1 av_max=-5.1 shown=61 dropped=0 dropped_total=0 decoded=61 decode_ms=2.43 convert_ms=1.16 upload_ms=3.27 vq=8 aq_ms=1162 out_latency_ms=13.7
+t=   9.1s pts=10.442 clock=10.446 epoch=0 av_ms=-4.5 av_min=-5.1 av_max=-4.0 shown=61 dropped=0 dropped_total=0 decoded=61 decode_ms=2.93 convert_ms=1.30 upload_ms=4.05 vq=8 aq_ms=1205 out_latency_ms=13.7
+t=  10.1s pts=11.443 clock=11.447 epoch=0 av_ms=-3.6 av_min=-5.3 av_max=-3.1 shown=60 dropped=0 dropped_total=0 decoded=60 decode_ms=2.77 convert_ms=1.33 upload_ms=3.85 vq=8 aq_ms=1162 out_latency_ms=13.7
+t=  11.2s pts=12.461 clock=12.463 epoch=0 av_ms=-2.6 av_min=-3.6 av_max=-2.0 shown=61 dropped=0 dropped_total=0 decoded=61 decode_ms=3.01 convert_ms=1.40 upload_ms=4.20 vq=8 aq_ms=1109 out_latency_ms=13.7
+t=  12.2s pts=13.479 clock=13.480 epoch=0 av_ms=-1.6 av_min=-7.0 av_max=-0.9 shown=61 dropped=0 dropped_total=0 decoded=61 decode_ms=2.99 convert_ms=1.37 upload_ms=3.79 vq=8 aq_ms=1162 out_latency_ms=13.7
+t=  13.2s pts=14.496 clock=14.497 epoch=0 av_ms=-0.5 av_min=-1.1 av_max=+0.0 shown=61 dropped=0 dropped_total=0 decoded=61 decode_ms=3.07 convert_ms=1.36 upload_ms=4.05 vq=8 aq_ms=1109 out_latency_ms=13.7
+t=  14.2s pts=15.497 clock=15.513 epoch=0 av_ms=-16.2 av_min=-17.0 av_max=-15.6 shown=60 dropped=0 dropped_total=0 decoded=60 decode_ms=2.88 convert_ms=1.36 upload_ms=4.07 vq=8 aq_ms=1152 out_latency_ms=13.7
+t=  15.2s pts=16.498 clock=16.514 epoch=0 av_ms=-15.0 av_min=-15.7 av_max=-4.3 shown=59 dropped=1 dropped_total=1 decoded=59 decode_ms=3.50 convert_ms=1.43 upload_ms=4.38 vq=7 aq_ms=1109 out_latency_ms=13.7
+t=  16.2s pts=17.516 clock=17.530 epoch=0 av_ms=-14.2 av_min=-16.2 av_max=-13.6 shown=61 dropped=0 dropped_total=1 decoded=62 decode_ms=2.96 convert_ms=1.38 upload_ms=3.98 vq=8 aq_ms=1162 out_latency_ms=13.7
+t=  17.2s pts=18.534 clock=18.546 epoch=0 av_ms=-13.2 av_min=-13.7 av_max=-12.6 shown=61 dropped=0 dropped_total=1 decoded=61 decode_ms=3.04 convert_ms=1.43 upload_ms=4.04 vq=8 aq_ms=1109 out_latency_ms=13.7
+t=  18.3s pts=19.551 clock=19.563 epoch=0 av_ms=-12.1 av_min=-12.6 av_max=-11.6 shown=61 dropped=0 dropped_total=1 decoded=61 decode_ms=2.95 convert_ms=1.44 upload_ms=3.88 vq=8 aq_ms=1162 out_latency_ms=13.7
+t=  19.3s pts=20.569 clock=20.580 epoch=0 av_ms=-11.1 av_min=-11.6 av_max=-10.5 shown=61 dropped=0 dropped_total=1 decoded=61 decode_ms=2.91 convert_ms=1.36 upload_ms=3.94 vq=8 aq_ms=1098 out_latency_ms=13.7
+t=  20.3s pts=21.570 clock=21.581 epoch=0 av_ms=-10.1 av_min=-11.0 av_max=-9.6 shown=60 dropped=0 dropped_total=1 decoded=59 decode_ms=3.31 convert_ms=1.44 upload_ms=3.90 vq=7 aq_ms=1162 out_latency_ms=13.7
+t=  21.3s pts=22.588 clock=22.596 epoch=0 av_ms=-9.1 av_min=-9.6 av_max=-8.5 shown=61 dropped=0 dropped_total=1 decoded=62 decode_ms=3.23 convert_ms=1.40 upload_ms=4.16 vq=8 aq_ms=1109 out_latency_ms=13.7
+t=  22.3s pts=23.606 clock=23.613 epoch=0 av_ms=-8.1 av_min=-9.1 av_max=-7.5 shown=61 dropped=0 dropped_total=1 decoded=61 decode_ms=2.97 convert_ms=1.39 upload_ms=4.03 vq=8 aq_ms=1162 out_latency_ms=13.7
+t=  23.3s pts=24.623 clock=24.631 epoch=0 av_ms=-7.1 av_min=-7.6 av_max=-6.5 shown=61 dropped=0 dropped_total=1 decoded=61 decode_ms=2.87 convert_ms=1.40 upload_ms=4.02 vq=8 aq_ms=1098 out_latency_ms=13.7
+t=  24.3s pts=25.641 clock=25.646 epoch=0 av_ms=-6.1 av_min=-8.1 av_max=-5.5 shown=61 dropped=0 dropped_total=1 decoded=61 decode_ms=2.94 convert_ms=1.33 upload_ms=4.15 vq=8 aq_ms=1152 out_latency_ms=13.7
+t=  25.4s pts=26.659 clock=26.663 epoch=0 av_ms=-5.0 av_min=-7.9 av_max=-4.5 shown=61 dropped=0 dropped_total=1 decoded=61 decode_ms=2.98 convert_ms=1.38 upload_ms=4.15 vq=8 aq_ms=1205 out_latency_ms=13.7
+t=  26.4s pts=27.676 clock=27.680 epoch=0 av_ms=-4.0 av_min=-5.1 av_max=-3.5 shown=61 dropped=0 dropped_total=1 decoded=61 decode_ms=2.82 convert_ms=1.41 upload_ms=3.73 vq=8 aq_ms=1152 out_latency_ms=13.7
+t=  27.4s pts=28.694 clock=28.696 epoch=0 av_ms=-3.0 av_min=-4.7 av_max=-2.4 shown=61 dropped=0 dropped_total=1 decoded=61 decode_ms=3.18 convert_ms=1.44 upload_ms=4.14 vq=8 aq_ms=1194 out_latency_ms=13.7
+t=  28.4s pts=29.712 clock=29.713 epoch=0 av_ms=-2.0 av_min=-2.6 av_max=-1.4 shown=61 dropped=0 dropped_total=1 decoded=61 decode_ms=3.12 convert_ms=1.33 upload_ms=4.04 vq=8 aq_ms=1141 out_latency_ms=13.7
+t=  29.4s pts=30.729 clock=30.730 epoch=0 av_ms=-0.9 av_min=-1.6 av_max=-0.4 shown=61 dropped=0 dropped_total=1 decoded=61 decode_ms=2.93 convert_ms=1.36 upload_ms=4.03 vq=8 aq_ms=1194 out_latency_ms=13.7
+t=  30.4s pts=31.730 clock=31.746 epoch=0 av_ms=-10.7 av_min=-17.8 av_max=-0.0 shown=60 dropped=0 dropped_total=1 decoded=60 decode_ms=2.89 convert_ms=1.38 upload_ms=4.02 vq=8 aq_ms=1130 out_latency_ms=13.7
+t=  31.5s pts=32.748 clock=32.763 epoch=0 av_ms=-15.6 av_min=-16.4 av_max=-15.0 shown=61 dropped=0 dropped_total=1 decoded=61 decode_ms=3.10 convert_ms=1.29 upload_ms=4.15 vq=8 aq_ms=1077 out_latency_ms=13.7
+t=  32.5s pts=33.766 clock=33.780 epoch=0 av_ms=-14.6 av_min=-15.6 av_max=-14.0 shown=61 dropped=0 dropped_total=1 decoded=61 decode_ms=2.93 convert_ms=1.38 upload_ms=4.17 vq=8 aq_ms=1130 out_latency_ms=13.7
+t=  33.5s pts=34.783 clock=34.796 epoch=0 av_ms=-13.5 av_min=-14.1 av_max=-13.0 shown=61 dropped=0 dropped_total=1 decoded=60 decode_ms=3.07 convert_ms=1.36 upload_ms=4.19 vq=7 aq_ms=1173 out_latency_ms=13.7
+t=  34.5s pts=35.801 clock=35.813 epoch=0 av_ms=-12.6 av_min=-15.9 av_max=-12.0 shown=61 dropped=0 dropped_total=1 decoded=62 decode_ms=3.00 convert_ms=1.34 upload_ms=4.11 vq=8 aq_ms=1120 out_latency_ms=13.7
+t=  35.5s pts=36.819 clock=36.830 epoch=0 av_ms=-11.5 av_min=-12.0 av_max=-11.0 shown=61 dropped=0 dropped_total=1 decoded=61 decode_ms=3.04 convert_ms=1.33 upload_ms=4.16 vq=8 aq_ms=1173 out_latency_ms=13.7
+t=  36.5s pts=37.820 clock=37.830 epoch=0 av_ms=-10.5 av_min=-12.8 av_max=-9.9 shown=60 dropped=0 dropped_total=1 decoded=60 decode_ms=3.06 convert_ms=1.31 upload_ms=4.09 vq=8 aq_ms=1130 out_latency_ms=13.7
+t=  37.5s pts=38.837 clock=38.846 epoch=0 av_ms=-9.5 av_min=-10.3 av_max=-8.9 shown=61 dropped=0 dropped_total=1 decoded=61 decode_ms=3.18 convert_ms=1.32 upload_ms=4.15 vq=8 aq_ms=1184 out_latency_ms=13.7
+t=  38.6s pts=39.855 clock=39.863 epoch=0 av_ms=-8.5 av_min=-9.0 av_max=-7.9 shown=61 dropped=0 dropped_total=1 decoded=61 decode_ms=3.10 convert_ms=1.33 upload_ms=4.06 vq=8 aq_ms=1120 out_latency_ms=13.7
+t=  39.6s pts=40.873 clock=40.880 epoch=0 av_ms=-7.4 av_min=-8.0 av_max=-6.9 shown=61 dropped=0 dropped_total=1 decoded=61 decode_ms=3.07 convert_ms=1.41 upload_ms=4.05 vq=8 aq_ms=1173 out_latency_ms=13.7
+t=  40.6s pts=41.874 clock=41.880 epoch=0 av_ms=-6.5 av_min=-7.8 av_max=-5.9 shown=60 dropped=0 dropped_total=1 decoded=59 decode_ms=3.02 convert_ms=1.48 upload_ms=4.05 vq=7 aq_ms=1130 out_latency_ms=13.7
+t=  41.6s pts=42.891 clock=42.896 epoch=0 av_ms=-5.6 av_min=-13.0 av_max=-4.9 shown=59 dropped=2 dropped_total=3 decoded=62 decode_ms=3.51 convert_ms=1.30 upload_ms=4.09 vq=8 aq_ms=1184 out_latency_ms=13.7
+t=  42.6s pts=43.909 clock=43.913 epoch=0 av_ms=-4.4 av_min=-5.5 av_max=-3.9 shown=61 dropped=0 dropped_total=3 decoded=61 decode_ms=2.96 convert_ms=1.37 upload_ms=4.09 vq=8 aq_ms=1130 out_latency_ms=13.7
+t=  43.6s pts=44.927 clock=44.930 epoch=0 av_ms=-3.4 av_min=-4.4 av_max=-2.9 shown=61 dropped=0 dropped_total=3 decoded=60 decode_ms=2.98 convert_ms=1.34 upload_ms=4.14 vq=7 aq_ms=1173 out_latency_ms=13.7
+t=  44.6s pts=45.944 clock=45.946 epoch=0 av_ms=-2.4 av_min=-3.3 av_max=-1.8 shown=61 dropped=0 dropped_total=3 decoded=62 decode_ms=2.96 convert_ms=1.33 upload_ms=4.11 vq=8 aq_ms=1120 out_latency_ms=13.7
+t=  45.7s pts=46.962 clock=46.963 epoch=0 av_ms=-1.7 av_min=-12.2 av_max=-0.8 shown=61 dropped=0 dropped_total=3 decoded=61 decode_ms=3.68 convert_ms=1.34 upload_ms=4.51 vq=8 aq_ms=1173 out_latency_ms=13.7
+t=  46.7s pts=47.963 clock=47.980 epoch=0 av_ms=-4.3 av_min=-16.7 av_max=-0.0 shown=60 dropped=0 dropped_total=3 decoded=60 decode_ms=3.13 convert_ms=1.49 upload_ms=4.18 vq=8 aq_ms=1109 out_latency_ms=13.7
+t=  47.7s pts=48.981 clock=48.996 epoch=0 av_ms=-16.0 av_min=-17.6 av_max=-15.4 shown=61 dropped=0 dropped_total=3 decoded=61 decode_ms=2.70 convert_ms=1.46 upload_ms=4.01 vq=8 aq_ms=1162 out_latency_ms=13.7
+t=  48.7s pts=49.999 clock=50.013 epoch=0 av_ms=-15.0 av_min=-16.7 av_max=-14.4 shown=61 dropped=0 dropped_total=3 decoded=61 decode_ms=2.79 convert_ms=1.46 upload_ms=3.99 vq=8 aq_ms=1109 out_latency_ms=13.7
+t=  49.7s pts=51.016 clock=51.030 epoch=0 av_ms=-14.0 av_min=-16.0 av_max=-13.4 shown=61 dropped=0 dropped_total=3 decoded=61 decode_ms=2.79 convert_ms=1.38 upload_ms=3.68 vq=8 aq_ms=1162 out_latency_ms=13.7
+t=  50.7s pts=52.034 clock=52.046 epoch=0 av_ms=-13.0 av_min=-14.8 av_max=-12.4 shown=61 dropped=0 dropped_total=3 decoded=61 decode_ms=2.58 convert_ms=1.34 upload_ms=3.41 vq=8 aq_ms=1098 out_latency_ms=13.7
+t=  51.8s pts=53.052 clock=53.063 epoch=0 av_ms=-12.0 av_min=-16.7 av_max=-11.4 shown=61 dropped=0 dropped_total=3 decoded=61 decode_ms=2.95 convert_ms=1.55 upload_ms=4.16 vq=8 aq_ms=1152 out_latency_ms=13.7
+t=  52.8s pts=54.069 clock=54.080 epoch=0 av_ms=-11.0 av_min=-16.4 av_max=-10.4 shown=61 dropped=0 dropped_total=3 decoded=61 decode_ms=2.95 convert_ms=1.50 upload_ms=4.04 vq=8 aq_ms=1098 out_latency_ms=13.7
+t=  53.8s pts=55.087 clock=55.096 epoch=0 av_ms=-9.9 av_min=-10.7 av_max=-9.3 shown=61 dropped=0 dropped_total=3 decoded=61 decode_ms=2.80 convert_ms=1.47 upload_ms=4.08 vq=8 aq_ms=1141 out_latency_ms=13.7
+t=  54.8s pts=56.105 clock=56.113 epoch=0 av_ms=-9.0 av_min=-12.0 av_max=-8.3 shown=61 dropped=0 dropped_total=3 decoded=61 decode_ms=3.04 convert_ms=1.44 upload_ms=3.99 vq=8 aq_ms=1088 out_latency_ms=13.7
+t=  55.8s pts=57.106 clock=57.113 epoch=0 av_ms=-7.9 av_min=-9.1 av_max=-7.3 shown=60 dropped=0 dropped_total=3 decoded=60 decode_ms=2.93 convert_ms=1.57 upload_ms=4.05 vq=8 aq_ms=1152 out_latency_ms=13.7
+t=  56.8s pts=58.123 clock=58.130 epoch=0 av_ms=-6.9 av_min=-11.4 av_max=-6.4 shown=61 dropped=0 dropped_total=3 decoded=61 decode_ms=2.95 convert_ms=1.46 upload_ms=4.02 vq=8 aq_ms=1205 out_latency_ms=13.7
+t=  57.8s pts=59.124 clock=59.131 epoch=0 av_ms=-5.9 av_min=-6.6 av_max=-5.3 shown=60 dropped=0 dropped_total=3 decoded=59 decode_ms=3.16 convert_ms=1.34 upload_ms=4.12 vq=7 aq_ms=1162 out_latency_ms=13.7
+t=  58.8s pts=60.142 clock=60.146 epoch=0 av_ms=-4.9 av_min=-5.8 av_max=-4.3 shown=61 dropped=0 dropped_total=3 decoded=62 decode_ms=3.14 convert_ms=1.40 upload_ms=4.18 vq=8 aq_ms=1109 out_latency_ms=13.7
+t=  59.9s pts=61.160 clock=61.163 epoch=0 av_ms=-3.8 av_min=-5.3 av_max=-3.3 shown=61 dropped=0 dropped_total=3 decoded=61 decode_ms=3.10 convert_ms=1.37 upload_ms=4.04 vq=8 aq_ms=266 out_latency_ms=13.7
+t=  60.9s pts=61.410 clock=61.444 epoch=0 av_ms=-4.7 av_min=-17.7 av_max=-3.0 shown=15 dropped=0 dropped_total=3 decoded=7 decode_ms=1.95 convert_ms=1.55 upload_ms=4.12 vq=0 aq_ms=0 out_latency_ms=13.7
+t=  61.9s pts=61.410 clock=61.444 epoch=0 av_ms=NaN av_min=NaN av_max=NaN shown=0 dropped=0 dropped_total=3 decoded=0 decode_ms=0.00 convert_ms=0.00 upload_ms=NaN vq=0 aq_ms=0 out_latency_ms=13.7
+# lines=60 av_ms_range=[-17.8, +0.0] lines_over_40ms=0 shown=3593 dropped_total=3 mean_decode_ms=2.96 mean_convert_ms=1.38 mean_upload_ms=4.02 rss_mb_10s=171 rss_growth_mb=+1

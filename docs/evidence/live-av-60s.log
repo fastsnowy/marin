@@ -1,0 +1,69 @@
+tune: start http://127.0.0.1:40799/api/services/3273601024/stream
+tune: http://127.0.0.1:40799/api/services/3273601024/stream opened in 981 ms
+t=   1.0s pts=NaN clock=1.414 epoch=0 av_ms=NaN av_min=NaN av_max=NaN shown=0 dropped=0 dropped_total=0 decoded=8 decode_ms=1.28 convert_ms=0.73 upload_ms=NaN vq=8 aq_ms=960 out_latency_ms=13.7
+t=   2.0s pts=2.401 clock=2.414 epoch=0 av_ms=-13.2 av_min=-19.4 av_max=-12.6 shown=59 dropped=0 dropped_total=0 decoded=59 decode_ms=2.82 convert_ms=1.29 upload_ms=3.59 vq=8 aq_ms=917 out_latency_ms=13.7
+t=   3.0s pts=3.419 clock=3.430 epoch=0 av_ms=-12.0 av_min=-12.6 av_max=-5.9 shown=60 dropped=1 dropped_total=1 decoded=61 decode_ms=3.38 convert_ms=1.34 upload_ms=4.11 vq=8 aq_ms=864 out_latency_ms=13.7
+t=   4.0s pts=4.436 clock=4.447 epoch=0 av_ms=-11.2 av_min=-14.5 av_max=-10.6 shown=61 dropped=0 dropped_total=1 decoded=61 decode_ms=3.31 convert_ms=1.37 upload_ms=4.16 vq=8 aq_ms=917 out_latency_ms=13.7
+t=   5.1s pts=5.454 clock=5.464 epoch=0 av_ms=-10.2 av_min=-13.5 av_max=-9.5 shown=61 dropped=0 dropped_total=1 decoded=61 decode_ms=3.33 convert_ms=1.41 upload_ms=4.12 vq=8 aq_ms=853 out_latency_ms=13.7
+t=   6.1s pts=6.472 clock=6.480 epoch=0 av_ms=-9.1 av_min=-9.6 av_max=-8.6 shown=61 dropped=0 dropped_total=1 decoded=61 decode_ms=3.06 convert_ms=1.41 upload_ms=4.12 vq=8 aq_ms=800 out_latency_ms=13.7
+t=   7.1s pts=7.489 clock=7.497 epoch=0 av_ms=-8.0 av_min=-8.5 av_max=-7.5 shown=61 dropped=0 dropped_total=1 decoded=61 decode_ms=3.21 convert_ms=1.39 upload_ms=4.07 vq=8 aq_ms=853 out_latency_ms=13.7
+t=   8.1s pts=8.490 clock=8.497 epoch=0 av_ms=-7.0 av_min=-7.6 av_max=-6.5 shown=60 dropped=0 dropped_total=1 decoded=60 decode_ms=3.20 convert_ms=1.33 upload_ms=3.99 vq=8 aq_ms=810 out_latency_ms=13.7
+t=   9.1s pts=9.508 clock=9.514 epoch=0 av_ms=-6.1 av_min=-8.1 av_max=-5.5 shown=61 dropped=0 dropped_total=1 decoded=61 decode_ms=3.28 convert_ms=1.43 upload_ms=4.03 vq=8 aq_ms=864 out_latency_ms=13.7
+[mpegts @ 0xb6014a080] Packet corrupt (stream = 0, dts = 1023897).
+t=  10.1s pts=10.526 clock=10.530 epoch=0 av_ms=-5.0 av_min=-5.6 av_max=-4.5 shown=61 dropped=0 dropped_total=1 decoded=61 decode_ms=3.48 convert_ms=1.42 upload_ms=4.27 vq=8 aq_ms=885 out_latency_ms=13.7
+t=  11.1s pts=1.517 clock=1.520 epoch=1 av_ms=-4.0 av_min=-4.5 av_max=-3.5 shown=59 dropped=1 dropped_total=2 decoded=60 decode_ms=3.18 convert_ms=1.36 upload_ms=4.19 vq=8 aq_ms=853 out_latency_ms=13.7
+t=  12.2s pts=2.534 clock=2.537 epoch=1 av_ms=-3.0 av_min=-3.5 av_max=-2.4 shown=61 dropped=0 dropped_total=2 decoded=61 decode_ms=3.01 convert_ms=1.35 upload_ms=4.04 vq=8 aq_ms=800 out_latency_ms=13.7
+t=  13.2s pts=3.552 clock=3.554 epoch=1 av_ms=-2.0 av_min=-2.6 av_max=-1.4 shown=61 dropped=0 dropped_total=2 decoded=61 decode_ms=3.22 convert_ms=1.31 upload_ms=4.17 vq=8 aq_ms=736 out_latency_ms=13.7
+t=  14.2s pts=4.570 clock=4.570 epoch=1 av_ms=-1.0 av_min=-2.6 av_max=-0.4 shown=61 dropped=0 dropped_total=2 decoded=60 decode_ms=3.30 convert_ms=1.39 upload_ms=4.02 vq=7 aq_ms=789 out_latency_ms=13.7
+t=  15.2s pts=5.571 clock=5.587 epoch=1 av_ms=-9.4 av_min=-16.7 av_max=+0.0 shown=60 dropped=0 dropped_total=2 decoded=61 decode_ms=3.17 convert_ms=1.40 upload_ms=4.11 vq=8 aq_ms=842 out_latency_ms=13.7
+t=  16.2s pts=6.572 clock=6.588 epoch=1 av_ms=-15.6 av_min=-16.4 av_max=-15.1 shown=60 dropped=0 dropped_total=2 decoded=59 decode_ms=3.22 convert_ms=1.37 upload_ms=3.99 vq=7 aq_ms=800 out_latency_ms=13.7
+t=  17.2s pts=7.590 clock=7.604 epoch=1 av_ms=-14.6 av_min=-15.2 av_max=-14.1 shown=61 dropped=0 dropped_total=2 decoded=62 decode_ms=3.06 convert_ms=1.36 upload_ms=4.10 vq=8 aq_ms=746 out_latency_ms=13.7
+t=  18.2s pts=8.607 clock=8.620 epoch=1 av_ms=-13.6 av_min=-14.1 av_max=-13.1 shown=61 dropped=0 dropped_total=2 decoded=61 decode_ms=3.16 convert_ms=1.36 upload_ms=3.94 vq=8 aq_ms=789 out_latency_ms=13.7
+t=  19.3s pts=9.625 clock=9.637 epoch=1 av_ms=-12.7 av_min=-16.5 av_max=-12.0 shown=61 dropped=0 dropped_total=2 decoded=61 decode_ms=3.29 convert_ms=1.39 upload_ms=4.01 vq=8 aq_ms=842 out_latency_ms=13.7
+[mpegts @ 0xb6014a080] Packet corrupt (stream = 0, dts = 1023897).
+t=  20.3s pts=10.643 clock=10.654 epoch=1 av_ms=-11.6 av_min=-13.3 av_max=-11.0 shown=61 dropped=0 dropped_total=2 decoded=61 decode_ms=3.25 convert_ms=1.37 upload_ms=4.20 vq=8 aq_ms=768 out_latency_ms=13.7
+t=  21.3s pts=1.634 clock=1.644 epoch=2 av_ms=-10.6 av_min=-11.1 av_max=-10.1 shown=59 dropped=1 dropped_total=3 decoded=60 decode_ms=3.22 convert_ms=1.42 upload_ms=4.07 vq=8 aq_ms=938 out_latency_ms=13.7
+t=  22.3s pts=2.651 clock=2.660 epoch=2 av_ms=-9.6 av_min=-14.4 av_max=-9.0 shown=61 dropped=0 dropped_total=3 decoded=61 decode_ms=3.14 convert_ms=1.27 upload_ms=3.90 vq=8 aq_ms=885 out_latency_ms=13.7
+t=  23.3s pts=3.669 clock=3.677 epoch=2 av_ms=-8.7 av_min=-18.6 av_max=-8.0 shown=61 dropped=0 dropped_total=3 decoded=61 decode_ms=2.96 convert_ms=1.32 upload_ms=3.85 vq=8 aq_ms=938 out_latency_ms=13.7
+t=  24.3s pts=4.687 clock=4.694 epoch=2 av_ms=-7.7 av_min=-13.2 av_max=-6.9 shown=61 dropped=0 dropped_total=3 decoded=61 decode_ms=3.54 convert_ms=1.59 upload_ms=4.47 vq=8 aq_ms=1098 out_latency_ms=13.7
+t=  25.3s pts=5.688 clock=5.694 epoch=2 av_ms=-6.5 av_min=-7.6 av_max=-5.9 shown=60 dropped=0 dropped_total=3 decoded=59 decode_ms=3.21 convert_ms=1.37 upload_ms=4.03 vq=7 aq_ms=1056 out_latency_ms=13.7
+t=  26.3s pts=6.689 clock=6.694 epoch=2 av_ms=-5.5 av_min=-5.9 av_max=-5.0 shown=60 dropped=0 dropped_total=3 decoded=61 decode_ms=3.30 convert_ms=1.27 upload_ms=4.08 vq=8 aq_ms=1013 out_latency_ms=13.7
+t=  27.4s pts=7.706 clock=7.710 epoch=2 av_ms=-4.5 av_min=-5.1 av_max=-3.9 shown=61 dropped=0 dropped_total=3 decoded=61 decode_ms=3.06 convert_ms=1.34 upload_ms=4.11 vq=8 aq_ms=960 out_latency_ms=13.7
+t=  28.4s pts=8.724 clock=8.727 epoch=2 av_ms=-3.5 av_min=-6.1 av_max=-2.9 shown=61 dropped=0 dropped_total=3 decoded=61 decode_ms=3.71 convert_ms=1.45 upload_ms=4.54 vq=8 aq_ms=896 out_latency_ms=13.7
+t=  29.4s pts=9.742 clock=9.744 epoch=2 av_ms=-2.4 av_min=-4.2 av_max=-1.9 shown=61 dropped=0 dropped_total=3 decoded=61 decode_ms=3.95 convert_ms=1.40 upload_ms=4.43 vq=8 aq_ms=1056 out_latency_ms=13.7
+[mpegts @ 0xb6014a080] Packet corrupt (stream = 0, dts = 1023897).
+t=  30.4s pts=10.759 clock=10.760 epoch=2 av_ms=-1.4 av_min=-2.2 av_max=-0.9 shown=61 dropped=0 dropped_total=3 decoded=61 decode_ms=4.00 convert_ms=1.33 upload_ms=4.53 vq=8 aq_ms=1002 out_latency_ms=13.7
+t=  31.4s pts=1.734 clock=1.750 epoch=3 av_ms=-2.6 av_min=-16.7 av_max=-0.0 shown=58 dropped=1 dropped_total=4 decoded=59 decode_ms=3.84 convert_ms=1.68 upload_ms=4.59 vq=8 aq_ms=1045 out_latency_ms=13.7
+t=  32.4s pts=2.751 clock=2.767 epoch=3 av_ms=-16.1 av_min=-17.7 av_max=-15.5 shown=61 dropped=0 dropped_total=4 decoded=61 decode_ms=3.99 convert_ms=1.39 upload_ms=4.70 vq=8 aq_ms=1098 out_latency_ms=13.7
+t=  33.5s pts=3.769 clock=3.784 epoch=3 av_ms=-15.1 av_min=-17.3 av_max=-14.5 shown=61 dropped=0 dropped_total=4 decoded=61 decode_ms=3.79 convert_ms=1.37 upload_ms=4.74 vq=8 aq_ms=1045 out_latency_ms=13.7
+t=  34.5s pts=4.787 clock=4.800 epoch=3 av_ms=-13.9 av_min=-15.5 av_max=-5.1 shown=60 dropped=1 dropped_total=5 decoded=60 decode_ms=3.61 convert_ms=1.39 upload_ms=4.51 vq=7 aq_ms=992 out_latency_ms=13.7
+t=  35.5s pts=5.804 clock=5.817 epoch=3 av_ms=-13.0 av_min=-13.6 av_max=-12.5 shown=61 dropped=0 dropped_total=5 decoded=62 decode_ms=3.24 convert_ms=1.35 upload_ms=4.11 vq=8 aq_ms=1034 out_latency_ms=13.7
+t=  36.5s pts=6.822 clock=6.834 epoch=3 av_ms=-12.0 av_min=-12.6 av_max=-11.5 shown=61 dropped=0 dropped_total=5 decoded=61 decode_ms=3.11 convert_ms=1.44 upload_ms=4.06 vq=8 aq_ms=981 out_latency_ms=13.7
+t=  37.5s pts=7.840 clock=7.850 epoch=3 av_ms=-11.0 av_min=-12.0 av_max=-10.5 shown=61 dropped=0 dropped_total=5 decoded=61 decode_ms=3.23 convert_ms=1.39 upload_ms=4.03 vq=8 aq_ms=1034 out_latency_ms=13.7
+t=  38.5s pts=8.857 clock=8.867 epoch=3 av_ms=-10.0 av_min=-10.6 av_max=-9.4 shown=61 dropped=0 dropped_total=5 decoded=61 decode_ms=3.07 convert_ms=1.44 upload_ms=3.94 vq=8 aq_ms=970 out_latency_ms=13.7
+t=  39.6s pts=9.875 clock=9.884 epoch=3 av_ms=-9.0 av_min=-11.1 av_max=-8.5 shown=61 dropped=0 dropped_total=5 decoded=61 decode_ms=3.32 convert_ms=1.60 upload_ms=4.10 vq=8 aq_ms=917 out_latency_ms=13.7
+[mpegts @ 0xb6014a080] Packet corrupt (stream = 0, dts = 1023897).
+t=  40.6s pts=10.893 clock=10.900 epoch=3 av_ms=-7.9 av_min=-8.4 av_max=-7.4 shown=61 dropped=0 dropped_total=5 decoded=61 decode_ms=3.18 convert_ms=1.52 upload_ms=4.07 vq=8 aq_ms=970 out_latency_ms=13.7
+t=  41.6s pts=1.884 clock=1.890 epoch=4 av_ms=-6.9 av_min=-8.2 av_max=-6.4 shown=59 dropped=1 dropped_total=6 decoded=60 decode_ms=3.06 convert_ms=1.41 upload_ms=4.00 vq=8 aq_ms=906 out_latency_ms=13.7
+t=  42.6s pts=2.901 clock=2.907 epoch=4 av_ms=-5.9 av_min=-6.5 av_max=-5.4 shown=61 dropped=0 dropped_total=6 decoded=61 decode_ms=2.90 convert_ms=1.39 upload_ms=3.91 vq=8 aq_ms=960 out_latency_ms=13.7
+t=  43.6s pts=3.919 clock=3.924 epoch=4 av_ms=-4.9 av_min=-5.5 av_max=-4.4 shown=61 dropped=0 dropped_total=6 decoded=61 decode_ms=3.09 convert_ms=1.43 upload_ms=4.00 vq=8 aq_ms=906 out_latency_ms=13.7
+t=  44.6s pts=4.937 clock=4.940 epoch=4 av_ms=-3.9 av_min=-4.9 av_max=-3.4 shown=61 dropped=0 dropped_total=6 decoded=61 decode_ms=3.24 convert_ms=1.50 upload_ms=4.06 vq=8 aq_ms=949 out_latency_ms=13.7
+t=  45.7s pts=5.955 clock=5.957 epoch=4 av_ms=-2.9 av_min=-3.8 av_max=-2.3 shown=61 dropped=0 dropped_total=6 decoded=61 decode_ms=3.12 convert_ms=1.40 upload_ms=3.98 vq=8 aq_ms=896 out_latency_ms=13.7
+t=  46.7s pts=6.972 clock=6.974 epoch=4 av_ms=-1.9 av_min=-3.2 av_max=-1.3 shown=61 dropped=0 dropped_total=6 decoded=61 decode_ms=3.08 convert_ms=1.32 upload_ms=4.08 vq=8 aq_ms=949 out_latency_ms=13.7
+t=  47.7s pts=7.990 clock=7.990 epoch=4 av_ms=-0.9 av_min=-3.5 av_max=-0.3 shown=61 dropped=0 dropped_total=6 decoded=60 decode_ms=3.18 convert_ms=1.23 upload_ms=3.97 vq=7 aq_ms=992 out_latency_ms=13.7
+t=  48.7s pts=8.991 clock=9.007 epoch=4 av_ms=-11.7 av_min=-16.8 av_max=-0.0 shown=60 dropped=0 dropped_total=6 decoded=61 decode_ms=3.28 convert_ms=1.27 upload_ms=4.10 vq=8 aq_ms=938 out_latency_ms=13.7
+t=  49.7s pts=10.009 clock=10.024 epoch=4 av_ms=-15.5 av_min=-16.1 av_max=-15.0 shown=61 dropped=0 dropped_total=6 decoded=61 decode_ms=3.21 convert_ms=1.30 upload_ms=3.92 vq=8 aq_ms=885 out_latency_ms=13.7
+[mpegts @ 0xb6014a080] Packet corrupt (stream = 0, dts = 1023897).
+t=  50.7s pts=11.026 clock=11.040 epoch=4 av_ms=-14.4 av_min=-15.0 av_max=-13.9 shown=61 dropped=0 dropped_total=6 decoded=61 decode_ms=3.33 convert_ms=1.31 upload_ms=4.11 vq=8 aq_ms=938 out_latency_ms=13.7
+t=  51.8s pts=2.017 clock=2.030 epoch=5 av_ms=-13.5 av_min=-14.7 av_max=-12.9 shown=59 dropped=1 dropped_total=7 decoded=60 decode_ms=3.12 convert_ms=1.25 upload_ms=4.12 vq=8 aq_ms=981 out_latency_ms=13.7
+t=  52.8s pts=3.035 clock=3.047 epoch=5 av_ms=-12.5 av_min=-14.2 av_max=-11.9 shown=61 dropped=0 dropped_total=7 decoded=61 decode_ms=3.13 convert_ms=1.27 upload_ms=4.05 vq=8 aq_ms=1141 out_latency_ms=13.7
+t=  53.8s pts=4.053 clock=4.064 epoch=5 av_ms=-11.4 av_min=-12.8 av_max=-10.9 shown=61 dropped=0 dropped_total=7 decoded=60 decode_ms=3.22 convert_ms=1.24 upload_ms=4.16 vq=7 aq_ms=1088 out_latency_ms=13.7
+t=  54.8s pts=5.070 clock=5.080 epoch=5 av_ms=-10.5 av_min=-14.5 av_max=-9.8 shown=61 dropped=0 dropped_total=7 decoded=61 decode_ms=3.32 convert_ms=1.35 upload_ms=4.20 vq=7 aq_ms=1130 out_latency_ms=13.7
+t=  55.8s pts=6.088 clock=6.098 epoch=5 av_ms=-9.4 av_min=-10.8 av_max=-8.9 shown=61 dropped=0 dropped_total=7 decoded=62 decode_ms=3.09 convert_ms=1.27 upload_ms=4.01 vq=8 aq_ms=1184 out_latency_ms=13.7
+t=  56.8s pts=7.106 clock=7.114 epoch=5 av_ms=-8.4 av_min=-8.9 av_max=-7.8 shown=61 dropped=0 dropped_total=7 decoded=61 decode_ms=3.12 convert_ms=1.30 upload_ms=3.99 vq=8 aq_ms=1130 out_latency_ms=13.7
+t=  57.8s pts=8.107 clock=8.114 epoch=5 av_ms=-7.6 av_min=-10.2 av_max=-6.9 shown=60 dropped=0 dropped_total=7 decoded=59 decode_ms=3.52 convert_ms=1.35 upload_ms=4.34 vq=7 aq_ms=1194 out_latency_ms=13.7
+t=  58.9s pts=9.124 clock=9.130 epoch=5 av_ms=-6.7 av_min=-20.0 av_max=-1.5 shown=60 dropped=1 dropped_total=8 decoded=62 decode_ms=3.38 convert_ms=1.19 upload_ms=4.30 vq=8 aq_ms=1141 out_latency_ms=13.7
+t=  59.9s pts=10.142 clock=10.147 epoch=5 av_ms=-5.5 av_min=-12.3 av_max=-4.8 shown=61 dropped=0 dropped_total=8 decoded=61 decode_ms=3.25 convert_ms=1.35 upload_ms=3.99 vq=8 aq_ms=1184 out_latency_ms=13.7
+[mpegts @ 0xb6014a080] Packet corrupt (stream = 0, dts = 1023897).
+t=  60.9s pts=11.160 clock=11.164 epoch=5 av_ms=-4.4 av_min=-5.6 av_max=-3.8 shown=61 dropped=0 dropped_total=8 decoded=61 decode_ms=3.19 convert_ms=1.37 upload_ms=4.09 vq=8 aq_ms=1130 out_latency_ms=13.7
+# lines=59 loop_jumps=5 av_ms_range=[-20.0, +0.0] at_jumps=[-16.7, +0.0] lines_over_40ms=0 stalled_lines=0 dropped_total=8
