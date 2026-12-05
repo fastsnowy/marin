@@ -1,12 +1,13 @@
 //! Adding plugins from the settings window's プラグイン page: from a GitHub URL or a picked /
 //! dropped `.zip` archive, with a review of what each plugin may do before anything is installed.
-//! Fetching and installing run off the UI thread.
+//! Fetching, installing and update checks run off the UI thread.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use gpui::{App, Context, Entity, FontWeight, PathPromptOptions, SharedString, div, prelude::*, px};
 use marin_plugin_host::PluginId;
-use marin_plugin_host::install::{Staged, StagedPlugin};
+use marin_plugin_host::install::{InstallSource, InstallSourceKind, Staged, StagedPlugin, UpdateStatus};
 
 use crate::icons::Icon;
 use crate::plugins::{self, Plugins};
@@ -23,13 +24,83 @@ pub struct InstallPanel {
 enum State {
     Idle,
     Busy(&'static str),
-    Review { staged: Staged, selected: Vec<PluginId> },
+    Review { staged: Box<Staged>, selected: Vec<PluginId> },
     Note(String, bool),
 }
 
 enum Source {
     Path(PathBuf),
     Url(String),
+}
+
+/// What the last update check found, and where each installed plugin came from.
+#[derive(Default)]
+pub struct PluginUpdates {
+    statuses: HashMap<PluginId, Result<UpdateStatus, String>>,
+    checking: bool,
+    note: Option<(String, bool)>,
+    /// Set once the プラグイン page has started its automatic check.
+    auto_checked: bool,
+    /// `source.json` per plugin, read on first use and dropped when the plugins reload.
+    sources: HashMap<PluginId, Option<InstallSource>>,
+    /// Links still to stage for すべて更新, after the one under review.
+    queue: Vec<String>,
+}
+
+impl PluginUpdates {
+    pub fn checking(&self) -> bool {
+        self.checking
+    }
+
+    pub fn note(&self) -> Option<&(String, bool)> {
+        self.note.as_ref()
+    }
+
+    pub fn status(&self, id: &PluginId) -> Option<&Result<UpdateStatus, String>> {
+        self.statuses.get(id)
+    }
+
+    /// `(latest version, link to stage)` when an update is available for `id`.
+    pub fn available(&self, id: &PluginId) -> Option<(&str, &str)> {
+        match self.statuses.get(id) {
+            Some(Ok(UpdateStatus::Available { latest_version, source_url, .. })) => Some((latest_version, source_url)),
+            _ => None,
+        }
+    }
+
+    pub fn available_count(&self) -> usize {
+        self.statuses.values().filter(|s| matches!(s, Ok(UpdateStatus::Available { .. }))).count()
+    }
+
+    /// Where `id` was installed from; `None` for a plugin copied in by hand or from a `.zip`.
+    pub fn source(&mut self, id: &PluginId) -> Option<&InstallSource> {
+        self.sources.entry(id.clone()).or_insert_with(|| plugins::installer().and_then(|i| i.read_source(id))).as_ref()
+    }
+
+    /// Whether any of `ids` was installed from a GitHub link, so a check can find something.
+    fn any_from_github<'a>(&mut self, ids: impl IntoIterator<Item = &'a PluginId>) -> bool {
+        ids.into_iter().any(|id| self.source(id).is_some_and(|s| s.kind != InstallSourceKind::Direct))
+    }
+
+    /// The plugins folder changed: sources may have been rewritten by an install.
+    pub fn forget_sources(&mut self) {
+        self.sources.clear();
+    }
+
+    pub fn forget(&mut self, id: &PluginId) {
+        self.statuses.remove(id);
+        self.sources.remove(id);
+    }
+}
+
+/// The note after a check: how many updates, and how many plugins could not be checked.
+fn check_note(available: usize, failed: usize) -> (String, bool) {
+    match (available, failed) {
+        (0, 0) => ("すべてのプラグインは最新です".into(), false),
+        (n, 0) => (crate::plugin_ui::updates_banner_label(n), false),
+        (0, f) => (format!("{f}件のプラグインの更新を確認できませんでした"), true),
+        (n, f) => (format!("{}。{f}件は確認できませんでした", crate::plugin_ui::updates_banner_label(n)), true),
+    }
 }
 
 impl InstallPanel {
@@ -117,9 +188,12 @@ impl SettingsWindow {
                 let state = match staged {
                     Ok(staged) => {
                         let selected = staged.plugins.iter().map(|p| p.manifest.id.clone()).collect();
-                        State::Review { staged, selected }
+                        State::Review { staged: Box::new(staged), selected }
                     }
-                    Err(e) => State::Note(e.to_string(), true),
+                    Err(e) => {
+                        this.updates.queue.clear();
+                        State::Note(e.to_string(), true)
+                    }
                 };
                 this.set_install_state(state);
                 cx.notify();
@@ -153,16 +227,25 @@ impl SettingsWindow {
         };
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { installer.commit(staged, &selected) }).await;
+            let result = cx.background_executor().spawn(async move { installer.commit(*staged, &selected) }).await;
             let _ = this.update(cx, |this, cx| {
                 let state = match result {
                     Ok(ids) => {
+                        for id in &ids {
+                            this.updates.forget(id);
+                        }
                         plugins::reload(cx);
                         State::Note(format!("{} 件のプラグインをインストールしました。下の一覧のスイッチで有効にできます。", ids.len()), false)
                     }
-                    Err(e) => State::Note(format!("インストールできませんでした: {e}"), true),
+                    Err(e) => {
+                        this.updates.queue.clear();
+                        State::Note(format!("インストールできませんでした: {e}"), true)
+                    }
                 };
                 this.set_install_state(state);
+                if let Some(next) = this.updates.queue.pop() {
+                    this.start_install(Source::Url(next), cx);
+                }
                 cx.notify();
             });
         })
@@ -170,7 +253,86 @@ impl SettingsWindow {
     }
 
     fn cancel_install(&mut self) {
+        self.updates.queue.clear();
         self.set_install_state(State::Idle);
+    }
+
+    /// Checks every installed plugin against the link it was installed from.
+    pub fn check_plugin_updates(&mut self, cx: &mut Context<Self>) {
+        if self.updates.checking {
+            return;
+        }
+        let Some(host) = plugins::host(cx) else {
+            self.updates.note = Some(("プラグインの読み込みが終わってから確認してください".into(), true));
+            return;
+        };
+        let installed: Vec<(PluginId, String)> = host.manifests().map(|m| (m.id.clone(), m.version.to_string())).collect();
+        if installed.is_empty() {
+            self.updates.note = Some(("インストール済みのプラグインはありません".into(), false));
+            return;
+        }
+        let Some(installer) = plugins::installer() else {
+            self.updates.note = Some(("プラグインフォルダの場所がわかりません".into(), true));
+            return;
+        };
+        self.updates.checking = true;
+        self.updates.note = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let results = cx.background_executor().spawn(async move { installer.check_updates(&installed) }).await;
+            let _ = this.update(cx, |this, cx| {
+                let updates = &mut this.updates;
+                updates.checking = false;
+                updates.statuses = results.into_iter().map(|(id, r)| (id, r.map_err(|e| e.to_string()))).collect();
+                let failed = updates.statuses.values().filter(|s| s.is_err()).count();
+                updates.note = Some(check_note(updates.available_count(), failed));
+                println!("settings: plugin updates {} available, {failed} failed", updates.available_count());
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The first visit to the プラグイン page checks for updates when a plugin came from GitHub.
+    pub fn auto_check_plugin_updates(&mut self, cx: &mut Context<Self>) {
+        if self.updates.auto_checked {
+            return;
+        }
+        let Some(host) = plugins::host(cx) else { return };
+        self.updates.auto_checked = true;
+        let ids: Vec<PluginId> = host.manifests().map(|m| m.id.clone()).collect();
+        if self.updates.any_from_github(&ids) {
+            self.check_plugin_updates(cx);
+        }
+    }
+
+    /// Stages the update for one plugin on the プラグイン page, where it is reviewed before install.
+    pub fn install_update(&mut self, source_url: String, cx: &mut Context<Self>) {
+        self.show(Category::Plugins, cx);
+        self.start_install(Source::Url(source_url), cx);
+    }
+
+    /// Stages every available update, one link at a time: each is reviewed, and the next one
+    /// starts when it is installed.
+    pub fn install_all_updates(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.install.state, State::Busy(_) | State::Review { .. }) {
+            return;
+        }
+        let mut urls: Vec<String> = self
+            .updates
+            .statuses
+            .values()
+            .filter_map(|s| match s {
+                Ok(UpdateStatus::Available { source_url, .. }) => Some(source_url.clone()),
+                _ => None,
+            })
+            .collect();
+        urls.sort();
+        urls.dedup();
+        urls.reverse();
+        let Some(first) = urls.pop() else { return };
+        self.updates.queue = urls;
+        self.install_update(first, cx);
     }
 
     pub fn uninstall_plugin(&mut self, id: PluginId, name: String, cx: &mut Context<Self>) {
@@ -192,6 +354,8 @@ impl SettingsWindow {
             let _ = this.update(cx, |this, cx| {
                 let state = match result {
                     Ok(true) => {
+                        this.updates.forget(&id);
+                        this.leave_plugin_page(&id, cx);
                         prefs::edit(cx, |s| {
                             plugins::remove_plugin_steps(&mut s.pipeline, &id);
                             s.plugin_keys.retain(|step, _| step.plugin != id);
@@ -423,4 +587,17 @@ fn review_row(i: usize, p: &StagedPlugin, on: bool) -> gpui::Stateful<gpui::Div>
                 .child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).child(SharedString::from(m.id.to_string())))
                 .child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_2)).child(perms)),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_note_reports_updates_and_failures() {
+        assert_eq!(check_note(0, 0), ("すべてのプラグインは最新です".to_owned(), false));
+        assert_eq!(check_note(2, 0), ("2件のプラグインに更新があります".to_owned(), false));
+        assert_eq!(check_note(0, 1), ("1件のプラグインの更新を確認できませんでした".to_owned(), true));
+        assert_eq!(check_note(1, 1), ("1件のプラグインに更新があります。1件は確認できませんでした".to_owned(), true));
+    }
 }

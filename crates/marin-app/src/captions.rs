@@ -51,13 +51,30 @@ fn rasterize_drcs(drcs: &Drcs, fg: Rgba) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
 }
 
+/// The family to set on caption glyphs: a blank name means "inherit", like `None`.
+fn caption_font_family(font_family: Option<&str>) -> Option<SharedString> {
+    font_family.map(str::trim).filter(|f| !f.is_empty()).map(|f| SharedString::from(f.to_owned()))
+}
+
 fn hsla_of(c: Rgba) -> Hsla {
     let hex = (u32::from(c.r) << 24) | (u32::from(c.g) << 16) | (u32::from(c.b) << 8) | u32::from(c.a);
     rgba(hex).into()
 }
 
-/// Renders `screen` into `target` (the fitted video bounds inside the window).
+/// Renders `screen` into `target` (the fitted video bounds inside the window) in the inherited font.
 pub fn render_caption(screen: &Screen, target: Bounds<Pixels>, cache: &mut CaptionCache, window: &mut Window) -> Option<AnyElement> {
+    render_caption_with_font(screen, target, cache, None, window)
+}
+
+/// `render_caption` with character glyphs drawn in `font_family`; `None` inherits the window's font.
+pub fn render_caption_with_font(
+    screen: &Screen,
+    target: Bounds<Pixels>,
+    cache: &mut CaptionCache,
+    font_family: Option<&str>,
+    window: &mut Window,
+) -> Option<AnyElement> {
+    let font_family = caption_font_family(font_family);
     if screen.runs.is_empty() || screen.plane.width == 0 || screen.plane.height == 0 {
         return None;
     }
@@ -122,6 +139,7 @@ pub fn render_caption(screen: &Screen, target: Bounds<Pixels>, cache: &mut Capti
                                 .text_size(px(font_size))
                                 .line_height(px(cell_h.max(1.0)))
                                 .font_weight(FontWeight::SEMIBOLD)
+                                .when_some(font_family.clone(), |d, f| d.font_family(f))
                                 .text_color(rgba(0x000000CC))
                                 .child(s.clone())
                                 .into_any_element(),
@@ -140,6 +158,7 @@ pub fn render_caption(screen: &Screen, target: Bounds<Pixels>, cache: &mut Capti
                             .text_size(px(font_size))
                             .line_height(px(cell_h.max(1.0)))
                             .font_weight(FontWeight::SEMIBOLD)
+                            .when_some(font_family.clone(), |d, f| d.font_family(f))
                             .text_color(fg)
                             .child(s)
                             .into_any_element(),
@@ -194,5 +213,13 @@ mod tests {
 
         let mismatch = Drcs { width: 2, height: 2, alpha: vec![255] };
         assert!(rasterize_drcs(&mismatch, fg).is_none());
+    }
+
+    #[test]
+    fn caption_font_family_ignores_blank_names() {
+        assert_eq!(caption_font_family(None), None);
+        assert_eq!(caption_font_family(Some("")), None);
+        assert_eq!(caption_font_family(Some("   ")), None);
+        assert_eq!(caption_font_family(Some(" Hiragino Sans ")), Some(SharedString::from("Hiragino Sans")));
     }
 }

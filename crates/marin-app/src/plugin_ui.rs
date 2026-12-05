@@ -6,13 +6,14 @@
 use std::collections::HashMap;
 
 use gpui::{App, Context, Div, Entity, FontWeight, PathPromptOptions, SharedString, div, prelude::*, px};
+use marin_plugin_host::install::{InstallSource, InstallSourceKind};
 use marin_plugin_host::{Manifest, PluginId, StepRef, World};
 
 use crate::icons::Icon;
 use crate::plugins;
 use crate::prefs;
 use crate::search::SearchField;
-use crate::theme::{self, ACCENT, BODY, BORDER, CAPTION, FILL, R_MD, R_SM, SMALL, TEXT, TEXT_2, TEXT_3, WARN};
+use crate::theme::{self, ACCENT, BODY, BORDER, CAPTION, FILL, R_MD, SMALL, TEXT, TEXT_2, TEXT_3, WARN};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum FieldType {
@@ -400,28 +401,33 @@ pub fn manifests_for_world(world: World, cx: &App) -> Vec<Manifest> {
 }
 
 /// Renders compact cards for all installed plugins of `world`, with extension toggle switches
-/// and expandable inline settings forms. Useful inside concern-specific UIs (Capture settings,
-/// FileName settings, Playback settings).
+/// and expandable inline settings forms. With none installed it renders nothing: `empty_hint`
+/// is kept for callers written against the old empty box and is no longer shown.
 pub fn render_world_cards<V: 'static>(
     scope: &'static str,
     world: World,
-    empty_hint: &'static str,
+    _empty_hint: &'static str,
     get_forms_ref: fn(&V) -> &PluginForms,
     get_forms_mut: fn(&mut V) -> &mut PluginForms,
     view: &V,
     cx: &mut Context<V>,
 ) -> Div {
+    render_world_cards_if_any(scope, world, get_forms_ref, get_forms_mut, view, cx).unwrap_or_else(div)
+}
+
+/// `render_world_cards`, or `None` when no plugin of `world` is installed, so the caller can
+/// drop the whole section.
+pub fn render_world_cards_if_any<V: 'static>(
+    scope: &'static str,
+    world: World,
+    get_forms_ref: fn(&V) -> &PluginForms,
+    get_forms_mut: fn(&mut V) -> &mut PluginForms,
+    view: &V,
+    cx: &mut Context<V>,
+) -> Option<Div> {
     let manifests = manifests_for_world(world, cx);
     if manifests.is_empty() {
-        return div()
-            .p(px(10.))
-            .rounded(px(R_SM))
-            .bg(theme::c(FILL))
-            .border_1()
-            .border_color(theme::c(BORDER))
-            .text_size(px(CAPTION))
-            .text_color(theme::c(TEXT_3))
-            .child(empty_hint);
+        return None;
     }
 
     let active_list = plugins::steps(&prefs::get(cx).pipeline, world).to_vec();
@@ -532,7 +538,26 @@ pub fn render_world_cards<V: 'static>(
             .children(form_el)
     });
 
-    div().flex().flex_col().gap(px(8.)).children(cards)
+    Some(div().flex().flex_col().gap(px(8.)).children(cards))
+}
+
+/// Where a plugin was installed from, for its row: `GitHub: owner/repo`, or the link itself.
+pub fn install_source_label(source: &InstallSource) -> String {
+    match (source.kind, source.owner.as_deref(), source.repo.as_deref()) {
+        (InstallSourceKind::Direct, _, _) | (_, None, _) | (_, _, None) => source.url.clone(),
+        (_, Some(owner), Some(repo)) => format!("GitHub: {owner}/{repo}"),
+    }
+}
+
+/// `v0.1.0 → v0.2.0`.
+pub fn update_badge_label(installed: &str, latest: &str) -> String {
+    let v = |s: &str| if s.starts_with('v') { s.to_owned() } else { format!("v{s}") };
+    format!("{} → {}", v(installed), v(latest))
+}
+
+/// The banner text over the plugin list when updates are available.
+pub fn updates_banner_label(count: usize) -> String {
+    format!("{count}件のプラグインに更新があります")
 }
 
 pub fn friendly_enum_label(raw: &str) -> String {
@@ -793,6 +818,33 @@ mod tests {
         assert_eq!(out["count"], 10);
         assert_eq!(out["ratio"], 0.5);
         assert_eq!(out["flag"], true);
+    }
+
+    #[test]
+    fn install_source_label_names_the_repo_or_falls_back_to_the_link() {
+        let mut source = InstallSource {
+            url: "https://github.com/acme/marin-tools/releases".into(),
+            kind: InstallSourceKind::GithubRelease,
+            owner: Some("acme".into()),
+            repo: Some("marin-tools".into()),
+            git_ref: None,
+            subpath: None,
+            release_tag: Some("v1.0.0".into()),
+            installed_version: "1.0.0".into(),
+        };
+        assert_eq!(install_source_label(&source), "GitHub: acme/marin-tools");
+        source.kind = InstallSourceKind::Direct;
+        assert_eq!(install_source_label(&source), "https://github.com/acme/marin-tools/releases");
+        source.kind = InstallSourceKind::GithubRepo;
+        source.owner = None;
+        assert_eq!(install_source_label(&source), "https://github.com/acme/marin-tools/releases");
+    }
+
+    #[test]
+    fn update_labels_are_short_and_versioned() {
+        assert_eq!(update_badge_label("0.1.0", "0.2.0"), "v0.1.0 → v0.2.0");
+        assert_eq!(update_badge_label("v1.0.0", "1.1.0"), "v1.0.0 → v1.1.0");
+        assert_eq!(updates_banner_label(2), "2件のプラグインに更新があります");
     }
 
     #[test]
