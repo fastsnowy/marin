@@ -1,6 +1,7 @@
-//! User-configurable keyboard shortcuts: one registry table (`COMMANDS`) for every user-facing
-//! command, fallible keystroke loading, conflict detection within each key context, and app-level
-//! rebinding when `Prefs` changes.
+//! User-configurable keyboard shortcuts: one registry table (`COMMANDS`) for every built-in
+//! command plus dynamically discovered commands for every installed plugin extension (sinks,
+//! processors, enrichers, overlays, panels), fallible keystroke loading, conflict detection
+//! within each key context, and app-level rebinding when `Prefs` or `Plugins` changes.
 //!
 //! Fixed editing and dialog bindings (text backspace/paste, guide search Enter/Esc, settings Esc,
 //! setup Enter) stay out of `COMMANDS` so users cannot lock themselves out of text fields or
@@ -10,14 +11,16 @@ use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate, Keystroke, OperatingSystem};
+use marin_plugin_host::{Host, StepRef, World};
 use serde::{Deserialize, Serialize};
 
+use crate::plugins::{self, Plugins};
 use crate::prefs::{self, Prefs};
 use crate::state::Settings;
 use crate::{
-    BackSecond, Capture, CloseCapture, CloseGuide, ClosePanel, CloseSearch, ForwardSecond, GuideDown, GuideLeft, GuideNow, GuidePageDown,
+    BackSecond, Capture, CloseCapture, CloseGuide, ClosePanel, CloseSearch, CopyFrame, ForwardSecond, GuideDown, GuideLeft, GuideNow, GuidePageDown,
     GuidePageUp, GuideRight, GuideUp, NextBand, NextChannel, NextFrame, OpenGuide, OpenSearch, PrevChannel, PrevFrame, SaveFrame, SearchNext,
-    ToggleAnime, TogglePause, search, settings, setup,
+    SendToSink, ToggleAnime, TogglePause, TogglePluginStep, search, settings, setup,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -45,7 +48,15 @@ pub enum Command {
     BackSecond,
     ForwardSecond,
     SaveFrame,
+    CopyFrame,
     CloseCapture,
+}
+
+/// Either a built-in command or an installed plugin extension shortcut target.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BindingTarget {
+    Command(Command),
+    Plugin(StepRef),
 }
 
 pub struct Spec {
@@ -57,10 +68,21 @@ pub struct Spec {
     pub action: fn() -> Box<dyn Action>,
 }
 
+/// A rebindable shortcut derived from an installed plugin extension.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginCommand {
+    pub step: StepRef,
+    pub plugin_name: String,
+    pub label: String,
+    pub world: World,
+    pub context: &'static str,
+    pub context_label: &'static str,
+}
+
 /// Ordered list of display groups shown in the settings window.
 pub const GROUPS: &[&str] = &["再生", "番組表", "キャプチャ"];
 
-/// Single source of truth for every user-rebindable shortcut.
+/// Single source of truth for every user-rebindable built-in shortcut.
 pub const COMMANDS: &[Spec] = &[
     // 再生
     Spec { command: Command::TogglePause, context: "Player", group: "再生", label: "再生 / 一時停止", defaults: &["space"], action: || Box::new(TogglePause) },
@@ -87,11 +109,53 @@ pub const COMMANDS: &[Spec] = &[
     Spec { command: Command::BackSecond, context: "Capture && !Search", group: "キャプチャ", label: "1秒戻る", defaults: &["pageup"], action: || Box::new(BackSecond) },
     Spec { command: Command::ForwardSecond, context: "Capture && !Search", group: "キャプチャ", label: "1秒進む", defaults: &["pagedown"], action: || Box::new(ForwardSecond) },
     Spec { command: Command::SaveFrame, context: "Capture && !Search", group: "キャプチャ", label: "フレームを保存", defaults: &["enter"], action: || Box::new(SaveFrame) },
+    Spec { command: Command::CopyFrame, context: "Capture && !Search", group: "キャプチャ", label: "コピーのみ", defaults: &[], action: || Box::new(CopyFrame) },
     Spec { command: Command::CloseCapture, context: "Capture && !Search", group: "キャプチャ", label: "キャプチャを閉じる", defaults: &["escape"], action: || Box::new(CloseCapture) },
 ];
 
 pub fn spec(command: Command) -> &'static Spec {
     COMMANDS.iter().find(|s| s.command == command).expect("every Command is in COMMANDS")
+}
+
+/// Discovers shortcut-capable commands for every installed plugin extension.
+pub fn plugin_commands(host: Option<&Host>) -> Vec<PluginCommand> {
+    let Some(host) = host else { return Vec::new() };
+    let mut out = Vec::new();
+    for manifest in host.manifests() {
+        let (context, context_label) = plugin_context(manifest.world);
+        for ext in &manifest.extensions {
+            let label = match manifest.world {
+                World::Sink => ext.label.clone(),
+                World::Processor | World::Enricher | World::Overlay | World::Panel => format!("{} を切替", ext.label),
+            };
+            out.push(PluginCommand {
+                step: StepRef {
+                    plugin: manifest.id.clone(),
+                    extension: ext.id.clone(),
+                },
+                plugin_name: manifest.name.clone(),
+                label,
+                world: manifest.world,
+                context,
+                context_label,
+            });
+        }
+    }
+    out
+}
+
+fn plugin_context(world: World) -> (&'static str, &'static str) {
+    match world {
+        World::Sink | World::Processor | World::Enricher => ("Capture && !Search", "キャプチャ"),
+        World::Overlay | World::Panel => ("Player", "再生"),
+    }
+}
+
+fn plugin_action(world: World, step: StepRef) -> Box<dyn Action> {
+    match world {
+        World::Sink => Box::new(SendToSink { step }),
+        World::Processor | World::Enricher | World::Overlay | World::Panel => Box::new(TogglePluginStep { step }),
+    }
 }
 
 /// The active key strings for `command`: override if present in `settings.keys`, else defaults.
@@ -100,6 +164,11 @@ pub fn effective_keys(settings: &Settings, command: Command) -> Vec<String> {
         Some(keys) => keys.clone(),
         None => spec(command).defaults.iter().map(|s| (*s).to_owned()).collect(),
     }
+}
+
+/// The active key strings for a plugin extension (empty by default).
+pub fn effective_plugin_keys(settings: &Settings, step: &StepRef) -> Vec<String> {
+    settings.plugin_keys.get(step).cloned().unwrap_or_default()
 }
 
 /// Whether `command` currently differs from its default bindings.
@@ -121,6 +190,15 @@ pub fn set_keys(settings: &mut Settings, command: Command, keys: Vec<String>) {
     }
 }
 
+/// Sets a plugin extension's keys, removing the entry when empty.
+pub fn set_plugin_keys(settings: &mut Settings, step: StepRef, keys: Vec<String>) {
+    if keys.is_empty() {
+        settings.plugin_keys.remove(&step);
+    } else {
+        settings.plugin_keys.insert(step, keys);
+    }
+}
+
 /// Formats a stored keystroke string in platform notation using GPUI's own display rules.
 pub fn format_key(raw: &str, os: OperatingSystem) -> String {
     match Keystroke::parse_with_os(raw, os) {
@@ -134,28 +212,52 @@ fn normalize_key(raw: &str, os: OperatingSystem) -> Option<String> {
     Keystroke::parse_with_os(raw, os).ok().map(|ks| ks.unparse(os))
 }
 
-/// Returns commands conflicting with each other on the same key in the same context.
-/// Keyed by `Command`, value is the list of `(raw_key, other_commands)` conflicts on that row.
-pub fn conflicts(settings: &Settings, os: OperatingSystem) -> HashMap<Command, Vec<(String, Vec<Command>)>> {
-    let mut by_ctx_key: BTreeMap<(&'static str, String), Vec<(Command, String)>> = BTreeMap::new();
+type ConflictEntry = (BindingTarget, String, String);
+type KeymapSnapshot = (Vec<(Command, Vec<String>)>, Vec<(StepRef, World, Vec<String>)>);
+
+/// Returns built-in and plugin commands conflicting with each other on the same key in the same
+/// context. Keyed by `BindingTarget`, value is `(raw_key, other_target_labels)`.
+pub fn conflicts(
+    settings: &Settings,
+    host: Option<&Host>,
+    os: OperatingSystem,
+) -> HashMap<BindingTarget, Vec<(String, Vec<String>)>> {
+    let mut by_ctx_key: BTreeMap<(&'static str, String), Vec<ConflictEntry>> = BTreeMap::new();
     for s in COMMANDS {
+        let target = BindingTarget::Command(s.command);
         for raw in effective_keys(settings, s.command) {
             if let Some(norm) = normalize_key(&raw, os) {
                 let entry = by_ctx_key.entry((s.context, norm)).or_default();
-                if !entry.iter().any(|(c, _)| *c == s.command) {
-                    entry.push((s.command, raw));
+                if !entry.iter().any(|(t, _, _)| *t == target) {
+                    entry.push((target.clone(), s.label.to_owned(), raw));
                 }
             }
         }
     }
-    let mut out: HashMap<Command, Vec<(String, Vec<Command>)>> = HashMap::new();
+    for pc in plugin_commands(host) {
+        let target = BindingTarget::Plugin(pc.step.clone());
+        for raw in effective_plugin_keys(settings, &pc.step) {
+            if let Some(norm) = normalize_key(&raw, os) {
+                let entry = by_ctx_key.entry((pc.context, norm)).or_default();
+                if !entry.iter().any(|(t, _, _)| *t == target) {
+                    entry.push((target.clone(), pc.label.clone(), raw));
+                }
+            }
+        }
+    }
+
+    let mut out: HashMap<BindingTarget, Vec<(String, Vec<String>)>> = HashMap::new();
     for list in by_ctx_key.into_values() {
         if list.len() < 2 {
             continue;
         }
-        for (cmd, raw) in &list {
-            let others: Vec<Command> = list.iter().filter(|(c, _)| c != cmd).map(|(c, _)| *c).collect();
-            out.entry(*cmd).or_default().push((raw.clone(), others));
+        for (target, _, raw) in &list {
+            let others: Vec<String> = list
+                .iter()
+                .filter(|(t, _, _)| t != target)
+                .map(|(_, label, _)| label.clone())
+                .collect();
+            out.entry(target.clone()).or_default().push((raw.clone(), others));
         }
     }
     out
@@ -174,8 +276,9 @@ fn fixed_bindings() -> Vec<KeyBinding> {
     ]
 }
 
-/// Builds GPUI `KeyBinding`s from `settings`, skipping any stored keystroke that fails to parse.
-pub fn bindings(settings: &Settings, cx: &App) -> Vec<KeyBinding> {
+/// Builds GPUI `KeyBinding`s from `settings` and installed `host` plugins, skipping any stored
+/// keystroke that fails to parse.
+pub fn bindings(settings: &Settings, host: Option<&Host>, cx: &App) -> Vec<KeyBinding> {
     let mut out = Vec::new();
     for s in COMMANDS {
         let pred = KeyBindingContextPredicate::parse(s.context).ok().map(Rc::new);
@@ -186,35 +289,64 @@ pub fn bindings(settings: &Settings, cx: &App) -> Vec<KeyBinding> {
             }
         }
     }
+    for pc in plugin_commands(host) {
+        let pred = KeyBindingContextPredicate::parse(pc.context).ok().map(Rc::new);
+        for raw in effective_plugin_keys(settings, &pc.step) {
+            match KeyBinding::load(&raw, plugin_action(pc.world, pc.step.clone()), pred.clone(), false, None, cx) {
+                Ok(binding) => out.push(binding),
+                Err(e) => eprintln!("marin: skipping invalid keystroke {raw:?} for {}: {e}", pc.step),
+            }
+        }
+    }
     out
 }
 
 /// Snapshot of the effective user keymap used to avoid rebinding on unrelated `Prefs` changes.
-fn snapshot(settings: &Settings) -> Vec<(Command, Vec<String>)> {
-    COMMANDS.iter().map(|s| (s.command, effective_keys(settings, s.command))).collect()
+fn snapshot(settings: &Settings, host: Option<&Host>) -> KeymapSnapshot {
+    let cmds = COMMANDS.iter().map(|s| (s.command, effective_keys(settings, s.command))).collect();
+    let plugs = plugin_commands(host)
+        .into_iter()
+        .map(|pc| {
+            let keys = effective_plugin_keys(settings, &pc.step);
+            (pc.step, pc.world, keys)
+        })
+        .collect();
+    (cmds, plugs)
 }
 
-fn apply(settings: &Settings, cx: &mut App) {
+fn apply(settings: &Settings, host: Option<&Host>, cx: &mut App) {
     cx.clear_key_bindings();
     let mut all = fixed_bindings();
-    all.extend(bindings(settings, cx));
+    all.extend(bindings(settings, host, cx));
     cx.bind_keys(all);
 }
 
-/// Binds the initial keymap and observes `Prefs` so future shortcut changes apply immediately.
+/// Binds the initial keymap and observes both `Prefs` and `Plugins` so shortcut changes or newly
+/// loaded/uninstalled plugins apply immediately.
 pub fn install(cx: &mut App) {
     let initial = prefs::get(cx).clone();
-    apply(&initial, cx);
-    let mut last = snapshot(&initial);
-    cx.observe_global::<Prefs>(move |cx| {
-        let current = snapshot(prefs::get(cx));
-        if current != last {
-            last = current;
-            let settings = prefs::get(cx).clone();
-            apply(&settings, cx);
+    let host = plugins::host(cx);
+    apply(&initial, host.as_deref(), cx);
+    let last = std::rc::Rc::new(std::cell::RefCell::new(snapshot(&initial, host.as_deref())));
+
+    let refresh = {
+        let last = last.clone();
+        move |cx: &mut App| {
+            let host = plugins::host(cx);
+            let current = snapshot(prefs::get(cx), host.as_deref());
+            let mut prev = last.borrow_mut();
+            if current != *prev {
+                *prev = current;
+                drop(prev);
+                let settings = prefs::get(cx).clone();
+                apply(&settings, host.as_deref(), cx);
+            }
         }
-    })
-    .detach();
+    };
+
+    let refresh_plugins = refresh.clone();
+    cx.observe_global::<Prefs>(refresh).detach();
+    cx.observe_global::<Plugins>(refresh_plugins).detach();
 }
 
 #[cfg(test)]
@@ -239,7 +371,7 @@ mod tests {
         let os = OperatingSystem::Mac;
         let entries = valid_entries(&settings, os);
         assert_eq!(entries.len(), COMMANDS.iter().map(|s| s.defaults.len()).sum::<usize>());
-        assert!(conflicts(&settings, os).is_empty());
+        assert!(conflicts(&settings, None, os).is_empty());
         assert_eq!(effective_keys(&settings, Command::Capture), vec!["c"]);
         assert_eq!(effective_keys(&settings, Command::CloseGuide), vec!["g", "escape"]);
         assert_eq!(effective_keys(&settings, Command::ClosePanel), vec!["escape"]);
@@ -265,15 +397,32 @@ mod tests {
     }
 
     #[test]
+    fn plugin_keys_round_trip_and_clear_when_empty() {
+        let mut settings = Settings::default();
+        let step: StepRef = "dev.marin.eagle-sink/add-from-path".parse().unwrap();
+        assert!(effective_plugin_keys(&settings, &step).is_empty());
+
+        set_plugin_keys(&mut settings, step.clone(), vec!["e".into()]);
+        assert_eq!(effective_plugin_keys(&settings, &step), vec!["e"]);
+
+        let json = serde_json::to_string(&settings).unwrap();
+        let loaded: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(effective_plugin_keys(&loaded, &step), vec!["e"]);
+
+        set_plugin_keys(&mut settings, step.clone(), vec![]);
+        assert!(!settings.plugin_keys.contains_key(&step));
+    }
+
+    #[test]
     fn detects_conflicts_only_in_same_context() {
         let mut settings = Settings::default();
         // Bind Capture to "g" in Player, which conflicts with OpenGuide in Player.
         set_keys(&mut settings, Command::Capture, vec!["g".into()]);
-        let c = conflicts(&settings, OperatingSystem::Mac);
-        assert!(c.contains_key(&Command::Capture));
-        assert!(c.contains_key(&Command::OpenGuide));
+        let c = conflicts(&settings, None, OperatingSystem::Mac);
+        assert!(c.contains_key(&BindingTarget::Command(Command::Capture)));
+        assert!(c.contains_key(&BindingTarget::Command(Command::OpenGuide)));
         // CloseGuide also uses "g" but in "Guide && !Search", so it must NOT conflict.
-        assert!(!c.contains_key(&Command::CloseGuide));
+        assert!(!c.contains_key(&BindingTarget::Command(Command::CloseGuide)));
     }
 
     #[test]
@@ -289,6 +438,77 @@ mod tests {
     fn settings_json_without_keys_loads_with_empty_overrides() {
         let loaded: Settings = serde_json::from_str(r#"{"format":"png"}"#).unwrap();
         assert!(loaded.keys.is_empty());
+        assert!(loaded.plugin_keys.is_empty());
         assert_eq!(effective_keys(&loaded, Command::TogglePause), vec!["space"]);
+    }
+
+    #[test]
+    fn plugin_shortcuts_detect_conflicts_against_builtins_in_matching_context() {
+        let root = std::env::temp_dir().join(format!("marin-keymap-plugin-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let plugins_dir = root.join("plugins");
+        let eagle_dir = plugins_dir.join("eagle");
+        let hud_dir = plugins_dir.join("hud");
+        std::fs::create_dir_all(&eagle_dir).unwrap();
+        std::fs::create_dir_all(&hud_dir).unwrap();
+        std::fs::write(
+            eagle_dir.join("plugin.toml"),
+            r#"
+id = "dev.test.eagle"
+name = "Send to Eagle"
+version = "0.1.0"
+app_min_version = "0.1.0"
+entry = "main.js"
+world = "sink"
+
+[permissions]
+capture = true
+
+[[extension]]
+id = "send"
+label = "Eagleに送信"
+"#,
+        )
+        .unwrap();
+        std::fs::write(eagle_dir.join("main.js"), "export function send() {}").unwrap();
+        std::fs::write(
+            hud_dir.join("plugin.toml"),
+            r#"
+id = "dev.test.hud"
+name = "番組HUD"
+version = "0.1.0"
+app_min_version = "0.1.0"
+entry = "main.js"
+world = "overlay"
+
+[[extension]]
+id = "hud"
+label = "番組HUD"
+"#,
+        )
+        .unwrap();
+        std::fs::write(hud_dir.join("main.js"), "export function render() { return []; }").unwrap();
+
+        let (host, errs) = Host::load(marin_plugin_host::HostConfig::new(plugins_dir, root.join("data"))).unwrap();
+        assert!(errs.is_empty(), "{errs:?}");
+
+        let cmds = plugin_commands(Some(&host));
+        assert_eq!(cmds.len(), 2);
+
+        let eagle_step: StepRef = "dev.test.eagle/send".parse().unwrap();
+        let hud_step: StepRef = "dev.test.hud/hud".parse().unwrap();
+
+        let mut settings = Settings::default();
+        // "enter" conflicts with SaveFrame in "Capture && !Search".
+        set_plugin_keys(&mut settings, eagle_step.clone(), vec!["enter".into()]);
+        // "e" in Player does NOT conflict with anything in Capture.
+        set_plugin_keys(&mut settings, hud_step.clone(), vec!["e".into()]);
+
+        let c = conflicts(&settings, Some(&host), OperatingSystem::Mac);
+        assert!(c.contains_key(&BindingTarget::Plugin(eagle_step)));
+        assert!(c.contains_key(&BindingTarget::Command(Command::SaveFrame)));
+        assert!(!c.contains_key(&BindingTarget::Plugin(hud_step)));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

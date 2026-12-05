@@ -3,7 +3,6 @@
 //! changes them. It never calls a `Marin` method that takes a `Window`, because those must run on
 //! the player's window.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -13,13 +12,16 @@ use gpui::{
 };
 use marin_capture::{DEFAULT_TEMPLATE, Format, Meta, NameTemplate, Timestamp};
 use marin_core::Pts90k;
+use marin_plugin_host::types::ProgramInfo;
 use marin_plugin_host::{Manifest, Permissions, PluginId, StepRef, World};
 use marin_source::BaseUrl;
 
 use crate::Marin;
+use crate::enrich::EnrichTracker;
 use crate::icons::Icon;
-use crate::keymap::{self, Command};
+use crate::keymap::{self, BindingTarget};
 use crate::plugin_install::InstallPanel;
+use crate::plugin_ui::{self, PluginForms};
 use crate::plugins::{self, Plugins};
 use crate::prefs::{self, Prefs};
 use crate::prefs_ui::{self, CaptureFields, Probe};
@@ -74,41 +76,6 @@ impl Category {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-enum FieldType {
-    String,
-    FileBase64,
-    Integer,
-    Number,
-    Boolean,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct SchemaField {
-    key: String,
-    title: String,
-    kind: FieldType,
-    default: Option<serde_json::Value>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum FieldInputValue {
-    Text(String),
-    Bool(bool),
-}
-
-enum PluginFieldInput {
-    Text(Entity<SearchField>),
-    FileBase64(String),
-    Bool(bool),
-}
-
-struct PluginSettingsForm {
-    fields: Vec<SchemaField>,
-    inputs: Vec<PluginFieldInput>,
-    note: Option<(String, bool)>,
-}
-
 pub struct SettingsWindow {
     category: Category,
     focus: FocusHandle,
@@ -119,9 +86,11 @@ pub struct SettingsWindow {
     template_field: Entity<SearchField>,
     connection: Probe,
     capture: CaptureFields,
-    /// When set, the next key-down in the settings window becomes a binding for this command.
-    recording: Option<Command>,
-    plugin_forms: HashMap<PluginId, PluginSettingsForm>,
+    /// When set, the next key-down in the settings window becomes a binding for this target.
+    recording: Option<BindingTarget>,
+    plugin_forms: PluginForms,
+    confirm_uninstall: Option<PluginId>,
+    enrich: EnrichTracker,
     pub(crate) install: InstallPanel,
     _observers: [Subscription; 3],
     /// Redraws the playback page once a second, as the timeshift buffer fills.
@@ -235,13 +204,16 @@ impl SettingsWindow {
             connection: Probe::Idle,
             capture: CaptureFields::new(cx),
             recording: None,
-            plugin_forms: HashMap::new(),
+            plugin_forms: PluginForms::new(),
+            confirm_uninstall: None,
+            enrich: EnrichTracker::new(),
             install: InstallPanel::new(cx),
             _observers: [
                 cx.observe_global::<Prefs>(|_, cx| cx.notify()),
                 // Open forms show the settings of a host that is gone.
                 cx.observe_global::<Plugins>(|this, cx| {
                     this.plugin_forms.clear();
+                    this.confirm_uninstall = None;
                     cx.notify();
                 }),
                 template_obs,
@@ -260,7 +232,7 @@ impl SettingsWindow {
     }
 
     fn on_capture_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(cmd) = self.recording else { return };
+        let Some(target) = self.recording.clone() else { return };
         cx.stop_propagation();
         window.prevent_default();
         if ev.keystroke.key.is_empty() {
@@ -272,12 +244,21 @@ impl SettingsWindow {
             return;
         }
         let raw = ev.keystroke.unparse(cx.platform_info().os);
-        prefs::edit(cx, |s| {
-            let mut keys = keymap::effective_keys(s, cmd);
-            if !keys.contains(&raw) {
-                keys.push(raw);
+        prefs::edit(cx, |s| match &target {
+            BindingTarget::Command(cmd) => {
+                let mut keys = keymap::effective_keys(s, *cmd);
+                if !keys.contains(&raw) {
+                    keys.push(raw);
+                }
+                keymap::set_keys(s, *cmd, keys);
             }
-            keymap::set_keys(s, cmd, keys);
+            BindingTarget::Plugin(step) => {
+                let mut keys = keymap::effective_plugin_keys(s, step);
+                if !keys.contains(&raw) {
+                    keys.push(raw);
+                }
+                keymap::set_plugin_keys(s, step.clone(), keys);
+            }
         });
         self.recording = None;
         cx.notify();
@@ -497,15 +478,128 @@ impl SettingsWindow {
                     prefs::edit(cx, |s| s.captions = !s.captions);
                 })),
             ))
+            .child(
+                div()
+                    .pt(px(12.))
+                    .border_t_1()
+                    .border_color(theme::c(BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(theme::section_label("オーバーレイ（番組HUD 等）"))
+                    .child(
+                        div()
+                            .text_size(px(CAPTION))
+                            .text_color(theme::c(TEXT_3))
+                            .child("プレーヤー下部のオーバーレイボタンからも表示や位置を切り替えられます。"),
+                    )
+                    .child(plugin_ui::render_world_cards(
+                        "set-overlay",
+                        World::Overlay,
+                        "オーバーレイプラグインはインストールされていません。",
+                        |this: &Self| &this.plugin_forms,
+                        |this: &mut Self| &mut this.plugin_forms,
+                        self,
+                        cx,
+                    )),
+            )
+            .when(!plugin_ui::manifests_for_world(World::Panel, cx).is_empty(), |d| {
+                d.child(
+                    div()
+                        .pt(px(12.))
+                        .border_t_1()
+                        .border_color(theme::c(BORDER))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(theme::section_label("サイドパネル"))
+                        .child(plugin_ui::render_world_cards(
+                            "set-panel",
+                            World::Panel,
+                            "",
+                            |this: &Self| &this.plugin_forms,
+                            |this: &mut Self| &mut this.plugin_forms,
+                            self,
+                            cx,
+                        )),
+                )
+            })
+    }
+
+    fn render_capture_page(&self, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            .child(prefs_ui::capture_section(&self.capture, cx))
+            .child(
+                div()
+                    .pt(px(12.))
+                    .border_t_1()
+                    .border_color(theme::c(BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(theme::section_label("画像処理（色味・透過ロゴ）"))
+                    .child(plugin_ui::render_world_cards(
+                        "set-proc",
+                        World::Processor,
+                        "画像処理プラグイン（透過ロゴ除去・色味調整など）はインストールされていません。",
+                        |this: &Self| &this.plugin_forms,
+                        |this: &mut Self| &mut this.plugin_forms,
+                        self,
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .pt(px(12.))
+                    .border_t_1()
+                    .border_color(theme::c(BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(theme::section_label("送信プラグイン（Send to Eagle 等）"))
+                    .child(
+                        div()
+                            .text_size(px(CAPTION))
+                            .text_color(theme::c(TEXT_3))
+                            .child("有効にするとキャプチャ画面に専用ボタンが表示されます（一時ファイル経由で送信し、ローカル保存先と二重保存しません）。"),
+                    )
+                    .child(plugin_ui::render_world_cards(
+                        "set-sink",
+                        World::Sink,
+                        "送信プラグインはインストールされていません。",
+                        |this: &Self| &this.plugin_forms,
+                        |this: &mut Self| &mut this.plugin_forms,
+                        self,
+                        cx,
+                    )),
+            )
+    }
+
+    fn current_program_info(&self, cx: &App) -> ProgramInfo {
+        self.marin
+            .upgrade()
+            .map(|m| m.read(cx).current_program_info())
+            .unwrap_or_default()
     }
 
     fn preview_meta(&self, cx: &App) -> Meta {
         if let Some(marin) = self.marin.upgrade() {
             let meta = marin.read(cx).origin.capture_meta();
             if meta.program.is_some() || meta.service.is_some() {
+                let enriched = self.enrich.enrichment();
                 return Meta {
-                    work: meta.work.or_else(|| meta.program.clone()),
-                    episode: meta.episode.or_else(|| Some("1".into())),
+                    work: enriched
+                        .and_then(|e| e.work.clone())
+                        .or(meta.work)
+                        .or_else(|| meta.program.clone()),
+                    episode: enriched
+                        .and_then(|e| e.episode.clone())
+                        .or(meta.episode)
+                        .or_else(|| Some("1".into())),
+                    tags: enriched.map(|e| e.tags.clone()).unwrap_or(meta.tags),
                     broadcast_time: meta.broadcast_time.or_else(|| Some(Timestamp::now())),
                     ..meta
                 };
@@ -613,13 +707,41 @@ impl SettingsWindow {
                     .child(prefs_ui::label("クリックして変数を追加"))
                     .child(div().flex().flex_row().flex_wrap().gap(px(6.)).children(chips)),
             )
+            .child(
+                div()
+                    .pt(px(12.))
+                    .border_t_1()
+                    .border_color(theme::c(BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(theme::section_label("番組情報・作品名補完（しょぼかる等）"))
+                    .child(self.enrich.render_card(
+                        "set-enrich-refresh",
+                        &self.current_program_info(cx),
+                        cx.listener(|this, _, _, cx| {
+                            this.enrich.invalidate();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(plugin_ui::render_world_cards(
+                        "set-enrich",
+                        World::Enricher,
+                        "番組情報プラグイン（しょぼいカレンダー等）はインストールされていません。",
+                        |this: &Self| &this.plugin_forms,
+                        |this: &mut Self| &mut this.plugin_forms,
+                        self,
+                        cx,
+                    )),
+            )
     }
 
     fn render_keyboard(&self, cx: &mut Context<Self>) -> gpui::Div {
         let os = cx.platform_info().os;
-        let settings = prefs::get(cx);
-        let all_conflicts = keymap::conflicts(settings, os);
-        let has_any_override = !settings.keys.is_empty();
+        let settings = prefs::get(cx).clone();
+        let host = plugins::host(cx);
+        let all_conflicts = keymap::conflicts(&settings, host.as_deref(), os);
+        let has_any_override = !settings.keys.is_empty() || !settings.plugin_keys.is_empty();
 
         let header = div()
             .flex()
@@ -638,194 +760,331 @@ impl SettingsWindow {
                     theme::button("keys-reset-all", "すべてデフォルトに戻す", Some(Icon::Back), false)
                         .h(px(28.))
                         .px(px(10.))
-                        .on_click(|_, _, cx: &mut App| prefs::edit(cx, |s| s.keys.clear())),
+                        .on_click(|_, _, cx: &mut App| {
+                            prefs::edit(cx, |s| {
+                                s.keys.clear();
+                                s.plugin_keys.clear();
+                            })
+                        }),
                 )
             });
 
-        let groups = keymap::GROUPS.iter().map(|&group_name| {
-            let rows = keymap::COMMANDS.iter().filter(|s| s.group == group_name).map(|spec| {
-                let cmd = spec.command;
-                let keys = keymap::effective_keys(settings, cmd);
-                let overridden = keymap::is_overridden(settings, cmd);
-                let recording_this = self.recording == Some(cmd);
-                let row_conflicts = all_conflicts.get(&cmd);
-
-                let chips = keys.iter().enumerate().map(|(idx, raw)| {
-                    let display = keymap::format_key(raw, os);
-                    let conflicted = row_conflicts.is_some_and(|list| list.iter().any(|(k, _)| k == raw));
-                    let raw_to_remove = raw.clone();
-                    div()
-                        .id(("key-chip", (cmd as usize) * 32 + idx))
-                        .flex_none()
-                        .h(px(26.))
-                        .pl(px(9.))
-                        .pr(px(5.))
-                        .rounded(px(R_SM))
-                        .border_1()
-                        .bg(theme::c(if conflicted { 0xFFB34024 } else { FILL }))
-                        .border_color(theme::c(if conflicted { WARN } else { BORDER }))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.))
-                        .text_size(px(SMALL))
-                        .text_color(theme::c(if conflicted { WARN } else { TEXT }))
-                        .child(SharedString::from(display))
-                        .child(
-                            div()
-                                .id(("key-del", (cmd as usize) * 32 + idx))
-                                .size(px(16.))
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(|d| d.bg(theme::c(FILL_HOVER)))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(move |_, _, cx: &mut App| {
-                                    let remove = raw_to_remove.clone();
-                                    prefs::edit(cx, |s| {
-                                        let mut cur = keymap::effective_keys(s, cmd);
-                                        cur.retain(|k| k != &remove);
-                                        keymap::set_keys(s, cmd, cur);
-                                    });
-                                })
-                                .child(theme::icon(Icon::Close, 10., TEXT_2)),
+        let groups: Vec<_> = keymap::GROUPS
+            .iter()
+            .map(|&group_name| {
+                let rows: Vec<_> = keymap::COMMANDS
+                    .iter()
+                    .filter(|s| s.group == group_name)
+                    .map(|spec| {
+                        let cmd = spec.command;
+                        let target = BindingTarget::Command(cmd);
+                        let keys = keymap::effective_keys(&settings, cmd);
+                        let overridden = keymap::is_overridden(&settings, cmd);
+                        let row_conflicts = all_conflicts.get(&target);
+                        self.render_key_row(
+                            cmd as usize,
+                            spec.label.to_owned(),
+                            None,
+                            None,
+                            target,
+                            keys,
+                            overridden,
+                            row_conflicts,
+                            os,
+                            cx,
                         )
-                });
-
-                let add_control = if recording_this {
-                    div()
-                        .id(("key-rec", cmd as usize))
-                        .flex_none()
-                        .h(px(26.))
-                        .px(px(10.))
-                        .rounded(px(R_SM))
-                        .bg(theme::c(theme::ACCENT_SOFT))
-                        .border_1()
-                        .border_color(theme::c(ACCENT))
-                        .flex()
-                        .items_center()
-                        .text_size(px(SMALL))
-                        .text_color(theme::c(TEXT))
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.recording = None;
-                            cx.notify();
-                        }))
-                        .child("キーを押してください…")
-                } else {
-                    div()
-                        .id(("key-add", cmd as usize))
-                        .flex_none()
-                        .h(px(26.))
-                        .px(px(9.))
-                        .rounded(px(R_SM))
-                        .bg(theme::c(FILL))
-                        .border_1()
-                        .border_color(theme::c(BORDER))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(BODY))
-                        .text_color(theme::c(TEXT_2))
-                        .cursor_pointer()
-                        .hover(|d| d.bg(theme::c(FILL_HOVER)).text_color(theme::c(TEXT)))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.recording = Some(cmd);
-                            window.focus(&this.focus, cx);
-                            cx.notify();
-                        }))
-                        .child("+")
-                };
-
-                let conflict_note = row_conflicts.map(|list| {
-                    let msg = list
-                        .iter()
-                        .map(|(k, others)| {
-                            let names: Vec<&str> = others.iter().map(|c| keymap::spec(*c).label).collect();
-                            format!("{} が「{}」と競合しています", keymap::format_key(k, os), names.join("・"))
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" / ");
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.))
-                        .text_size(px(CAPTION))
-                        .text_color(theme::c(WARN))
-                        .child(theme::icon(Icon::Alert, 12., WARN))
-                        .child(SharedString::from(msg))
-                });
+                    })
+                    .collect();
 
                 div()
-                    .py(px(8.))
-                    .px(px(10.))
-                    .rounded(px(R_SM))
-                    .bg(theme::c(0xFFFFFF05))
-                    .border_1()
-                    .border_color(theme::c(if row_conflicts.is_some() { WARN } else { BORDER }))
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(12.))
-                            .child(div().text_size(px(BODY)).text_color(theme::c(TEXT)).child(spec.label))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .justify_end()
-                                    .gap(px(6.))
-                                    .children(chips)
-                                    .when(keys.is_empty() && !recording_this, |d| {
-                                        d.child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).child("未割り当て"))
-                                    })
-                                    .child(add_control)
-                                    .when(overridden, |d| {
-                                        d.child(
-                                            theme::icon_button(("key-reset", cmd as usize), Icon::Back, 24.)
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                                .on_click(move |_, _, cx: &mut App| {
-                                                    prefs::edit(cx, |s| {
-                                                        s.keys.remove(&cmd);
-                                                    });
-                                                }),
-                                        )
-                                    }),
-                            ),
-                    )
-                    .children(conflict_note)
-            });
+                    .child(theme::section_label(group_name))
+                    .children(rows)
+            })
+            .collect();
 
+        let plugin_cmds = keymap::plugin_commands(host.as_deref());
+        let plugin_section = (!plugin_cmds.is_empty()).then(|| {
+            let rows: Vec<_> = plugin_cmds
+                .into_iter()
+                .enumerate()
+                .map(|(i, pc)| {
+                    let target = BindingTarget::Plugin(pc.step.clone());
+                    let keys = keymap::effective_plugin_keys(&settings, &pc.step);
+                    let overridden = !keys.is_empty();
+                    let row_conflicts = all_conflicts.get(&target);
+                    self.render_key_row(
+                        10_000 + i,
+                        pc.label,
+                        Some(pc.plugin_name),
+                        Some(pc.context_label),
+                        target,
+                        keys,
+                        overridden,
+                        row_conflicts,
+                        os,
+                        cx,
+                    )
+                })
+                .collect();
             div()
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .child(theme::section_label(group_name))
+                .child(theme::section_label("プラグイン"))
                 .children(rows)
         });
 
-        div().flex().flex_col().gap(px(16.)).child(header).children(groups)
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(header)
+            .children(groups)
+            .children(plugin_section)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_key_row(
+        &self,
+        row_id: usize,
+        label: String,
+        subtitle: Option<String>,
+        context_badge: Option<&'static str>,
+        target: BindingTarget,
+        keys: Vec<String>,
+        overridden: bool,
+        row_conflicts: Option<&Vec<(String, Vec<String>)>>,
+        os: gpui::OperatingSystem,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let recording_this = self.recording.as_ref() == Some(&target);
+
+        let chips: Vec<_> = keys.iter().enumerate().map(|(idx, raw)| {
+            let display = keymap::format_key(raw, os);
+            let conflicted = row_conflicts.is_some_and(|list| list.iter().any(|(k, _)| k == raw));
+            let raw_to_remove = raw.clone();
+            let del_target = target.clone();
+            div()
+                .id(("key-chip", row_id * 32 + idx))
+                .flex_none()
+                .h(px(26.))
+                .pl(px(9.))
+                .pr(px(5.))
+                .rounded(px(R_SM))
+                .border_1()
+                .bg(theme::c(if conflicted { 0xFFB34024 } else { FILL }))
+                .border_color(theme::c(if conflicted { WARN } else { BORDER }))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .text_size(px(SMALL))
+                .text_color(theme::c(if conflicted { WARN } else { TEXT }))
+                .child(SharedString::from(display))
+                .child(
+                    div()
+                        .id(("key-del", row_id * 32 + idx))
+                        .size(px(16.))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|d| d.bg(theme::c(FILL_HOVER)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx: &mut App| {
+                            let remove = raw_to_remove.clone();
+                            let t = del_target.clone();
+                            prefs::edit(cx, |s| match t {
+                                BindingTarget::Command(cmd) => {
+                                    let mut cur = keymap::effective_keys(s, cmd);
+                                    cur.retain(|k| k != &remove);
+                                    keymap::set_keys(s, cmd, cur);
+                                }
+                                BindingTarget::Plugin(step) => {
+                                    let mut cur = keymap::effective_plugin_keys(s, &step);
+                                    cur.retain(|k| k != &remove);
+                                    keymap::set_plugin_keys(s, step, cur);
+                                }
+                            });
+                        })
+                        .child(theme::icon(Icon::Close, 10., TEXT_2)),
+                )
+        })
+        .collect();
+
+        let rec_target = target.clone();
+        let add_control = if recording_this {
+            div()
+                .id(("key-rec", row_id))
+                .flex_none()
+                .h(px(26.))
+                .px(px(10.))
+                .rounded(px(R_SM))
+                .bg(theme::c(theme::ACCENT_SOFT))
+                .border_1()
+                .border_color(theme::c(ACCENT))
+                .flex()
+                .items_center()
+                .text_size(px(SMALL))
+                .text_color(theme::c(TEXT))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.recording = None;
+                    cx.notify();
+                }))
+                .child("キーを押してください…")
+        } else {
+            div()
+                .id(("key-add", row_id))
+                .flex_none()
+                .h(px(26.))
+                .px(px(9.))
+                .rounded(px(R_SM))
+                .bg(theme::c(FILL))
+                .border_1()
+                .border_color(theme::c(BORDER))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(BODY))
+                .text_color(theme::c(TEXT_2))
+                .cursor_pointer()
+                .hover(|d| d.bg(theme::c(FILL_HOVER)).text_color(theme::c(TEXT)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.recording = Some(rec_target.clone());
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                }))
+                .child("+")
+        };
+
+        let conflict_note = row_conflicts.map(|list| {
+            let msg = list
+                .iter()
+                .map(|(k, others)| format!("{} が「{}」と競合しています", keymap::format_key(k, os), others.join("・")))
+                .collect::<Vec<_>>()
+                .join(" / ");
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.))
+                .text_size(px(CAPTION))
+                .text_color(theme::c(WARN))
+                .child(theme::icon(Icon::Alert, 12., WARN))
+                .child(SharedString::from(msg))
+        });
+
+        let reset_target = target;
+        let label_col = div()
+            .min_w_0()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().text_size(px(BODY)).text_color(theme::c(TEXT)).truncate().child(SharedString::from(label)))
+                    .when_some(context_badge, |d, ctx_label| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded_full()
+                                .bg(theme::c(FILL))
+                                .text_size(px(CAPTION))
+                                .text_color(theme::c(TEXT_3))
+                                .child(ctx_label),
+                        )
+                    }),
+            )
+            .when_some(subtitle, |d, sub| {
+                d.child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).truncate().child(SharedString::from(sub)))
+            });
+
+        div()
+            .py(px(8.))
+            .px(px(10.))
+            .rounded(px(R_SM))
+            .bg(theme::c(0xFFFFFF05))
+            .border_1()
+            .border_color(theme::c(if row_conflicts.is_some() { WARN } else { BORDER }))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(label_col)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(6.))
+                            .children(chips)
+                            .when(keys.is_empty() && !recording_this, |d| {
+                                d.child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).child("未割り当て"))
+                            })
+                            .child(add_control)
+                            .when(overridden, |d| {
+                                d.child(
+                                    theme::icon_button(("key-reset", row_id), Icon::Back, 24.)
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                        .on_click(move |_, _, cx: &mut App| {
+                                            let t = reset_target.clone();
+                                            prefs::edit(cx, |s| match t {
+                                                BindingTarget::Command(cmd) => {
+                                                    s.keys.remove(&cmd);
+                                                }
+                                                BindingTarget::Plugin(step) => {
+                                                    s.plugin_keys.remove(&step);
+                                                }
+                                            });
+                                        }),
+                                )
+                            }),
+                    ),
+            )
+            .children(conflict_note)
     }
 }
 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.category == Category::FileName {
+            let program = self.current_program_info(cx);
+            self.enrich.poll(
+                plugins::host(cx).as_ref(),
+                &prefs::get(cx).pipeline.enrichers,
+                &program,
+                plugins::settings_generation(),
+            );
+            if self.enrich.is_loading() {
+                window.request_animation_frame();
+            }
+        }
         let page = match self.category {
             Category::Connection => self.render_connection(cx),
             Category::Playback => self.render_playback(cx),
-            Category::Capture => prefs_ui::capture_section(&self.capture, cx),
+            Category::Capture => self.render_capture_page(cx),
             Category::FileName => self.render_filename(cx),
             Category::Keyboard => self.render_keyboard(cx),
             Category::Plugins => self.render_plugins_section(cx),
@@ -985,108 +1244,6 @@ impl SettingsWindow {
         body
     }
 
-    fn toggle_plugin_settings(&mut self, id: PluginId, fields: Vec<SchemaField>, cx: &mut Context<Self>) {
-        if self.plugin_forms.remove(&id).is_some() {
-            return;
-        }
-        let current = plugins::host(cx).and_then(|h| h.settings(&id).ok());
-        let current_obj = current.as_ref().and_then(|v| v.as_object());
-        let inputs = fields
-            .iter()
-            .map(|field| match field.kind {
-                FieldType::String | FieldType::Integer | FieldType::Number => {
-                    let initial = initial_text_value(field, current_obj);
-                    let placeholder = default_placeholder(field);
-                    PluginFieldInput::Text(cx.new(|cx| SearchField::with_initial(initial, placeholder, cx)))
-                }
-                FieldType::FileBase64 => PluginFieldInput::FileBase64(initial_text_value(field, current_obj)),
-                FieldType::Boolean => PluginFieldInput::Bool(initial_bool_value(field, current_obj)),
-            })
-            .collect();
-        self.plugin_forms.insert(id, PluginSettingsForm { fields, inputs, note: None });
-    }
-
-    fn pick_plugin_file(&mut self, id: PluginId, field_index: usize, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("ファイルを選択".into()),
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = receiver.await else { return };
-            let Some(path) = paths.into_iter().next() else { return };
-            let result = cx
-                .background_executor()
-                .spawn(async move { std::fs::read(&path).map(|bytes| base64_encode(&bytes)) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if let Some(form) = this.plugin_forms.get_mut(&id) {
-                    match result {
-                        Ok(encoded) => {
-                            if let Some(PluginFieldInput::FileBase64(val)) = form.inputs.get_mut(field_index) {
-                                *val = encoded;
-                            }
-                            form.note = None;
-                        }
-                        Err(e) => {
-                            form.note = Some((format!("ファイル読込エラー: {e}"), true));
-                        }
-                    }
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn clear_plugin_file(&mut self, id: &PluginId, field_index: usize) {
-        let Some(form) = self.plugin_forms.get_mut(id) else { return };
-        if let Some(PluginFieldInput::FileBase64(val)) = form.inputs.get_mut(field_index) {
-            val.clear();
-            form.note = None;
-        }
-    }
-
-    fn toggle_plugin_bool(&mut self, id: &PluginId, field_index: usize) {
-        let Some(form) = self.plugin_forms.get_mut(id) else { return };
-        if let Some(PluginFieldInput::Bool(b)) = form.inputs.get_mut(field_index) {
-            *b = !*b;
-            form.note = None;
-        }
-    }
-
-    fn save_plugin_settings(&mut self, id: &PluginId, cx: &mut Context<Self>) {
-        let Some(form) = self.plugin_forms.get(id) else { return };
-        let fields = form.fields.clone();
-        let values: Vec<FieldInputValue> = form
-            .inputs
-            .iter()
-            .map(|input| match input {
-                PluginFieldInput::Text(entity) => FieldInputValue::Text(entity.read(cx).query().to_owned()),
-                PluginFieldInput::FileBase64(s) => FieldInputValue::Text(s.clone()),
-                PluginFieldInput::Bool(b) => FieldInputValue::Bool(*b),
-            })
-            .collect();
-
-        let result = match plugins::host(cx) {
-            Some(host) => {
-                let existing = host.settings(id).ok();
-                let existing_obj = existing.as_ref().and_then(|v| v.as_object());
-                build_settings_json(&fields, &values, existing_obj)
-                    .and_then(|obj| host.set_settings(id, obj).map_err(|e| format!("保存エラー: {e}")))
-            }
-            None => Err("プラグインホストが準備できていません".into()),
-        };
-
-        if let Some(form) = self.plugin_forms.get_mut(id) {
-            form.note = Some(match result {
-                Ok(()) => ("設定を保存しました".into(), false),
-                Err(e) => (e, true),
-            });
-        }
-    }
-
     fn render_plugin_card(&self, mi: usize, manifest: Manifest, cx: &mut Context<Self>) -> gpui::Div {
         let world_icon = match manifest.world {
             World::Processor => Icon::Processor,
@@ -1097,37 +1254,114 @@ impl SettingsWindow {
         };
         let perms = permission_badges(&manifest.permissions);
         let active_list = plugins::steps(&prefs::get(cx).pipeline, manifest.world).to_vec();
-        let schema_fields = manifest.settings_schema.as_ref().map(parse_schema_fields).unwrap_or_default();
+        let schema_fields = manifest
+            .settings_schema
+            .as_ref()
+            .map(plugin_ui::parse_schema_fields)
+            .unwrap_or_default();
         let has_settings = !schema_fields.is_empty();
         let expanded_form = self.plugin_forms.get(&manifest.id);
         let is_expanded = expanded_form.is_some();
+        let confirming_uninstall = self.confirm_uninstall.as_ref() == Some(&manifest.id);
 
-        let ext_rows: Vec<_> = manifest.extensions.iter().enumerate().map(|(ei, ext)| {
-            let step = StepRef { plugin: manifest.id.clone(), extension: ext.id.clone() };
-            let enabled = active_list.contains(&step);
-            let m_clone = manifest.clone();
-            let s_clone = step.clone();
+        let ext_rows: Vec<_> = manifest
+            .extensions
+            .iter()
+            .enumerate()
+            .map(|(ei, ext)| {
+                let step = StepRef {
+                    plugin: manifest.id.clone(),
+                    extension: ext.id.clone(),
+                };
+                let enabled = active_list.contains(&step);
+                let m_clone = manifest.clone();
+                let s_clone = step.clone();
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .py(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(div().text_size(px(BODY)).text_color(theme::c(TEXT)).child(SharedString::from(ext.label.clone())))
+                            .child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).child(SharedString::from(step.to_string()))),
+                    )
+                    .child(theme::switch(("plugin-ext", mi * 32 + ei), enabled).on_click(cx.listener(move |_, _, _, cx| {
+                        prefs::edit(cx, |s| plugins::toggle(&mut s.pipeline, &m_clone, s_clone.clone()));
+                    })))
+            })
+            .collect();
+
+        let toggle_id = manifest.id.clone();
+        let toggle_fields = schema_fields.clone();
+        let ask_uninstall_id = manifest.id.clone();
+        let do_uninstall_id = manifest.id.clone();
+        let do_uninstall_name = manifest.name.clone();
+        let settings_form_el = expanded_form.map(|form| {
+            plugin_ui::render_settings_form(
+                "set-plugin",
+                mi,
+                &manifest.id,
+                form,
+                false,
+                |this: &mut Self| &mut this.plugin_forms,
+                cx,
+            )
+        });
+
+        let uninstall_controls = if confirming_uninstall {
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .justify_between()
-                .py(px(4.))
+                .gap(px(4.))
                 .child(
                     div()
+                        .id(("plugin-uninstall-confirm", mi))
+                        .h(px(24.))
+                        .px(px(9.))
+                        .rounded_full()
+                        .bg(theme::c(0xFF453A33))
+                        .border_1()
+                        .border_color(theme::c(theme::LIVE))
                         .flex()
-                        .flex_col()
-                        .child(div().text_size(px(BODY)).text_color(theme::c(TEXT)).child(SharedString::from(ext.label.clone())))
-                        .child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).child(SharedString::from(step.to_string()))),
+                        .items_center()
+                        .text_size(px(CAPTION))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::c(theme::LIVE))
+                        .cursor_pointer()
+                        .hover(|d| d.bg(theme::c(0xFF453A55)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.confirm_uninstall = None;
+                            this.uninstall_plugin(do_uninstall_id.clone(), do_uninstall_name.clone(), cx);
+                        }))
+                        .child("削除する"),
                 )
-                .child(theme::switch(("plugin-ext", mi * 32 + ei), enabled).on_click(cx.listener(move |_, _, _, cx| {
-                    prefs::edit(cx, |s| plugins::toggle(&mut s.pipeline, &m_clone, s_clone.clone()));
-                })))
-        }).collect();
-
-        let toggle_id = manifest.id.clone();
-        let toggle_fields = schema_fields.clone();
-        let settings_form_el = expanded_form.map(|form| self.render_plugin_settings_form(mi, &manifest.id, form, cx));
+                .child(
+                    theme::chip(("plugin-uninstall-cancel", mi), "キャンセル", false)
+                        .h(px(24.))
+                        .px(px(8.))
+                        .text_size(px(CAPTION))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.confirm_uninstall = None;
+                            cx.notify();
+                        })),
+                )
+        } else {
+            div().child(
+                theme::chip(("plugin-uninstall-ask", mi), "アンインストール", false)
+                    .h(px(24.))
+                    .px(px(9.))
+                    .text_size(px(CAPTION))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.confirm_uninstall = Some(ask_uninstall_id.clone());
+                        cx.notify();
+                    })),
+            )
+        };
 
         div()
             .p(px(12.))
@@ -1144,29 +1378,39 @@ impl SettingsWindow {
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap(px(8.))
                             .child(theme::icon(world_icon, 15., theme::ACCENT))
-                            .child(div().text_size(px(BODY)).font_weight(FontWeight::SEMIBOLD).child(SharedString::from(manifest.name.clone())))
-                            .child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).child(format!("v{}", manifest.version))),
+                            .child(div().text_size(px(BODY)).font_weight(FontWeight::SEMIBOLD).truncate().child(SharedString::from(manifest.name.clone())))
+                            .child(div().flex_none().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).child(format!("v{}", manifest.version))),
                     )
                     .child(
                         div()
+                            .flex_none()
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap(px(6.))
                             .when(has_settings, |d| {
-                                d.child(theme::chip(("plugin-settings-toggle", mi), "設定", is_expanded).on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.toggle_plugin_settings(toggle_id.clone(), toggle_fields.clone(), cx);
-                                    },
-                                )))
+                                d.child(
+                                    theme::chip(("plugin-settings-toggle", mi), "設定", is_expanded)
+                                        .h(px(24.))
+                                        .px(px(10.))
+                                        .text_size(px(CAPTION))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.plugin_forms.toggle(toggle_id.clone(), toggle_fields.clone(), cx);
+                                            cx.notify();
+                                        })),
+                                )
                             })
+                            .child(uninstall_controls)
                             .child(
                                 div()
                                     .px(px(8.))
@@ -1182,104 +1426,6 @@ impl SettingsWindow {
             .when(!perms.is_empty(), |d| d.child(div().flex().flex_row().flex_wrap().gap(px(6.)).children(perms)))
             .children(ext_rows)
             .children(settings_form_el)
-    }
-
-    fn render_plugin_settings_form(&self, mi: usize, id: &PluginId, form: &PluginSettingsForm, cx: &mut Context<Self>) -> gpui::Div {
-        let rows: Vec<_> = form.fields.iter().zip(form.inputs.iter()).enumerate().map(|(fi, (field, input))| match input {
-            PluginFieldInput::Text(entity) => div()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(div().text_size(px(SMALL)).text_color(theme::c(TEXT_2)).child(SharedString::from(field.title.clone())))
-                .child(entity.clone()),
-            PluginFieldInput::FileBase64(val) => {
-                let id_pick = id.clone();
-                let id_clear = id.clone();
-                let status = if val.is_empty() {
-                    div().text_size(px(SMALL)).text_color(theme::c(TEXT_3)).child("未設定")
-                } else {
-                    div()
-                        .text_size(px(SMALL))
-                        .text_color(theme::c(TEXT))
-                        .child(format!("読込済み ({})", format_byte_size(base64_decoded_len(val))))
-                };
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(div().text_size(px(SMALL)).text_color(theme::c(TEXT_2)).child(SharedString::from(field.title.clone())))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(div().flex_1().min_w_0().child(status))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(theme::button(("plugin-file-pick", mi * 64 + fi), "ファイルを選択...", None, false).on_click(
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.pick_plugin_file(id_pick.clone(), fi, cx);
-                                        }),
-                                    ))
-                                    .child(theme::button(("plugin-file-clear", mi * 64 + fi), "クリア", None, false).on_click(
-                                        cx.listener(move |this, _, _, _| {
-                                            this.clear_plugin_file(&id_clear, fi);
-                                        }),
-                                    )),
-                            ),
-                    )
-            }
-            PluginFieldInput::Bool(val) => {
-                let id_clone = id.clone();
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .py(px(2.))
-                    .child(div().text_size(px(SMALL)).text_color(theme::c(TEXT_2)).child(SharedString::from(field.title.clone())))
-                    .child(theme::switch(("plugin-bool", mi * 64 + fi), *val).on_click(cx.listener(move |this, _, _, _| {
-                        this.toggle_plugin_bool(&id_clone, fi);
-                    })))
-            }
-        }).collect();
-
-        let save_id = id.clone();
-        let note_el = form.note.as_ref().map(|(msg, is_err)| {
-            div()
-                .text_size(px(SMALL))
-                .text_color(theme::c(if *is_err { WARN } else { theme::ACCENT }))
-                .child(SharedString::from(msg.clone()))
-        });
-
-        div()
-            .pt(px(8.))
-            .border_t_1()
-            .border_color(theme::c(BORDER))
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .children(rows)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(div().flex_1().children(note_el))
-                    .child(theme::button(("plugin-save", mi), "保存", Some(Icon::Check), true).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.save_plugin_settings(&save_id, cx);
-                        },
-                    ))),
-            )
     }
 
     fn render_stage_order(&self, world: World, list: &[StepRef], cx: &mut Context<Self>) -> gpui::Div {
@@ -1372,361 +1518,9 @@ fn format_duration_ja(secs: u64) -> String {
     }
 }
 
-fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = chunk.get(1).copied().map(u32::from).unwrap_or(0);
-        let b2 = chunk.get(2).copied().map(u32::from).unwrap_or(0);
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 0x3f) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[(n & 0x3f) as usize] as char } else { '=' });
-    }
-    out
-}
-
-fn base64_decoded_len(b64: &str) -> usize {
-    let bytes = b64.trim().as_bytes();
-    if bytes.is_empty() {
-        return 0;
-    }
-    let padding = bytes.iter().rev().take(2).take_while(|&&b| b == b'=').count();
-    (bytes.len() * 3 / 4).saturating_sub(padding)
-}
-
-fn format_byte_size(bytes: usize) -> String {
-    if bytes >= 1024 * 1024 {
-        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
-    } else if bytes >= 1024 {
-        format!("{:.1} KiB", bytes as f64 / 1024.0)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
-fn parse_schema_fields(schema: &serde_json::Value) -> Vec<SchemaField> {
-    let Some(props) = schema.get("properties").and_then(|v| v.as_object()) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for (key, prop) in props {
-        let Some(obj) = prop.as_object() else { continue };
-        let kind = match obj.get("type").and_then(|v| v.as_str()) {
-            Some("string") if obj.get("format").and_then(|v| v.as_str()) == Some("file-base64") => FieldType::FileBase64,
-            Some("string") => FieldType::String,
-            Some("integer") => FieldType::Integer,
-            Some("number") => FieldType::Number,
-            Some("boolean") => FieldType::Boolean,
-            _ => continue,
-        };
-        let title = obj
-            .get("title")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(key)
-            .to_owned();
-        let default = obj.get("default").cloned();
-        out.push(SchemaField { key: key.clone(), title, kind, default });
-    }
-    out
-}
-
-fn value_to_text(kind: &FieldType, value: &serde_json::Value) -> Option<String> {
-    match kind {
-        FieldType::String | FieldType::FileBase64 => value.as_str().map(str::to_owned),
-        FieldType::Integer => value
-            .as_i64()
-            .map(|n| n.to_string())
-            .or_else(|| value.as_u64().map(|n| n.to_string())),
-        FieldType::Number => value.as_f64().map(|n| n.to_string()),
-        FieldType::Boolean => None,
-    }
-}
-
-fn initial_text_value(field: &SchemaField, current: Option<&serde_json::Map<String, serde_json::Value>>) -> String {
-    current
-        .and_then(|m| m.get(&field.key))
-        .and_then(|v| value_to_text(&field.kind, v))
-        .or_else(|| field.default.as_ref().and_then(|v| value_to_text(&field.kind, v)))
-        .unwrap_or_default()
-}
-
-fn default_placeholder(field: &SchemaField) -> String {
-    field
-        .default
-        .as_ref()
-        .and_then(|v| value_to_text(&field.kind, v))
-        .unwrap_or_default()
-}
-
-fn initial_bool_value(field: &SchemaField, current: Option<&serde_json::Map<String, serde_json::Value>>) -> bool {
-    current
-        .and_then(|m| m.get(&field.key))
-        .and_then(|v| v.as_bool())
-        .or_else(|| field.default.as_ref().and_then(|v| v.as_bool()))
-        .unwrap_or(false)
-}
-
-fn build_settings_json(
-    fields: &[SchemaField],
-    values: &[FieldInputValue],
-    existing: Option<&serde_json::Map<String, serde_json::Value>>,
-) -> Result<serde_json::Value, String> {
-    let mut map = existing.cloned().unwrap_or_default();
-    for (field, val) in fields.iter().zip(values.iter()) {
-        match (&field.kind, val) {
-            (FieldType::String | FieldType::FileBase64, FieldInputValue::Text(s)) => {
-                if s.is_empty() {
-                    map.remove(&field.key);
-                } else {
-                    map.insert(field.key.clone(), serde_json::Value::String(s.clone()));
-                }
-            }
-            (FieldType::Integer, FieldInputValue::Text(s)) => {
-                let t = s.trim();
-                if t.is_empty() {
-                    map.remove(&field.key);
-                } else {
-                    let n = t
-                        .parse::<i64>()
-                        .map_err(|_| format!("{} は整数で入力してください", field.title))?;
-                    map.insert(field.key.clone(), serde_json::Value::from(n));
-                }
-            }
-            (FieldType::Number, FieldInputValue::Text(s)) => {
-                let t = s.trim();
-                if t.is_empty() {
-                    map.remove(&field.key);
-                } else {
-                    let n = t
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|n| n.is_finite())
-                        .and_then(serde_json::Number::from_f64)
-                        .ok_or_else(|| format!("{} は数値で入力してください", field.title))?;
-                    map.insert(field.key.clone(), serde_json::Value::Number(n));
-                }
-            }
-            (FieldType::Boolean, FieldInputValue::Bool(b)) => {
-                map.insert(field.key.clone(), serde_json::Value::Bool(*b));
-            }
-            _ => {}
-        }
-    }
-    Ok(serde_json::Value::Object(map))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn parse_schema_fields_handles_supported_types_and_fallbacks() {
-        let schema = json!({
-            "type": "object",
-            "properties": {
-                "url": { "type": "string", "title": "API URL", "default": "http://localhost:41595" },
-                "retries": { "type": "integer", "default": 3 },
-                "opacity": { "type": "number", "title": "", "default": 0.75 },
-                "enabled": { "type": "boolean", "title": "有効", "default": true },
-                "tags": { "type": "array" },
-                "nested": { "type": "object" }
-            }
-        });
-        let fields = parse_schema_fields(&schema);
-        assert_eq!(
-            fields,
-            vec![
-                SchemaField {
-                    key: "url".into(),
-                    title: "API URL".into(),
-                    kind: FieldType::String,
-                    default: Some(json!("http://localhost:41595")),
-                },
-                SchemaField {
-                    key: "retries".into(),
-                    title: "retries".into(),
-                    kind: FieldType::Integer,
-                    default: Some(json!(3)),
-                },
-                SchemaField {
-                    key: "opacity".into(),
-                    title: "opacity".into(),
-                    kind: FieldType::Number,
-                    default: Some(json!(0.75)),
-                },
-                SchemaField {
-                    key: "enabled".into(),
-                    title: "有効".into(),
-                    kind: FieldType::Boolean,
-                    default: Some(json!(true)),
-                },
-            ]
-        );
-        assert!(parse_schema_fields(&json!({ "type": "object" })).is_empty());
-    }
-
-    #[test]
-    fn initial_values_prefer_saved_settings_over_defaults() {
-        let schema = json!({
-            "properties": {
-                "url": { "type": "string", "default": "http://default" },
-                "count": { "type": "integer", "default": 5 },
-                "flag": { "type": "boolean", "default": true }
-            }
-        });
-        let fields = parse_schema_fields(&schema);
-        let field = |k: &str| fields.iter().find(|f| f.key == k).unwrap();
-        let saved = json!({ "url": "http://saved", "flag": false });
-        let saved_obj = saved.as_object();
-
-        assert_eq!(initial_text_value(field("url"), saved_obj), "http://saved");
-        assert_eq!(initial_text_value(field("count"), saved_obj), "5");
-        assert!(!initial_bool_value(field("flag"), saved_obj));
-
-        // Without saved values, falls back to schema defaults.
-        assert_eq!(initial_text_value(field("url"), None), "http://default");
-        assert_eq!(initial_text_value(field("count"), None), "5");
-        assert!(initial_bool_value(field("flag"), None));
-    }
-
-    #[test]
-    fn build_settings_json_validates_numbers_and_builds_object() {
-        let schema = json!({
-            "properties": {
-                "url": { "type": "string", "title": "URL" },
-                "token": { "type": "string", "title": "Token" },
-                "retries": { "type": "integer", "title": "リトライ回数" },
-                "scale": { "type": "number", "title": "倍率" },
-                "enabled": { "type": "boolean", "title": "有効" }
-            }
-        });
-        let fields = parse_schema_fields(&schema);
-        let values_for = |entries: &[(&str, FieldInputValue)]| -> Vec<FieldInputValue> {
-            fields
-                .iter()
-                .map(|f| {
-                    entries
-                        .iter()
-                        .find(|(k, _)| *k == f.key)
-                        .map(|(_, v)| v.clone())
-                        .unwrap_or_else(|| match f.kind {
-                            FieldType::Boolean => FieldInputValue::Bool(false),
-                            _ => FieldInputValue::Text(String::new()),
-                        })
-                })
-                .collect()
-        };
-
-        let existing = json!({ "token": "old", "rect": [0, 0, 10, 10] });
-        let values = values_for(&[
-            ("url", FieldInputValue::Text("http://localhost:41595".into())),
-            ("token", FieldInputValue::Text(String::new())),
-            ("retries", FieldInputValue::Text(" -2 ".into())),
-            ("scale", FieldInputValue::Text("1.5".into())),
-            ("enabled", FieldInputValue::Bool(true)),
-        ]);
-        let obj = build_settings_json(&fields, &values, existing.as_object()).unwrap();
-        assert_eq!(
-            obj,
-            json!({
-                "enabled": true,
-                "retries": -2,
-                "scale": 1.5,
-                "url": "http://localhost:41595",
-                "rect": [0, 0, 10, 10]
-            })
-        );
-
-        // Invalid integer rejected
-        let bad_int = values_for(&[("retries", FieldInputValue::Text("1.5".into()))]);
-        let err = build_settings_json(&fields, &bad_int, None).unwrap_err();
-        assert!(err.contains("リトライ回数"), "{err}");
-
-        // Invalid number (non-numeric and NaN) rejected
-        for bad in ["abc", "NaN", "inf"] {
-            let bad_num = values_for(&[("scale", FieldInputValue::Text(bad.into()))]);
-            let err = build_settings_json(&fields, &bad_num, None).unwrap_err();
-            assert!(err.contains("倍率"), "{err}");
-        }
-    }
-
-    #[test]
-    fn parse_schema_fields_supports_file_base64_format() {
-        let schema = json!({
-            "type": "object",
-            "properties": {
-                "lgd_base64": {
-                    "type": "string",
-                    "format": "file-base64",
-                    "title": ".lgd ファイル (Base64)",
-                    "default": ""
-                },
-                "plain": {
-                    "type": "string",
-                    "format": "uri",
-                    "title": "Plain"
-                }
-            }
-        });
-        let fields = parse_schema_fields(&schema);
-        assert_eq!(
-            fields,
-            vec![
-                SchemaField {
-                    key: "lgd_base64".into(),
-                    title: ".lgd ファイル (Base64)".into(),
-                    kind: FieldType::FileBase64,
-                    default: Some(json!("")),
-                },
-                SchemaField {
-                    key: "plain".into(),
-                    title: "Plain".into(),
-                    kind: FieldType::String,
-                    default: None,
-                },
-            ]
-        );
-
-        let obj = build_settings_json(
-            &fields,
-            &[FieldInputValue::Text("Zm9v".into()), FieldInputValue::Text(String::new())],
-            None,
-        )
-        .unwrap();
-        assert_eq!(obj, json!({ "lgd_base64": "Zm9v" }));
-
-        let cleared = build_settings_json(
-            &fields,
-            &[FieldInputValue::Text(String::new()), FieldInputValue::Text(String::new())],
-            obj.as_object(),
-        )
-        .unwrap();
-        assert_eq!(cleared, json!({}));
-    }
-
-    #[test]
-    fn base64_encode_matches_rfc4648_vectors() {
-        assert_eq!(base64_encode(b""), "");
-        assert_eq!(base64_encode(b"f"), "Zg==");
-        assert_eq!(base64_encode(b"fo"), "Zm8=");
-        assert_eq!(base64_encode(b"foo"), "Zm9v");
-        assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
-        assert_eq!(base64_encode(b"fooba"), "Zm9vYmE=");
-        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
-        assert_eq!(base64_encode(&[0x00, 0xFF, 0x80, 0x7F]), "AP+Afw==");
-
-        assert_eq!(base64_decoded_len(""), 0);
-        assert_eq!(base64_decoded_len("Zg=="), 1);
-        assert_eq!(base64_decoded_len("Zm8="), 2);
-        assert_eq!(base64_decoded_len("Zm9v"), 3);
-        assert_eq!(format_byte_size(512), "512 B");
-        assert_eq!(format_byte_size(12_698), "12.4 KiB");
-    }
 
     #[test]
     fn format_duration_ja_formats_seconds_minutes_hours() {

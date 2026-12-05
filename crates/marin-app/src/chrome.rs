@@ -8,10 +8,13 @@ use gpui::{
     AnyElement, Bounds, Context, Corners, FontWeight, MouseButton, Pixels, RenderImage, SharedString, Window, canvas, div, prelude::*, px,
 };
 use marin_guide::Band;
+use marin_plugin_host::{StepRef, World};
 
 use crate::icons::Icon;
 use crate::jst::{self, now_ms};
 use crate::model::Playback;
+use crate::plugin_ui;
+use crate::plugins;
 use crate::prefs;
 use crate::theme::{self, ACCENT, BODY, BORDER, CAPTION, FILL, FILL_ACTIVE, FILL_HOVER, LIVE, R_MD, R_SM, SMALL, TEXT, TEXT_2, TEXT_3, TITLE};
 use crate::timeshift::{self, Goal, Timeline};
@@ -89,6 +92,7 @@ impl Marin {
                         d.child(div().text_size(px(SMALL)).text_color(theme::c(TEXT_2)).truncate().child(subtitle))
                     }),
             )
+            .children(self.enrich.render_pill())
             .when_some(self.status.clone(), |d, s| {
                 d.child(
                     div()
@@ -109,7 +113,7 @@ impl Marin {
             .border_b_1()
             .border_color(theme::c(0xFFFFFF0D))
             .on_hover(cx.listener(|this, hovered, _, _| {
-                this.hover_controls = *hovered;
+                this.hover.top = *hovered;
             }))
     }
 
@@ -157,6 +161,8 @@ impl Marin {
         let settings = prefs::get(cx);
         let vol = if settings.muted { 0.0 } else { settings.volume };
         let has_panels = !settings.pipeline.panels.is_empty();
+        let has_overlays_installed = !plugin_ui::manifests_for_world(World::Overlay, cx).is_empty();
+        let any_overlay_active = !settings.pipeline.overlays.is_empty();
         let vol_icon = if settings.muted || vol <= 0.001 {
             Icon::Muted
         } else if vol < 0.5 {
@@ -234,6 +240,7 @@ impl Marin {
                             this.tracks_open = !this.tracks_open;
                             if this.tracks_open {
                                 this.channels_open = false;
+                                this.overlay_menu_open = false;
                                 this.plugin_panel_open = false;
                             }
                         })),
@@ -247,6 +254,7 @@ impl Marin {
                             this.channels_open = !this.channels_open;
                             if this.channels_open {
                                 this.tracks_open = false;
+                                this.overlay_menu_open = false;
                                 this.plugin_panel_open = false;
                             }
                         })),
@@ -254,6 +262,27 @@ impl Marin {
                 .child(theme::icon_button("btn-guide", Icon::Guide, 32.).on_click(cx.listener(|this, _, window, _| {
                     this.open_guide(window);
                 })))
+            })
+            .when(has_overlays_installed, |d| {
+                d.child(
+                    theme::icon_button("btn-overlays", Icon::Info, 32.)
+                        .relative()
+                        .when(self.overlay_menu_open, |b| b.bg(theme::c(FILL_ACTIVE)))
+                        .when(any_overlay_active, |b| {
+                            b.child(
+                                div()
+                                    .absolute()
+                                    .top(px(5.))
+                                    .right(px(5.))
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .bg(theme::c(ACCENT)),
+                            )
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_overlay_menu(cx);
+                        })),
+                )
             })
             .when(has_panels, |d| {
                 d.child(
@@ -264,6 +293,7 @@ impl Marin {
                             if this.plugin_panel_open {
                                 this.tracks_open = false;
                                 this.channels_open = false;
+                                this.overlay_menu_open = false;
                             }
                         })),
                 )
@@ -290,7 +320,7 @@ impl Marin {
             .border_t_1()
             .border_color(theme::c(0xFFFFFF0D))
             .on_hover(cx.listener(|this, hovered, _, _| {
-                this.hover_controls = *hovered;
+                this.hover.bottom = *hovered;
             }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .flex()
@@ -487,7 +517,7 @@ impl Marin {
                 .flex_col()
                 .overflow_hidden()
                 .on_hover(cx.listener(|this, hovered, _, _| {
-                    this.hover_controls = *hovered;
+                    this.hover.channels = *hovered;
                 }))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
@@ -524,6 +554,157 @@ impl Marin {
                         .flex_col()
                         .gap(px(2.))
                         .children(rows),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub fn toggle_overlay_menu(&mut self, cx: &mut Context<Self>) {
+        self.overlay_menu_open = !self.overlay_menu_open;
+        if self.overlay_menu_open {
+            self.tracks_open = false;
+            self.channels_open = false;
+            self.plugin_panel_open = false;
+            for manifest in plugin_ui::manifests_for_world(World::Overlay, cx) {
+                let fields = manifest
+                    .settings_schema
+                    .as_ref()
+                    .map(plugin_ui::parse_schema_fields)
+                    .unwrap_or_default();
+                if !fields.is_empty() {
+                    self.overlay_forms.open(manifest.id, fields, cx);
+                }
+            }
+        }
+    }
+
+    /// Floating popover anchored above the bottom bar for toggling overlay plugins (such as
+    /// 番組HUD) and adjusting their settings (corner position, elapsed time, etc.) live.
+    pub fn render_overlay_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.overlay_menu_open {
+            return None;
+        }
+        let manifests = plugin_ui::manifests_for_world(World::Overlay, cx);
+        if manifests.is_empty() {
+            return None;
+        }
+        let active_list = plugins::steps(&prefs::get(cx).pipeline, World::Overlay).to_vec();
+
+        let cards: Vec<_> = manifests
+            .into_iter()
+            .enumerate()
+            .map(|(mi, manifest)| {
+                let ext_rows: Vec<_> = manifest
+                    .extensions
+                    .iter()
+                    .enumerate()
+                    .map(|(ei, ext)| {
+                        let step = StepRef {
+                            plugin: manifest.id.clone(),
+                            extension: ext.id.clone(),
+                        };
+                        let enabled = active_list.contains(&step);
+                        let m_clone = manifest.clone();
+                        let s_clone = step.clone();
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .py(px(2.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .text_size(px(SMALL))
+                                    .text_color(theme::c(TEXT))
+                                    .truncate()
+                                    .child(SharedString::from(ext.label.clone())),
+                            )
+                            .child(
+                                theme::switch(("overlay-ext", mi * 32 + ei), enabled).on_click(cx.listener(move |_, _, _, cx| {
+                                    prefs::edit(cx, |s| plugins::toggle(&mut s.pipeline, &m_clone, s_clone.clone()));
+                                })),
+                            )
+                    })
+                    .collect();
+
+                let form_el = self.overlay_forms.get(&manifest.id).map(|form| {
+                    plugin_ui::render_settings_form(
+                        "player-overlay",
+                        mi,
+                        &manifest.id,
+                        form,
+                        true,
+                        |this: &mut Self| &mut this.overlay_forms,
+                        cx,
+                    )
+                });
+
+                div()
+                    .p(px(10.))
+                    .rounded(px(R_MD))
+                    .bg(theme::c(FILL))
+                    .border_1()
+                    .border_color(theme::c(BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(BODY))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::c(TEXT))
+                            .child(SharedString::from(manifest.name.clone())),
+                    )
+                    .children(ext_rows)
+                    .children(form_el)
+            })
+            .collect();
+
+        Some(
+            theme::panel()
+                .id("overlay-menu")
+                .absolute()
+                .right(px(16.))
+                .bottom(px(88.))
+                .w(px(320.))
+                .max_h(px(440.))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .on_hover(cx.listener(|this, hovered, _, _| {
+                    this.hover.overlay_menu = *hovered;
+                }))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(14.))
+                        .py(px(10.))
+                        .border_b_1()
+                        .border_color(theme::c(BORDER))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_size(px(BODY)).font_weight(FontWeight::SEMIBOLD).child("オーバーレイ"))
+                        .child(theme::icon_button("overlay-menu-close", Icon::Close, 26.).on_click(cx.listener(|this, _, _, _| {
+                            this.overlay_menu_open = false;
+                        }))),
+                )
+                .child(
+                    div()
+                        .id("overlay-menu-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .p(px(12.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .children(cards),
                 )
                 .into_any_element(),
         )

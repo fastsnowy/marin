@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! marin: plays an MPEG-TS file or a Mirakurun service in a frameless GPUI window.
 //!
 //! Usage: `marin [--out DIR] [FILE.ts]` or
@@ -11,6 +13,7 @@
 mod captions;
 mod chrome;
 mod cursor;
+mod enrich;
 mod feed;
 mod grid;
 mod icons;
@@ -21,6 +24,7 @@ mod meter;
 mod model;
 mod picker;
 mod plugin_install;
+mod plugin_ui;
 mod plugins;
 mod prefs;
 mod prefs_ui;
@@ -53,13 +57,15 @@ use marin_media::{Selection, Startup};
 use marin_source::{BaseUrl, Client, Service};
 
 use captions::CaptionCache;
+use enrich::EnrichTracker;
 use feed::Feed;
 use grid::{GuideView, Scroll};
 use jst::now_ms;
 use logos::Logos;
 use meter::Meter;
-use model::{Chrome, Playback};
+use model::{Chrome, HoverZones, Playback};
 use picker::{CaptureConfig, CaptureWindow};
+use plugin_ui::PluginForms;
 use plugins::Plugins;
 use prefs::Prefs;
 use settings::SettingsWindow;
@@ -70,8 +76,24 @@ use tune::{Playhead, Source, Tuned};
 use ui_plugins::UiPlugins;
 use video::{Picture, fit};
 
-actions!(marin, [TogglePause, PrevChannel, NextChannel, Capture, ClosePanel, PrevFrame, NextFrame, BackSecond, ForwardSecond, SaveFrame, CloseCapture]);
+actions!(marin, [TogglePause, PrevChannel, NextChannel, Capture, ClosePanel, PrevFrame, NextFrame, BackSecond, ForwardSecond, SaveFrame, CopyFrame, CloseCapture]);
 actions!(guide, [OpenGuide, CloseGuide, GuideUp, GuideDown, GuidePageUp, GuidePageDown, GuideLeft, GuideRight, GuideNow, NextBand, ToggleAnime, OpenSearch, SearchNext, CloseSearch]);
+
+/// Dispatched by a user-assigned shortcut in the capture window to send the selected frame to a
+/// specific sink plugin (e.g. Send to Eagle) without writing a duplicate local file.
+#[derive(Clone, Debug, PartialEq, Eq, gpui::Action)]
+#[action(namespace = marin, no_json)]
+pub struct SendToSink {
+    pub step: marin_plugin_host::StepRef,
+}
+
+/// Dispatched by a user-assigned shortcut to toggle a plugin extension (processor, enricher,
+/// overlay, or panel) on or off in the active pipeline.
+#[derive(Clone, Debug, PartialEq, Eq, gpui::Action)]
+#[action(namespace = marin, no_json)]
+pub struct TogglePluginStep {
+    pub step: marin_plugin_host::StepRef,
+}
 
 /// What the window plays from. Only a Mirakurun has channels to switch between.
 pub enum Origin {
@@ -116,20 +138,31 @@ impl Live {
         }
     }
 
-    fn on_air(&self, service: &Service) -> Option<&str> {
-        self.guide.now_next(service.id, now_ms()).now.and_then(|p| p.name.as_deref())
+    fn on_air_program(&self, service: &Service) -> Option<&marin_source::Program> {
+        self.guide.now_next(service.id, now_ms()).now
     }
 }
 
 impl Origin {
-    /// Service and program for capture metadata. A file has neither; its name stands in for the
-    /// program.
+    /// Service, program, and EPG broadcast start time (used as fallback when a stream has no TOT)
+    /// for capture metadata. A file has none of these; its name stands in for the program.
     fn capture_meta(&self) -> Meta {
-        let (service, program) = match self {
-            Origin::File(path) => (None, path.file_stem().map(|s| s.to_string_lossy().into_owned())),
-            Origin::Mirakurun(live) => (Some(live.service.name.clone()), live.on_air(&live.service).map(str::to_owned)),
+        let (service, program, broadcast_time) = match self {
+            Origin::File(path) => (None, path.file_stem().map(|s| s.to_string_lossy().into_owned()), None),
+            Origin::Mirakurun(live) => {
+                let on = live.on_air_program(&live.service);
+                let prog = on.and_then(|p| p.name.clone());
+                let time = on.and_then(|p| marin_capture::Timestamp::from_millisecond(p.start_at).ok());
+                (Some(live.service.name.clone()), prog, time)
+            }
         };
-        Meta { service, program, source: self.source().describe(), ..Meta::default() }
+        Meta {
+            service,
+            program,
+            broadcast_time,
+            source: self.source().describe(),
+            ..Meta::default()
+        }
     }
 
     fn source(&self) -> Source {
@@ -157,7 +190,10 @@ struct PendingCapture {
 pub struct Marin {
     pub origin: Origin,
     pub ui_plugins: UiPlugins,
+    pub enrich: EnrichTracker,
     pub plugin_panel_open: bool,
+    pub overlay_menu_open: bool,
+    pub overlay_forms: PluginForms,
     pub logos: Logos,
     pub mode: Mode,
     pub tuned: Option<Tuned>,
@@ -175,7 +211,8 @@ pub struct Marin {
     first_shown: bool,
     pub guide_filter: Filter,
     pub chrome: Chrome,
-    pub hover_controls: bool,
+    pub hover: HoverZones,
+    pub unhovered_since: Option<Instant>,
     pub channels_open: bool,
     pub tracks_open: bool,
     pub selection: Selection,
@@ -188,7 +225,7 @@ pub struct Marin {
     pub volume_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The saved Mirakurun as last seen, so only a change to it reconnects.
     seen_mirakurun: Option<String>,
-    _prefs: Subscription,
+    _observers: [Subscription; 2],
 }
 
 impl Marin {
@@ -283,6 +320,28 @@ impl Marin {
         });
     }
 
+    pub fn handle_toggle_plugin_step(&mut self, step: &marin_plugin_host::StepRef, cx: &mut Context<Self>) {
+        let Some(manifest) = plugins::host(cx).and_then(|h| h.manifest(&step.plugin).cloned()) else {
+            return;
+        };
+        if !matches!(manifest.world, marin_plugin_host::World::Overlay | marin_plugin_host::World::Panel) {
+            return;
+        }
+        let mut enabled_after = false;
+        prefs::edit(cx, |s| {
+            plugins::toggle(&mut s.pipeline, &manifest, step.clone());
+            enabled_after = plugins::steps(&s.pipeline, manifest.world).contains(step);
+        });
+        if manifest.world == marin_plugin_host::World::Panel {
+            self.plugin_panel_open = enabled_after;
+            if self.plugin_panel_open {
+                self.tracks_open = false;
+                self.channels_open = false;
+                self.overlay_menu_open = false;
+            }
+        }
+    }
+
     pub fn open_settings(&mut self, cx: &mut Context<Self>) {
         let marin = cx.weak_entity();
         cx.defer(move |cx| {
@@ -297,12 +356,12 @@ impl Marin {
         self.scrub_fraction = Some(frac);
     }
 
-    fn current_program_info(&self) -> marin_plugin_host::types::ProgramInfo {
+    pub fn current_program_info(&self) -> marin_plugin_host::types::ProgramInfo {
         let meta = self.origin.capture_meta();
         marin_plugin_host::types::ProgramInfo {
             name: meta.program,
             service: meta.service,
-            broadcast_time: None,
+            broadcast_time: meta.broadcast_time.map(|t| jst::rfc3339(t.as_millisecond())),
         }
     }
 
@@ -489,20 +548,59 @@ impl Render for Marin {
         window.request_animation_frame();
 
         let paused = self.tuned.as_ref().is_some_and(|t| t.head.player.is_paused());
-        let held = self.hover_controls
-            || self.dragging_seek
+        if !self.chrome.shown() {
+            self.hover.top = false;
+            self.hover.bottom = false;
+        }
+        if !self.channels_open {
+            self.hover.channels = false;
+        }
+        if !self.tracks_open {
+            self.hover.tracks = false;
+        }
+        if !self.overlay_menu_open {
+            self.hover.overlay_menu = false;
+        }
+        if !self.plugin_panel_open {
+            self.hover.plugin_panel = false;
+        }
+        // On Windows and Linux, GPUI updates `is_window_hovered()` on WM_MOUSELEAVE / pointer
+        // leave without dispatching a MouseExitEvent, so element `on_hover` callbacks never
+        // observe `false` when the cursor exits the window directly from a hover bar.
+        if cfg!(any(target_os = "windows", target_os = "linux", target_os = "freebsd")) {
+            if !window.is_window_hovered() {
+                self.hover.clear();
+                self.unhovered_since.get_or_insert(frame_start);
+            } else {
+                self.unhovered_since = None;
+            }
+        }
+        let modal_held = self.dragging_seek
             || self.dragging_volume
             || self.channels_open
             || self.tracks_open
+            || self.overlay_menu_open
             || self.plugin_panel_open
             || paused;
-        if self.chrome.tick(frame_start, held) && matches!(self.mode, Mode::Watching) {
+        let held = self.hover.any() || modal_held;
+        if !self.chrome.tick_leave(frame_start, self.unhovered_since, modal_held)
+            && self.chrome.tick(frame_start, held)
+            && matches!(self.mode, Mode::Watching)
+            && self.unhovered_since.is_none()
+            && window.is_window_hovered()
+        {
             cursor::hide_until_mouse_moves();
         }
 
         let program_info = self.current_program_info();
         let elapsed_ms = self.launched.elapsed().as_millis() as u64;
-        self.ui_plugins.poll(plugins::host(cx).as_ref(), &prefs::get(cx).pipeline, &program_info, elapsed_ms);
+        let host = plugins::host(cx);
+        let settings_gen = plugins::settings_generation();
+        let pipeline_cfg = &prefs::get(cx).pipeline;
+        self.ui_plugins
+            .poll(host.as_ref(), pipeline_cfg, &program_info, elapsed_ms, settings_gen);
+        self.enrich
+            .poll(host.as_ref(), &pipeline_cfg.enrichers, &program_info, settings_gen);
 
         self.tick_guide_meter();
         let guide = self.render_guide(frame_start, window, cx);
@@ -526,9 +624,15 @@ impl Render for Marin {
         let overlay_layer = watching.then(|| self.ui_plugins.render_overlays()).flatten();
         let chrome_overlay = watching.then(|| self.render_chrome(frame_start, timeline, window, cx)).flatten();
         let track_menu = watching.then(|| self.render_track_menu(cx)).flatten();
+        let overlay_menu = watching.then(|| self.render_overlay_menu(cx)).flatten();
         let drawer = watching.then(|| self.render_channel_drawer(cx)).flatten();
         let plugin_drawer = (watching && self.plugin_panel_open)
-            .then(|| self.ui_plugins.render_plugin_panel(cx.listener(|this, _, _, _| this.plugin_panel_open = false)))
+            .then(|| {
+                self.ui_plugins.render_plugin_panel(
+                    cx.listener(|this, _, _, _| this.plugin_panel_open = false),
+                    cx.listener(|this, hovered, _, _| this.hover.plugin_panel = *hovered),
+                )
+            })
             .flatten();
         let capture_pill = (watching && self.opening_capture.is_some()).then(|| {
             div()
@@ -569,6 +673,7 @@ impl Render for Marin {
                 }
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                this.unhovered_since = None;
                 this.chrome.pointer_moved(Instant::now());
                 if this.dragging_seek {
                     this.update_scrub_from_x(ev.position.x);
@@ -576,6 +681,10 @@ impl Render for Marin {
                 if this.dragging_volume {
                     this.set_volume_from_x(ev.position.x, cx);
                 }
+            }))
+            .on_mouse_exit(cx.listener(|this, _, _, _| {
+                this.hover.clear();
+                this.unhovered_since.get_or_insert_with(Instant::now);
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| {
                 if this.dragging_seek {
@@ -593,9 +702,12 @@ impl Render for Marin {
             .on_action(cx.listener(|this, _: &PrevChannel, window, cx| this.step_channel(-1, window, cx)))
             .on_action(cx.listener(|this, _: &NextChannel, window, cx| this.step_channel(1, window, cx)))
             .on_action(cx.listener(|this, _: &Capture, _, cx| this.capture(cx)))
+            .on_action(cx.listener(|this, ev: &TogglePluginStep, _, cx| this.handle_toggle_plugin_step(&ev.step, cx)))
             .on_action(cx.listener(|this, _: &ClosePanel, _, _| {
                 if this.tracks_open {
                     this.tracks_open = false;
+                } else if this.overlay_menu_open {
+                    this.overlay_menu_open = false;
                 } else if this.channels_open {
                     this.channels_open = false;
                 } else if this.plugin_panel_open {
@@ -628,6 +740,8 @@ impl Render for Marin {
                                 window.toggle_fullscreen();
                             } else if this.tracks_open {
                                 this.tracks_open = false;
+                            } else if this.overlay_menu_open {
+                                this.overlay_menu_open = false;
                             } else if this.channels_open {
                                 this.channels_open = false;
                             } else if this.plugin_panel_open {
@@ -656,6 +770,7 @@ impl Render for Marin {
                 .children(chrome_overlay)
                 .children(capture_pill)
                 .children(track_menu)
+                .children(overlay_menu)
                 .children(drawer)
                 .children(plugin_drawer)
             })
@@ -773,7 +888,10 @@ pub fn open_player(origin: Origin, logos: Logos, launched: Instant, cx: &mut App
             let mut marin = Marin {
                 origin,
                 ui_plugins: UiPlugins::new(),
+                enrich: EnrichTracker::new(),
                 plugin_panel_open: false,
+                overlay_menu_open: false,
+                overlay_forms: PluginForms::new(),
                 logos,
                 mode: Mode::Watching,
                 tuned: None,
@@ -788,7 +906,8 @@ pub fn open_player(origin: Origin, logos: Logos, launched: Instant, cx: &mut App
                 first_shown: false,
                 guide_filter: Filter::default(),
                 chrome: Chrome::hidden_with(now, Duration::from_millis(u64::from(prefs::get(cx).clamped_controls_hide_ms()))),
-                hover_controls: false,
+                hover: HoverZones::default(),
+                unhovered_since: None,
                 channels_open: false,
                 tracks_open: false,
                 selection: Selection::default(),
@@ -800,7 +919,14 @@ pub fn open_player(origin: Origin, logos: Logos, launched: Instant, cx: &mut App
                 dragging_volume: false,
                 volume_bounds: Rc::default(),
                 seen_mirakurun: prefs::get(cx).mirakurun.clone(),
-                _prefs: cx.observe_global_in::<Prefs>(window, |this: &mut Marin, window, cx| this.prefs_changed(window, cx)),
+                _observers: [
+                    cx.observe_global_in::<Prefs>(window, |this: &mut Marin, window, cx| this.prefs_changed(window, cx)),
+                    cx.observe_global::<Plugins>(|this, cx| {
+                        this.overlay_forms.clear();
+                        this.enrich.invalidate();
+                        cx.notify();
+                    }),
+                ],
             };
             marin.tune(window, cx);
             marin

@@ -1,14 +1,15 @@
-//! Adding plugins without touching the plugins folder by hand.
+//! Adding and removing plugins without touching the plugins folder by hand.
 //!
 //! Installing is two steps, so the user sees what a plugin may do before it lands:
-//! 1. [`Installer::stage_path`] / [`Installer::stage_url`] fetch a zip, a `.js`/`.ts` file, a
-//!    folder, or a GitHub link into a staging folder and parse every plugin found there. No
-//!    plugin code runs.
+//! 1. [`Installer::stage_path`] / [`Installer::stage_url`] fetch a local `.zip` or a GitHub link
+//!    into a staging folder and parse every plugin found there. No plugin code runs.
 //! 2. [`Installer::commit`] moves the chosen plugins into the plugins folder, replacing an
 //!    installed plugin with the same id. Settings and storage live under the id in the data
 //!    folder, so they survive an update.
 //!
-//! Plugins land as `<plugins dir>/<id>/` (folders) or `<plugins dir>/<id>.<ext>` (single files).
+//! For local development, plugins can also be placed directly in the plugins folder as
+//! `<plugins dir>/<name>/plugin.toml` or `<plugins dir>/<name>.{js,ts}` and loaded by [`Host`].
+//! [`Installer::uninstall`] removes any installed plugin by id.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -64,22 +65,14 @@ pub fn is_single_file_name(path: &Path) -> bool {
         .any(|ext| lower.ends_with(ext))
 }
 
-/// Whether a dropped path is worth offering to install: a folder, a `.zip`, or a plugin
-/// script. A `.ts` file must start with the `@marin-plugin` header, because `.ts` is also
-/// MPEG-TS, which marin plays.
+/// Whether a dropped path is a local plugin archive (`.zip`).
 pub fn looks_like_plugin(path: &Path) -> bool {
-    if path.is_dir() {
-        return true;
+    if !path.is_file() {
+        return false;
     }
-    let lower = path
-        .file_name()
+    path.file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if lower.ends_with(".zip") {
-        return true;
-    }
-    is_single_file_name(path) && has_header(path)
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".zip"))
 }
 
 /// Plugins found in a staging folder, ready for [`Installer::commit`]. Dropping it deletes the
@@ -117,6 +110,7 @@ pub struct Installed {
 
 pub struct Installer {
     plugins_dir: PathBuf,
+    data_dir: PathBuf,
     staging_dir: PathBuf,
     app_version: semver::Version,
     http: ureq::Agent,
@@ -134,6 +128,7 @@ impl Installer {
             .into();
         Installer {
             plugins_dir: config.plugins_dir.clone(),
+            data_dir: config.data_dir.clone(),
             staging_dir: config.plugins_dir.with_file_name("plugin-staging"),
             app_version: config.app_version.clone(),
             http,
@@ -144,43 +139,37 @@ impl Installer {
         &self.plugins_dir
     }
 
-    /// Stages a local `.zip`, a single `.js`/`.ts` plugin, or a folder holding plugins.
+    /// Stages a local `.zip` archive holding one or more plugins.
     pub fn stage_path(&self, path: &Path) -> Result<Staged, InstallError> {
+        let meta = std::fs::metadata(path).map_err(io(path))?;
+        if meta.is_dir() {
+            return fail(
+                "ローカルファイルからの追加は .zip のみ対応しています（開発時はプラグインフォルダに直接配置してください）",
+            );
+        }
+        if meta.len() > MAX_DOWNLOAD {
+            return fail(format!(
+                "{} is larger than {} MiB",
+                path.display(),
+                MAX_DOWNLOAD >> 20
+            ));
+        }
+        let bytes = std::fs::read(path).map_err(io(path))?;
+        if !is_zip(&bytes) {
+            return fail(format!("{} は .zip アーカイブではありません", path.display()));
+        }
         let mut staged = self.new_staging(path.display().to_string())?;
         let src = staged.root.join("src");
         std::fs::create_dir_all(&src).map_err(io(&src))?;
-        let meta = std::fs::metadata(path).map_err(io(path))?;
-        if meta.is_dir() {
-            let name = path.file_name().unwrap_or_else(|| "plugin".as_ref());
-            let mut budget = Budget::default();
-            copy_dir(path, &src.join(name), &mut budget)?;
-        } else {
-            if meta.len() > MAX_DOWNLOAD {
-                return fail(format!(
-                    "{} is larger than {} MiB",
-                    path.display(),
-                    MAX_DOWNLOAD >> 20
-                ));
-            }
-            let bytes = std::fs::read(path).map_err(io(path))?;
-            if is_zip(&bytes) {
-                unzip(&bytes, &src)?;
-            } else if is_single_file_name(path) {
-                let name = path.file_name().expect("checked by is_single_file_name");
-                std::fs::write(src.join(name), &bytes).map_err(io(path))?;
-            } else {
-                return fail(format!("{} is not a .zip, .js or .ts file", path.display()));
-            }
-        }
+        unzip(&bytes, &src)?;
         self.discover(&mut staged, &src)?;
         Ok(staged)
     }
 
-    /// Stages from a URL: a GitHub repository (`https://github.com/owner/repo`, also
+    /// Stages from a GitHub URL: a repository (`https://github.com/owner/repo`, also
     /// `owner/repo`), a folder in one (`.../tree/<branch>/<path>`), a file in one
-    /// (`.../blob/<branch>/<file>.js`), its releases (`.../releases` for the newest,
-    /// `.../releases/tag/<tag>`; see [`pick_release_zip`]), or any direct link to a `.zip`,
-    /// `.js` or `.ts`.
+    /// (`.../blob/<branch>/<file>.js`), or its releases (`.../releases`, `.../releases/tag/<tag>`,
+    /// `.../releases/download/...`).
     pub fn stage_url(&self, input: &str) -> Result<Staged, InstallError> {
         let plan = resolve(input)?;
         let (url, subdir) = match plan {
@@ -211,6 +200,30 @@ impl Installer {
         };
         self.discover(&mut staged, &search)?;
         Ok(staged)
+    }
+
+    /// Removes an installed plugin (folder or single file) by id. When `remove_data` is true,
+    /// its settings and storage under `data_dir/<id>` are also deleted. Returns `Ok(true)` if
+    /// the plugin existed and was removed.
+    pub fn uninstall(&self, id: &PluginId, remove_data: bool) -> Result<bool, InstallError> {
+        let installed = self.installed();
+        let Some(entry) = installed.get(id.as_str()) else {
+            return Ok(false);
+        };
+        if entry.path.is_dir() {
+            std::fs::remove_dir_all(&entry.path).map_err(io(&entry.path))?;
+        } else if entry.path.exists() {
+            std::fs::remove_file(&entry.path).map_err(io(&entry.path))?;
+        }
+        if remove_data {
+            let data = self.data_dir.join(id.as_str());
+            if data.is_dir() {
+                std::fs::remove_dir_all(&data).map_err(io(&data))?;
+            } else if data.exists() {
+                std::fs::remove_file(&data).map_err(io(&data))?;
+            }
+        }
+        Ok(true)
     }
 
     /// Moves the staged plugins with these ids into the plugins folder. Stops at the first one
@@ -681,7 +694,9 @@ fn resolve(input: &str) -> Result<Fetch, InstallError> {
     }
     let direct = |url: String| Ok(Fetch::Direct { url, subdir: None });
     if !matches!(url.host_str(), Some("github.com" | "www.github.com")) {
-        return direct(url.to_string());
+        return fail(format!(
+            "{text}: GitHub のリンクのみ対応しています (https://github.com/owner/repo または owner/repo)"
+        ));
     }
     let segs: Vec<&str> = url
         .path_segments()
@@ -779,8 +794,8 @@ mod tests {
         );
         let asset = "https://github.com/o/r/releases/download/v1/p.zip";
         assert_eq!(r(asset), direct(asset, None));
-        let other = "https://example.com/p.js";
-        assert_eq!(r(other), direct(other, None));
+        assert!(resolve("https://example.com/p.js").is_err());
+        assert!(resolve("https://example.com/p.zip").is_err());
     }
 
     #[test]
@@ -836,16 +851,19 @@ mod tests {
     }
 
     #[test]
-    fn an_mpeg_ts_recording_does_not_look_like_a_plugin() {
+    fn only_zip_archives_look_like_dropped_plugins() {
         let dir = std::env::temp_dir().join(format!("marin-looks-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let video = dir.join("recording.ts");
         std::fs::write(&video, [0x47u8, 0x40, 0x00, 0x10, 0xff, 0xfe]).unwrap();
         let plugin = dir.join("p.ts");
         std::fs::write(&plugin, "/* @marin-plugin\nid = \"a\"\n*/\n").unwrap();
+        let archive = dir.join("plugins.zip");
+        std::fs::write(&archive, b"PK\x03\x04").unwrap();
         assert!(!looks_like_plugin(&video));
-        assert!(looks_like_plugin(&plugin));
-        assert!(looks_like_plugin(&dir));
+        assert!(!looks_like_plugin(&plugin));
+        assert!(!looks_like_plugin(&dir));
+        assert!(looks_like_plugin(&archive));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

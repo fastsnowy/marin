@@ -13,4 +13,4 @@ program = true
 
 [[extension]]
 id = "add-from-path"
-label = "Add to Eagle"
+label = "Eagleに送信"

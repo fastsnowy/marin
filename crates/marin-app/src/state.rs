@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use marin_plugin_host::PipelineConfig;
+use marin_plugin_host::{PipelineConfig, StepRef};
 use marin_source::{BaseUrl, ServiceItemId};
 use serde::{Deserialize, Serialize};
 
@@ -125,6 +125,8 @@ pub struct Settings {
     pub pipeline: PipelineConfig,
     /// Keyboard shortcut overrides; absent commands use defaults, an empty list unbinds.
     pub keys: BTreeMap<Command, Vec<String>>,
+    /// Keyboard shortcuts assigned to installed plugin extensions (`plugin-id/extension-id`).
+    pub plugin_keys: BTreeMap<StepRef, Vec<String>>,
 }
 
 impl Settings {
@@ -189,6 +191,7 @@ impl Default for Settings {
             capture_window_ms: DEFAULT_CAPTURE_WINDOW_MS,
             pipeline: PipelineConfig::default(),
             keys: BTreeMap::new(),
+            plugin_keys: BTreeMap::new(),
         }
     }
 }
