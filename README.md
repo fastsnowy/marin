@@ -34,7 +34,7 @@ A desktop app for watching TV from a Mirakurun server and capturing anime frames
 2. Open settings (gear icon in the bottom bar) → **接続** (Connection), enter your Mirakurun URL such as `http://192.168.1.10:40772`, and press 接続を適用 (Apply).
 3. Optional: **プラグイン** (Plugins) → paste `https://github.com/howamun-day/marin/releases` into the URL field and press URL から追加 (Add from URL) to get the bundled plugins.
 
-Downloads can be checked against `SHA256SUMS.txt` and GitHub artifact attestations.
+Downloads can be checked against `SHA256SUMS.txt`.
 
 From the command line:
 

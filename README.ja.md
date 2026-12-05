@@ -34,7 +34,7 @@ Mirakurun のテレビを見ながら、放送ストリームからアニメの�
 2. 画面下部の歯車アイコンから設定を開き、**接続** タブに Mirakurun の URL（例: `http://192.168.1.10:40772`）を入れて「接続を適用」を押します。
 3. 必要なら **プラグイン** タブの URL 欄に `https://github.com/howamun-day/marin/releases` を貼り付け、「URL から追加」で同梱プラグインを入れます。
 
-ダウンロードしたファイルは `SHA256SUMS.txt` と GitHub Artifact Attestation で検証できます。
+ダウンロードしたファイルは `SHA256SUMS.txt` で検証できます。
 
 コマンドラインからも起動できます。
 
