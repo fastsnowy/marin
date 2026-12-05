@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Regenerates crates/marin-plugin-host/vendor/sucrase.js, the TypeScript type stripper that
-# marin runs inside QuickJS to load .ts plugins. Needs Node/npm; the result is committed, so
+# marin runs inside QuickJS to load .ts plugins, and vendor/licenses/ with the license texts of
+# the packages bundled into it. Needs Node/npm; the result is committed, so
 # building marin never needs Node.
 #
 #   scripts/vendor-sucrase.sh
@@ -10,7 +11,8 @@ SUCRASE=3.35.1
 ESBUILD=0.28.2
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-out="$root/crates/marin-plugin-host/vendor/sucrase.js"
+vendor="$root/crates/marin-plugin-host/vendor"
+out="$vendor/sucrase.js"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
@@ -29,4 +31,21 @@ JS
   ./node_modules/.bin/esbuild entry.js --bundle --format=iife --minify --platform=neutral \
     --main-fields=module,main --target=es2020 --legal-comments=eof --log-level=warning
 } > "$out"
-echo "wrote $out ($(wc -c < "$out") bytes)"
+
+# The packages esbuild pulled into the bundle, from its metafile, each with its license file.
+./node_modules/.bin/esbuild entry.js --bundle --format=iife --platform=neutral \
+  --main-fields=module,main --target=es2020 --log-level=warning --metafile=meta.json --outfile=/dev/null
+packages="$(node -e '
+  const inputs = Object.keys(require("./meta.json").inputs);
+  const names = inputs.flatMap((p) => { const m = p.match(/node_modules\/((?:@[^/]+\/)?[^/]+)\//); return m ? [m[1]] : []; });
+  console.log([...new Set(names)].sort().join("\n"));
+')"
+rm -rf "$vendor/licenses"
+mkdir -p "$vendor/licenses"
+for pkg in $packages; do
+  version="$(node -p "require('./node_modules/$pkg/package.json').version")"
+  license="$(find "node_modules/$pkg" -maxdepth 1 -iname 'licen[cs]e*' | head -n 1)"
+  [[ -n "$license" ]] || { echo "no license file in $pkg" >&2; exit 1; }
+  { echo "$pkg $version"; echo; cat "$license"; } > "$vendor/licenses/${pkg//\//__}.txt"
+done
+echo "wrote $out ($(wc -c < "$out") bytes) and licenses for: $(echo $packages)"

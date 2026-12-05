@@ -1,0 +1,21 @@
+# cargo-about configuration for THIRD-PARTY-NOTICES.txt in the release archives
+# (scripts/stage-licenses.sh): the crates compiled into marin on the release targets.
+targets = ["aarch64-apple-darwin", "x86_64-pc-windows-msvc"]
+ignore-dev-dependencies = true
+ignore-build-dependencies = true
+# marin's own crates are covered by LICENSE-MIT and LICENSE-APACHE.
+private = { ignore = true }
+accepted = [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "IJG",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "WTFPL",
+    "Zlib",
+]
