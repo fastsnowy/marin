@@ -238,6 +238,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "syobocal-enricher"
+version = "0.1.0"
+dependencies = [
+ "marin-plugin",
+ "regex-lite",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
