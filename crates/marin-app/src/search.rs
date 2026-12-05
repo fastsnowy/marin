@@ -51,6 +51,12 @@ impl SearchField {
         }
     }
 
+    pub fn set_text(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.text = text.into();
+        self.marked = None;
+        cx.notify();
+    }
+
     fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
         if self.marked.is_none() {
             self.text.pop();

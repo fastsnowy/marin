@@ -20,9 +20,6 @@ use marin_source::{Client, Service};
 use crate::model::Playback;
 use crate::video::{Picture, picture_of};
 
-/// About 1 GiB: eight minutes of terrestrial HD. The file is sparse until written.
-const BUFFER_PACKETS: u64 = (1 << 30) / 188;
-
 /// Where the stream comes from. Every tune of a Mirakurun service opens a new stream.
 #[derive(Clone)]
 pub enum Source {
@@ -72,12 +69,12 @@ pub struct Tuned {
 impl Tuned {
     /// Creates the buffer, starts receiving into it, and opens the player on it. Blocks until the
     /// player has read the stream's PMT.
-    pub fn start(source: Source) -> Result<Self, String> {
+    pub fn start(source: Source, buffer_bytes: u64) -> Result<Self, String> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let started = Instant::now();
         let startup = Startup::new(started);
         let name = format!("marin-{}-{}.buf", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-        let packets = NonZeroU64::new(BUFFER_PACKETS).expect("nonzero");
+        let packets = NonZeroU64::new((buffer_bytes / 188).max(1024)).expect("nonzero");
         let (writer, buffer) = marin_buffer::create(&std::env::temp_dir().join(name), packets).map_err(|e| format!("buffer: {e}"))?;
         let stream = buffer.stream(0, AtEnd::Follow).map_err(|e| format!("buffer: {e}"))?;
         let read_position = stream.position();

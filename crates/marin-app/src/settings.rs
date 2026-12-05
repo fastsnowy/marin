@@ -1,22 +1,33 @@
-//! The settings modal: Mirakurun URL, capture folder & format, and plugins (enable/disable,
-//! stage order, permissions, reload).
+//! The settings modal: 4 per-feature tabs (Connection, Playback/Timeshift, Capture, Plugins).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use gpui::{AnyElement, Context, Entity, FontWeight, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Entity, FontWeight, PathPromptOptions, SharedString, Window, div, prelude::*, px};
 use marin_plugin_host::{Manifest, Permissions, PluginId, StepRef, World};
+use marin_source::BaseUrl;
 
 use crate::icons::Icon;
 use crate::plugins::{self, Plugins};
 use crate::search::SearchField;
 use crate::state::{self, Format};
 use crate::theme::{self, BODY, BORDER, CAPTION, FILL, R_MD, R_SM, SMALL, TEXT, TEXT_2, TEXT_3, TITLE, WARN};
+use crate::timeshift;
 use crate::Marin;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SettingsTab {
+    #[default]
+    Connection,
+    Playback,
+    Capture,
+    Plugins,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 enum FieldType {
     String,
+    FileBase64,
     Integer,
     Number,
     Boolean,
@@ -38,6 +49,7 @@ enum FieldInputValue {
 
 enum PluginFieldInput {
     Text(Entity<SearchField>),
+    FileBase64(String),
     Bool(bool),
 }
 
@@ -48,9 +60,11 @@ struct PluginSettingsForm {
 }
 
 pub struct SettingsPanel {
+    tab: SettingsTab,
     mirakurun_field: Entity<SearchField>,
     capture_dir_field: Entity<SearchField>,
-    note: Option<String>,
+    connection_note: Option<(String, bool)>,
+    capture_note: Option<(String, bool)>,
     plugin_forms: HashMap<PluginId, PluginSettingsForm>,
 }
 
@@ -58,9 +72,30 @@ impl SettingsPanel {
     pub fn new(mirakurun: &str, capture_dir: &str, cx: &mut Context<Marin>) -> Self {
         let mirakurun_field = cx.new(|cx| SearchField::with_initial(mirakurun.to_owned(), "http://localhost:40772", cx));
         let capture_dir_field = cx.new(|cx| SearchField::with_initial(capture_dir.to_owned(), "~/Pictures/marin", cx));
-        Self { mirakurun_field, capture_dir_field, note: None, plugin_forms: HashMap::new() }
+        Self {
+            tab: SettingsTab::Connection,
+            mirakurun_field,
+            capture_dir_field,
+            connection_note: None,
+            capture_note: None,
+            plugin_forms: HashMap::new(),
+        }
     }
 }
+
+const TIMESHIFT_PRESETS: &[(u32, &str)] = &[
+    (512, "512 MB (約4分)"),
+    (1024, "1 GB (約8分)"),
+    (2048, "2 GB (約16分)"),
+    (4096, "4 GB (約32分)"),
+];
+
+const CAPTURE_WINDOW_PRESETS: &[(u32, &str)] = &[
+    (500, "±0.5秒"),
+    (1000, "±1.0秒"),
+    (2000, "±2.0秒"),
+    (3000, "±3.0秒"),
+];
 
 impl Marin {
     pub fn open_settings(&mut self, cx: &mut Context<Self>) {
@@ -84,23 +119,49 @@ impl Marin {
         }
     }
 
-    fn apply_settings_paths(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn apply_connection_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(panel) = &self.settings_panel else { return };
         let url_raw = panel.mirakurun_field.read(cx).query().trim().to_owned();
-        let dir_raw = panel.capture_dir_field.read(cx).query().trim().to_owned();
 
-        let mut note = "設定を保存しました".to_owned();
-        let url_opt = (!url_raw.is_empty()).then_some(url_raw);
-        let url_changed = url_opt != self.settings.mirakurun;
-        if let Some(ref url) = url_opt
-            && let Err(e) = marin_source::BaseUrl::parse(url)
-        {
+        if url_raw.is_empty() {
+            self.settings.mirakurun = None;
+            state::save_settings(&self.settings);
             if let Some(p) = &mut self.settings_panel {
-                p.note = Some(format!("URLが不正です: {e}"));
+                p.connection_note = Some(("接続設定をクリアしました".into(), false));
             }
             return;
         }
-        self.settings.mirakurun = url_opt.clone();
+
+        let parsed = match BaseUrl::parse(&url_raw) {
+            Ok(url) => url,
+            Err(e) => {
+                if let Some(p) = &mut self.settings_panel {
+                    p.connection_note = Some((format!("URLが不正です: {e}"), true));
+                }
+                return;
+            }
+        };
+
+        let needs_reconnect = should_reconnect(&parsed, self.live().map(|l| l.client.base()));
+        self.settings.mirakurun = Some(url_raw.clone());
+        state::save_settings(&self.settings);
+
+        let note = if needs_reconnect {
+            match self.reconnect_mirakurun(&url_raw, window) {
+                Ok(()) => ("Mirakurunに接続しました".into(), false),
+                Err(e) => (format!("接続エラー: {e}"), true),
+            }
+        } else {
+            ("設定を保存しました".into(), false)
+        };
+        if let Some(p) = &mut self.settings_panel {
+            p.connection_note = Some(note);
+        }
+    }
+
+    fn apply_capture_dir(&mut self, cx: &mut Context<Self>) {
+        let Some(panel) = &self.settings_panel else { return };
+        let dir_raw = panel.capture_dir_field.read(cx).query().trim().to_owned();
 
         if dir_raw.is_empty() {
             self.settings.capture_dir = None;
@@ -111,50 +172,88 @@ impl Marin {
             self.out_dir = path;
         }
         state::save_settings(&self.settings);
-
-        if url_changed
-            && let Some(url) = url_opt
-        {
-            match self.reconnect_mirakurun(&url, window) {
-                Ok(()) => note = "Mirakurunに接続しました".into(),
-                Err(e) => note = format!("接続エラー: {e}"),
-            }
-        }
         if let Some(p) = &mut self.settings_panel {
-            p.note = Some(note);
+            p.capture_note = Some(("保存先を保存しました".into(), false));
         }
+    }
+
+    fn pick_capture_dir(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("キャプチャ保存先フォルダを選択".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let _ = this.update(cx, |this, cx| {
+                if let Some(panel) = &this.settings_panel {
+                    let display = path.display().to_string();
+                    panel.capture_dir_field.update(cx, |field, cx| field.set_text(display, cx));
+                }
+                this.settings.capture_dir = Some(path.clone());
+                this.out_dir = path;
+                state::save_settings(&this.settings);
+                if let Some(panel) = &mut this.settings_panel {
+                    panel.capture_note = Some(("保存先を保存しました".into(), false));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn render_settings(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let panel = self.settings_panel.as_ref()?;
-        let format = self.settings.format;
-        let mirakurun_field = panel.mirakurun_field.clone();
-        let capture_dir_field = panel.capture_dir_field.clone();
-        let note = panel.note.clone();
+        let active_tab = panel.tab;
 
-        let format_control = theme::segmented([
+        let tab_bar = theme::segmented([
             (
-                div().id("fmt-png").on_click(cx.listener(|this, _, _, _| {
-                    this.settings.format = Format::Png;
-                    state::save_settings(&this.settings);
-                })).child("PNG"),
-                format == Format::Png,
+                div().id("settings-tab-connection").on_click(cx.listener(|this, _, _, _| {
+                    if let Some(p) = &mut this.settings_panel {
+                        p.tab = SettingsTab::Connection;
+                    }
+                })).child("接続"),
+                active_tab == SettingsTab::Connection,
             ),
             (
-                div().id("fmt-jpeg").on_click(cx.listener(|this, _, _, _| {
-                    this.settings.format = Format::Jpeg;
-                    state::save_settings(&this.settings);
-                })).child("JPEG"),
-                format == Format::Jpeg,
+                div().id("settings-tab-playback").on_click(cx.listener(|this, _, _, _| {
+                    if let Some(p) = &mut this.settings_panel {
+                        p.tab = SettingsTab::Playback;
+                    }
+                })).child("再生・タイムシフト"),
+                active_tab == SettingsTab::Playback,
+            ),
+            (
+                div().id("settings-tab-capture").on_click(cx.listener(|this, _, _, _| {
+                    if let Some(p) = &mut this.settings_panel {
+                        p.tab = SettingsTab::Capture;
+                    }
+                })).child("キャプチャ"),
+                active_tab == SettingsTab::Capture,
+            ),
+            (
+                div().id("settings-tab-plugins").on_click(cx.listener(|this, _, _, _| {
+                    if let Some(p) = &mut this.settings_panel {
+                        p.tab = SettingsTab::Plugins;
+                    }
+                })).child("プラグイン"),
+                active_tab == SettingsTab::Plugins,
             ),
         ]);
 
-        let plugins_section = self.render_plugins_section(cx);
+        let tab_content = match active_tab {
+            SettingsTab::Connection => self.render_connection_tab(panel, cx),
+            SettingsTab::Playback => self.render_playback_tab(cx),
+            SettingsTab::Capture => self.render_capture_tab(panel, cx),
+            SettingsTab::Plugins => self.render_plugins_section(cx),
+        };
 
         let modal = theme::panel()
             .id("settings-modal")
-            .w(px(580.))
-            .max_h(px(500.))
+            .w(px(600.))
+            .max_h(px(520.))
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -184,6 +283,19 @@ impl Marin {
                         this.close_settings(window, cx);
                     }))),
             )
+            // Tabs
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(20.))
+                    .py(px(10.))
+                    .border_b_1()
+                    .border_color(theme::c(BORDER))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(tab_bar),
+            )
             // Body
             .child(
                 div()
@@ -194,55 +306,8 @@ impl Marin {
                     .p(px(20.))
                     .flex()
                     .flex_col()
-                    .gap(px(20.))
-                    // Connection & Capture
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(12.))
-                            .child(theme::section_label("ソースと保存先"))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(6.))
-                                    .child(div().text_size(px(SMALL)).text_color(theme::c(TEXT_2)).child("Mirakurun URL"))
-                                    .child(mirakurun_field),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(6.))
-                                    .child(div().text_size(px(SMALL)).text_color(theme::c(TEXT_2)).child("キャプチャ保存先"))
-                                    .child(capture_dir_field),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(10.))
-                                            .child(div().text_size(px(SMALL)).text_color(theme::c(TEXT_2)).child("保存形式"))
-                                            .child(format_control),
-                                    )
-                                    .child(theme::button("settings-apply", "適用", Some(Icon::Check), true).on_click(
-                                        cx.listener(|this, _, window, cx| this.apply_settings_paths(window, cx)),
-                                    )),
-                            )
-                            .children(note.map(|n| div().text_size(px(SMALL)).text_color(theme::c(theme::ACCENT)).child(n))),
-                    )
-                    // Divider
-                    .child(div().h(px(1.)).w_full().bg(theme::c(BORDER)))
-                    // Plugins
-                    .child(plugins_section),
+                    .gap(px(16.))
+                    .child(tab_content),
             );
 
         Some(
@@ -260,6 +325,193 @@ impl Marin {
                 .child(modal)
                 .into_any_element(),
         )
+    }
+
+    fn render_connection_tab(&self, panel: &SettingsPanel, cx: &mut Context<Self>) -> gpui::Div {
+        let mirakurun_field = panel.mirakurun_field.clone();
+        let note_el = panel.connection_note.as_ref().map(|(msg, is_err)| {
+            div()
+                .text_size(px(SMALL))
+                .text_color(theme::c(if *is_err { WARN } else { theme::ACCENT }))
+                .child(SharedString::from(msg.clone()))
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(theme::section_label("Mirakurun 接続"))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(div().text_size(px(SMALL)).text_color(theme::c(TEXT_2)).child("Mirakurun URL"))
+                    .child(mirakurun_field),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(div().flex_1().children(note_el))
+                    .child(theme::button("settings-connection-apply", "接続を適用", Some(Icon::Check), true).on_click(
+                        cx.listener(|this, _, window, cx| this.apply_connection_settings(window, cx)),
+                    )),
+            )
+    }
+
+    fn render_playback_tab(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let selected_mb = self.settings.clamped_timeshift_buffer_mb();
+        let buffer_control = theme::segmented(TIMESHIFT_PRESETS.iter().map(|&(mb, label)| {
+            (
+                div()
+                    .id(("ts-buf", usize::try_from(mb).unwrap_or(0)))
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        this.settings.timeshift_buffer_mb = mb;
+                        state::save_settings(&this.settings);
+                    }))
+                    .child(label),
+                selected_mb == mb,
+            )
+        }));
+
+        let retained_info = self.current_timeline().map(|timeline| {
+            let retained_secs = ((timeline.live - timeline.oldest).max(0) / timeshift::SECOND) as u64;
+            let active_mb = self
+                .tuned
+                .as_ref()
+                .map(|t| (t.buffer.capacity() / (1 << 20)) as u32)
+                .unwrap_or(selected_mb);
+            let max_est_min = (active_mb / 128).max(1);
+            div()
+                .p(px(10.))
+                .rounded(px(R_SM))
+                .bg(theme::c(FILL))
+                .border_1()
+                .border_color(theme::c(BORDER))
+                .text_size(px(SMALL))
+                .text_color(theme::c(TEXT_2))
+                .child(format!(
+                    "現在の遡及可能時間: {} / 最大目安 約{}分",
+                    format_duration_ja(retained_secs),
+                    max_est_min
+                ))
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(theme::section_label("タイムシフトバッファ"))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(div().text_size(px(SMALL)).text_color(theme::c(TEXT_2)).child("バッファ容量"))
+                    .child(div().flex().flex_row().child(buffer_control))
+                    .child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).child("次回選局から反映されます")),
+            )
+            .children(retained_info)
+    }
+
+    fn render_capture_tab(&self, panel: &SettingsPanel, cx: &mut Context<Self>) -> gpui::Div {
+        let format = self.settings.format;
+        let window_ms = self.settings.clamped_capture_window_ms();
+        let capture_dir_field = panel.capture_dir_field.clone();
+        let note_el = panel.capture_note.as_ref().map(|(msg, is_err)| {
+            div()
+                .text_size(px(SMALL))
+                .text_color(theme::c(if *is_err { WARN } else { theme::ACCENT }))
+                .child(SharedString::from(msg.clone()))
+        });
+
+        let format_control = theme::segmented([
+            (
+                div().id("fmt-png").on_click(cx.listener(|this, _, _, _| {
+                    this.settings.format = Format::Png;
+                    state::save_settings(&this.settings);
+                })).child("PNG"),
+                format == Format::Png,
+            ),
+            (
+                div().id("fmt-jpeg").on_click(cx.listener(|this, _, _, _| {
+                    this.settings.format = Format::Jpeg;
+                    state::save_settings(&this.settings);
+                })).child("JPEG"),
+                format == Format::Jpeg,
+            ),
+        ]);
+
+        let window_control = theme::segmented(CAPTURE_WINDOW_PRESETS.iter().map(|&(ms, label)| {
+            (
+                div()
+                    .id(("cap-win", usize::try_from(ms).unwrap_or(0)))
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        this.settings.capture_window_ms = ms;
+                        state::save_settings(&this.settings);
+                    }))
+                    .child(label),
+                window_ms == ms,
+            )
+        }));
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(theme::section_label("キャプチャ"))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_size(px(SMALL)).text_color(theme::c(TEXT_2)).child("保存形式"))
+                    .child(format_control),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_size(px(SMALL)).text_color(theme::c(TEXT_2)).child("前後デコード範囲"))
+                    .child(window_control),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(div().text_size(px(SMALL)).text_color(theme::c(TEXT_2)).child("キャプチャ保存先"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().flex_1().min_w_0().child(capture_dir_field))
+                            .child(theme::button("capture-dir-browse", "参照...", None, false).on_click(
+                                cx.listener(|this, _, _, cx| this.pick_capture_dir(cx)),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(div().flex_1().children(note_el))
+                    .child(theme::button("capture-dir-apply", "保存先を適用", Some(Icon::Check), true).on_click(
+                        cx.listener(|this, _, _, cx| this.apply_capture_dir(cx)),
+                    )),
+            )
     }
 
     fn render_plugins_section(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -372,11 +624,57 @@ impl Marin {
                     let placeholder = default_placeholder(field);
                     PluginFieldInput::Text(cx.new(|cx| SearchField::with_initial(initial, placeholder, cx)))
                 }
+                FieldType::FileBase64 => PluginFieldInput::FileBase64(initial_text_value(field, current_obj)),
                 FieldType::Boolean => PluginFieldInput::Bool(initial_bool_value(field, current_obj)),
             })
             .collect();
         if let Some(panel) = &mut self.settings_panel {
             panel.plugin_forms.insert(id, PluginSettingsForm { fields, inputs, note: None });
+        }
+    }
+
+    fn pick_plugin_file(&mut self, id: PluginId, field_index: usize, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("ファイルを選択".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let result = cx
+                .background_executor()
+                .spawn(async move { std::fs::read(&path).map(|bytes| base64_encode(&bytes)) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(panel) = &mut this.settings_panel
+                    && let Some(form) = panel.plugin_forms.get_mut(&id)
+                {
+                    match result {
+                        Ok(encoded) => {
+                            if let Some(PluginFieldInput::FileBase64(val)) = form.inputs.get_mut(field_index) {
+                                *val = encoded;
+                            }
+                            form.note = None;
+                        }
+                        Err(e) => {
+                            form.note = Some((format!("ファイル読込エラー: {e}"), true));
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn clear_plugin_file(&mut self, id: &PluginId, field_index: usize) {
+        let Some(panel) = &mut self.settings_panel else { return };
+        let Some(form) = panel.plugin_forms.get_mut(id) else { return };
+        if let Some(PluginFieldInput::FileBase64(val)) = form.inputs.get_mut(field_index) {
+            val.clear();
+            form.note = None;
         }
     }
 
@@ -398,6 +696,7 @@ impl Marin {
             .iter()
             .map(|input| match input {
                 PluginFieldInput::Text(entity) => FieldInputValue::Text(entity.read(cx).query().to_owned()),
+                PluginFieldInput::FileBase64(s) => FieldInputValue::Text(s.clone()),
                 PluginFieldInput::Bool(b) => FieldInputValue::Bool(*b),
             })
             .collect();
@@ -526,6 +825,49 @@ impl Marin {
                 .gap(px(4.))
                 .child(div().text_size(px(SMALL)).text_color(theme::c(TEXT_2)).child(SharedString::from(field.title.clone())))
                 .child(entity.clone()),
+            PluginFieldInput::FileBase64(val) => {
+                let id_pick = id.clone();
+                let id_clear = id.clone();
+                let status = if val.is_empty() {
+                    div().text_size(px(SMALL)).text_color(theme::c(TEXT_3)).child("未設定")
+                } else {
+                    div()
+                        .text_size(px(SMALL))
+                        .text_color(theme::c(TEXT))
+                        .child(format!("読込済み ({})", format_byte_size(base64_decoded_len(val))))
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(div().text_size(px(SMALL)).text_color(theme::c(TEXT_2)).child(SharedString::from(field.title.clone())))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(div().flex_1().min_w_0().child(status))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(theme::button(("plugin-file-pick", mi * 64 + fi), "ファイルを選択...", None, false).on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.pick_plugin_file(id_pick.clone(), fi, cx);
+                                        }),
+                                    ))
+                                    .child(theme::button(("plugin-file-clear", mi * 64 + fi), "クリア", None, false).on_click(
+                                        cx.listener(move |this, _, _, _| {
+                                            this.clear_plugin_file(&id_clear, fi);
+                                        }),
+                                    )),
+                            ),
+                    )
+            }
             PluginFieldInput::Bool(val) => {
                 let id_clone = id.clone();
                 div()
@@ -650,6 +992,58 @@ fn permission_badges(p: &Permissions) -> Vec<gpui::Div> {
     out
 }
 
+fn should_reconnect(parsed: &BaseUrl, active: Option<&BaseUrl>) -> bool {
+    active != Some(parsed)
+}
+
+fn format_duration_ja(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}時間{m}分{s}秒")
+    } else if m > 0 {
+        format!("{m}分{s}秒")
+    } else {
+        format!("{s}秒")
+    }
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).copied().map(u32::from).unwrap_or(0);
+        let b2 = chunk.get(2).copied().map(u32::from).unwrap_or(0);
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 0x3f) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 0x3f) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn base64_decoded_len(b64: &str) -> usize {
+    let bytes = b64.trim().as_bytes();
+    if bytes.is_empty() {
+        return 0;
+    }
+    let padding = bytes.iter().rev().take(2).take_while(|&&b| b == b'=').count();
+    (bytes.len() * 3 / 4).saturating_sub(padding)
+}
+
+fn format_byte_size(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn parse_schema_fields(schema: &serde_json::Value) -> Vec<SchemaField> {
     let Some(props) = schema.get("properties").and_then(|v| v.as_object()) else {
         return Vec::new();
@@ -658,6 +1052,7 @@ fn parse_schema_fields(schema: &serde_json::Value) -> Vec<SchemaField> {
     for (key, prop) in props {
         let Some(obj) = prop.as_object() else { continue };
         let kind = match obj.get("type").and_then(|v| v.as_str()) {
+            Some("string") if obj.get("format").and_then(|v| v.as_str()) == Some("file-base64") => FieldType::FileBase64,
             Some("string") => FieldType::String,
             Some("integer") => FieldType::Integer,
             Some("number") => FieldType::Number,
@@ -678,7 +1073,7 @@ fn parse_schema_fields(schema: &serde_json::Value) -> Vec<SchemaField> {
 
 fn value_to_text(kind: &FieldType, value: &serde_json::Value) -> Option<String> {
     match kind {
-        FieldType::String => value.as_str().map(str::to_owned),
+        FieldType::String | FieldType::FileBase64 => value.as_str().map(str::to_owned),
         FieldType::Integer => value
             .as_i64()
             .map(|n| n.to_string())
@@ -720,7 +1115,7 @@ fn build_settings_json(
     let mut map = existing.cloned().unwrap_or_default();
     for (field, val) in fields.iter().zip(values.iter()) {
         match (&field.kind, val) {
-            (FieldType::String, FieldInputValue::Text(s)) => {
+            (FieldType::String | FieldType::FileBase64, FieldInputValue::Text(s)) => {
                 if s.is_empty() {
                     map.remove(&field.key);
                 } else {
@@ -895,5 +1290,95 @@ mod tests {
             let err = build_settings_json(&fields, &bad_num, None).unwrap_err();
             assert!(err.contains("倍率"), "{err}");
         }
+    }
+
+    #[test]
+    fn parse_schema_fields_supports_file_base64_format() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "lgd_base64": {
+                    "type": "string",
+                    "format": "file-base64",
+                    "title": ".lgd ファイル (Base64)",
+                    "default": ""
+                },
+                "plain": {
+                    "type": "string",
+                    "format": "uri",
+                    "title": "Plain"
+                }
+            }
+        });
+        let fields = parse_schema_fields(&schema);
+        assert_eq!(
+            fields,
+            vec![
+                SchemaField {
+                    key: "lgd_base64".into(),
+                    title: ".lgd ファイル (Base64)".into(),
+                    kind: FieldType::FileBase64,
+                    default: Some(json!("")),
+                },
+                SchemaField {
+                    key: "plain".into(),
+                    title: "Plain".into(),
+                    kind: FieldType::String,
+                    default: None,
+                },
+            ]
+        );
+
+        let obj = build_settings_json(
+            &fields,
+            &[FieldInputValue::Text("Zm9v".into()), FieldInputValue::Text(String::new())],
+            None,
+        )
+        .unwrap();
+        assert_eq!(obj, json!({ "lgd_base64": "Zm9v" }));
+
+        let cleared = build_settings_json(
+            &fields,
+            &[FieldInputValue::Text(String::new()), FieldInputValue::Text(String::new())],
+            obj.as_object(),
+        )
+        .unwrap();
+        assert_eq!(cleared, json!({}));
+    }
+
+    #[test]
+    fn base64_encode_matches_rfc4648_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
+        assert_eq!(base64_encode(b"fooba"), "Zm9vYmE=");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64_encode(&[0x00, 0xFF, 0x80, 0x7F]), "AP+Afw==");
+
+        assert_eq!(base64_decoded_len(""), 0);
+        assert_eq!(base64_decoded_len("Zg=="), 1);
+        assert_eq!(base64_decoded_len("Zm8="), 2);
+        assert_eq!(base64_decoded_len("Zm9v"), 3);
+        assert_eq!(format_byte_size(512), "512 B");
+        assert_eq!(format_byte_size(12_698), "12.4 KiB");
+    }
+
+    #[test]
+    fn should_reconnect_compares_against_active_base_url() {
+        let a = BaseUrl::parse("http://localhost:40772").unwrap();
+        let a_slash = BaseUrl::parse("http://localhost:40772/api/").unwrap();
+        let b = BaseUrl::parse("http://192.168.0.10:40772").unwrap();
+        assert!(!should_reconnect(&a, Some(&a_slash)));
+        assert!(should_reconnect(&b, Some(&a)));
+        assert!(should_reconnect(&a, None));
+    }
+
+    #[test]
+    fn format_duration_ja_formats_seconds_minutes_hours() {
+        assert_eq!(format_duration_ja(45), "45秒");
+        assert_eq!(format_duration_ja(83), "1分23秒");
+        assert_eq!(format_duration_ja(3661), "1時間1分1秒");
     }
 }
