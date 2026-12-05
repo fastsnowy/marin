@@ -3,6 +3,10 @@ name = "marin-app"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+build = "build.rs"
+
+[build-dependencies]
+embed-resource = "3.0"
 
 [dependencies]
 futures-util = "0.3.34"
