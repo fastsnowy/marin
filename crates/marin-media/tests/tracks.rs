@@ -218,15 +218,22 @@ fn resuming_display_after_hidden_window_skips_stale_backlog_without_fast_forward
     // Simulate a minimized/occluded window: UI stops calling frame_for_display() while audio runs.
     std::thread::sleep(Duration::from_secs(2));
     let clock_at_restore = player.clock().expect("clock still running");
+    let presents_during_hide = present_calls.load(Ordering::Relaxed) - presents_at_hide;
     let advanced_ms = clock_at_restore.since(clock_at_hide) / 90;
     assert!(advanced_ms >= 1500, "audio clock should keep advancing while hidden, advanced only {advanced_ms} ms");
+    assert!(
+        presents_during_hide <= 16,
+        "video thread should pause while frame queue is full during hide (presented {presents_during_hide} frames)"
+    );
 
-    // Simulate restoring the window: poll at ~60 Hz and measure how many stale frames appear before
-    // playback resynchronizes to the audio clock.
+    // Simulate restoring the window: poll at ~60 Hz for 750 ms of wall-clock time and measure how
+    // many stale frames appear before playback resynchronizes to the audio clock.
+    let restore_start = Instant::now();
     let mut stale_frames = 0usize;
     let mut first_synced_tick = None;
     let mut lag_trace_ms = Vec::new();
-    for tick in 0..45 {
+    let mut tick = 0usize;
+    while restore_start.elapsed() < Duration::from_millis(750) {
         if let Some(due) = player.frame_for_display()
             && let Some(clock) = due.clock
         {
@@ -238,8 +245,11 @@ fn resuming_display_after_hidden_window_skips_stale_backlog_without_fast_forward
                 first_synced_tick = Some(tick);
             }
         }
+        tick += 1;
         std::thread::sleep(Duration::from_millis(16));
     }
+    let clock_after_restore = player.clock().expect("clock still running after restore");
+    let total_audio_frames = (clock_after_restore.since(clock_at_hide) as f64 / 90_000.0 * 59.94) as usize;
     let presents_during_hide_and_restore = present_calls.load(Ordering::Relaxed) - presents_at_hide;
 
     assert!(
@@ -251,7 +261,7 @@ fn resuming_display_after_hidden_window_skips_stale_backlog_without_fast_forward
         "expected video to resync within 15 display ticks (~240ms), first_synced_tick={first_synced_tick:?}, trace={lag_trace_ms:?}"
     );
     assert!(
-        presents_during_hide_and_restore < 80,
-        "expected hidden frames to be skipped instead of presenting every frame (presented {presents_during_hide_and_restore} frames)"
+        presents_during_hide_and_restore + 60 < total_audio_frames,
+        "expected hidden frames to be skipped instead of presenting every frame (presented {presents_during_hide_and_restore} of ~{total_audio_frames} audio-timeline frames)"
     );
 }
