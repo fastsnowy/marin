@@ -34,6 +34,22 @@ id!(
     ProgramId(u64)
 );
 
+impl ServiceItemId {
+    pub fn new(network: NetworkId, service: ServiceId) -> Self {
+        Self(u64::from(network.0) * 100_000 + u64::from(service.0))
+    }
+}
+
+impl ProgramId {
+    pub fn new(network: NetworkId, service: ServiceId, event: EventId) -> Self {
+        Self(
+            u64::from(network.0) * 10_000_000_000
+                + u64::from(service.0) * 100_000
+                + u64::from(event.0),
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ChannelType {
     GR,
@@ -125,12 +141,56 @@ pub struct Program {
     pub video: Option<ProgramVideo>,
     #[serde(default)]
     pub audios: Vec<ProgramAudio>,
+    #[serde(default)]
+    pub related_items: Vec<RelatedItem>,
 }
 
 impl Program {
     pub fn is_anime(&self) -> bool {
         self.genres.iter().any(Genre::is_anime)
     }
+
+    /// Unix time in milliseconds when the program ends.
+    pub fn end_at(&self) -> i64 {
+        self.start_at + self.duration
+    }
+
+    pub fn service_item_id(&self) -> ServiceItemId {
+        ServiceItemId::new(self.network_id, self.service_id)
+    }
+
+    /// The event this one shares its content with. A subchannel simulcasting its main channel
+    /// carries no name or description of its own, only this link.
+    pub fn shared_with(&self) -> Option<ProgramId> {
+        let item = self
+            .related_items
+            .iter()
+            .find(|r| r.kind == RelatedKind::Shared)?;
+        let network = item.network_id.unwrap_or(self.network_id);
+        Some(ProgramId::new(network, item.service_id, item.event_id))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RelatedKind {
+    Shared,
+    Relay,
+    Movement,
+    #[serde(other)]
+    Other,
+}
+
+/// ARIB event_group_descriptor entry: another event this one is grouped with.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelatedItem {
+    #[serde(rename = "type")]
+    pub kind: RelatedKind,
+    /// Absent when the related event is in the same network.
+    pub network_id: Option<NetworkId>,
+    pub service_id: ServiceId,
+    pub event_id: EventId,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -235,6 +295,18 @@ mod tests {
         .unwrap();
         assert_eq!(s.id, ServiceItemId(327361024));
         assert!(s.channel.is_none());
+    }
+
+    #[test]
+    fn shared_event_links_to_its_main_channel_program() {
+        let p: Program = serde_json::from_str(
+            r#"{"id":40023245294,"eventId":45294,"serviceId":232,"networkId":4,"startAt":0,"duration":1,"isFree":true,"relatedItems":[{"type":"shared","serviceId":231,"eventId":45294}]}"#,
+        )
+        .unwrap();
+        assert_eq!(p.name, None);
+        assert_eq!(p.shared_with(), Some(ProgramId(40023145294)));
+        assert_eq!(p.service_item_id(), ServiceItemId(400232));
+        assert_eq!(ProgramId::new(p.network_id, p.service_id, p.event_id), p.id);
     }
 
     #[test]

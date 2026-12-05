@@ -39,6 +39,9 @@ pub struct ServiceConfig {
     pub channel_type: String,
     pub channel: String,
     pub remote_control_key_id: Option<u8>,
+    /// The service_id of a service in the same network whose events this one simulcasts. Its
+    /// programs then carry only a `shared` related item, as a real subchannel's do.
+    pub shares: Option<u16>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -195,7 +198,7 @@ fn program_json(s: &ServiceConfig, slot: &SlotConfig, start: u64, duration: u64)
     let event_id = (start / 60_000 % 65_535) as u16;
     let id = s.item_id() * 100_000 + u64::from(event_id);
     let [lv1, lv2] = slot.genre;
-    json!({
+    let mut program = json!({
         "id": id,
         "eventId": event_id,
         "serviceId": s.service_id,
@@ -203,16 +206,27 @@ fn program_json(s: &ServiceConfig, slot: &SlotConfig, start: u64, duration: u64)
         "startAt": start,
         "duration": duration,
         "isFree": true,
-        "name": slot.name,
-        "description": slot.description,
-        "genres": [{ "lv1": lv1, "lv2": lv2, "un1": 15, "un2": 15 }],
-        "extended": { "番組内容": slot.description },
         "video": { "type": "mpeg2", "resolution": "1080i", "streamContent": 1, "componentType": 179 },
         "audios": [{
             "componentType": 3, "componentTag": 16, "isMain": true,
             "samplingRate": 48000, "langs": ["jpn"]
         }],
-    })
+    });
+    let content = match s.shares {
+        Some(main) => json!({
+            "relatedItems": [{ "type": "shared", "serviceId": main, "eventId": event_id }],
+        }),
+        None => json!({
+            "name": slot.name,
+            "description": slot.description,
+            "genres": [{ "lv1": lv1, "lv2": lv2, "un1": 15, "un2": 15 }],
+            "extended": { "番組内容": slot.description },
+        }),
+    };
+    if let (Value::Object(fields), Value::Object(content)) = (&mut program, content) {
+        fields.extend(content);
+    }
+    program
 }
 
 /// `decode` and `X-Mirakurun-Priority` are accepted and ignored: the file is already decoded.

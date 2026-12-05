@@ -351,11 +351,13 @@ fn parse_args() -> Result<Args, String> {
 fn fetch_channels(client: &Client) -> Result<Vec<Channel>, marin_source::Error> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
     runtime.block_on(async {
-        let mut channels = Vec::new();
-        for service in client.services().await? {
-            let programs = client.programs(service.network_id, service.service_id).await?;
-            channels.push(Channel { service, programs });
-        }
+        let programs = client.programs().await?;
+        let channels = client
+            .services()
+            .await?
+            .into_iter()
+            .map(|service| Channel { programs: programs.iter().filter(|p| p.service_item_id() == service.id).cloned().collect(), service })
+            .collect();
         Ok(channels)
     })
 }

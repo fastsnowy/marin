@@ -96,12 +96,10 @@ impl Client {
         self.get_json(self.base.endpoint("services")).await
     }
 
-    pub async fn programs(&self, network: NetworkId, service: ServiceId) -> Result<Vec<Program>> {
-        let mut url = self.base.endpoint("programs");
-        url.query_pairs_mut()
-            .append_pair("networkId", &network.to_string())
-            .append_pair("serviceId", &service.to_string());
-        self.get_json(url).await
+    /// Every service's programs in one request, much cheaper than one request per service: a
+    /// server with 60 services and 8 days of EPG answers in about half a second.
+    pub async fn programs(&self) -> Result<Vec<Program>> {
+        self.get_json(self.base.endpoint("programs")).await
     }
 
     pub async fn tuners(&self) -> Result<Vec<TunerDevice>> {

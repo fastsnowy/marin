@@ -22,7 +22,7 @@ async fn spawn_fake() -> Client {
 #[tokio::test]
 async fn services_parse_with_channels_and_consistent_ids() {
     let services = spawn_fake().await.services().await.unwrap();
-    assert_eq!(services.len(), 5);
+    assert_eq!(services.len(), 6);
     for s in &services {
         assert_eq!(
             s.id.0,
@@ -33,31 +33,37 @@ async fn services_parse_with_channels_and_consistent_ids() {
         .iter()
         .filter_map(|s| s.channel.as_ref().map(|c| c.kind))
         .collect();
-    assert!(types.contains(&ChannelType::GR) && types.contains(&ChannelType::BS));
+    assert!(
+        [ChannelType::GR, ChannelType::BS, ChannelType::CS]
+            .iter()
+            .all(|t| types.contains(t))
+    );
 }
 
 #[tokio::test]
-async fn programs_cover_now_and_include_anime() {
+async fn programs_of_every_service_come_in_one_request() {
     let client = spawn_fake().await;
-    let service = client.services().await.unwrap().remove(0);
-    let programs = client
-        .programs(service.network_id, service.service_id)
-        .await
-        .unwrap();
-    assert!(
-        programs
-            .iter()
-            .all(|p| p.service_id == service.service_id && p.network_id == service.network_id)
-    );
-    assert!(programs.iter().any(|p| p.is_anime()), "no lv1=0x7 program");
+    let services = client.services().await.unwrap();
+    let programs = client.programs().await.unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64;
+    for s in &services {
+        assert!(
+            programs
+                .iter()
+                .any(|p| p.service_item_id() == s.id && p.start_at <= now && now < p.end_at()),
+            "nothing on air on {}",
+            s.name
+        );
+    }
+    assert!(programs.iter().any(|p| p.is_anime()), "no lv1=0x7 program");
+    let shared: Vec<_> = programs.iter().filter_map(|p| p.shared_with()).collect();
+    assert!(!shared.is_empty(), "no shared event");
     assert!(
-        programs
-            .iter()
-            .any(|p| p.start_at <= now && now < p.start_at + p.duration)
+        shared.iter().all(|id| programs.iter().any(|p| p.id == *id)),
+        "a shared event points at no program"
     );
 }
 

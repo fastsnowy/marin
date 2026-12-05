@@ -16,6 +16,7 @@ name = "マリンテレビ2"
 channel_type = "GR"
 channel = "27"
 remote_control_key_id = 1
+shares = 1024
 
 [[services]]
 network_id = 32737
@@ -40,6 +41,13 @@ name = "BSしおさい"
 channel_type = "BS"
 channel = "BS09_0"
 remote_control_key_id = 11
+
+[[services]]
+network_id = 7
+service_id = 333
+name = "CSみなと"
+channel_type = "CS"
+channel = "CS8"
 
 [[tuners]]
 name = "fake-gr-0"
