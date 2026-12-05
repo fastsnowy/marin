@@ -64,7 +64,7 @@ impl Tuned {
                 .spawn(move || {
                     let result = match &source {
                         Source::File(path) => pump_file(path, writer, &stop, &read_position),
-                        Source::Mirakurun { client, service } => receive_stream(client, service, writer, &stop),
+                        Source::Mirakurun { client, service } => receive_stream(client, service, writer, &stop, started),
                     };
                     if let Err(e) = result {
                         eprintln!("marin: receive {}: {e}", source.describe());
@@ -116,11 +116,17 @@ fn pump_file(path: &std::path::Path, mut writer: Writer, stop: &AtomicBool, read
 }
 
 /// Appends the service's stream until `stop` is set or the server ends it.
-fn receive_stream(client: &Client, service: &Service, mut writer: Writer, stop: &AtomicBool) -> Result<(), String> {
+fn receive_stream(client: &Client, service: &Service, mut writer: Writer, stop: &AtomicBool, started: Instant) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
     runtime.block_on(async {
         let mut stream = client.stream(service.id, 0).await.map_err(|e| e.to_string())?;
+        println!("tune: response headers after {} ms", started.elapsed().as_millis());
+        let mut first = true;
         while !stop.load(Ordering::Acquire) {
+            if first && writer.buffer().retained().end > 0 {
+                first = false;
+                println!("tune: first data after {} ms", started.elapsed().as_millis());
+            }
             // Wake now and then to see `stop` even if the server goes quiet.
             match tokio::time::timeout(Duration::from_millis(200), stream.next()).await {
                 Err(_) => {}

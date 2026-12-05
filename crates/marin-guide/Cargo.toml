@@ -1,0 +1,11 @@
+[package]
+name = "marin-guide"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+marin-source = { path = "../marin-source" }
+
+[dev-dependencies]
+serde_json = "1.0.154"

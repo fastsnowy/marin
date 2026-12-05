@@ -3335,6 +3335,7 @@ dependencies = [
  "marin-buffer",
  "marin-capture",
  "marin-core",
+ "marin-guide",
  "marin-media",
  "marin-source",
  "tokio",
@@ -3367,6 +3368,14 @@ dependencies = [
 [[package]]
 name = "marin-core"
 version = "0.1.0"
+
+[[package]]
+name = "marin-guide"
+version = "0.1.0"
+dependencies = [
+ "marin-source",
+ "serde_json",
+]
 
 [[package]]
 name = "marin-image"

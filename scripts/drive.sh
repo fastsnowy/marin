@@ -1,10 +1,27 @@
 # Helpers for driving the marin window from check scripts. Source it; do not run it.
 # Keys go through System Events, so the terminal running the script needs Accessibility access.
 
+# marin remembers the last service per server; every check starts from an empty memory, so the
+# first service plays.
+MARIN_STATE_DIR=$(mktemp -d -t marin-state); export MARIN_STATE_DIR
+
 winid_bin=target/tools/winid
 if [ ! -x "$winid_bin" ] || [ scripts/tools/winid.swift -nt "$winid_bin" ]; then
   mkdir -p target/tools && swiftc -O scripts/tools/winid.swift -o "$winid_bin"
 fi
+
+mouse_bin=target/tools/mouse
+if [ ! -x "$mouse_bin" ] || [ scripts/tools/mouse.swift -nt "$mouse_bin" ]; then
+  mkdir -p target/tools && swiftc -O scripts/tools/mouse.swift -o "$mouse_bin"
+fi
+
+# click <content_h> <x> <y>: clicks the marin window at a point of its content area. The app logs
+# its content height (viewport=WxH), which tells the tool how tall the title bar is.
+click() { "$mouse_bin" marin "$1" click "$2" "$3"; }
+# wheel <content_h> <x> <y> <dy> [dx]: scrolls there by pixels; negative dy scrolls down.
+wheel() { "$mouse_bin" marin "$1" scroll "$2" "$3" "$4" "${5:-0}"; }
+# type_text <text>: types into the frontmost window as one Unicode key event, as an IME commit does.
+type_text() { "$mouse_bin" type "$1"; }
 
 # Starts a fake Mirakurun on $1 (host:port) serving $2, and waits until it answers.
 start_fake() {
@@ -44,7 +61,7 @@ press() {
 }
 
 # Key codes.
-K_C=8; K_SPACE=49; K_RETURN=36; K_ESCAPE=53; K_LEFT=123; K_RIGHT=124; K_DOWN=125; K_UP=126; K_PAGEUP=116; K_PAGEDOWN=121
+K_A=0; K_G=5; K_SLASH=44; K_TAB=48; K_HOME=115; K_C=8; K_SPACE=49; K_RETURN=36; K_ESCAPE=53; K_LEFT=123; K_RIGHT=124; K_DOWN=125; K_UP=126; K_PAGEUP=116; K_PAGEDOWN=121
 
 # wait_for <file> <pattern> [secs]: waits until a line in file matches.
 wait_for() {

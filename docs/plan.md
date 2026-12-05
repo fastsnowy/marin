@@ -23,4 +23,10 @@ Windows is out of reach on this machine. The image path that Windows will use is
 
 W-player, W-ts, W-image and W-source touch disjoint crates and run in parallel. Each worker adds dependencies only in its own crate's `Cargo.toml`. `Cargo.lock` is regenerated at merge.
 
-Later slices: EPG grid, しょぼいカレンダー metadata, Eagle sink, WASM plugin host (wasmtime component model), lgd delogo, Windows.
+## Slice 2: programme guide
+
+`marin-guide` holds the TV services and their programmes in memory, from one `GET /api/programs` and then `/api/events/stream`. Playback starts as soon as the services arrive. The player shows now/next for the tuned service, and the channel list shows what is on air. G opens the guide: one band (GR/BS/CS) at a time, services as columns, 3 px per minute, a now line, genre colours, アニメのみ強調, search with /. Clicking a programme on air tunes it.
+
+Checks: `cargo test -p marin-guide` on generated schedules, and `scripts/check-guide.sh` driving the release binary against the fake. Real-server numbers are in `docs/decisions.tsv`; real data and screenshots stay out of the repo.
+
+Later slices: しょぼいカレンダー metadata, Eagle sink, WASM plugin host (wasmtime component model), lgd delogo, Windows.
