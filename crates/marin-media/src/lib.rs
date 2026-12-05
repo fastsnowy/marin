@@ -6,6 +6,12 @@
 //! `present` function, which turns it into whatever the display needs. Audio plays through cpal,
 //! and the position of the sample being heard is the master clock: the UI asks for the frame due
 //! against it, and frames that came due behind a newer one are dropped.
+//!
+//! When the stream's timestamps jump back (a looping source, a splice), the demux thread starts a
+//! new epoch for each stream: the video thread finishes the frames before the jump and restarts
+//! its decoder and deinterlacer, and frames after it wait until the audio clock crosses too.
+//!
+//! [`decode_video`] decodes a byte stream to the same frames without playing it, for capture.
 
 mod output;
 mod pipeline;
@@ -13,7 +19,6 @@ mod sync;
 
 use std::fmt;
 use std::io::Read;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
@@ -24,7 +29,7 @@ pub use marin_core::{Pts90k, VideoFrame};
 pub use sync::Due;
 
 use output::{AudioQueue, Output};
-use pipeline::{PacketQueue, VideoThread};
+use pipeline::{FieldDecoder, PacketQueue, VideoThread};
 use sync::{Clock, FrameQueue};
 
 /// Deinterlaced frames held ahead of the clock (133 ms at 59.94p).
@@ -106,10 +111,6 @@ pub struct Player<T> {
 }
 
 impl<T: Send + 'static> Player<T> {
-    pub fn open_path(path: impl AsRef<Path>, present: impl FnMut(VideoFrame) -> T + Send + 'static) -> Result<Self, Error> {
-        Self::open(std::fs::File::open(path)?, present)
-    }
-
     /// Starts playing an MPEG-TS byte stream. `present` runs on the video thread for every
     /// deinterlaced frame, in presentation order. Probing the stream blocks until enough of it
     /// has been read.
@@ -119,7 +120,8 @@ impl<T: Send + 'static> Player<T> {
         let io = ffmpeg::format::context::StreamIo::from_read(input)?;
         let interrupt = stop.clone();
         let input = ffmpeg::format::input_from_stream_with_interrupt(io, None, None, move || interrupt.load(Ordering::Relaxed))?;
-        let (video, audio) = pipeline::select_streams(&input)?;
+        let video = pipeline::select_video(&input)?;
+        let audio = pipeline::select_audio(&input)?;
         let out = Output::open_default()?;
         let shared = Arc::new(Shared {
             stop,
@@ -132,13 +134,13 @@ impl<T: Send + 'static> Player<T> {
             stats: Counters::default(),
         });
         let stream = out.start(shared.clone())?;
-        let video_index = video.index;
+        let video_stream = (video.index, video.time_base);
         let demux = {
             let shared = shared.clone();
-            std::thread::Builder::new().name("marin-demux".into()).spawn(move || pipeline::run_demux(input, video_index, audio, shared))?
+            std::thread::Builder::new().name("marin-demux".into()).spawn(move || pipeline::run_demux(input, video_stream, audio, shared))?
         };
         let decode = {
-            let thread = VideoThread { input: video, present, shared: shared.clone() };
+            let thread = VideoThread { fields: FieldDecoder::new(video), present, shared: shared.clone() };
             std::thread::Builder::new().name("marin-video".into()).spawn(move || thread.run())?
         };
         Ok(Self { shared, _stream: stream, threads: vec![demux, decode] })
@@ -156,12 +158,12 @@ impl<T> Player<T> {
 
     /// PTS of the audio sample being heard now. `None` until playback starts.
     pub fn clock(&self) -> Option<Pts90k> {
-        self.shared.clock.at(Instant::now())
+        self.shared.clock.at(Instant::now()).map(|at| at.pts)
     }
 
     /// The frame to show now, if one came due since the last call.
     pub fn frame_for_display(&self) -> Option<Due<T>> {
-        let Some(clock) = self.clock() else {
+        let Some(clock) = self.shared.clock.at(Instant::now()) else {
             if self.shared.frames.len() > 0 {
                 self.shared.viewer_ready.store(true, Ordering::Release);
             }
@@ -181,6 +183,17 @@ impl<T> Player<T> {
             output_latency_us: c.latency_us.load(Ordering::Relaxed),
         }
     }
+}
+
+/// Decodes the video of an MPEG-TS byte stream to the frames playback would show: the same
+/// decoder and bwdif setup, one frame per field, a restart at each jump back. `each` gets every
+/// frame in presentation order and returns `false` to stop. Plays nothing and decodes no audio.
+/// Probing the stream reads ahead before the first frame comes out.
+pub fn decode_video(input: impl Read + Send + 'static, each: impl FnMut(VideoFrame) -> bool) -> Result<(), Error> {
+    ffmpeg::init()?;
+    let io = ffmpeg::format::context::StreamIo::from_read(input)?;
+    let input = ffmpeg::format::input_from_stream(io, None, None)?;
+    Ok(pipeline::decode_video(input, each)?)
 }
 
 impl<T> Drop for Player<T> {

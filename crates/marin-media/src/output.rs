@@ -8,7 +8,7 @@ use std::time::Instant;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use marin_core::Pts90k;
 
-use crate::sync::Anchor;
+use crate::sync::{Anchor, Stamp};
 use crate::{Error, Shared};
 
 /// Audio needed before playback starts, so the first callbacks do not underrun.
@@ -23,7 +23,7 @@ pub(crate) struct AudioQueue {
 }
 
 struct Chunk {
-    pts: Pts90k,
+    start: Stamp,
     samples: Vec<f32>,
     read: usize,
 }
@@ -33,9 +33,9 @@ impl AudioQueue {
         Self { chunks: Mutex::default(), queued_frames: AtomicUsize::new(0), rate, channels }
     }
 
-    pub fn push(&self, pts: Pts90k, samples: Vec<f32>) {
+    pub fn push(&self, start: Stamp, samples: Vec<f32>) {
         let frames = samples.len() / self.channels;
-        self.chunks.lock().unwrap().push_back(Chunk { pts, samples, read: 0 });
+        self.chunks.lock().unwrap().push_back(Chunk { start, samples, read: 0 });
         self.queued_frames.fetch_add(frames, Ordering::Release);
     }
 
@@ -48,14 +48,15 @@ impl AudioQueue {
     }
 
     /// Copies queued samples into `out`, zero-filling what the queue cannot cover. Returns the
-    /// PTS of the first copied sample and the number of frames copied, or `None` if it copied none.
-    fn fill(&self, out: &mut [f32]) -> Option<(Pts90k, usize)> {
+    /// timeline point of the first copied sample and the number of frames copied, or `None` if it
+    /// copied none.
+    fn fill(&self, out: &mut [f32]) -> Option<(Stamp, usize)> {
         let mut chunks = self.chunks.lock().unwrap();
         let mut first = None;
         let mut written = 0;
         while written < out.len() {
             let Some(chunk) = chunks.front_mut() else { break };
-            first.get_or_insert_with(|| chunk.pts.add_ticks(self.frames_to_ticks(chunk.read / self.channels)));
+            first.get_or_insert_with(|| Stamp { pts: chunk.start.pts.add_ticks(self.frames_to_ticks(chunk.read / self.channels)), ..chunk.start });
             let n = (out.len() - written).min(chunk.samples.len() - chunk.read);
             out[written..written + n].copy_from_slice(&chunk.samples[chunk.read..chunk.read + n]);
             chunk.read += n;
@@ -68,7 +69,7 @@ impl AudioQueue {
         out[written..].fill(0.0);
         let frames = written / self.channels;
         self.queued_frames.fetch_sub(frames, Ordering::Release);
-        first.map(|pts| (pts, frames))
+        first.map(|start| (start, frames))
     }
 }
 
@@ -107,9 +108,9 @@ impl Output {
                         return;
                     }
                     // Keep the previous anchor when nothing played, so the clock holds at its end.
-                    if let Some((pts, frames)) = shared.audio.fill(out) {
-                        let end = pts.add_ticks(shared.audio.frames_to_ticks(frames));
-                        shared.clock.set(Anchor { pts, at: Instant::now() + latency, end });
+                    if let Some((start, frames)) = shared.audio.fill(out) {
+                        let end = start.pts.add_ticks(shared.audio.frames_to_ticks(frames));
+                        shared.clock.set(Anchor { start, at: Instant::now() + latency, end });
                     }
                 },
                 |e| eprintln!("marin-media: audio output: {e}"),

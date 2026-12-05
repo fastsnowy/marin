@@ -1,8 +1,11 @@
+use std::io::Read;
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering::SeqCst;
+use std::time::Duration;
 
-use marin_buffer::{ReadError, Reader, RingBuffer, Writer, create};
+use marin_buffer::{AtEnd, ReadError, Reader, RingBuffer, Writer, create};
 use marin_ts::{PACKET_LEN, Pid, TsEvent, TsParser};
 
 const P: u64 = PACKET_LEN as u64;
@@ -202,4 +205,90 @@ fn index_follows_the_buffer_and_a_keyframe_can_be_replayed() {
         idx.frames()
             .any(|f| f.offset == first.offset && Some(f.pts) == first.pts)
     }));
+}
+
+#[test]
+fn a_following_stream_waits_for_the_writer_and_ends_when_it_drops() {
+    let (mut w, buf) = buffer("follow", 64);
+    let mut stream = buf.stream(0, AtEnd::Follow).unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        // read_to_end retries Interrupted, as FFmpeg's custom I/O does.
+        stream.read_to_end(&mut out).unwrap();
+        out
+    });
+    let data = pattern(0..40 * P + 17);
+    for chunk in data.chunks(1000) {
+        w.append(chunk).unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    drop(w);
+    assert_eq!(reader.join().unwrap(), data);
+}
+
+#[test]
+fn a_stopping_stream_ends_where_the_writer_is() {
+    let (mut w, buf) = buffer("stop", 64);
+    w.append(&pattern(0..10 * P)).unwrap();
+    let mut out = Vec::new();
+    buf.stream(3 * P, AtEnd::Stop)
+        .unwrap()
+        .read_to_end(&mut out)
+        .unwrap();
+    // No PAT or PMT has been written, so there is no prefix to add.
+    assert_eq!(out, pattern(3 * P..10 * P));
+}
+
+#[test]
+fn a_stream_opened_mid_stream_starts_with_the_latest_pat_and_pmt() {
+    let ts = fixture();
+    let (mut w, buf) = buffer("psi", ts.len() as u64 / P + 1);
+    ts.chunks(10_000).for_each(|c| w.append(c).unwrap());
+    let key = buf.with_index(|idx| *idx.frames().filter(|f| f.keyframe).nth(5).unwrap());
+
+    let mut from_start = Vec::new();
+    let mut s = buf.stream(0, AtEnd::Stop).unwrap();
+    s.read_to_end(&mut from_start).unwrap();
+    assert_eq!(from_start, ts);
+    assert_eq!(s.position().load(SeqCst), ts.len() as u64);
+
+    let mut mid = Vec::new();
+    buf.stream(key.offset, AtEnd::Stop)
+        .unwrap()
+        .read_to_end(&mut mid)
+        .unwrap();
+    let tail = &ts[key.offset as usize..];
+    let (prefix, rest) = mid.split_at(mid.len() - tail.len());
+    assert_eq!(rest, tail);
+    let mut events = Vec::new();
+    TsParser::new().feed(prefix, &mut events);
+    assert!(matches!(
+        events.as_slice(),
+        [TsEvent::Pat(_), TsEvent::Pmt(_)]
+    ));
+}
+
+#[test]
+fn a_lapped_following_stream_resumes_at_the_oldest_keyframe() {
+    let ts = fixture();
+    let packets = ts.len() as u64 / P;
+    let (mut w, buf) = buffer("lapped", packets / 3);
+    let mut stream = buf.stream(0, AtEnd::Follow).unwrap();
+    ts.chunks(65_536).for_each(|c| w.append(c).unwrap());
+    let oldest = buf.retained().start;
+    assert!(oldest > 0);
+
+    let mut chunk = vec![0; 4096];
+    let err = stream.read(&mut chunk).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+    let resumed = stream.position().load(SeqCst);
+    let first_key = buf.with_index(|idx| {
+        idx.frames()
+            .find(|f| f.keyframe && f.offset >= oldest)
+            .unwrap()
+            .offset
+    });
+    assert_eq!(resumed, first_key);
+    let n = stream.read(&mut chunk).unwrap();
+    assert_eq!(chunk[..n], ts[resumed as usize..resumed as usize + n]);
 }

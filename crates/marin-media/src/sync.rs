@@ -1,5 +1,5 @@
 //! The two pieces of state the UI thread reads: the audio clock and the queue of frames waiting
-//! for their presentation time.
+//! for their presentation time, plus the timeline both are measured on.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,11 +8,39 @@ use std::time::Instant;
 
 use marin_core::Pts90k;
 
+/// A point on the playback timeline. `epoch` counts the PTS jumps back the stream has made
+/// before this point (a looping source, a splice), so PTS compare only within one epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    pub epoch: u32,
+    pub pts: Pts90k,
+}
+
+/// A jump back further than this between two timestamps of one stream starts a new epoch.
+/// Decode timestamps never go back, so anything beyond jitter is a discontinuity. Jumps forward
+/// need no epoch: the clock passes over the gap and the frames before it come due.
+const MAX_STEP_BACK_TICKS: i64 = 45_000;
+
+/// Watches one stream's packet timestamps for jumps back.
+#[derive(Default)]
+pub(crate) struct Continuity {
+    last: Option<Pts90k>,
+}
+
+impl Continuity {
+    /// Records `ts` and says whether the stream jumped back to reach it.
+    pub fn jumped_back(&mut self, ts: Pts90k) -> bool {
+        let jumped = self.last.is_some_and(|last| ts.since(last) < -MAX_STEP_BACK_TICKS);
+        self.last = Some(ts);
+        jumped
+    }
+}
+
 /// Where audio playback stood at the last device callback that played queued samples.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Anchor {
-    /// PTS of the first sample written in that callback.
-    pub pts: Pts90k,
+    /// The first sample written in that callback.
+    pub start: Stamp,
     /// When that sample reaches the speaker (callback time plus output latency).
     pub at: Instant,
     /// PTS just past the last sample written. The clock never runs beyond it, so it stops
@@ -31,16 +59,17 @@ impl Clock {
         *self.anchor.lock().unwrap() = Some(anchor);
     }
 
-    /// The PTS being heard at `now`, or `None` before the first sample played.
-    pub fn at(&self, now: Instant) -> Option<Pts90k> {
+    /// The point being heard at `now`, or `None` before the first sample played.
+    pub fn at(&self, now: Instant) -> Option<Stamp> {
         let a = (*self.anchor.lock().unwrap())?;
         let elapsed = if now >= a.at {
             secs_to_ticks((now - a.at).as_secs_f64())
         } else {
             -secs_to_ticks((a.at - now).as_secs_f64())
         };
-        let pts = a.pts.add_ticks(elapsed);
-        Some(if pts.since(a.end) > 0 { a.end } else { pts })
+        let pts = a.start.pts.add_ticks(elapsed);
+        let pts = if pts.since(a.end) > 0 { a.end } else { pts };
+        Some(Stamp { epoch: a.start.epoch, pts })
     }
 }
 
@@ -56,61 +85,83 @@ pub struct Due<T> {
     pub pts: Pts90k,
     /// The clock reading the frame was picked against; `pts.since(clock)` is the A/V offset.
     pub clock: Pts90k,
+    /// PTS jumps back the stream made before this frame. The A/V offset is measured within one.
+    pub epoch: u32,
     pub frame: T,
-    /// Older frames skipped because a later one was already past due.
+    /// Older frames skipped because a later one was already past due, or because the clock had
+    /// moved on to a later epoch.
     pub dropped: u32,
+}
+
+struct Frames<T> {
+    queue: VecDeque<(Stamp, T)>,
+    /// Frames dropped as late while nothing was due yet, reported with the next due frame.
+    late: u32,
 }
 
 /// Bounded queue of presentation-ordered frames. The decoder blocks while it is full.
 pub(crate) struct FrameQueue<T> {
-    frames: Mutex<VecDeque<(Pts90k, T)>>,
+    frames: Mutex<Frames<T>>,
     space: Condvar,
     cap: usize,
 }
 
 impl<T> FrameQueue<T> {
     pub fn new(cap: usize) -> Self {
-        Self { frames: Mutex::new(VecDeque::with_capacity(cap)), space: Condvar::new(), cap }
+        Self { frames: Mutex::new(Frames { queue: VecDeque::with_capacity(cap), late: 0 }), space: Condvar::new(), cap }
     }
 
     /// Blocks while the queue is full. Returns `false` if `stop` was set while waiting.
-    pub fn push(&self, pts: Pts90k, frame: T, stop: &AtomicBool) -> bool {
-        let mut q = self.frames.lock().unwrap();
-        while q.len() >= self.cap {
+    pub fn push(&self, at: Stamp, frame: T, stop: &AtomicBool) -> bool {
+        let mut f = self.frames.lock().unwrap();
+        while f.queue.len() >= self.cap {
             if stop.load(Ordering::Acquire) {
                 return false;
             }
-            q = self.space.wait(q).unwrap();
+            f = self.space.wait(f).unwrap();
         }
-        q.push_back((pts, frame));
+        f.queue.push_back((at, frame));
         true
     }
 
     /// Removes and returns the oldest frame due at `clock`, dropping it in favour of the next one
     /// only when that one is already `DROP_SLACK_TICKS` past due. Without the slack, clock and
-    /// render-tick jitter drops a frame whenever a PTS lands next to a display refresh.
-    pub fn take_due(&self, clock: Pts90k) -> Option<Due<T>> {
-        let mut q = self.frames.lock().unwrap();
-        if !q.front().is_some_and(|(pts, _)| pts.since(clock) <= 0) {
-            return None;
+    /// render-tick jitter drops a frame whenever a PTS lands next to a display refresh. Frames of
+    /// an epoch the clock has left are dropped; frames of a later epoch wait for the clock.
+    pub fn take_due(&self, clock: Stamp) -> Option<Due<T>> {
+        let mut guard = self.frames.lock().unwrap();
+        let f = &mut *guard;
+        let before = f.queue.len();
+        while f.queue.front().is_some_and(|(at, _)| at.epoch < clock.epoch) {
+            f.queue.pop_front();
+            f.late += 1;
         }
-        let mut dropped = 0;
-        while q.get(1).is_some_and(|(next, _)| clock.since(*next) >= DROP_SLACK_TICKS) {
-            q.pop_front();
-            dropped += 1;
+        let due = |at: &Stamp, ticks: i64| at.epoch == clock.epoch && clock.pts.since(at.pts) >= ticks;
+        let result = if f.queue.front().is_some_and(|(at, _)| due(at, 0)) {
+            let mut dropped = std::mem::take(&mut f.late);
+            while f.queue.get(1).is_some_and(|(next, _)| due(next, DROP_SLACK_TICKS)) {
+                f.queue.pop_front();
+                dropped += 1;
+            }
+            let (at, frame) = f.queue.pop_front().expect("front checked above");
+            Some(Due { pts: at.pts, clock: clock.pts, epoch: at.epoch, frame, dropped })
+        } else {
+            None
+        };
+        let freed = f.queue.len() < before;
+        drop(guard);
+        if freed {
+            self.space.notify_one();
         }
-        let (pts, frame) = q.pop_front().expect("front checked above");
-        drop(q);
-        self.space.notify_one();
-        Some(Due { pts, clock, frame, dropped })
+        result
     }
 
     pub fn len(&self) -> usize {
-        self.frames.lock().unwrap().len()
+        self.frames.lock().unwrap().queue.len()
     }
 
     pub fn wake(&self) {
-        let _q = self.frames.lock().unwrap();
+        let _f = self.frames.lock().unwrap();
         self.space.notify_all();
     }
 }
@@ -120,15 +171,19 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    fn at(epoch: u32, pts: u64) -> Stamp {
+        Stamp { epoch, pts: Pts90k::new(pts) }
+    }
+
     #[test]
     fn clock_extrapolates_and_stops_at_the_last_written_sample() {
         let clock = Clock::default();
         let t0 = Instant::now();
         assert_eq!(clock.at(t0), None);
-        clock.set(Anchor { pts: Pts90k::new(90_000), at: t0, end: Pts90k::new(90_000 + 900) });
-        assert_eq!(clock.at(t0 + Duration::from_millis(5)), Some(Pts90k::new(90_450)));
-        assert_eq!(clock.at(t0 - Duration::from_millis(5)), Some(Pts90k::new(89_550)));
-        assert_eq!(clock.at(t0 + Duration::from_secs(3)), Some(Pts90k::new(90_900)));
+        clock.set(Anchor { start: at(2, 90_000), at: t0, end: Pts90k::new(90_000 + 900) });
+        assert_eq!(clock.at(t0 + Duration::from_millis(5)), Some(at(2, 90_450)));
+        assert_eq!(clock.at(t0 - Duration::from_millis(5)), Some(at(2, 89_550)));
+        assert_eq!(clock.at(t0 + Duration::from_secs(3)), Some(at(2, 90_900)));
     }
 
     #[test]
@@ -136,14 +191,61 @@ mod tests {
         let q = FrameQueue::new(8);
         let stop = AtomicBool::new(false);
         for (i, pts) in [1000u64, 2500, 4000, 5500].into_iter().enumerate() {
-            assert!(q.push(Pts90k::new(pts), i, &stop));
+            assert!(q.push(at(0, pts), i, &stop));
         }
-        assert!(q.take_due(Pts90k::new(999)).is_none());
+        assert!(q.take_due(at(0, 999)).is_none());
         // 4000 has only just come due, so 2500 is shown late rather than dropped.
-        let due = q.take_due(Pts90k::new(4000)).unwrap();
+        let due = q.take_due(at(0, 4000)).unwrap();
         assert_eq!((due.pts.ticks(), due.frame, due.dropped), (2500, 1, 1));
-        let due = q.take_due(Pts90k::new(5500 + 360)).unwrap();
+        let due = q.take_due(at(0, 5500 + 360)).unwrap();
         assert_eq!((due.pts.ticks(), due.frame, due.dropped), (5500, 3, 1));
         assert_eq!(q.len(), 0);
+    }
+
+    /// The fake Mirakurun loops a 10 s file: PTS run up to ~11.4 s, then start again at 1.4 s.
+    #[test]
+    fn frames_after_a_jump_back_wait_for_the_clock_to_cross_it() {
+        let q = FrameQueue::new(8);
+        let stop = AtomicBool::new(false);
+        let (end, start) = (1_026_000u64, 126_000u64);
+        assert!(q.push(at(0, end - 3003), 'a', &stop));
+        assert!(q.push(at(0, end), 'b', &stop));
+        assert!(q.push(at(1, start), 'c', &stop));
+        assert!(q.push(at(1, start + 1502), 'd', &stop));
+
+        // Before the jump the new epoch's small PTS are not due, though they compare lower.
+        let due = q.take_due(at(0, end - 3003)).unwrap();
+        assert_eq!((due.frame, due.dropped), ('a', 0));
+        assert!(q.take_due(at(0, end - 1000)).is_none());
+        // The clock crosses before 'b' was shown: 'b' is late for good, 'c' is due.
+        let due = q.take_due(at(1, start + 100)).unwrap();
+        assert_eq!((due.frame, due.epoch, due.dropped), ('c', 1, 1));
+        assert!(q.take_due(at(1, start + 200)).is_none());
+    }
+
+    #[test]
+    fn late_frames_dropped_while_nothing_is_due_are_reported_with_the_next_frame() {
+        let q = FrameQueue::new(8);
+        let stop = AtomicBool::new(false);
+        assert!(q.push(at(0, 500_000), 'x', &stop));
+        assert!(q.push(at(1, 200_000), 'y', &stop));
+        assert!(q.take_due(at(1, 100_000)).is_none());
+        let due = q.take_due(at(1, 200_000)).unwrap();
+        assert_eq!((due.frame, due.dropped), ('y', 1));
+    }
+
+    #[test]
+    fn continuity_flags_only_jumps_back() {
+        let mut c = Continuity::default();
+        assert!(!c.jumped_back(Pts90k::new(1_000_000)));
+        assert!(!c.jumped_back(Pts90k::new(1_003_003)));
+        // Reordering jitter and forward gaps are not discontinuities.
+        assert!(!c.jumped_back(Pts90k::new(1_000_000)));
+        assert!(!c.jumped_back(Pts90k::new(9_000_000)));
+        assert!(c.jumped_back(Pts90k::new(126_000)));
+        // Across the 33-bit wrap the PTS is continuous.
+        let mut c = Continuity::default();
+        assert!(!c.jumped_back(Pts90k::new(Pts90k::MASK - 1000)));
+        assert!(!c.jumped_back(Pts90k::new(2003)));
     }
 }

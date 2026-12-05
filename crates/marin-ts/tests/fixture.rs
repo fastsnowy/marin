@@ -263,3 +263,36 @@ fn broadcast_time_of_a_mid_stream_frame_is_exact_to_the_frame() {
         );
     }
 }
+
+#[test]
+fn psi_packets_let_a_parser_started_mid_stream_follow_the_program_at_once() {
+    let ts = fixture();
+    let mut whole = TsParser::new();
+    let mut events = Vec::new();
+    whole.feed(&ts, &mut events);
+    let pat = events
+        .iter()
+        .find(|e| matches!(e, TsEvent::Pat(_)))
+        .unwrap();
+    let pmt = events
+        .iter()
+        .find(|e| matches!(e, TsEvent::Pmt(_)))
+        .unwrap();
+    let prefix = whole.psi_packets();
+    assert_eq!(prefix.len() % PACKET_LEN, 0);
+
+    // Fed the prefix and then the stream from a keyframe in the middle, a fresh parser sees the
+    // same PAT and PMT first and reports that keyframe's PES.
+    let key = video_pes(&events)
+        .into_iter()
+        .filter(|p| p.random_access)
+        .nth(3)
+        .unwrap();
+    let mut mid = TsParser::new();
+    let mut seen = Vec::new();
+    mid.feed(&prefix, &mut seen);
+    assert_eq!(seen, vec![pat.clone(), pmt.clone()]);
+    mid.feed(&ts[key.offset as usize..], &mut seen);
+    let first = video_pes(&seen)[0];
+    assert_eq!((first.pts, first.random_access), (key.pts, true));
+}

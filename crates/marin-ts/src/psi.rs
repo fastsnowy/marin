@@ -3,6 +3,7 @@
 use jiff::Timestamp;
 
 use crate::Pid;
+use crate::packet::PACKET_LEN;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pat {
@@ -237,6 +238,32 @@ pub(crate) fn crc32(data: &[u8]) -> u32 {
         }
     }
     crc
+}
+
+/// Appends `section` as TS packets on `pid`: the first with payload_unit_start and pointer_field 0,
+/// the rest continuing it, the last padded with 0xFF. Continuity counters start at 0.
+pub(crate) fn section_packets(pid: Pid, section: &[u8], out: &mut Vec<u8>) {
+    let [hi, lo] = pid.value().to_be_bytes();
+    let mut rest = section;
+    // A section is at most 4096 bytes, so the 4-bit counter never wraps here.
+    for counter in 0u8.. {
+        let first = counter == 0;
+        let mut packet = [0xFF; PACKET_LEN];
+        packet[..4].copy_from_slice(&[0x47, hi | if first { 0x40 } else { 0 }, lo, 0x10 | counter]);
+        let payload = if first {
+            packet[4] = 0;
+            &mut packet[5..]
+        } else {
+            &mut packet[4..]
+        };
+        let n = payload.len().min(rest.len());
+        payload[..n].copy_from_slice(&rest[..n]);
+        rest = &rest[n..];
+        out.extend_from_slice(&packet);
+        if rest.is_empty() {
+            return;
+        }
+    }
 }
 
 /// Longest section is 3 header bytes plus a 12-bit section_length.
