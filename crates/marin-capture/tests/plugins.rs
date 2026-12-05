@@ -16,7 +16,11 @@ use marin_plugin_host::{Host, HostConfig, PipelineConfig};
 fn fixture_session_frame() -> VideoFrame {
     let ts_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sample.ts");
     let ts = std::fs::read(&ts_path).expect("run scripts/make-fixture.sh first");
-    let path = std::env::temp_dir().join(format!("marin-capture-plugins-{}", std::process::id()));
+    // One path per call: the tests run in parallel, and on Unix `create` deletes the file it
+    // just opened, so a shared path makes the second test's delete fail.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("marin-capture-plugins-{}-{n}", std::process::id()));
     let packets = (ts.len() / marin_ts::PACKET_LEN + 1) as u64;
     let (mut w, buf) = marin_buffer::create(&path, NonZeroU64::new(packets).unwrap()).unwrap();
     ts.chunks(50_000).for_each(|c| w.append(c).unwrap());
