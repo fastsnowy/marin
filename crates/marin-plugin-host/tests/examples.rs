@@ -388,3 +388,87 @@ fn the_enricher_fills_work_episode_and_tags_from_the_program_name() {
     );
     assert_eq!(ask("ニュース7"), (None, None, vec![]));
 }
+
+#[test]
+fn component_compile_cache_is_written_reused_and_recovers_from_corruption() {
+    let config = install("compile-cache", &["frame-filters"], |_, t| t);
+    let cache_path = config
+        .data_dir
+        .join("dev.marin.frame-filters")
+        .join("component.cwasm");
+    assert!(!cache_path.exists());
+
+    // 1. First load + call compiles and writes the cache file.
+    let before = gradient(17, 5);
+    let expected: Vec<u8> = before.data.iter().map(|b| 255 - b).collect();
+    {
+        let host = load(config.clone());
+        let p = pipeline(&host, r#"processors = ["dev.marin.frame-filters/invert"]"#);
+        let mut image = before.clone();
+        let failures = p.process_rgb(&mut image);
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(image.data, expected);
+    }
+    let first_cache = std::fs::read(&cache_path).expect("cache file should exist");
+    assert!(first_cache.len() > 32, "cache file should hold header + cwasm");
+
+    // 2. Second Host::load + call succeeds using the cached artifact.
+    {
+        let host = load(config.clone());
+        let p = pipeline(&host, r#"processors = ["dev.marin.frame-filters/invert"]"#);
+        let mut image = before.clone();
+        let failures = p.process_rgb(&mut image);
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(image.data, expected);
+    }
+    assert_eq!(
+        std::fs::read(&cache_path).unwrap(),
+        first_cache,
+        "valid cache should be reused without rewriting"
+    );
+
+    // 3. Corrupted cache with garbage bytes falls back cleanly and rewrites cache.
+    std::fs::write(&cache_path, b"not a valid cache").unwrap();
+    {
+        let host = load(config.clone());
+        let p = pipeline(&host, r#"processors = ["dev.marin.frame-filters/invert"]"#);
+        let mut image = before.clone();
+        let failures = p.process_rgb(&mut image);
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(image.data, expected);
+    }
+    assert!(std::fs::read(&cache_path).unwrap().len() > 32);
+
+    // 4. Corrupted payload with matching header also falls back cleanly.
+    let mut bad_payload = first_cache[..32].to_vec();
+    bad_payload.extend_from_slice(b"corrupted cwasm payload");
+    std::fs::write(&cache_path, &bad_payload).unwrap();
+    {
+        let host = load(config.clone());
+        let p = pipeline(&host, r#"processors = ["dev.marin.frame-filters/invert"]"#);
+        let mut image = before.clone();
+        let failures = p.process_rgb(&mut image);
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(image.data, expected);
+    }
+    assert!(std::fs::read(&cache_path).unwrap().len() > bad_payload.len());
+}
+
+#[test]
+fn host_settings_reads_and_persists_plugin_settings() {
+    let config = install("settings-get", &["frame-filters"], |_, t| t);
+    let id = "dev.marin.frame-filters".to_string().try_into().unwrap();
+    let missing = "dev.marin.missing".to_string().try_into().unwrap();
+
+    let host = load(config.clone());
+    assert_eq!(host.settings(&id).unwrap(), serde_json::json!({}));
+    assert!(host.settings(&missing).is_err());
+
+    let val = serde_json::json!({ "rect": [1, 2, 3, 4], "enabled": true });
+    host.set_settings(&id, val.clone()).unwrap();
+    assert_eq!(host.settings(&id).unwrap(), val);
+
+    // Reloading from disk returns the persisted settings.
+    let host2 = load(config);
+    assert_eq!(host2.settings(&id).unwrap(), val);
+}

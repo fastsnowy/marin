@@ -269,6 +269,13 @@ impl Host {
         self.plugin(id)?.warm()
     }
 
+    /// Returns a plugin's current settings JSON object.
+    pub fn settings(&self, id: &PluginId) -> Result<serde_json::Value, String> {
+        let plugin = self.plugin(id).map_err(|e| e.to_string())?;
+        let text = plugin.settings();
+        serde_json::from_str(&text).map_err(|e| e.to_string())
+    }
+
     /// Replaces a plugin's settings (a JSON object), saves them to its `settings.json`, and
     /// restarts it on its next call so `configure` sees them.
     pub fn set_settings(&self, id: &PluginId, settings: serde_json::Value) -> Result<(), String> {
