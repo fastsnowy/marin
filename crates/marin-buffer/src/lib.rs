@@ -74,6 +74,18 @@ pub fn create(path: &Path, capacity_packets: NonZeroU64) -> io::Result<(Writer, 
     Ok((writer, RingBuffer { shared }))
 }
 
+/// [`create`], then [`Writer::seed_psi`]: a buffer for a recording opened at a seek point, which
+/// starts with the PAT and PMT in effect there.
+pub fn create_with_psi(
+    path: &Path,
+    capacity_packets: NonZeroU64,
+    psi_packets: &[u8],
+) -> io::Result<(Writer, RingBuffer)> {
+    let (mut writer, buffer) = create(path, capacity_packets)?;
+    writer.seed_psi(psi_packets)?;
+    Ok((writer, buffer))
+}
+
 struct Shared {
     file: File,
     capacity: u64,
@@ -185,6 +197,34 @@ impl Writer {
         }
         index.drop_before(new_oldest);
         Ok(())
+    }
+
+    /// Puts `psi_packets` (whole TS packets, as `marin_ts::seek::SeekTarget::psi_packets`) at
+    /// offset 0 of an empty buffer, before the stream is appended from a seek point in a
+    /// recording. The parser then knows the PIDs from the first appended packet, so a keyframe
+    /// there is indexed, and [`RingBuffer::stream`] at 0 opens with the tables.
+    ///
+    /// It is an [`append`](Self::append) that checks its input: plain `append` of the same bytes
+    /// works too. Packets misaligned with the bytes that follow would cost the parser its sync
+    /// and the keyframe, so `psi_packets` must be a whole number of packets, each with its sync
+    /// byte, and the buffer must be empty. Empty `psi_packets` does nothing.
+    ///
+    /// Index offsets are buffer offsets: the byte at source offset `o` sits at
+    /// `o - byte_offset + psi_packets.len()`. `elapsed` starts at 0 on the first indexed frame,
+    /// so add the seek target's `actual_ms` for the time in the recording.
+    pub fn seed_psi(&mut self, psi_packets: &[u8]) -> io::Result<()> {
+        let invalid = |why| Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+        if self.shared.end.load(SeqCst) != 0 {
+            return invalid("PSI can only seed an empty buffer");
+        }
+        if !psi_packets.len().is_multiple_of(PACKET_LEN)
+            || psi_packets
+                .chunks(PACKET_LEN)
+                .any(|p| p[0] != marin_ts::SYNC_BYTE)
+        {
+            return invalid("PSI must be whole TS packets");
+        }
+        self.append(psi_packets)
     }
 
     pub fn buffer(&self) -> RingBuffer {
