@@ -61,7 +61,7 @@ press() {
 }
 
 # Key codes.
-K_A=0; K_G=5; K_SLASH=44; K_TAB=48; K_HOME=115; K_C=8; K_SPACE=49; K_RETURN=36; K_ESCAPE=53; K_LEFT=123; K_RIGHT=124; K_DOWN=125; K_UP=126; K_PAGEUP=116; K_PAGEDOWN=121
+K_A=0; K_G=5; K_R=15; K_SLASH=44; K_TAB=48; K_HOME=115; K_C=8; K_SPACE=49; K_RETURN=36; K_ESCAPE=53; K_LEFT=123; K_RIGHT=124; K_DOWN=125; K_UP=126; K_PAGEUP=116; K_PAGEDOWN=121
 
 # wait_for <file> <pattern> [secs]: waits until a line in file matches.
 wait_for() {
