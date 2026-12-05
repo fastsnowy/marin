@@ -11,7 +11,20 @@ pub struct IndexEntry {
     pub offset: u64,
     pub pts: Pts90k,
     pub keyframe: bool,
+    /// 90 kHz ticks since the first frame indexed, on a timeline that runs on across PTS jumps
+    /// (a splice, a looping source): between two frames with no jump in between, the difference
+    /// of `elapsed` is the difference of PTS. A jump counts as one frame.
+    pub elapsed: i64,
 }
+
+/// Neighbouring PTS further apart than this are a jump, not a step.
+const MAX_STEP_TICKS: i64 = Pts90k::HZ as i64;
+/// What a jump adds to `elapsed`: one coded frame at 29.97 fps.
+const JUMP_TICKS: i64 = 3003;
+/// A field's PTS is at most one coded frame (25 fps, the longest in use) after its picture's.
+const MAX_FRAME_TICKS: i64 = 3600;
+/// How far back from a read position [`StreamIndex::locate`] looks: ten seconds of frames.
+const LOCATE_REACH: usize = 600;
 
 /// A TOT pinned to the system clock: at `stc`, the broadcaster's clock read `time`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +40,8 @@ pub struct StreamIndex {
     video_pid: Option<Pid>,
     frames: VecDeque<IndexEntry>,
     anchors: VecDeque<TimeAnchor>,
+    /// PTS and `elapsed` of the newest frame, kept when `drop_before` empties `frames`.
+    newest: Option<(Pts90k, i64)>,
 }
 
 impl StreamIndex {
@@ -39,10 +54,23 @@ impl StreamIndex {
             TsEvent::Pmt(pmt) => self.video_pid = pmt.video_pid(),
             TsEvent::Pes(pes) if Some(pes.pid) == self.video_pid => {
                 if let Some(pts) = pes.pts {
+                    let elapsed = match self.newest {
+                        None => 0,
+                        Some((last, e)) => {
+                            let step = pts.since(last);
+                            e + if step.abs() <= MAX_STEP_TICKS {
+                                step
+                            } else {
+                                JUMP_TICKS
+                            }
+                        }
+                    };
+                    self.newest = Some((pts, elapsed));
                     self.frames.push_back(IndexEntry {
                         offset: pes.offset,
                         pts,
                         keyframe: pes.random_access,
+                        elapsed,
                     });
                 }
             }
@@ -75,6 +103,36 @@ impl StreamIndex {
             .filter(|f| f.keyframe)
             .find(|f| pts.since(f.pts) >= 0)
             .copied()
+    }
+
+    /// The coded frame that shows `pts` among the frames that start before `read_before`, such
+    /// as the player's read position while the frame is on screen: the nearest one walking back.
+    /// PTS repeat when a source loops; the read position says which occurrence is meant.
+    pub fn locate(&self, pts: Pts90k, read_before: u64) -> Option<IndexEntry> {
+        let end = self.frames.partition_point(|f| f.offset < read_before);
+        self.frames
+            .range(..end)
+            .rev()
+            .take(LOCATE_REACH)
+            .find(|f| (0..MAX_FRAME_TICKS).contains(&pts.since(f.pts)))
+            .copied()
+    }
+
+    /// `elapsed` of the oldest and newest frames: the stretch of stream the index covers.
+    pub fn elapsed_span(&self) -> Option<(i64, i64)> {
+        Some((self.frames.front()?.elapsed, self.frames.back()?.elapsed))
+    }
+
+    /// The latest keyframe at or before `elapsed`, else the oldest keyframe: where playback that
+    /// should start at `elapsed` opens.
+    pub fn keyframe_at_or_before_elapsed(&self, elapsed: i64) -> Option<IndexEntry> {
+        let first = self.frames.iter().find(|f| f.keyframe).copied();
+        self.frames
+            .iter()
+            .rev()
+            .find(|f| f.keyframe && f.elapsed <= elapsed)
+            .copied()
+            .or(first)
     }
 
     /// Broadcast time of `pts`: the nearest anchor at or before it (else the first anchor) plus the
@@ -174,6 +232,63 @@ mod tests {
             Some(0)
         );
         assert_eq!(index.keyframe_at_or_before(k.add_ticks(-1)), None);
+    }
+
+    #[test]
+    fn elapsed_runs_on_across_a_jump_back() {
+        let k = Pts90k::new(900_000);
+        let index = index_with(&[
+            frame(0, k, true),
+            // Decode order: a B picture's PTS is lower than the P picture before it.
+            frame(188, k.add_ticks(9009), false),
+            frame(376, k.add_ticks(3003), false),
+            frame(564, k.add_ticks(6006), false),
+            // The source loops: PTS jumps back ten seconds.
+            frame(752, k.add_ticks(-900_000 + 12012), true),
+            frame(940, k.add_ticks(-900_000 + 15015), false),
+        ]);
+        let elapsed: Vec<i64> = index.frames().map(|f| f.elapsed).collect();
+        assert_eq!(elapsed, [0, 9009, 3003, 6006, 9009, 12012]);
+        assert_eq!(index.elapsed_span(), Some((0, 12012)));
+        assert_eq!(
+            index.keyframe_at_or_before_elapsed(9500).map(|f| f.offset),
+            Some(752)
+        );
+        assert_eq!(
+            index.keyframe_at_or_before_elapsed(9000).map(|f| f.offset),
+            Some(0)
+        );
+        assert_eq!(
+            index.keyframe_at_or_before_elapsed(-5).map(|f| f.offset),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn elapsed_survives_dropping_every_frame() {
+        let mut index = index_with(&[frame(0, Pts90k::new(0), true)]);
+        index.drop_before(1000);
+        assert_eq!(index.elapsed_span(), None);
+        index.push(&frame(1000, Pts90k::new(3003), true));
+        assert_eq!(index.elapsed_span(), Some((3003, 3003)));
+    }
+
+    #[test]
+    fn locate_takes_the_occurrence_read_before_the_offset() {
+        let k = Pts90k::new(900_000);
+        let index = index_with(&[
+            frame(0, k, true),
+            frame(188, k.add_ticks(3003), false),
+            // Looped: the same PTS again.
+            frame(376, k, true),
+            frame(564, k.add_ticks(3003), false),
+        ]);
+        // The second field of the second picture, read before offset 400 or before the end.
+        let field = k.add_ticks(3003 + 1501);
+        assert_eq!(index.locate(field, 400).map(|f| f.offset), Some(188));
+        assert_eq!(index.locate(field, 10_000).map(|f| f.offset), Some(564));
+        assert_eq!(index.locate(field, 188), None);
+        assert_eq!(index.locate(k.add_ticks(-1), 10_000), None);
     }
 
     #[test]
