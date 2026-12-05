@@ -5,13 +5,15 @@
 //!
 //! Space pauses, Up/Down switch channels, C opens the capture picker on the frame on screen,
 //! G opens the programme guide (arrows and PgUp/PgDn scroll, Home goes to now, Tab switches
-//! GR/BS/CS, A emphasises anime, Esc or G returns). Without --service a Mirakurun starts on the service watched last, else the first one.
+//! GR/BS/CS, A emphasises anime, / searches and Enter jumps to the next match, Esc or G
+//! returns). Without --service a Mirakurun starts on the service watched last, else the first one.
 
 mod feed;
 mod grid;
 mod jst;
 mod meter;
 mod picker;
+mod search;
 mod state;
 mod tune;
 mod video;
@@ -38,7 +40,7 @@ use tune::{Source, Tuned};
 use video::{Picture, fit};
 
 actions!(marin, [TogglePause, PrevChannel, NextChannel, Capture, PrevFrame, NextFrame, BackSecond, ForwardSecond, SaveFrame, CloseCapture]);
-actions!(guide, [OpenGuide, CloseGuide, GuideUp, GuideDown, GuidePageUp, GuidePageDown, GuideLeft, GuideRight, GuideNow, NextBand, ToggleAnime]);
+actions!(guide, [OpenGuide, CloseGuide, GuideUp, GuideDown, GuidePageUp, GuidePageDown, GuideLeft, GuideRight, GuideNow, NextBand, ToggleAnime, OpenSearch, SearchNext, CloseSearch]);
 
 /// How far either side of the shown frame a capture session decodes.
 const CAPTURE_WINDOW: Duration = Duration::from_secs(1);
@@ -422,6 +424,9 @@ impl Render for Marin {
             .on_action(cx.listener(|this, _: &GuideNow, window, _| this.guide_scroll(Scroll::Now, window)))
             .on_action(cx.listener(|this, _: &NextBand, _, _| this.next_band()))
             .on_action(cx.listener(|this, _: &ToggleAnime, _, _| this.toggle_anime()))
+            .on_action(cx.listener(|this, _: &OpenSearch, window, cx| this.open_search(window, cx)))
+            .on_action(cx.listener(|this, _: &SearchNext, window, cx| this.search_next(window, cx)))
+            .on_action(cx.listener(|this, _: &CloseSearch, window, cx| this.close_search(window, cx)))
             .children(guide)
             .when(!in_guide, |d| d.children(self.channel_list(cx)).child(video))
     }
@@ -481,7 +486,9 @@ fn main() {
     let width = if matches!(origin, Origin::Mirakurun(_)) { 960. + PANEL_WIDTH } else { 960. };
     gpui_platform::application().run(move |cx: &mut App| {
         let player = Some("Player");
-        let guide = Some("Guide");
+        // Guide keys stand down while the search field has focus, so letters reach the field.
+        let guide = Some("Guide && !Search");
+        let search = Some("Search");
         cx.bind_keys([
             KeyBinding::new("space", TogglePause, player),
             KeyBinding::new("up", PrevChannel, player),
@@ -505,6 +512,10 @@ fn main() {
             KeyBinding::new("home", GuideNow, guide),
             KeyBinding::new("tab", NextBand, guide),
             KeyBinding::new("a", ToggleAnime, guide),
+            KeyBinding::new("/", OpenSearch, guide),
+            KeyBinding::new("enter", SearchNext, search),
+            KeyBinding::new("escape", CloseSearch, search),
+            KeyBinding::new("backspace", search::Backspace, search),
         ]);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         let bounds = Bounds::centered(None, size(px(width), px(540.)), cx);

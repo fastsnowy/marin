@@ -1,14 +1,27 @@
 // Clicks or scrolls inside a window's content area, in points from its top-left corner.
 // Usage: mouse <owner> <content_height> click <x> <y>
 //        mouse <owner> <content_height> scroll <x> <y> <dy> [dx]   (pixels; negative dy scrolls down)
+//        mouse type <text>   (to the focused window)
 // The title bar height is the window height minus the content height the app reports, so the
 // coordinates match the app's own layout.
 import CoreGraphics
 import Foundation
 
 let args = CommandLine.arguments
+let source = CGEventSource(stateID: .hidSystemState)
+if args.count == 3 && args[1] == "type" {
+  // Types text as Unicode key events, the way a committed IME string arrives.
+  let text = Array(args[2].utf16)
+  for down in [true, false] {
+    let e = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down)
+    e?.keyboardSetUnicodeString(stringLength: text.count, unicodeString: text)
+    e?.post(tap: .cghidEventTap)
+    usleep(20_000)
+  }
+  exit(0)
+}
 guard args.count >= 6, let contentH = Double(args[2]), let x = Double(args[4]), let y = Double(args[5]) else {
-  FileHandle.standardError.write("usage: mouse <owner> <content_height> click|scroll <x> <y> [dy] [dx]\n".data(using: .utf8)!)
+  FileHandle.standardError.write("usage: mouse <owner> <content_height> click|scroll <x> <y> [dy] [dx] | mouse type <text>\n".data(using: .utf8)!)
   exit(2)
 }
 let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as! [[String: Any]]
@@ -19,7 +32,6 @@ else {
   exit(1)
 }
 let point = CGPoint(x: wx + x, y: wy + (wh - contentH) + y)
-let source = CGEventSource(stateID: .hidSystemState)
 CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)?.post(tap: .cghidEventTap)
 usleep(100_000)
 switch args[3] {

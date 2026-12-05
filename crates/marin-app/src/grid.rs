@@ -7,12 +7,13 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, Context, FontWeight, Hsla, ScrollEvent, SharedString, Size, Window, canvas, div, prelude::*, px, rgb,
+    AnyElement, Context, Entity, FontWeight, Hsla, ScrollEvent, SharedString, Size, Window, canvas, div, prelude::*, px, rgb,
 };
-use marin_guide::{Guide, Millis};
+use marin_guide::{Filter, Guide, Millis};
 use marin_source::{ChannelType, Program, ProgramId, Service};
 
 use crate::jst::{self, HOUR, MINUTE, now_ms};
+use crate::search::SearchField;
 use crate::{GuideState, Live, Marin, Mode, Origin};
 
 pub const TOOLBAR_H: f32 = 40.;
@@ -54,7 +55,16 @@ pub struct GuideView {
     left: f32,
     /// The programme whose details are shown.
     selected: Option<ProgramId>,
+    search: Option<Search>,
     meter: FrameMeter,
+}
+
+/// The search field while it is open, and where Enter goes next.
+struct Search {
+    field: Entity<SearchField>,
+    query: String,
+    last_hit: Option<ProgramId>,
+    missed: bool,
 }
 
 /// Main-thread time from the start of `Marin::render` to the end of painting the window, while
@@ -117,7 +127,7 @@ impl GuideView {
         let at = columns(&live.guide, band).iter().position(|s| s.id == live.service.id).unwrap_or(0);
         let (w, _) = body_size(viewport, false);
         let left = (at as f32 * COL_W - (w - COL_W) / 2.).max(0.);
-        Self { band, top: floor_to(now_ms() - 30 * MINUTE, 30 * MINUTE), left, selected: None, meter: FrameMeter::new() }
+        Self { band, top: floor_to(now_ms() - 30 * MINUTE, 30 * MINUTE), left, selected: None, search: None, meter: FrameMeter::new() }
     }
 
     /// Keeps the view inside the guide: from the first programme (or now) to the last.
@@ -134,6 +144,19 @@ impl GuideView {
     fn scroll(&mut self, minutes: f32, pixels: f32) {
         self.top += (minutes * MINUTE as f32) as Millis;
         self.left += pixels;
+    }
+
+    /// Scrolls so the programme sits half an hour below the top edge and its column is in view.
+    fn reveal(&mut self, guide: &Guide, p: &Program, body: (f32, f32)) {
+        let Some(service) = guide.service(p.service_item_id()) else { return };
+        self.band = Band::of(service);
+        let cols = columns(guide, self.band);
+        let c = cols.iter().position(|s| s.id == service.id).unwrap_or(0) as f32;
+        if c * COL_W < self.left || (c + 1.) * COL_W > self.left + body.0 {
+            self.left = c * COL_W - (body.0 - COL_W) / 2.;
+        }
+        self.top = floor_to(p.start_at - 30 * MINUTE, 30 * MINUTE);
+        self.clamp(guide, cols.len(), body);
     }
 
     fn log_scroll(&self) {
@@ -201,6 +224,47 @@ impl Marin {
         }
         view.clamp(&live.guide, columns(&live.guide, view.band).len(), body);
         view.log_scroll();
+    }
+
+    pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.guide_view() else { return };
+        let field = view.search.get_or_insert_with(|| Search { field: cx.new(SearchField::new), query: String::new(), last_hit: None, missed: false }).field.clone();
+        let focus = field.read(cx).focus_handle();
+        window.focus(&focus, cx);
+        println!("guide: search open");
+    }
+
+    pub fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self.guide_view()
+            && view.search.take().is_some()
+        {
+            window.focus(&self.focus, cx);
+            println!("guide: search close");
+        }
+    }
+
+    /// Enter in the search field: selects the next programme whose name holds the text, in start
+    /// order from now, and scrolls to it. With アニメのみ強調 on, only anime match, so an empty
+    /// field steps through the anime still to come.
+    pub fn search_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let anime_only = self.anime_emphasis;
+        let (Origin::Mirakurun(live), Mode::Guide(view)) = (&self.origin, &mut self.mode) else { return };
+        let Some(search) = &mut view.search else { return };
+        let query = search.field.read(cx).query().to_owned();
+        if query != search.query {
+            search.query = query.clone();
+            search.last_hit = None;
+        }
+        let hit = live.guide.search(Filter { text: &query, anime_only }, now_ms(), search.last_hit);
+        search.missed = hit.is_none();
+        search.last_hit = hit.map(|p| p.id);
+        let Some(p) = hit else {
+            println!("guide: search {query:?} -> none");
+            return;
+        };
+        println!("guide: search {query:?} -> program {} service {} start {} {}", p.id, p.service_item_id(), p.start_at, p.name.as_deref().unwrap_or(""));
+        view.selected = Some(p.id);
+        view.reveal(&live.guide, p, body_size(window.viewport_size(), true));
     }
 
     pub fn next_band(&mut self) {
@@ -460,6 +524,10 @@ impl Marin {
                 .child(SharedString::from(format!("{b:?}")))
         });
         let anime = self.anime_emphasis;
+        let (field, missed) = match &self.mode {
+            Mode::Guide(GuideView { search: Some(s), .. }) => (Some(s.field.clone()), s.missed),
+            _ => (None, false),
+        };
         let state: Option<SharedString> = match live.map(|l| &l.guide_state) {
             Some(GuideState::Loading) => Some("番組表を読み込み中".into()),
             Some(GuideState::Failed(e)) => Some(format!("番組表を更新できません: {e}").into()),
@@ -488,10 +556,12 @@ impl Marin {
                     .on_click(cx.listener(|this, _, _, _| this.toggle_anime()))
                     .child(if anime { "✓ アニメのみ強調" } else { "アニメのみ強調" }),
             )
+            .children(field)
+            .when(missed, |d| d.child(div().text_color(rgb(0xffb060)).child("見つかりません")))
             .child(div().flex_1())
             .children(state.map(|s| div().text_color(rgb(0xffb060)).truncate().child(s)))
             .child(div().text_color(rgb(0xc0c0c0)).child(SharedString::from(format!("{} {}", jst::date(top), jst::hhmm(now_ms())))))
-            .child(div().text_xs().text_color(rgb(0x808080)).child("A 強調  Tab 切替  Esc 戻る"))
+            .child(div().text_xs().text_color(rgb(0x808080)).child("/ 検索  A 強調  Tab 切替  Esc 戻る"))
     }
 
     fn details(&self, p: &Program, cx: &mut Context<Self>) -> AnyElement {

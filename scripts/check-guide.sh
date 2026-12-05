@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Drives the programme guide in the release marin binary against a fake Mirakurun and checks:
-#   1. playback starts before the guide loads is not waited on: the first service tunes, and G
-#      opens the guide on the GR band,
+#   1. the first service tunes, the guide loads beside it, and G opens the guide on the GR band,
 #   2. Down scrolls 30 minutes, a wheel scroll moves the grid further, Home returns to now,
 #   3. A turns on アニメのみ強調,
-#   4. clicking a future cell selects it and shows its details,
-#   5. clicking a cell airing now on the second column tunes that service (マリンテレビ2) and
+#   4. / opens the search field, typed Japanese reaches it, and Enter steps through the matches
+#      in start order, then service order (the subchannel's shared copy right after its main),
+#   5. clicking a future cell selects it and shows its details,
+#   6. clicking a cell airing now on the second column tunes that service (マリンテレビ2) and
 #      returns to the player, which shows frames from the new stream.
 # Screenshots and the log go to the out dir. Mouse and keys go through CGEvent and System Events
 # (see scripts/drive.sh), so the terminal needs Accessibility access.
@@ -57,6 +58,23 @@ press "$app_pid" $K_HOME "$log" "guide: scroll"
 press "$app_pid" $K_A "$log" "guide: anime emphasis on"
 sleep 1.5
 shot "$out/guide-anime.png"
+
+# / opens the search field; Japanese text arrives as an IME commit would. Enter finds the next
+# 灯台守 episode on マリンテレビ, then the same slot on マリンテレビ2 (its shared copy), then on
+# うみねこ放送: every fake service airs the same schedule.
+press "$app_pid" $K_SLASH "$log" "guide: search open"
+type_text "灯台"
+sleep 0.3
+for want in 3273601024 3273601025 3273701032; do
+  press "$app_pid" $K_RETURN "$log" "guide: search \"灯台\" -> program"
+  grep "guide: search " "$log" | tail -1 | grep -q "service $want " || fail "search hit $(grep 'guide: search ' "$log" | tail -1), want service $want"
+done
+hits=$(grep 'guide: search "灯台" -> program' "$log" | awk '{ for (i = 1; i <= NF; i++) if ($i == "start") print $(i + 1) }' | paste -sd ' ' -)
+set -- $hits
+[ "$1" -eq "$2" ] && [ "$2" -eq "$3" ] || fail "search order: starts $hits"
+sleep 1.5
+shot "$out/guide-search.png"
+press "$app_pid" $K_ESCAPE "$log" "guide: search close"
 
 # Column 2 is マリンテレビ2. y of a time t in window coordinates: body_y + (t - top) * px_per_min.
 x=$(awk -v g="$gutter" -v w="$col_w" 'BEGIN { printf "%d", g + w * 1.5 }')

@@ -20,6 +20,8 @@ fi
 click() { "$mouse_bin" marin "$1" click "$2" "$3"; }
 # wheel <content_h> <x> <y> <dy> [dx]: scrolls there by pixels; negative dy scrolls down.
 wheel() { "$mouse_bin" marin "$1" scroll "$2" "$3" "$4" "${5:-0}"; }
+# type_text <text>: types into the frontmost window as one Unicode key event, as an IME commit does.
+type_text() { "$mouse_bin" type "$1"; }
 
 # Starts a fake Mirakurun on $1 (host:port) serving $2, and waits until it answers.
 start_fake() {
