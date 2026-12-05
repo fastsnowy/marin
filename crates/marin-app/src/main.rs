@@ -143,6 +143,7 @@ struct Marin {
 
 impl Marin {
     fn tune(&mut self, window: &mut Window) {
+        let requested = Instant::now();
         self.close_capture(window);
         self.tuned = None;
         if let Some(old) = self.current.take() {
@@ -152,7 +153,7 @@ impl Marin {
             state::save_last_service(live.client.base(), live.service.id);
         }
         let source = self.origin.source();
-        println!("tune: start {} at {} ms after launch", source.describe(), self.launched.elapsed().as_millis());
+        println!("tune: start {} at {} ms after launch, {} ms after the request", source.describe(), self.launched.elapsed().as_millis(), requested.elapsed().as_millis());
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(Tuned::start(source));

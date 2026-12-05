@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use marin_buffer::{AtEnd, RingBuffer, Writer};
-use marin_media::Player;
+use marin_media::{Mark, Player, Startup};
 use marin_source::{Client, Service};
 
 use crate::video::{Picture, picture_of};
@@ -50,6 +50,7 @@ impl Tuned {
     pub fn start(source: Source) -> Result<Self, String> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let started = Instant::now();
+        let startup = Startup::new(started);
         let name = format!("marin-{}-{}.buf", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
         let packets = NonZeroU64::new(BUFFER_PACKETS).expect("nonzero");
         let (writer, buffer) = marin_buffer::create(&std::env::temp_dir().join(name), packets).map_err(|e| format!("buffer: {e}"))?;
@@ -58,13 +59,13 @@ impl Tuned {
         let stop = Arc::new(AtomicBool::new(false));
         let describe = source.describe();
         let thread = {
-            let (stop, read_position) = (stop.clone(), read_position.clone());
+            let (stop, read_position, startup) = (stop.clone(), read_position.clone(), startup.clone());
             std::thread::Builder::new()
                 .name("marin-receive".into())
                 .spawn(move || {
                     let result = match &source {
                         Source::File(path) => pump_file(path, writer, &stop, &read_position),
-                        Source::Mirakurun { client, service } => receive_stream(client, service, writer, &stop, started),
+                        Source::Mirakurun { client, service } => receive_stream(client, service, writer, &stop, &startup),
                     };
                     if let Err(e) = result {
                         eprintln!("marin: receive {}: {e}", source.describe());
@@ -74,7 +75,7 @@ impl Tuned {
         };
         // If the player fails to open, dropping the receiver stops the thread.
         let receiver = Receiver { stop, thread: Some(thread) };
-        let player = Player::open(stream, |frame| picture_of(&frame)).map_err(|e| format!("player: {e}"))?;
+        let player = Player::open(stream, startup, |frame| picture_of(&frame)).map_err(|e| format!("player: {e}"))?;
         println!("tune: {describe} opened in {} ms", started.elapsed().as_millis());
         Ok(Tuned { buffer, player, read_position, _receiver: receiver })
     }
@@ -116,22 +117,23 @@ fn pump_file(path: &std::path::Path, mut writer: Writer, stop: &AtomicBool, read
 }
 
 /// Appends the service's stream until `stop` is set or the server ends it.
-fn receive_stream(client: &Client, service: &Service, mut writer: Writer, stop: &AtomicBool, started: Instant) -> Result<(), String> {
+fn receive_stream(client: &Client, service: &Service, mut writer: Writer, stop: &AtomicBool, startup: &Startup) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
     runtime.block_on(async {
         let mut stream = client.stream(service.id, 0).await.map_err(|e| e.to_string())?;
-        println!("tune: response headers after {} ms", started.elapsed().as_millis());
-        let mut first = true;
+        startup.mark(Mark::ResponseHeaders);
         while !stop.load(Ordering::Acquire) {
-            if first && writer.buffer().retained().end > 0 {
-                first = false;
-                println!("tune: first data after {} ms", started.elapsed().as_millis());
-            }
             // Wake now and then to see `stop` even if the server goes quiet.
             match tokio::time::timeout(Duration::from_millis(200), stream.next()).await {
                 Err(_) => {}
                 Ok(None) => return Err("the server ended the stream".into()),
-                Ok(Some(chunk)) => writer.append(&chunk.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?,
+                Ok(Some(chunk)) => {
+                    let chunk = chunk.map_err(|e| e.to_string())?;
+                    if !chunk.is_empty() {
+                        startup.mark_with(Mark::FirstBytes, format_args!("len={}", chunk.len()));
+                    }
+                    writer.append(&chunk).map_err(|e| e.to_string())?
+                }
             }
         }
         Ok(())

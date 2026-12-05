@@ -68,3 +68,9 @@ wait_for() {
   for _ in $(seq $((${3:-10} * 10))); do grep -q "$2" "$1" 2>/dev/null && return 0; sleep 0.1; done
   echo "timed out waiting for '$2' in $1" >&2; return 1
 }
+
+# wait_for_count <file> <pattern> <n> [secs]: waits until n lines in file match.
+wait_for_count() {
+  for _ in $(seq $((${4:-10} * 10))); do [ "$(grep -c "$2" "$1" 2>/dev/null || true)" -ge "$3" ] && return 0; sleep 0.1; done
+  echo "timed out waiting for $3 x '$2' in $1" >&2; return 1
+}

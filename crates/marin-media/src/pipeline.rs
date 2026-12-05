@@ -11,6 +11,7 @@ use ffmpeg_next::{self as ffmpeg, ChannelLayout, Packet, Rational, Rescale, deco
 use marin_core::{ColorInfo, ColorMatrix, ColorRange, Plane, Pts90k, VideoFrame};
 
 use crate::Shared;
+use crate::startup::Mark;
 use crate::sync::{Continuity, Stamp};
 
 /// Demux reads ahead until audio has this much queued and video this many packets.
@@ -170,6 +171,11 @@ pub(crate) fn run_demux<T>(mut input: format::context::Input, video: (usize, Rat
     while shared.packets.wait_for_room(&shared.stop, audio_low) {
         let Some(packet) = read_packet(&mut input) else { break };
         if packet.stream() == video.0 {
+            let pts = packet.pts().map_or(0, |t| to_pts90k(t, video.1).ticks());
+            shared.startup.mark_with(Mark::FirstVideoPacket, format_args!("pts={pts}"));
+            if packet.is_key() {
+                shared.startup.mark_with(Mark::FirstKeyframe, format_args!("pts={pts}"));
+            }
             if packet_time(&packet, video.1).is_some_and(|t| video_continuity.jumped_back(t)) {
                 shared.packets.push(VideoItem::Discontinuity);
             }
@@ -213,7 +219,9 @@ fn decode_audio<T>(audio: &mut AudioInput, epoch: u32, packet: &Packet, resample
         }
         let bytes = &resampled.data(0)[..resampled.samples() * out.channels * 4];
         let samples = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_ne_bytes(*b)).collect();
-        out.push(Stamp { epoch, pts: to_pts90k(ts, audio.time_base) }, samples);
+        let pts = to_pts90k(ts, audio.time_base);
+        shared.startup.mark_with(Mark::FirstAudio, format_args!("pts={}", pts.ticks()));
+        out.push(Stamp { epoch, pts }, samples);
     }
 }
 
@@ -282,11 +290,13 @@ impl Deinterlacer {
 pub(crate) struct FieldDecoder {
     input: VideoInput,
     deint: Option<Deinterlacer>,
+    /// Pictures out of the MPEG-2 decoder so far, before deinterlacing.
+    pub decoded: u64,
 }
 
 impl FieldDecoder {
     pub fn new(input: VideoInput) -> Self {
-        Self { input, deint: None }
+        Self { input, deint: None, decoded: 0 }
     }
 
     /// Decodes one packet and passes each finished frame to `out`, in presentation order. `false`
@@ -310,6 +320,7 @@ impl FieldDecoder {
     fn receive(&mut self, out: &mut impl FnMut(VideoFrame) -> bool) -> bool {
         let mut decoded = frame::Video::empty();
         while self.input.decoder.receive_frame(&mut decoded).is_ok() {
+            self.decoded += 1;
             let ts = decoded.timestamp();
             decoded.set_pts(ts);
             if self.deint.is_none() {
@@ -350,6 +361,9 @@ impl<T, F: FnMut(VideoFrame) -> T> VideoThread<T, F> {
                 VideoItem::Packet(packet) => fields.decode(packet, &mut out),
                 VideoItem::Discontinuity => fields.finish(&mut out),
             };
+            if fields.decoded > 0 {
+                shared.startup.mark(Mark::FirstDecoded);
+            }
             let ns = start.elapsed().saturating_sub(excluded).as_nanos() as u64;
             shared.stats.decode_ns.fetch_add(ns, Ordering::Relaxed);
             if !more {
@@ -369,6 +383,7 @@ impl<T, F: FnMut(VideoFrame) -> T> VideoThread<T, F> {
 /// Presents one frame and queues it for display. `false` on stop.
 fn deliver<T>(present: &mut impl FnMut(VideoFrame) -> T, shared: &Shared<T>, epoch: u32, frame: VideoFrame, excluded: &mut Duration) -> bool {
     let pts = frame.pts;
+    shared.startup.mark_with(Mark::FirstDeinterlaced, format_args!("pts={}", pts.ticks()));
     let start = Instant::now();
     let shown = present(frame);
     let present_ns = start.elapsed().as_nanos() as u64;
