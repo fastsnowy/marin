@@ -229,9 +229,6 @@ impl Marin {
                         .when(self.channels_open, |b| b.bg(theme::c(FILL_ACTIVE)))
                         .on_click(cx.listener(|this, _, _, _| {
                             this.channels_open = !this.channels_open;
-                            if this.channels_open {
-                                this.settings_panel = None;
-                            }
                         })),
                 )
                 .child(theme::icon_button("btn-guide", Icon::Guide, 32.).on_click(cx.listener(|this, _, window, _| {
@@ -246,7 +243,6 @@ impl Marin {
                             this.plugin_panel_open = !this.plugin_panel_open;
                             if this.plugin_panel_open {
                                 this.channels_open = false;
-                                this.settings_panel = None;
                             }
                         })),
                 )

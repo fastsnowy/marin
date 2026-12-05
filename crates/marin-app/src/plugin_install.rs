@@ -1,17 +1,17 @@
-//! Adding plugins from the settings' Plugins tab: from a URL (GitHub or a direct link), from a
+//! Adding plugins from the settings window's プラグイン page: from a URL (GitHub or a direct link), from a
 //! picked or dropped `.zip` / `.js` / `.ts` / folder, with a review of what each plugin may do
 //! before anything is installed. Fetching and installing run off the UI thread.
 
 use std::path::PathBuf;
 
-use gpui::{Context, Entity, FontWeight, PathPromptOptions, SharedString, div, prelude::*, px};
+use gpui::{App, Context, Entity, FontWeight, PathPromptOptions, SharedString, div, prelude::*, px};
 use marin_plugin_host::PluginId;
 use marin_plugin_host::install::{Staged, StagedPlugin};
 
-use crate::Marin;
 use crate::icons::Icon;
 use crate::plugins::{self, Plugins};
 use crate::search::SearchField;
+use crate::settings::{Category, SettingsWindow};
 use crate::theme::{self, BODY, BORDER, CAPTION, FILL, R_MD, SMALL, TEXT, TEXT_2, TEXT_3, WARN};
 
 pub struct InstallPanel {
@@ -32,21 +32,15 @@ enum Source {
 }
 
 impl InstallPanel {
-    pub fn new(cx: &mut Context<Marin>) -> Self {
+    pub fn new(cx: &mut App) -> Self {
         let url_field = cx.new(|cx| SearchField::with_initial(String::new(), "https://github.com/owner/repo または owner/repo", cx));
         Self { url_field, state: State::Idle }
     }
 }
 
-impl Marin {
-    fn install_panel(&mut self) -> Option<&mut InstallPanel> {
-        self.settings_panel.as_mut().map(|p| &mut p.install)
-    }
-
+impl SettingsWindow {
     fn set_install_state(&mut self, state: State) {
-        if let Some(panel) = self.install_panel() {
-            panel.state = state;
-        }
+        self.install.state = state;
     }
 
     /// Opens the plugins folder in Finder / Explorer, creating it first.
@@ -79,8 +73,7 @@ impl Marin {
     }
 
     fn install_from_url(&mut self, cx: &mut Context<Self>) {
-        let Some(panel) = &self.settings_panel else { return };
-        let url = panel.install.url_field.read(cx).query().trim().to_owned();
+        let url = self.install.url_field.read(cx).query().trim().to_owned();
         if url.is_empty() {
             self.set_install_state(State::Note("URL を入力してください".into(), true));
             return;
@@ -88,20 +81,15 @@ impl Marin {
         self.start_install(Source::Url(url), cx);
     }
 
-    /// A file or folder dropped on the window: open the Plugins tab and review it there.
+    /// A file or folder dropped on a window: show the プラグイン page and review it there.
     pub fn install_dropped(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
         let Some(path) = paths.first().cloned() else { return };
-        if self.settings_panel.is_none() {
-            self.open_settings(cx);
-        }
-        if let Some(panel) = &mut self.settings_panel {
-            panel.show_plugins_tab();
-        }
+        self.show(Category::Plugins, cx);
         self.start_install(Source::Path(path), cx);
     }
 
     fn start_install(&mut self, source: Source, cx: &mut Context<Self>) {
-        let Some(panel) = self.install_panel() else { return };
+        let panel = &mut self.install;
         if matches!(panel.state, State::Busy(_)) {
             return;
         }
@@ -140,7 +128,7 @@ impl Marin {
     }
 
     fn toggle_install_pick(&mut self, id: &PluginId) {
-        let Some(InstallPanel { state: State::Review { selected, .. }, .. }) = self.install_panel() else { return };
+        let State::Review { selected, .. } = &mut self.install.state else { return };
         match selected.iter().position(|s| s == id) {
             Some(i) => {
                 selected.remove(i);
@@ -150,7 +138,7 @@ impl Marin {
     }
 
     fn commit_install(&mut self, cx: &mut Context<Self>) {
-        let Some(panel) = self.install_panel() else { return };
+        let panel = &mut self.install;
         let State::Review { selected, .. } = &panel.state else { return };
         if selected.is_empty() {
             return;
@@ -169,9 +157,6 @@ impl Marin {
                 let state = match result {
                     Ok(ids) => {
                         plugins::reload(cx);
-                        if let Some(p) = &mut this.settings_panel {
-                            p.clear_plugin_forms();
-                        }
                         State::Note(format!("{} 件のプラグインをインストールしました。下の一覧のスイッチで有効にできます。", ids.len()), false)
                     }
                     Err(e) => State::Note(format!("インストールできませんでした: {e}"), true),
@@ -187,7 +172,8 @@ impl Marin {
         self.set_install_state(State::Idle);
     }
 
-    pub fn render_install_card(&self, panel: &InstallPanel, cx: &mut Context<Self>) -> gpui::Div {
+    pub fn render_install_card(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let panel = &self.install;
         let busy = matches!(panel.state, State::Busy(_));
         let url_row = div()
             .flex()
@@ -196,9 +182,7 @@ impl Marin {
             .gap(px(6.))
             .child(div().flex_1().min_w_0().child(panel.url_field.clone()))
             .child(theme::icon_button("plugin-url-paste", Icon::Paste, 30.).on_click(cx.listener(|this, _, _, cx| {
-                if let Some(p) = &this.settings_panel {
-                    p.install.url_field.update(cx, |field, cx| field.paste(cx));
-                }
+                this.install.url_field.update(cx, |field, cx| field.paste(cx));
             })))
             .child(
                 theme::button("plugin-url-install", "URL から追加", Some(Icon::Download), true)
@@ -222,7 +206,7 @@ impl Marin {
                     .min_w_0()
                     .text_size(px(CAPTION))
                     .text_color(theme::c(TEXT_3))
-                    .child(".zip・.js・.ts・フォルダ。ウィンドウへのドラッグ＆ドロップでも追加できます。"),
+                    .child(".zip・.js・.ts・フォルダ。このウィンドウかプレーヤーへのドラッグ＆ドロップでも追加できます。"),
             );
 
         let status = match &panel.state {

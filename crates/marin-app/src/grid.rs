@@ -187,7 +187,6 @@ impl Marin {
         }
         let Origin::Mirakurun(live) = &self.origin else { return };
         self.channels_open = false;
-        self.settings_panel = None;
         self.guide_filter.band = Band::of(&live.service);
         let viewport = window.viewport_size();
         let view = GuideView::new(live, &self.guide_filter, viewport);

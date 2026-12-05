@@ -20,6 +20,7 @@ mod picker;
 mod plugin_install;
 mod plugins;
 mod prefs;
+mod prefs_ui;
 mod search;
 mod settings;
 mod state;
@@ -38,7 +39,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyWindowHandle, App, Bounds, Context, Corners, ExternalPaths, FocusHandle, KeyBinding, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Render,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, actions, canvas, div, point, prelude::*, px, size,
+    Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, canvas, div, point, prelude::*, px, size,
 };
 use marin_buffer::RingBuffer;
 use marin_capture::{Meta, Session, Target};
@@ -54,7 +55,8 @@ use meter::Meter;
 use model::{Chrome, Playback};
 use picker::{CaptureConfig, CaptureWindow};
 use plugins::Plugins;
-use settings::SettingsPanel;
+use prefs::Prefs;
+use settings::SettingsWindow;
 use state::Settings;
 use timeshift::{Goal, Timeline};
 use tune::{Playhead, Source, Tuned};
@@ -169,12 +171,14 @@ pub struct Marin {
     pub hover_controls: bool,
     pub channels_open: bool,
     pub channel_band: Band,
-    pub settings_panel: Option<SettingsPanel>,
     pub dragging_seek: bool,
     pub scrub_fraction: Option<f32>,
     pub seek_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub dragging_volume: bool,
     pub volume_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The saved Mirakurun as last seen, so only a change to it reconnects.
+    seen_mirakurun: Option<String>,
+    _prefs: Subscription,
 }
 
 impl Marin {
@@ -200,13 +204,33 @@ impl Marin {
         self.status = Some("選局中...".into());
     }
 
-    pub fn reconnect_mirakurun(&mut self, url: &str, window: &mut Window, cx: &App) -> Result<(), String> {
+    fn reconnect_mirakurun(&mut self, url: &str, window: &mut Window, cx: &App) -> Result<(), String> {
         let (live, logos) = connect_mirakurun(url, None, self.launched)?;
         self.channel_band = Band::of(&live.service);
         self.origin = Origin::Mirakurun(Box::new(live));
         self.logos = logos;
         self.tune(window, cx);
         Ok(())
+    }
+
+    /// Follows a change to the settings from any window: the volume, and the saved Mirakurun,
+    /// which the player switches to when it differs from the one playing.
+    fn prefs_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_volume(cx);
+        let saved = prefs::get(cx).mirakurun.clone();
+        if saved == self.seen_mirakurun {
+            return;
+        }
+        self.seen_mirakurun = saved.clone();
+        let Some(url) = saved else { return };
+        let Ok(base) = BaseUrl::parse(&url) else { return };
+        if !should_reconnect(&base, self.live().map(|l| l.client.base())) {
+            return;
+        }
+        if let Err(e) = self.reconnect_mirakurun(&url, window, cx) {
+            eprintln!("marin: {e}");
+            self.status = Some(format!("接続エラー: {e}"));
+        }
     }
 
     fn apply_volume(&self, cx: &App) {
@@ -229,7 +253,6 @@ impl Marin {
 
     pub fn toggle_mute(&mut self, cx: &mut App) {
         prefs::edit(cx, |s| s.muted = !s.muted);
-        self.apply_volume(cx);
     }
 
     /// Saved when the drag ends.
@@ -241,7 +264,13 @@ impl Marin {
             s.volume = frac;
             s.muted = frac <= 0.001;
         });
-        self.apply_volume(cx);
+    }
+
+    pub fn open_settings(&mut self, cx: &mut Context<Self>) {
+        let marin = cx.weak_entity();
+        cx.defer(move |cx| {
+            SettingsWindow::open(marin, cx);
+        });
     }
 
     pub fn update_scrub_from_x(&mut self, x: Pixels) {
@@ -431,7 +460,6 @@ impl Render for Marin {
             || self.dragging_volume
             || self.channels_open
             || self.plugin_panel_open
-            || self.settings_panel.is_some()
             || paused;
         if self.chrome.tick(frame_start, held) && matches!(self.mode, Mode::Watching) {
             cursor::hide_until_mouse_moves();
@@ -455,7 +483,6 @@ impl Render for Marin {
         let plugin_drawer = (watching && self.plugin_panel_open)
             .then(|| self.ui_plugins.render_plugin_panel(cx.listener(|this, _, _, _| this.plugin_panel_open = false)))
             .flatten();
-        let settings_modal = watching.then(|| self.render_settings(cx)).flatten();
         let capture_pill = (watching && self.opening_capture.is_some()).then(|| {
             div()
                 .absolute()
@@ -475,13 +502,7 @@ impl Render for Marin {
                 .child(div().text_size(px(theme::CAPTION)).text_color(theme::c(theme::TEXT)).child("キャプチャを準備中..."))
         });
 
-        let key_ctx = if in_guide {
-            "Guide"
-        } else if self.settings_panel.is_some() {
-            "Settings"
-        } else {
-            "Player"
-        };
+        let key_ctx = if in_guide { "Guide" } else { "Player" };
 
         div()
             .id("marin-root")
@@ -490,9 +511,14 @@ impl Render for Marin {
             .bg(gpui::black())
             .track_focus(&self.focus)
             .key_context(key_ctx)
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+            .on_drop(cx.listener(|_, paths: &ExternalPaths, _, cx| {
                 if paths.paths().first().is_some_and(|p| marin_plugin_host::install::looks_like_plugin(p)) {
-                    this.install_dropped(paths.paths(), cx);
+                    let (marin, paths) = (cx.weak_entity(), paths.paths().to_vec());
+                    cx.defer(move |cx| {
+                        if let Some(settings) = SettingsWindow::open(marin, cx) {
+                            let _ = settings.update(cx, |settings, _, cx| settings.install_dropped(&paths, cx));
+                        }
+                    });
                 }
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
@@ -520,10 +546,8 @@ impl Render for Marin {
             .on_action(cx.listener(|this, _: &PrevChannel, window, cx| this.step_channel(-1, window, cx)))
             .on_action(cx.listener(|this, _: &NextChannel, window, cx| this.step_channel(1, window, cx)))
             .on_action(cx.listener(|this, _: &Capture, _, cx| this.capture(cx)))
-            .on_action(cx.listener(|this, _: &CloseCapture, window, cx| {
-                if this.settings_panel.is_some() {
-                    this.close_settings(window, cx);
-                } else if this.channels_open {
+            .on_action(cx.listener(|this, _: &CloseCapture, _, _| {
+                if this.channels_open {
                     this.channels_open = false;
                 } else if this.plugin_panel_open {
                     this.plugin_panel_open = false;
@@ -580,7 +604,6 @@ impl Render for Marin {
                 .children(capture_pill)
                 .children(drawer)
                 .children(plugin_drawer)
-                .children(settings_modal)
             })
     }
 }
@@ -628,6 +651,19 @@ fn connect_mirakurun(url: &str, want_service: Option<&str>, launched: Instant) -
     Ok((Live { client, guide, guide_state: GuideState::Loading, feed, service }, logos))
 }
 
+/// Asks a Mirakurun for its services, to test a connection. Returns how many TV services it lists.
+pub fn probe_mirakurun(url: &str) -> Result<usize, String> {
+    let client = Client::new(BaseUrl::parse(url).map_err(|e| e.to_string())?);
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
+    let services = runtime.block_on(client.services()).map_err(|e| e.to_string())?;
+    Ok(Guide::new(services, Vec::new()).services().len())
+}
+
+/// Whether switching to `wanted` opens a different server than the one playing.
+fn should_reconnect(wanted: &BaseUrl, playing: Option<&BaseUrl>) -> bool {
+    playing != Some(wanted)
+}
+
 fn open_origin(args: &Args, settings: &Settings, launched: Instant) -> Result<(Origin, Logos), String> {
     if let Some(url) = &args.mirakurun {
         let (live, logos) = connect_mirakurun(url, args.service.as_deref(), launched)?;
@@ -665,7 +701,6 @@ fn main() {
         cx.set_global(plugins);
         let player = Some("Player");
         let capture = Some("Capture");
-        let settings_ctx = Some("Settings && !Search");
         let guide = Some("Guide && !Search");
         let search = Some("Search");
         cx.bind_keys([
@@ -674,7 +709,7 @@ fn main() {
             KeyBinding::new("down", NextChannel, player),
             KeyBinding::new("c", Capture, player),
             KeyBinding::new("escape", CloseCapture, player),
-            KeyBinding::new("escape", CloseCapture, settings_ctx),
+            KeyBinding::new("escape", settings::CloseSettings, Some("SettingsWindow")),
             KeyBinding::new("left", PrevFrame, capture),
             KeyBinding::new("right", NextFrame, capture),
             KeyBinding::new("pageup", BackSecond, capture),
@@ -707,6 +742,8 @@ fn main() {
                 appears_transparent: true,
                 traffic_light_position: Some(point(px(14.), px(20.))),
             }),
+            // Video keeps its frame rate while the settings, a capture or another app has focus.
+            inactive_frame_interval: None,
             ..Default::default()
         };
         let opened = cx.open_window(options, |window, cx| {
@@ -735,12 +772,13 @@ fn main() {
                     hover_controls: false,
                     channels_open: false,
                     channel_band,
-                    settings_panel: None,
                     dragging_seek: false,
                     scrub_fraction: None,
                     seek_bounds: Rc::default(),
                     dragging_volume: false,
                     volume_bounds: Rc::default(),
+                    seen_mirakurun: prefs::get(cx).mirakurun.clone(),
+                    _prefs: cx.observe_global_in::<Prefs>(window, |this: &mut Marin, window, cx| this.prefs_changed(window, cx)),
                 };
                 marin.tune(window, cx);
                 marin
@@ -756,4 +794,19 @@ fn main() {
         .detach();
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_reconnect_compares_against_the_server_playing() {
+        let a = BaseUrl::parse("http://localhost:40772").unwrap();
+        let a_slash = BaseUrl::parse("http://localhost:40772/api/").unwrap();
+        let b = BaseUrl::parse("http://192.168.0.10:40772").unwrap();
+        assert!(!should_reconnect(&a, Some(&a_slash)));
+        assert!(should_reconnect(&b, Some(&a)));
+        assert!(should_reconnect(&a, None));
+    }
 }

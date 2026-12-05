@@ -1,29 +1,60 @@
-//! The settings modal: 4 per-feature tabs (Connection, Playback/Timeshift, Capture, Plugins).
+//! The settings window: one instance, a sidebar of categories, and a scrolling pane for the one
+//! picked. It reads and writes the `Prefs` and `Plugins` globals and redraws when any window
+//! changes them. It never calls a `Marin` method that takes a `Window`, because those must run on
+//! the player's window.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::time::Duration;
 
-use gpui::{AnyElement, Context, Entity, ExternalPaths, FontWeight, PathPromptOptions, SharedString, Window, div, prelude::*, px};
+use gpui::{
+    App, Context, Entity, ExternalPaths, FocusHandle, FontWeight, PathPromptOptions, Render, SharedString, Subscription, Task, TitlebarOptions,
+    WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions, actions, div, point, prelude::*, px, size,
+};
 use marin_plugin_host::{Manifest, Permissions, PluginId, StepRef, World};
 use marin_source::BaseUrl;
 
+use crate::Marin;
 use crate::icons::Icon;
 use crate::plugin_install::InstallPanel;
 use crate::plugins::{self, Plugins};
-use crate::prefs;
+use crate::prefs::{self, Prefs};
+use crate::prefs_ui::{self, CaptureFields, Probe};
 use crate::search::SearchField;
-use crate::state::Format;
-use crate::theme::{self, BODY, BORDER, CAPTION, FILL, R_MD, R_SM, SMALL, TEXT, TEXT_2, TEXT_3, TITLE, WARN};
+use crate::theme::{self, ACCENT, BODY, BORDER, CAPTION, FILL, FILL_ACTIVE, FILL_HOVER, R_MD, R_SM, SMALL, TEXT, TEXT_2, TEXT_3, TITLE, WARN};
 use crate::timeshift;
-use crate::Marin;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum SettingsTab {
-    #[default]
+actions!(settings, [CloseSettings]);
+
+/// A page of the settings window. Adding one is a variant here, its entry in `ALL`, `label` and
+/// `icon`, and a render function matched in `SettingsWindow::render`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Category {
     Connection,
     Playback,
     Capture,
     Plugins,
+}
+
+impl Category {
+    const ALL: [Category; 4] = [Category::Connection, Category::Playback, Category::Capture, Category::Plugins];
+
+    fn label(self) -> &'static str {
+        match self {
+            Category::Connection => "接続",
+            Category::Playback => "再生・タイムシフト",
+            Category::Capture => "キャプチャ",
+            Category::Plugins => "プラグイン",
+        }
+    }
+
+    fn icon(self) -> Icon {
+        match self {
+            Category::Connection => Icon::Network,
+            Category::Playback => Icon::Play,
+            Category::Capture => Icon::Camera,
+            Category::Plugins => Icon::Plugin,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -61,39 +92,24 @@ struct PluginSettingsForm {
     note: Option<(String, bool)>,
 }
 
-pub struct SettingsPanel {
-    tab: SettingsTab,
+pub struct SettingsWindow {
+    category: Category,
+    focus: FocusHandle,
+    /// Read for the timeshift buffer's state, never updated from here.
+    marin: WeakEntity<Marin>,
     mirakurun_field: Entity<SearchField>,
-    capture_dir_field: Entity<SearchField>,
-    connection_note: Option<(String, bool)>,
-    capture_note: Option<(String, bool)>,
+    connection: Probe,
+    capture: CaptureFields,
     plugin_forms: HashMap<PluginId, PluginSettingsForm>,
     pub(crate) install: InstallPanel,
+    _observers: [Subscription; 2],
+    /// Redraws the playback page once a second, as the timeshift buffer fills.
+    _ticker: Task<()>,
 }
 
-impl SettingsPanel {
-    pub fn new(mirakurun: &str, capture_dir: &str, cx: &mut Context<Marin>) -> Self {
-        let mirakurun_field = cx.new(|cx| SearchField::with_initial(mirakurun.to_owned(), "http://localhost:40772", cx));
-        let capture_dir_field = cx.new(|cx| SearchField::with_initial(capture_dir.to_owned(), "~/Pictures/marin", cx));
-        Self {
-            tab: SettingsTab::Connection,
-            mirakurun_field,
-            capture_dir_field,
-            connection_note: None,
-            capture_note: None,
-            plugin_forms: HashMap::new(),
-            install: InstallPanel::new(cx),
-        }
-    }
-
-    pub(crate) fn show_plugins_tab(&mut self) {
-        self.tab = SettingsTab::Plugins;
-    }
-
-    pub(crate) fn clear_plugin_forms(&mut self) {
-        self.plugin_forms.clear();
-    }
-}
+const SIDEBAR_W: f32 = 200.;
+const TITLE_BAR_H: f32 = 44.;
+const SIDEBAR_BG: u32 = 0x111217FF;
 
 const TIMESHIFT_PRESETS: &[(u32, &str)] = &[
     (512, "512 MB (約4分)"),
@@ -102,407 +118,269 @@ const TIMESHIFT_PRESETS: &[(u32, &str)] = &[
     (4096, "4 GB (約32分)"),
 ];
 
-const CAPTURE_WINDOW_PRESETS: &[(u32, &str)] = &[
-    (500, "±0.5秒"),
-    (1000, "±1.0秒"),
-    (2000, "±2.0秒"),
-    (3000, "±3.0秒"),
-];
-
-impl Marin {
-    pub fn open_settings(&mut self, cx: &mut Context<Self>) {
-        if self.settings_panel.is_some() {
-            return;
+impl SettingsWindow {
+    /// Opens the settings window, or brings the open one to the front.
+    pub fn open(marin: WeakEntity<Marin>, cx: &mut App) -> Option<WindowHandle<SettingsWindow>> {
+        if let Some(open) = cx.windows().into_iter().find_map(|w| w.downcast::<SettingsWindow>()) {
+            let _ = open.update(cx, |_, window, _| window.activate_window());
+            return Some(open);
         }
-        let mirakurun = prefs::get(cx).mirakurun.clone().or_else(|| self.live().map(|l| l.client.base().to_string())).unwrap_or_default();
-        let capture_dir = prefs::capture_dir(cx).display().to_string();
-        self.settings_panel = Some(SettingsPanel::new(&mirakurun, &capture_dir, cx));
-        self.channels_open = false;
-    }
-
-    pub fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_panel.take().is_some() {
-            window.focus(&self.focus, cx);
-        }
-    }
-
-    fn apply_connection_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(panel) = &self.settings_panel else { return };
-        let url_raw = panel.mirakurun_field.read(cx).query().trim().to_owned();
-
-        if url_raw.is_empty() {
-            prefs::edit(cx, |s| s.mirakurun = None);
-            if let Some(p) = &mut self.settings_panel {
-                p.connection_note = Some(("接続設定をクリアしました".into(), false));
+        let bounds = gpui::Bounds::centered(None, size(px(780.), px(560.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("設定".into()),
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(14.), px(16.))),
+            }),
+            window_min_size: Some(size(px(600.), px(420.))),
+            ..Default::default()
+        };
+        match cx.open_window(options, |window, cx| cx.new(|cx| SettingsWindow::new(marin, window, cx))) {
+            Ok(handle) => {
+                cx.activate(true);
+                println!("settings: open");
+                Some(handle)
             }
-            return;
-        }
-
-        let parsed = match BaseUrl::parse(&url_raw) {
-            Ok(url) => url,
             Err(e) => {
-                if let Some(p) = &mut self.settings_panel {
-                    p.connection_note = Some((format!("URLが不正です: {e}"), true));
+                eprintln!("marin: open settings window failed: {e}");
+                None
+            }
+        }
+    }
+
+    fn new(marin: WeakEntity<Marin>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let playing = marin.upgrade().and_then(|m| m.read(cx).live().map(|l| l.client.base().to_string()));
+        let mirakurun = prefs::get(cx).mirakurun.clone().or(playing).unwrap_or_default();
+        let mirakurun_field = cx.new(|cx| SearchField::with_initial(mirakurun, "http://localhost:40772", cx));
+        let ticker = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let alive = this.update(cx, |this, cx| {
+                    if this.category == Category::Playback {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
                 }
-                return;
             }
-        };
-
-        let needs_reconnect = should_reconnect(&parsed, self.live().map(|l| l.client.base()));
-        prefs::edit(cx, |s| s.mirakurun = Some(url_raw.clone()));
-
-        let note = if needs_reconnect {
-            match self.reconnect_mirakurun(&url_raw, window, cx) {
-                Ok(()) => ("Mirakurunに接続しました".into(), false),
-                Err(e) => (format!("接続エラー: {e}"), true),
-            }
-        } else {
-            ("設定を保存しました".into(), false)
-        };
-        if let Some(p) = &mut self.settings_panel {
-            p.connection_note = Some(note);
+        });
+        SettingsWindow {
+            category: Category::Connection,
+            focus,
+            marin,
+            mirakurun_field,
+            connection: Probe::Idle,
+            capture: CaptureFields::new(cx),
+            plugin_forms: HashMap::new(),
+            install: InstallPanel::new(cx),
+            _observers: [
+                cx.observe_global::<Prefs>(|_, cx| cx.notify()),
+                // Open forms show the settings of a host that is gone.
+                cx.observe_global::<Plugins>(|this, cx| {
+                    this.plugin_forms.clear();
+                    cx.notify();
+                }),
+            ],
+            _ticker: ticker,
         }
     }
 
-    fn apply_capture_dir(&mut self, cx: &mut Context<Self>) {
-        let Some(panel) = &self.settings_panel else { return };
-        let dir_raw = panel.capture_dir_field.read(cx).query().trim().to_owned();
-
-        let dir = (!dir_raw.is_empty()).then(|| PathBuf::from(&dir_raw));
-        prefs::edit(cx, |s| s.capture_dir = dir);
-        if let Some(p) = &mut self.settings_panel {
-            p.capture_note = Some(("保存先を保存しました".into(), false));
+    pub(crate) fn show(&mut self, category: Category, cx: &mut Context<Self>) {
+        if self.category != category {
+            self.category = category;
+            println!("settings: category {category:?}");
+            cx.notify();
         }
     }
 
-    fn pick_capture_dir(&mut self, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("キャプチャ保存先フォルダを選択".into()),
+    /// Tests the URL in the field and saves it once it answers; the player then switches to it.
+    /// An empty field forgets the saved Mirakurun.
+    fn apply_connection(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.connection, Probe::Running) {
+            return;
+        }
+        let url = self.mirakurun_field.read(cx).query().trim().to_owned();
+        if url.is_empty() {
+            prefs::edit(cx, |s| s.mirakurun = None);
+            self.connection = Probe::Done(Ok("接続設定をクリアしました".into()));
+            return;
+        }
+        if let Err(e) = BaseUrl::parse(&url) {
+            self.connection = Probe::Done(Err(format!("URLが不正です: {e}")));
+            return;
+        }
+        self.connection = Probe::Running;
+        let probe = cx.background_executor().spawn({
+            let url = url.clone();
+            async move { crate::probe_mirakurun(&url) }
         });
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = receiver.await else { return };
-            let Some(path) = paths.into_iter().next() else { return };
+            let result = probe.await;
             let _ = this.update(cx, |this, cx| {
-                if let Some(panel) = &this.settings_panel {
-                    let display = path.display().to_string();
-                    panel.capture_dir_field.update(cx, |field, cx| field.set_text(display, cx));
-                }
-                prefs::edit(cx, |s| s.capture_dir = Some(path));
-                if let Some(panel) = &mut this.settings_panel {
-                    panel.capture_note = Some(("保存先を保存しました".into(), false));
-                }
+                this.connection = Probe::Done(match result {
+                    Ok(services) => {
+                        prefs::edit(cx, |s| s.mirakurun = Some(url));
+                        Ok(format!("接続しました（テレビ {services} サービス）"))
+                    }
+                    Err(e) => Err(format!("接続エラー: {e}")),
+                });
                 cx.notify();
             });
         })
         .detach();
     }
 
-    pub fn render_settings(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let panel = self.settings_panel.as_ref()?;
-        let active_tab = panel.tab;
-
-        let tab_bar = theme::segmented([
-            (
-                div().id("settings-tab-connection").on_click(cx.listener(|this, _, _, _| {
-                    if let Some(p) = &mut this.settings_panel {
-                        p.tab = SettingsTab::Connection;
-                    }
-                })).child("接続"),
-                active_tab == SettingsTab::Connection,
-            ),
-            (
-                div().id("settings-tab-playback").on_click(cx.listener(|this, _, _, _| {
-                    if let Some(p) = &mut this.settings_panel {
-                        p.tab = SettingsTab::Playback;
-                    }
-                })).child("再生・タイムシフト"),
-                active_tab == SettingsTab::Playback,
-            ),
-            (
-                div().id("settings-tab-capture").on_click(cx.listener(|this, _, _, _| {
-                    if let Some(p) = &mut this.settings_panel {
-                        p.tab = SettingsTab::Capture;
-                    }
-                })).child("キャプチャ"),
-                active_tab == SettingsTab::Capture,
-            ),
-            (
-                div().id("settings-tab-plugins").on_click(cx.listener(|this, _, _, _| {
-                    if let Some(p) = &mut this.settings_panel {
-                        p.tab = SettingsTab::Plugins;
-                    }
-                })).child("プラグイン"),
-                active_tab == SettingsTab::Plugins,
-            ),
-        ]);
-
-        let tab_content = match active_tab {
-            SettingsTab::Connection => self.render_connection_tab(panel, cx),
-            SettingsTab::Playback => self.render_playback_tab(cx),
-            SettingsTab::Capture => self.render_capture_tab(panel, cx),
-            SettingsTab::Plugins => self.render_plugins_section(cx),
-        };
-
-        let modal = theme::panel()
-            .id("settings-modal")
-            .w(px(600.))
-            .max_h(px(520.))
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let items = Category::ALL.into_iter().map(|category| {
+            let on = category == self.category;
+            div()
+                .id(("settings-category", category as usize))
+                .h(px(32.))
+                .px(px(10.))
+                .rounded(px(R_SM))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.))
+                .cursor_pointer()
+                .text_size(px(BODY))
+                .when(on, |d| d.bg(theme::c(FILL_ACTIVE)).text_color(theme::c(TEXT)).font_weight(FontWeight::MEDIUM))
+                .when(!on, |d| d.text_color(theme::c(TEXT_2)).hover(|d| d.bg(theme::c(FILL_HOVER)).text_color(theme::c(TEXT))))
+                .on_click(cx.listener(move |this, _, _, cx| this.show(category, cx)))
+                .child(theme::icon(category.icon(), 15., if on { ACCENT } else { TEXT_2 }))
+                .child(category.label())
+        });
+        div()
+            .w(px(SIDEBAR_W))
+            .flex_none()
+            .h_full()
+            .p(px(8.))
+            .bg(theme::c(SIDEBAR_BG))
+            .border_r_1()
+            .border_color(theme::c(BORDER))
             .flex()
             .flex_col()
-            .overflow_hidden()
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .drag_over::<ExternalPaths>(|style, _, _, _| style.border_color(theme::c(theme::ACCENT)))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                cx.stop_propagation();
-                this.install_dropped(paths.paths(), cx);
-            }))
-            // Header
-            .child(
-                div()
-                    .flex_none()
-                    .h(px(52.))
-                    .px(px(20.))
-                    .border_b_1()
-                    .border_color(theme::c(BORDER))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(theme::icon(Icon::Settings, 18., TEXT))
-                            .child(div().text_size(px(TITLE)).font_weight(FontWeight::SEMIBOLD).child("設定")),
-                    )
-                    .child(theme::icon_button("settings-close", Icon::Close, 30.).on_click(cx.listener(|this, _, window, cx| {
-                        this.close_settings(window, cx);
-                    }))),
-            )
-            // Tabs
-            .child(
-                div()
-                    .flex_none()
-                    .px(px(20.))
-                    .py(px(10.))
-                    .border_b_1()
-                    .border_color(theme::c(BORDER))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .child(tab_bar),
-            )
-            // Body
-            .child(
-                div()
-                    .id("settings-body")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p(px(20.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.))
-                    .child(tab_content),
-            );
-
-        Some(
-            div()
-                .id("settings-backdrop")
-                .absolute()
-                .inset_0()
-                .bg(theme::c(0x00000088))
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, window, cx| {
-                    this.close_settings(window, cx);
-                }))
-                .child(modal)
-                .into_any_element(),
-        )
+            .gap(px(2.))
+            .children(items)
     }
 
-    fn render_connection_tab(&self, panel: &SettingsPanel, cx: &mut Context<Self>) -> gpui::Div {
-        let mirakurun_field = panel.mirakurun_field.clone();
-        let note_el = panel.connection_note.as_ref().map(|(msg, is_err)| {
-            div()
-                .text_size(px(SMALL))
-                .text_color(theme::c(if *is_err { WARN } else { theme::ACCENT }))
-                .child(SharedString::from(msg.clone()))
-        });
-
+    fn render_connection(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let running = matches!(self.connection, Probe::Running);
         div()
             .flex()
             .flex_col()
-            .gap(px(14.))
-            .child(theme::section_label("Mirakurun 接続"))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(div().text_size(px(SMALL)).text_color(theme::c(TEXT_2)).child("Mirakurun URL"))
-                    .child(mirakurun_field),
-            )
+            .gap(px(8.))
+            .child(prefs_ui::label("Mirakurun URL"))
+            .child(self.mirakurun_field.clone())
             .child(
                 div()
                     .flex()
                     .flex_row()
-                    .items_center()
+                    .items_start()
                     .justify_between()
-                    .gap(px(8.))
-                    .child(div().flex_1().children(note_el))
-                    .child(theme::button("settings-connection-apply", "接続を適用", Some(Icon::Check), true).on_click(
-                        cx.listener(|this, _, window, cx| this.apply_connection_settings(window, cx)),
-                    )),
+                    .gap(px(12.))
+                    .child(div().flex_1().min_w_0().pt(px(8.)).children(prefs_ui::probe_note(&self.connection)))
+                    .child(
+                        theme::button("settings-connection-apply", "接続を適用", Some(Icon::Check), true)
+                            .when(running, |d| d.opacity(0.5))
+                            .on_click(cx.listener(|this, _, _, cx| this.apply_connection(cx))),
+                    ),
             )
+            .child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).child("接続を確認してから保存し、プレーヤーをこの Mirakurun に切り替えます。"))
     }
 
-    fn render_playback_tab(&self, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_playback(&self, cx: &App) -> gpui::Div {
         let selected_mb = prefs::get(cx).clamped_timeshift_buffer_mb();
         let buffer_control = theme::segmented(TIMESHIFT_PRESETS.iter().map(|&(mb, label)| {
             (
-                div()
-                    .id(("ts-buf", usize::try_from(mb).unwrap_or(0)))
-                    .on_click(cx.listener(move |_, _, _, cx| prefs::edit(cx, |s| s.timeshift_buffer_mb = mb)))
-                    .child(label),
+                div().id(("ts-buf", mb as usize)).on_click(move |_, _, cx: &mut App| prefs::edit(cx, |s| s.timeshift_buffer_mb = mb)).child(label),
                 selected_mb == mb,
             )
         }));
-
-        let retained_info = self.current_timeline().map(|timeline| {
+        let retained = self.marin.upgrade().and_then(|marin| {
+            let marin = marin.read(cx);
+            let timeline = marin.current_timeline()?;
             let retained_secs = ((timeline.live - timeline.oldest).max(0) / timeshift::SECOND) as u64;
-            let active_mb = self
-                .tuned
-                .as_ref()
-                .map(|t| (t.buffer.capacity() / (1 << 20)) as u32)
-                .unwrap_or(selected_mb);
-            let max_est_min = (active_mb / 128).max(1);
-            div()
-                .p(px(10.))
-                .rounded(px(R_SM))
-                .bg(theme::c(FILL))
-                .border_1()
-                .border_color(theme::c(BORDER))
-                .text_size(px(SMALL))
-                .text_color(theme::c(TEXT_2))
-                .child(format!(
-                    "現在の遡及可能時間: {} / 最大目安 約{}分",
-                    format_duration_ja(retained_secs),
-                    max_est_min
-                ))
+            let active_mb = marin.tuned.as_ref().map(|t| (t.buffer.capacity() / (1 << 20)) as u32).unwrap_or(selected_mb);
+            Some(format!("現在の遡及可能時間: {} / 最大目安 約{}分", format_duration_ja(retained_secs), (active_mb / 128).max(1)))
         });
-
         div()
             .flex()
             .flex_col()
-            .gap(px(14.))
-            .child(theme::section_label("タイムシフトバッファ"))
-            .child(
+            .gap(px(8.))
+            .child(prefs_ui::label("タイムシフトバッファ容量"))
+            .child(div().flex().flex_row().child(buffer_control))
+            .child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).child("次回選局から反映されます"))
+            .children(retained.map(|text| {
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(div().text_size(px(SMALL)).text_color(theme::c(TEXT_2)).child("バッファ容量"))
-                    .child(div().flex().flex_row().child(buffer_control))
-                    .child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).child("次回選局から反映されます")),
-            )
-            .children(retained_info)
+                    .mt(px(8.))
+                    .p(px(10.))
+                    .rounded(px(R_SM))
+                    .bg(theme::c(FILL))
+                    .border_1()
+                    .border_color(theme::c(BORDER))
+                    .text_size(px(SMALL))
+                    .text_color(theme::c(TEXT_2))
+                    .child(text)
+            }))
     }
+}
 
-    fn render_capture_tab(&self, panel: &SettingsPanel, cx: &mut Context<Self>) -> gpui::Div {
-        let format = prefs::get(cx).format;
-        let window_ms = prefs::get(cx).clamped_capture_window_ms();
-        let capture_dir_field = panel.capture_dir_field.clone();
-        let note_el = panel.capture_note.as_ref().map(|(msg, is_err)| {
-            div()
-                .text_size(px(SMALL))
-                .text_color(theme::c(if *is_err { WARN } else { theme::ACCENT }))
-                .child(SharedString::from(msg.clone()))
-        });
-
-        let format_control = theme::segmented([
-            (
-                div().id("fmt-png").on_click(cx.listener(|_, _, _, cx| prefs::edit(cx, |s| s.format = Format::Png))).child("PNG"),
-                format == Format::Png,
-            ),
-            (
-                div().id("fmt-jpeg").on_click(cx.listener(|_, _, _, cx| prefs::edit(cx, |s| s.format = Format::Jpeg))).child("JPEG"),
-                format == Format::Jpeg,
-            ),
-        ]);
-
-        let window_control = theme::segmented(CAPTURE_WINDOW_PRESETS.iter().map(|&(ms, label)| {
-            (
-                div()
-                    .id(("cap-win", usize::try_from(ms).unwrap_or(0)))
-                    .on_click(cx.listener(move |_, _, _, cx| prefs::edit(cx, |s| s.capture_window_ms = ms)))
-                    .child(label),
-                window_ms == ms,
-            )
-        }));
-
+impl Render for SettingsWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = match self.category {
+            Category::Connection => self.render_connection(cx),
+            Category::Playback => self.render_playback(cx),
+            Category::Capture => prefs_ui::capture_section(&self.capture, cx),
+            Category::Plugins => self.render_plugins_section(cx),
+        };
+        let title = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(theme::icon(Icon::Settings, 15., TEXT_2))
+            .child(div().text_size(px(BODY)).font_weight(FontWeight::SEMIBOLD).child("設定"));
         div()
+            .id("settings-root")
+            .size_full()
             .flex()
             .flex_col()
-            .gap(px(16.))
-            .child(theme::section_label("キャプチャ"))
+            .bg(theme::c(0x16171CFF))
+            .text_color(theme::c(TEXT))
+            .track_focus(&self.focus)
+            .key_context("SettingsWindow")
+            .on_action(cx.listener(|_, _: &CloseSettings, window, _| window.remove_window()))
+            .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(theme::c(0x182230FF)))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.install_dropped(paths.paths(), cx)))
+            .child(theme::title_bar("settings-title-bar", window, None, title, None).h(px(TITLE_BAR_H)).bg(theme::c(SIDEBAR_BG)).border_b_1().border_color(theme::c(BORDER)))
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_size(px(SMALL)).text_color(theme::c(TEXT_2)).child("保存形式"))
-                    .child(format_control),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_size(px(SMALL)).text_color(theme::c(TEXT_2)).child("前後デコード範囲"))
-                    .child(window_control),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(div().text_size(px(SMALL)).text_color(theme::c(TEXT_2)).child("キャプチャ保存先"))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(div().flex_1().min_w_0().child(capture_dir_field))
-                            .child(theme::button("capture-dir-browse", "参照...", None, false).on_click(
-                                cx.listener(|this, _, _, cx| this.pick_capture_dir(cx)),
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(div().flex_1().children(note_el))
-                    .child(theme::button("capture-dir-apply", "保存先を適用", Some(Icon::Check), true).on_click(
-                        cx.listener(|this, _, _, cx| this.apply_capture_dir(cx)),
-                    )),
+                div().flex_1().min_h_0().flex().flex_row().child(self.render_sidebar(cx)).child(
+                    div()
+                        .id("settings-page")
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .overflow_y_scroll()
+                        .px(px(28.))
+                        .py(px(24.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(18.))
+                        .child(div().text_size(px(TITLE)).font_weight(FontWeight::SEMIBOLD).child(self.category.label()))
+                        .child(page),
+                ),
             )
     }
+}
 
+impl SettingsWindow {
     fn render_plugins_section(&self, cx: &mut Context<Self>) -> gpui::Div {
         let dir_text = cx.global::<Plugins>().dir().display().to_string();
         let header = div()
@@ -518,7 +396,7 @@ impl Marin {
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    .child(theme::section_label("プラグイン"))
+                    .child(prefs_ui::label("プラグインフォルダ"))
                     .child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).truncate().child(dir_text)),
             )
             .child(
@@ -532,18 +410,10 @@ impl Marin {
                         theme::button("plugins-open-folder", "フォルダを開く", Some(Icon::FolderOpen), false)
                             .on_click(cx.listener(|this, _, _, cx| this.open_plugins_folder(cx))),
                     )
-                    .child(theme::button("plugins-reload", "再読み込み", Some(Icon::Back), false).on_click(cx.listener(|this, _, _, cx| {
-                        plugins::reload(cx);
-                        if let Some(panel) = &mut this.settings_panel {
-                            panel.plugin_forms.clear();
-                        }
-                    }))),
+                    .child(theme::button("plugins-reload", "再読み込み", Some(Icon::Back), false).on_click(|_, _, cx: &mut App| plugins::reload(cx))),
             );
 
-        let mut body = div().flex().flex_col().gap(px(12.)).child(header);
-        if let Some(panel) = &self.settings_panel {
-            body = body.child(self.render_install_card(&panel.install, cx));
-        }
+        let mut body = div().flex().flex_col().gap(px(12.)).child(header).child(self.render_install_card(cx));
 
         let loaded = match cx.global::<Plugins>() {
             Plugins::Loading { .. } => None,
@@ -617,11 +487,7 @@ impl Marin {
     }
 
     fn toggle_plugin_settings(&mut self, id: PluginId, fields: Vec<SchemaField>, cx: &mut Context<Self>) {
-        let already_open = self.settings_panel.as_ref().is_some_and(|p| p.plugin_forms.contains_key(&id));
-        if already_open {
-            if let Some(panel) = &mut self.settings_panel {
-                panel.plugin_forms.remove(&id);
-            }
+        if self.plugin_forms.remove(&id).is_some() {
             return;
         }
         let current = plugins::host(cx).and_then(|h| h.settings(&id).ok());
@@ -638,9 +504,7 @@ impl Marin {
                 FieldType::Boolean => PluginFieldInput::Bool(initial_bool_value(field, current_obj)),
             })
             .collect();
-        if let Some(panel) = &mut self.settings_panel {
-            panel.plugin_forms.insert(id, PluginSettingsForm { fields, inputs, note: None });
-        }
+        self.plugin_forms.insert(id, PluginSettingsForm { fields, inputs, note: None });
     }
 
     fn pick_plugin_file(&mut self, id: PluginId, field_index: usize, cx: &mut Context<Self>) {
@@ -658,9 +522,7 @@ impl Marin {
                 .spawn(async move { std::fs::read(&path).map(|bytes| base64_encode(&bytes)) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if let Some(panel) = &mut this.settings_panel
-                    && let Some(form) = panel.plugin_forms.get_mut(&id)
-                {
+                if let Some(form) = this.plugin_forms.get_mut(&id) {
                     match result {
                         Ok(encoded) => {
                             if let Some(PluginFieldInput::FileBase64(val)) = form.inputs.get_mut(field_index) {
@@ -680,8 +542,7 @@ impl Marin {
     }
 
     fn clear_plugin_file(&mut self, id: &PluginId, field_index: usize) {
-        let Some(panel) = &mut self.settings_panel else { return };
-        let Some(form) = panel.plugin_forms.get_mut(id) else { return };
+        let Some(form) = self.plugin_forms.get_mut(id) else { return };
         if let Some(PluginFieldInput::FileBase64(val)) = form.inputs.get_mut(field_index) {
             val.clear();
             form.note = None;
@@ -689,8 +550,7 @@ impl Marin {
     }
 
     fn toggle_plugin_bool(&mut self, id: &PluginId, field_index: usize) {
-        let Some(panel) = &mut self.settings_panel else { return };
-        let Some(form) = panel.plugin_forms.get_mut(id) else { return };
+        let Some(form) = self.plugin_forms.get_mut(id) else { return };
         if let Some(PluginFieldInput::Bool(b)) = form.inputs.get_mut(field_index) {
             *b = !*b;
             form.note = None;
@@ -698,8 +558,7 @@ impl Marin {
     }
 
     fn save_plugin_settings(&mut self, id: &PluginId, cx: &mut Context<Self>) {
-        let Some(panel) = &self.settings_panel else { return };
-        let Some(form) = panel.plugin_forms.get(id) else { return };
+        let Some(form) = self.plugin_forms.get(id) else { return };
         let fields = form.fields.clone();
         let values: Vec<FieldInputValue> = form
             .inputs
@@ -721,9 +580,7 @@ impl Marin {
             None => Err("プラグインホストが準備できていません".into()),
         };
 
-        if let Some(panel) = &mut self.settings_panel
-            && let Some(form) = panel.plugin_forms.get_mut(id)
-        {
+        if let Some(form) = self.plugin_forms.get_mut(id) {
             form.note = Some(match result {
                 Ok(()) => ("設定を保存しました".into(), false),
                 Err(e) => (e, true),
@@ -743,7 +600,7 @@ impl Marin {
         let active_list = plugins::steps(&prefs::get(cx).pipeline, manifest.world).to_vec();
         let schema_fields = manifest.settings_schema.as_ref().map(parse_schema_fields).unwrap_or_default();
         let has_settings = !schema_fields.is_empty();
-        let expanded_form = self.settings_panel.as_ref().and_then(|p| p.plugin_forms.get(&manifest.id));
+        let expanded_form = self.plugin_forms.get(&manifest.id);
         let is_expanded = expanded_form.is_some();
 
         let ext_rows: Vec<_> = manifest.extensions.iter().enumerate().map(|(ei, ext)| {
@@ -1001,10 +858,6 @@ fn permission_badges(p: &Permissions) -> Vec<gpui::Div> {
         out.push(badge(Icon::Info, "番組情報".into()));
     }
     out
-}
-
-fn should_reconnect(parsed: &BaseUrl, active: Option<&BaseUrl>) -> bool {
-    active != Some(parsed)
 }
 
 fn format_duration_ja(secs: u64) -> String {
@@ -1374,16 +1227,6 @@ mod tests {
         assert_eq!(base64_decoded_len("Zm9v"), 3);
         assert_eq!(format_byte_size(512), "512 B");
         assert_eq!(format_byte_size(12_698), "12.4 KiB");
-    }
-
-    #[test]
-    fn should_reconnect_compares_against_active_base_url() {
-        let a = BaseUrl::parse("http://localhost:40772").unwrap();
-        let a_slash = BaseUrl::parse("http://localhost:40772/api/").unwrap();
-        let b = BaseUrl::parse("http://192.168.0.10:40772").unwrap();
-        assert!(!should_reconnect(&a, Some(&a_slash)));
-        assert!(should_reconnect(&b, Some(&a)));
-        assert!(should_reconnect(&a, None));
     }
 
     #[test]

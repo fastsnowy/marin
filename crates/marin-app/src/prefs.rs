@@ -32,6 +32,11 @@ pub fn capture_dir(cx: &App) -> PathBuf {
     resolve_capture_dir(prefs.out_override.as_ref(), prefs.settings.capture_dir.as_ref())
 }
 
+/// Whether `--out` decides the capture folder for this run.
+pub fn capture_dir_overridden(cx: &App) -> bool {
+    cx.global::<Prefs>().out_override.is_some()
+}
+
 fn resolve_capture_dir(out_override: Option<&PathBuf>, saved: Option<&PathBuf>) -> PathBuf {
     out_override.or(saved).cloned().unwrap_or_else(marin_capture::default_dir)
 }
