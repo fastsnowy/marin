@@ -89,7 +89,7 @@ fn packet_time(packet: &Packet, time_base: Rational) -> Option<Pts90k> {
 }
 
 /// Reads the next packet. `None` at the end of the input, on cancel, or on an I/O error.
-fn read_packet(input: &mut format::context::Input) -> Option<Packet> {
+pub(crate) fn read_packet(input: &mut format::context::Input) -> Option<Packet> {
     loop {
         let mut packet = Packet::empty();
         match packet.read(input) {
@@ -233,7 +233,7 @@ impl DemuxState {
         &mut self,
         input: &format::context::Input,
         audio: &mut AudioInput,
-        resampler: &mut Option<ffmpeg::software::resampling::Context>,
+        resampler: &mut Option<AudioResampler>,
         audio_continuity: &mut Continuity,
     ) {
         if let Some(v) = self.tracks.video_for(self.selection.video) {
@@ -277,6 +277,7 @@ pub(crate) fn caption_epoch(audio_epoch: u32, last_audio: Option<Pts90k>, pts: P
 
 /// Audio and video jump back at different packets, so each stream counts its own epochs. A jump
 /// shifts every stream of a program, so the counts agree once both have crossed it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_demux<T>(
     mut input: format::context::Input,
     pmt: Arc<PmtWatch>,
@@ -284,6 +285,7 @@ pub(crate) fn run_demux<T>(
     initial_selection: Selection,
     video: (usize, Rational),
     mut audio: AudioInput,
+    mut prefetched: VecDeque<Packet>,
     shared: Arc<Shared<T>>,
 ) {
     let mut state = DemuxState {
@@ -300,7 +302,7 @@ pub(crate) fn run_demux<T>(
     };
     state.sync_captions(&input);
 
-    let mut resampler = None;
+    let mut resampler: Option<AudioResampler> = None;
     let (mut video_continuity, mut audio_continuity) = (Continuity::default(), Continuity::default());
     let mut audio_epoch = 0;
     let audio_low = || shared.audio.queued_ms() < AUDIO_AHEAD_MS;
@@ -316,7 +318,7 @@ pub(crate) fn run_demux<T>(
             state.apply_selection(&input, &mut audio, &mut resampler, &mut audio_continuity);
         }
 
-        let Some(packet) = read_packet(&mut input) else { break };
+        let Some(packet) = prefetched.pop_front().or_else(|| read_packet(&mut input)) else { break };
 
         if state.refresh_tracks(&input, &pmt, &shared, false) {
             state.apply_selection(&input, &mut audio, &mut resampler, &mut audio_continuity);
@@ -385,7 +387,17 @@ pub(crate) fn run_demux<T>(
     shared.packets.finish();
 }
 
-fn decode_audio<T>(audio: &mut AudioInput, epoch: u32, packet: &Packet, resampler: &mut Option<ffmpeg::software::resampling::Context>, shared: &Shared<T>) {
+/// Resampler paired with the input audio format it was created for, so broadcast transitions
+/// (such as 5.1ch programme to 2.0ch commercial breaks) rebuild the resampler cleanly instead of
+/// failing and stalling the audio clock.
+struct AudioResampler {
+    in_format: format::Sample,
+    in_layout: ChannelLayout,
+    in_rate: u32,
+    ctx: ffmpeg::software::resampling::Context,
+}
+
+fn decode_audio<T>(audio: &mut AudioInput, epoch: u32, packet: &Packet, resampler: &mut Option<AudioResampler>, shared: &Shared<T>) {
     if audio.decoder.send_packet(packet).is_err() {
         return;
     }
@@ -397,18 +409,28 @@ fn decode_audio<T>(audio: &mut AudioInput, epoch: u32, packet: &Packet, resample
         // A PES that carries several AAC frames stamps only the first; the rest follow it.
         let Some(pts) = decoded.timestamp().map(|ts| to_pts90k(ts, audio.time_base)).or(audio.next) else { continue };
         audio.next = Some(pts.add_ticks(decoded.samples() as i64 * Pts90k::HZ as i64 / decoded.rate().max(1) as i64));
-        if resampler.is_none() {
-            let layout = if decoded.channel_layout().is_empty() { ChannelLayout::default(decoded.channels() as i32) } else { decoded.channel_layout() };
-            match ffmpeg::software::resampling::Context::get(decoded.format(), layout, decoded.rate(), out_format, out_layout, out.rate) {
-                Ok(r) => *resampler = Some(r),
+        let in_format = decoded.format();
+        let in_layout = if decoded.channel_layout().is_empty() {
+            ChannelLayout::default(decoded.channels() as i32)
+        } else {
+            decoded.channel_layout()
+        };
+        let in_rate = decoded.rate();
+        let needs_rebuild = resampler
+            .as_ref()
+            .is_none_or(|r| r.in_format != in_format || r.in_layout != in_layout || r.in_rate != in_rate);
+        if needs_rebuild {
+            match ffmpeg::software::resampling::Context::get(in_format, in_layout, in_rate, out_format, out_layout, out.rate) {
+                Ok(ctx) => *resampler = Some(AudioResampler { in_format, in_layout, in_rate, ctx }),
                 Err(e) => {
                     eprintln!("marin-media: audio resampler: {e}");
+                    *resampler = None;
                     return;
                 }
             }
         }
-        let r = resampler.as_mut().expect("resampler set above");
-        let capacity = decoded.samples() * out.rate as usize / decoded.rate().max(1) as usize + 256;
+        let r = &mut resampler.as_mut().expect("resampler set above").ctx;
+        let capacity = decoded.samples() * out.rate as usize / in_rate.max(1) as usize + 256;
         let mut resampled = frame::Audio::new(out_format, capacity, out_layout);
         if r.run(&decoded, &mut resampled).is_err() {
             continue;
@@ -608,11 +630,30 @@ fn deliver<T>(present: &mut impl FnMut(VideoFrame) -> T, shared: &Shared<T>, epo
 
 /// Decodes the video of `input` through a [`FieldDecoder`], restarting it at each jump back.
 pub(crate) fn decode_video(mut input: format::context::Input, mut out: impl FnMut(VideoFrame) -> bool) -> Result<(), ffmpeg::Error> {
-    let video = select_video(&input)?;
+    let mut prefetched = VecDeque::new();
+    let video = match select_video(&input) {
+        Ok(v) => v,
+        Err(ffmpeg::Error::StreamNotFound) => {
+            let mut found = None;
+            for _ in 0..crate::MAX_INITIAL_TRACK_PACKETS {
+                let Some(packet) = read_packet(&mut input) else { break };
+                if prefetched.len() == crate::MAX_PREFETCHED_PACKETS {
+                    prefetched.pop_front();
+                }
+                prefetched.push_back(packet);
+                if let Ok(v) = select_video(&input) {
+                    found = Some(v);
+                    break;
+                }
+            }
+            found.ok_or(ffmpeg::Error::StreamNotFound)?
+        }
+        Err(e) => return Err(e),
+    };
     let (index, time_base) = (video.index, video.time_base);
     let mut fields = FieldDecoder::new(video);
     let mut continuity = Continuity::default();
-    while let Some(packet) = read_packet(&mut input) {
+    while let Some(packet) = prefetched.pop_front().or_else(|| read_packet(&mut input)) {
         if packet.stream() != index {
             continue;
         }

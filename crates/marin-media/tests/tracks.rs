@@ -134,3 +134,42 @@ fn pmt_update_adds_a_late_audio_track_mid_playback() {
     }
     assert!(saw_two_audio, "late audio track 0x103 never appeared after PMT update");
 }
+
+/// Simulates a live Mirakurun stream right after tuner lock whose opening bytes contain only
+/// null/padding TS packets before the first PAT/PMT arrives. `Player::open` must read ahead
+/// instead of failing immediately with `StreamNotFound`.
+#[test]
+fn opens_stream_when_pat_and_pmt_arrive_after_leading_padding() {
+    use std::io::Read;
+
+    let mut null_packet = [0xFFu8; 188];
+    null_packet[0] = 0x47;
+    null_packet[1] = 0x1F;
+    null_packet[2] = 0xFF;
+    null_packet[3] = 0x10;
+    let padding: Vec<u8> = null_packet.iter().copied().cycle().take(188 * 1000).collect();
+    let file = File::open(fixture("tracks.ts")).unwrap();
+    let chained = std::io::Cursor::new(padding).chain(file);
+
+    let player = match Player::open(chained, Startup::new(Instant::now()), Selection::default(), |frame| (frame.width, frame.height)) {
+        Ok(player) => {
+            player.set_volume(0.0);
+            player
+        }
+        Err(marin_media::Error::Audio(msg)) => {
+            eprintln!("skipping playback test (no audio device: {msg})");
+            return;
+        }
+        Err(e) => panic!("Player::open failed with leading padding: {e}"),
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut first_size = None;
+    while Instant::now() < deadline && first_size.is_none() {
+        if let Some(due) = player.frame_for_display() {
+            first_size = Some(due.frame);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(first_size, Some((1440, 1080)));
+}

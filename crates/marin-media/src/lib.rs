@@ -20,6 +20,7 @@ mod startup;
 mod sync;
 mod tracks;
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Read};
 use std::ptr;
@@ -42,6 +43,13 @@ use output::{AudioQueue, Output};
 use pipeline::{FieldDecoder, PacketQueue, VideoThread};
 use sync::{Clock, FrameQueue};
 use tracks::Known;
+
+/// Maximum packets read while waiting for a late PAT/PMT to declare video and audio streams on
+/// live non-seekable inputs (e.g. right after Mirakurun locks a tuner).
+const MAX_INITIAL_TRACK_PACKETS: usize = 4096;
+/// Maximum packets kept from initial track discovery to replay into the demux thread so the
+/// first keyframe and accompanying audio are never lost.
+const MAX_PREFETCHED_PACKETS: usize = 512;
 
 /// Deinterlaced frames held ahead of the clock (133 ms at 59.94p).
 const FRAME_QUEUE: usize = 8;
@@ -163,8 +171,8 @@ impl<T: Send + 'static> Player<T> {
         ffmpeg::init()?;
         let stop = Arc::new(AtomicBool::new(false));
         let pmt = Arc::new(PmtWatch::default());
-        let input = open_input(input, stop.clone(), Some(&startup), Some(pmt.clone()))?;
-        let tracks = Tracks::read(&input, pmt.latest().as_ref(), &Known::default());
+        let mut input = open_input(input, stop.clone(), Some(&startup), Some(pmt.clone()))?;
+        let (tracks, prefetched) = discover_initial_tracks(&mut input, &pmt, selection, &stop)?;
         let video_idx = tracks.video_for(selection.video).map(|t| t.index).ok_or(ffmpeg::Error::StreamNotFound)?;
         let audio_idx = tracks.audio_for(selection.audio).map(|t| t.index).ok_or(ffmpeg::Error::StreamNotFound)?;
         let video = pipeline::open_video(&input, video_idx)?;
@@ -192,7 +200,7 @@ impl<T: Send + 'static> Player<T> {
             let shared = shared.clone();
             std::thread::Builder::new()
                 .name("marin-demux".into())
-                .spawn(move || pipeline::run_demux(input, pmt, tracks, selection, video_stream, audio, shared))?
+                .spawn(move || pipeline::run_demux(input, pmt, tracks, selection, video_stream, audio, prefetched, shared))?
         };
         let decode = {
             let thread = VideoThread { fields: FieldDecoder::new(video), present, shared: shared.clone() };
@@ -280,6 +288,53 @@ impl<T> Player<T> {
             output_latency_us: c.latency_us.load(Ordering::Relaxed),
         }
     }
+}
+
+/// Ensures both a video and an audio stream have been registered by FFmpeg's MPEG-TS demuxer.
+///
+/// On non-seekable live streams (such as Mirakurun right after tuner lock), `avformat_open_input`
+/// may identify MPEG-TS from sync bytes before the first PAT/PMT has arrived or been processed
+/// into `AVStream` entries. Reading ahead until both tracks appear avoids an immediate
+/// `StreamNotFound` failure while keeping the packets read so no initial keyframe is dropped.
+fn discover_initial_tracks(
+    input: &mut ffmpeg::format::context::Input,
+    pmt: &PmtWatch,
+    selection: Selection,
+    stop: &AtomicBool,
+) -> Result<(Tracks, VecDeque<ffmpeg::Packet>), ffmpeg::Error> {
+    let known = Known::default();
+    let has_both = |tracks: &Tracks| tracks.video_for(selection.video).is_some() && tracks.audio_for(selection.audio).is_some();
+
+    let mut tracks = Tracks::read(input, pmt.latest().as_ref(), &known);
+    let mut prefetched = VecDeque::new();
+    if has_both(&tracks) {
+        return Ok((tracks, prefetched));
+    }
+
+    for _ in 0..MAX_INITIAL_TRACK_PACKETS {
+        if stop.load(Ordering::Acquire) {
+            return Err(ffmpeg::Error::Exit);
+        }
+        let Some(packet) = pipeline::read_packet(input) else { break };
+        if prefetched.len() == MAX_PREFETCHED_PACKETS {
+            prefetched.pop_front();
+        }
+        prefetched.push_back(packet);
+        tracks = Tracks::read(input, pmt.latest().as_ref(), &known);
+        if has_both(&tracks) {
+            return Ok((tracks, prefetched));
+        }
+    }
+
+    // If `Counted::read` observed a newer PMT in AVIO lookahead before FFmpeg materialized all
+    // streams for it, fall back to unfiltered streams already present in `input`.
+    if !has_both(&tracks) {
+        let fallback = Tracks::read(input, None, &known);
+        if has_both(&fallback) {
+            return Ok((fallback, prefetched));
+        }
+    }
+    Ok((tracks, prefetched))
 }
 
 /// Decodes the video of an MPEG-TS byte stream to the frames playback would show: the same
