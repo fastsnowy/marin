@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Drives the capture picker in the release marin binary, from the fixture file and from a fake
 # Mirakurun looping it, and checks the saved frame is the right one:
-#   1. C opens a session whose selected field has the PTS that was on screen,
+#   1. C opens a session whose selected field has the PTS that was on screen. Live presses C 13 s in,
+#      past the fake's 10 s loop point, so the buffer holds that PTS twice,
 #   2. PgDn, PgUp, Right, Right, Left net one field forward; Enter saves and copies; Esc resumes,
 #   3. the PNG is 1920x1080 (sips) with an iTXt "marin" JSON whose pts90k is that field,
 #   4. its pixels are that field: against ffmpeg's bwdif=mode=send_field output for fields n-2..n+2,
@@ -62,14 +63,14 @@ sys.exit(1)
 EOF
 }
 
-# check_source <name> <marin args...>
+# check_source <name> <seconds before C> <marin args...>
 check_source() {
-  local name=$1; shift
+  local name=$1 delay=$2; shift 2
   local log="$out/capture-$name.log" saves="$work/out-$name"
   rm -rf "$saves"
   "$bin" --out "$saves" "$@" > "$log" 2>&1 & app_pid=$!
   wait_for "$log" "opened in" 15
-  sleep 3
+  sleep "$delay"
   press "$app_pid" $K_C "$log" "capture: shown"
   wait_for "$log" "capture: session" 15
   sleep 0.5
@@ -105,14 +106,19 @@ check_source() {
   margin=$(echo "$psnrs" | tr ' ' '\n' | awk -F: -v n="$n" 'NF == 2 { if ($1 == n) own = $2; else if ($2 > best) best = $2 }
     END { printf "%.1f", own - best; exit !(own >= 45 && own >= best + 3) }') || verdict=FAIL
   [ "$resumed" -gt 0 ] && [ "$clip" = "PNGf" ] || verdict=FAIL
-  local summary="$name: $verdict shown_pts=$shown selected_pts=$selected field=$n expected_pts=$expected saved_pts=$saved itxt_pts=$meta size=$size psnr_db_by_field=[${psnrs% }] margin_db=$margin resumed_lines=$resumed clipboard=$clip file=$(basename "$path")"
+  # Which lap of the file the player was reading when C was pressed. From lap 2 on, the buffer
+  # also holds the shown PTS from the lap before.
+  local lap
+  lap=$(( $(log_value "$log" "capture: shown" read_before) / $(stat -f%z "$ts") + 1 ))
+  [ "$name" = file ] || [ "$lap" -ge 2 ] || verdict=FAIL
+  local summary="$name: $verdict lap=$lap shown_pts=$shown selected_pts=$selected field=$n expected_pts=$expected saved_pts=$saved itxt_pts=$meta size=$size psnr_db_by_field=[${psnrs% }] margin_db=$margin resumed_lines=$resumed clipboard=$clip file=$(basename "$path")"
   echo "# $summary" >> "$log"
   echo "$summary"
   [ "$verdict" = PASS ]
 }
 
 status=0
-check_source file "$ts" || status=1
+check_source file 3 "$ts" || status=1
 start_fake "$addr" "$ts"
-check_source live --mirakurun "http://$addr" || status=1
+check_source live 13 --mirakurun "http://$addr" || status=1
 exit "$status"
