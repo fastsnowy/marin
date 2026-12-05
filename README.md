@@ -1,96 +1,97 @@
 # marin
 
-[![Release](https://img.shields.io/github/v/release/howamun-day/marin?style=flat-square)](https://github.com/howamun-day/marin/releases)
+English | [日本語](README.ja.md)
+
+![Rust 1.100](https://img.shields.io/badge/Rust-1.100-000000?style=flat-square&logo=rust&logoColor=white)
+![GPUI](https://img.shields.io/badge/UI-GPUI-084CCF?style=flat-square)
+![FFmpeg 9.1](https://img.shields.io/badge/FFmpeg-9.1-007808?style=flat-square&logo=ffmpeg&logoColor=white)
+![Plugins: JS / TS](https://img.shields.io/badge/Plugins-JS%20%2F%20TS-3178C6?style=flat-square&logo=typescript&logoColor=white)
+![macOS | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-555555?style=flat-square)
 [![CI](https://img.shields.io/github/actions/workflow/status/howamun-day/marin/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/howamun-day/marin/actions/workflows/ci.yml)
-[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-blue?style=flat-square)](#インストールと使い方)
-[![Rust](https://img.shields.io/badge/rust-1.100.1-orange?style=flat-square)](rust-toolchain.toml)
-[![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-lightgrey?style=flat-square)](#)
+[![Release](https://img.shields.io/github/v/release/howamun-day/marin?style=flat-square)](https://github.com/howamun-day/marin/releases)
 
-macOS / Windows 対応の Mirakurun TV 視聴・アニメフレームキャプチャアプリです。Rust・GPUI・FFmpeg・Wasmtime (WebAssembly Component Model) で実装しています。
-
-## 主な機能
-
-- **59.94p ライブ視聴 & タイムシフト**: FFmpeg (`bwdif`) デインターレース、音声クロック同期、リングバッファによる追っかけ再生（バッファ容量は 512 MB〜4 GB で設定可能）。
-- **別ウィンドウ＆タイムラインキャプチャ**: TV 再生を止めずに専用ウィンドウでフレーム選択。フィルムストリップ上のマウスドラッグ／ホイールで 1 フィールド単位の微調整ができ、BT.709 / Lanczos 1920×1080 PNG（iTXt メタデータ付き）・JPEG 保存およびクリップボードコピーに対応。
-- **番組表 (EPG)**: 地デジ / BS / CS 切替、SSE リアルタイム更新、プリセット（放送中・アニメ・新番組）、ジャンル絞り込み、IME 対応検索。
-- **WASM プラグイン**: macOS / Windows 共通の `.wasm` プラグインで、透過ロゴ除去・番組情報補完・外部保存先連携・映像オーバーレイ／サイドパネルを追加可能。
-
----
-
-## インストールと使い方
-
-[GitHub Releases](https://github.com/howamun-day/marin/releases) から環境に合ったアーカイブをダウンロードします。
-
-### macOS (Apple Silicon)
-
-1. `marin-macos-arm64.tar.gz` をダウンロードして展開し、`marin.app` を `/Applications` に移動します（必要な FFmpeg ライブラリを同梱・Ad-hoc 署名済み）。
-2. `marin.app` を起動します。
+A desktop app for watching TV from a Mirakurun server and capturing anime frames straight from the broadcast stream, frame-exact and without stopping playback.
 
 > [!NOTE]
-> Apple Developer ID による公証を行っていないため、初回起動時に Gatekeeper の警告が出る場合は右クリック →「開く」または `xattr -dr com.apple.quarantine /Applications/marin.app` を実行してください。配布物は `SHA256SUMS.txt` で検証できます。
+> marin is a viewer. It needs a Mirakurun server with a tuner on your network, and it does not record. The macOS build is ad-hoc signed, not notarized.
 
-### Windows (x86_64)
+| Area | Implementation |
+|---|---|
+| Playback | FFmpeg decode, `bwdif` deinterlacing to 59.94p, audio-clock A/V sync via `cpal`, first frame about 0.2–0.6 s after the stream starts |
+| Source | Mirakurun REST, TS stream and SSE events (`reqwest`, rustls with ring) |
+| Timeshift | Disk ring buffer of 512 MB–4 GB with a PTS / TOT index; seek back while live |
+| Capture | Separate window over the buffer, one-field steps on a filmstrip, BT.709 limited-range to RGB, Lanczos to 1920×1080, PNG with iTXt metadata or JPEG, copy to clipboard |
+| Guide | GR / BS / CS, live updates over SSE, presets (on air, anime, new series), genre filter, IME-aware search |
+| UI | GPUI, frameless full-bleed video, hover controls, mouse first with keyboard shortcuts |
+| Plugins | One `.js` or `.ts` file run in embedded QuickJS; frame processors, metadata enrichers, sinks, overlays, panels; permission manifest; install from a URL, zip or drag and drop |
+| Platforms | macOS (Apple Silicon) and Windows (x86_64); FFmpeg libraries bundled |
 
-1. `marin-windows-x86_64.zip` をダウンロードして任意のフォルダに展開します（必要な FFmpeg DLL を同梱しています）。
-2. `marin.exe` を起動します。
+## Quickstart
 
-### 初期設定・起動オプション
+1. Download the archive for your platform from [Releases](https://github.com/howamun-day/marin/releases).
+   - **macOS:** unpack `marin-macos-arm64.tar.gz` and move `marin.app` to `/Applications`. If Gatekeeper blocks it, right-click → Open, or run `xattr -dr com.apple.quarantine /Applications/marin.app`.
+   - **Windows:** unpack `marin-windows-x86_64.zip` and run `marin.exe`.
+2. Open settings (gear icon in the bottom bar) → **接続** (Connection), enter your Mirakurun URL such as `http://192.168.1.10:40772`, and press 接続を適用 (Apply).
+3. Optional: **プラグイン** (Plugins) → paste `https://github.com/howamun-day/marin/releases` into the URL field and press URL から追加 (Add from URL) to get the bundled plugins.
 
-- 起動後、画面下部にマウスを合わせて歯車アイコンから設定を開き、**「接続」タブ** に Mirakurun の URL（例: `http://192.168.1.10:40772`）を入力して「接続を適用」を押します。
-- コマンドラインから直接指定して起動することもできます。
-  ```bash
-  # Mirakurun に接続して起動
-  marin --mirakurun http://192.168.1.10:40772
+Downloads can be checked against `SHA256SUMS.txt`.
 
-  # ローカルの MPEG-TS ファイルを再生
-  marin path/to/recording.ts
-  ```
-
-### 操作方法
-
-基本操作はすべてマウスで行えます（映像上でマウスを動かすと上下バーが表示されます）。キーボードショートカットも利用可能です。
-
-| キー | 動作 |
-| :--- | :--- |
-| `Space` | 再生 / 一時停止 |
-| `↑` / `↓` | チャンネル切替 |
-| `C` | キャプチャウィンドウを開く（再生は継続） |
-| `G` | 番組表を開く / 閉じる（番組表内: `/` 検索、`Tab` 放送波切替、`Home` 現在時刻） |
-| `←` / `→` | キャプチャ時 1 フィールド移動（`PgUp` / `PgDn` で ±1 秒、`Enter` 保存＆コピー） |
-| `Esc` | パネル・設定・キャプチャウィンドウを閉じる |
-
----
-
-## プラグインの追加手順
-
-1. [Releases](https://github.com/howamun-day/marin/releases) から `marin-plugins.zip` をダウンロードして展開します。
-2. 使いたいプラグインのフォルダ（`plugin.toml` と `.wasm` が入ったフォルダごと）を以下のディレクトリにコピーします。
-   - **macOS**: `~/Library/Application Support/marin/plugins/`
-   - **Windows**: `%APPDATA%\marin\plugins\`
-3. アプリの **設定 →「プラグイン」タブ** で「再読み込み」を押し、使いたい拡張のスイッチを ON にします。
-   - 個別設定があるプラグインはカード内の「設定」から編集できます（`lgd-delogo` はファイルダイアログから `.lgd` / `.lgd2` を選択可能）。
-
-### 同梱プラグイン
-
-| プラグイン | 種別 | 概要 |
-| :--- | :--- | :--- |
-| `syobocal-enricher` | 番組情報 | しょぼいカレンダー API から作品名・話数・タグを補完 |
-| `lgd-delogo` | 画像処理 | AviUtl `.lgd` / `.lgd2` による YUV420p 透過ロゴ除去 |
-| `eagle-sink` | 送信 | 保存したキャプチャを Eagle へ自動登録 |
-| `program-hud` | オーバーレイ | 番組名・放送局・経過時間を映像コーナーに表示 |
-| `episode-enricher` | 番組情報 | 番組タイトル文字列から話数を抽出（オフライン動作） |
-| `frame-filters` | 画像処理 | サンプル画像フィルタ（反転・矩形マスク） |
-
-自作プラグインの仕様と作成方法は [docs/plugins.md](docs/plugins.md) を参照してください。
-
----
-
-## ソースからのビルド
+From the command line:
 
 ```bash
-# アプリ本体（macOS は事前に `brew install ffmpeg pkg-config` が必要）
-cargo build --release -p marin-app
-
-# 同梱 WASM プラグイン一式（要 `rustup target add wasm32-wasip2`）
-scripts/build-plugins.sh
+marin --mirakurun http://192.168.1.10:40772   # connect to Mirakurun
+marin path/to/recording.ts                    # play a local MPEG-TS file
 ```
+
+### Keys
+
+Everything works with the mouse. Moving it over the video shows the controls.
+
+| Key | Action |
+|---|---|
+| `Space` | Play / pause |
+| `↑` / `↓` | Previous / next channel |
+| `C` | Open the capture window (playback continues) |
+| `G` | Open / close the guide (`/` search, `Tab` band, `Home` now) |
+| `←` / `→` | Capture: one field back / forward (`PgUp` / `PgDn` ±1 s, `Enter` save and copy) |
+| `Esc` | Close panels, settings, capture window |
+
+## Plugins
+
+Add plugins from settings → **プラグイン**: paste a GitHub link (`owner/repo`, a `tree` or `blob` link, or `/releases`) or a direct link to a `.zip`, `.js` or `.ts`, pick a file, or drop one on the window. marin lists every plugin it found with the permissions it asks for, and installs nothing until you confirm. A plugin with an id that is already installed replaces it and keeps its settings.
+
+| Plugin | Kind | What it does |
+|---|---|---|
+| `syobocal-enricher` | Enricher | Work title, episode and tags from しょぼいカレンダー |
+| `episode-enricher` | Enricher | Episode number from the program name, offline |
+| `lgd-delogo` | Processor | Removes a translucent station logo with an AviUtl `.lgd` / `.lgd2` file |
+| `frame-filters` | Processor | Sample filters: invert, black rectangle |
+| `eagle-sink` | Sink | Sends each capture to Eagle |
+| `program-hud` | Overlay | Program, station and elapsed time in a corner of the video |
+
+Writing one takes a single file and no toolchain; see [docs/plugins.md](docs/plugins.md).
+
+## Build from source
+
+Needs Rust 1.100.1 (pinned in `rust-toolchain.toml`) and FFmpeg 9.1. On macOS: `brew install ffmpeg pkg-config`.
+
+```bash
+cargo build --release -p marin-app   # the app
+scripts/build-plugins.sh             # bundled plugins into plugins/dist/
+scripts/make-fixture.sh fixtures/sample.ts
+scripts/make-tot-fixture.sh fixtures/sample.ts fixtures/sample_tot.ts
+cargo test --workspace               # tests read the fixtures above
+```
+
+## Documentation
+
+| Guide | Covers |
+|---|---|
+| [Plugins](docs/plugins.md) | Extension points, host API, manifest and permissions, TypeScript, install and sharing |
+| [Plan](docs/plan.md) | What each slice set out to prove and how it is checked |
+| [Decisions](docs/decisions.tsv) | Dated log of design decisions with their evidence |
+| [Evidence](docs/evidence/) | Measurements and screenshots behind the decisions |
+
+## License
+
+MIT OR Apache-2.0

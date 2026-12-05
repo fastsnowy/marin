@@ -53,6 +53,10 @@ icons! {
     Enricher => "sparkles",
     Sink => "send",
     Processor => "wand-sparkles",
+    FolderOpen => "folder-open",
+    Download => "download",
+    FilePlus => "file-plus",
+    Paste => "clipboard-paste",
 }
 
 pub struct Assets;

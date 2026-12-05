@@ -10,7 +10,7 @@ use gpui::{
 
 use crate::theme::{self, BODY, BORDER, FILL, R_SM, TEXT, TEXT_3};
 
-actions!(search, [Backspace]);
+actions!(search, [Backspace, Paste]);
 
 pub struct SearchField {
     focus: FocusHandle,
@@ -55,6 +55,21 @@ impl SearchField {
         self.text = text.into();
         self.marked = None;
         cx.notify();
+    }
+
+    /// Appends the clipboard's text, on one line.
+    pub fn paste(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else { return };
+        let line: String = text.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+        if let Some(m) = self.marked.take() {
+            self.text.truncate(m.start);
+        }
+        self.text.push_str(line.trim());
+        cx.notify();
+    }
+
+    fn on_paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        self.paste(cx);
     }
 
     fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
@@ -161,6 +176,7 @@ impl Render for SearchField {
             .key_context("Search")
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::backspace))
+            .on_action(cx.listener(Self::on_paste))
             .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
                 window.focus(&focus_click, cx);
             })

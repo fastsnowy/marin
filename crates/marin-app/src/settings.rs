@@ -3,11 +3,12 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use gpui::{AnyElement, Context, Entity, FontWeight, PathPromptOptions, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Entity, ExternalPaths, FontWeight, PathPromptOptions, SharedString, Window, div, prelude::*, px};
 use marin_plugin_host::{Manifest, Permissions, PluginId, StepRef, World};
 use marin_source::BaseUrl;
 
 use crate::icons::Icon;
+use crate::plugin_install::InstallPanel;
 use crate::plugins::{self, Plugins};
 use crate::search::SearchField;
 use crate::state::{self, Format};
@@ -66,6 +67,7 @@ pub struct SettingsPanel {
     connection_note: Option<(String, bool)>,
     capture_note: Option<(String, bool)>,
     plugin_forms: HashMap<PluginId, PluginSettingsForm>,
+    pub(crate) install: InstallPanel,
 }
 
 impl SettingsPanel {
@@ -79,7 +81,16 @@ impl SettingsPanel {
             connection_note: None,
             capture_note: None,
             plugin_forms: HashMap::new(),
+            install: InstallPanel::new(cx),
         }
+    }
+
+    pub(crate) fn show_plugins_tab(&mut self) {
+        self.tab = SettingsTab::Plugins;
+    }
+
+    pub(crate) fn clear_plugin_forms(&mut self) {
+        self.plugin_forms.clear();
     }
 }
 
@@ -258,6 +269,11 @@ impl Marin {
             .flex_col()
             .overflow_hidden()
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .drag_over::<ExternalPaths>(|style, _, _, _| style.border_color(theme::c(theme::ACCENT)))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                cx.stop_propagation();
+                this.install_dropped(paths.paths(), cx);
+            }))
             // Header
             .child(
                 div()
@@ -521,24 +537,40 @@ impl Marin {
             .flex_row()
             .items_center()
             .justify_between()
+            .gap(px(12.))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(px(2.))
                     .child(theme::section_label("プラグイン"))
-                    .child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).child(dir_text)),
+                    .child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).truncate().child(dir_text)),
             )
             .child(
-                theme::button("plugins-reload", "再読み込み", Some(Icon::Back), false).on_click(cx.listener(|this, _, _, _| {
-                    this.plugins = Plugins::load();
-                    if let Some(panel) = &mut this.settings_panel {
-                        panel.plugin_forms.clear();
-                    }
-                })),
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        theme::button("plugins-open-folder", "フォルダを開く", Some(Icon::FolderOpen), false)
+                            .on_click(cx.listener(|this, _, _, cx| this.open_plugins_folder(cx))),
+                    )
+                    .child(theme::button("plugins-reload", "再読み込み", Some(Icon::Back), false).on_click(cx.listener(|this, _, _, _| {
+                        this.plugins = Plugins::load();
+                        if let Some(panel) = &mut this.settings_panel {
+                            panel.plugin_forms.clear();
+                        }
+                    }))),
             );
 
         let mut body = div().flex().flex_col().gap(px(12.)).child(header);
+        if let Some(panel) = &self.settings_panel {
+            body = body.child(self.render_install_card(&panel.install, cx));
+        }
 
         match &self.plugins {
             Plugins::Loading { .. } => {

@@ -1,4 +1,4 @@
-//! Loads the example components from plugins/ (built by scripts/build-plugins.sh) and checks
+//! Loads the example plugins from plugins/ (packaged by scripts/build-plugins.sh) and checks
 //! what users of the host can observe: pixels, HTTP requests, errors, merged metadata.
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -10,8 +10,7 @@ use std::time::{Duration, Instant};
 
 use marin_core::{ColorInfo, Plane, Pts90k, VideoFrame};
 use marin_image::RgbImage;
-use marin_plugin_host::wit::overlay::Corner;
-use marin_plugin_host::wit::types::{Capture, CaptureMeta, ProgramInfo};
+use marin_plugin_host::types::{Capture, CaptureMeta, Corner, ProgramInfo};
 use marin_plugin_host::{CallError, Host, HostConfig, Limits, Pipeline, PipelineConfig, StepRef};
 
 /// The example plugins, built once per test run.
@@ -391,68 +390,243 @@ fn the_enricher_fills_work_episode_and_tags_from_the_program_name() {
 }
 
 #[test]
-fn component_compile_cache_is_written_reused_and_recovers_from_corruption() {
-    let config = install("compile-cache", &["frame-filters"], |_, t| t);
-    let cache_path = config
-        .data_dir
-        .join("dev.marin.frame-filters")
-        .join("component.cwasm");
-    assert!(!cache_path.exists());
+fn single_file_js_plugin_loads_and_runs_without_folder() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("single-file-js");
+    let _ = std::fs::remove_dir_all(&root);
+    let plugins_dir = root.join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    std::fs::write(
+        plugins_dir.join("quick-tag.js"),
+        r#"/* @marin-plugin
+id = "dev.user.quick-tag"
+name = "Quick Tag"
+version = "0.1.0"
+app_min_version = "0.1.0"
+world = "enricher"
 
-    // 1. First load + call compiles and writes the cache file.
+[permissions]
+program = true
+
+[[extension]]
+id = "tag"
+label = "Add Quick Tag"
+*/
+
+export function enrich(_id, program) {
+  return {
+    work: program.name ? program.name.trim() : null,
+    tags: ["quick-js"],
+  };
+}
+"#,
+    )
+    .unwrap();
+
+    let host = load(HostConfig::new(plugins_dir, root.join("data")));
+    let p = pipeline(&host, r#"enrichers = ["dev.user.quick-tag/tag"]"#);
+    let (e, failures) = p.enrich(&ProgramInfo {
+        name: Some("  テスト作品  ".into()),
+        service: None,
+        broadcast_time: None,
+    });
+    assert!(failures.is_empty(), "{failures:?}");
+    assert_eq!(e.work.as_deref(), Some("テスト作品"));
+    assert_eq!(e.tags, vec!["quick-js"]);
+}
+
+/// The single-file processor from docs/plugins.md: no `[permissions]` table, and `process`
+/// edits the planes in place and returns nothing.
+#[test]
+fn single_file_processor_edits_the_frame_in_place() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("single-file-processor");
+    let _ = std::fs::remove_dir_all(&root);
+    let plugins_dir = root.join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    std::fs::write(
+        plugins_dir.join("invert.js"),
+        r#"/* @marin-plugin
+id = "dev.example.invert"
+name = "Invert"
+version = "0.1.0"
+app_min_version = "0.1.0"
+world = "processor"
+
+[[extension]]
+id = "invert"
+label = "Invert colours"
+*/
+
+export function accepts() {
+  return ["rgb8"];
+}
+
+export function process(_id, frame) {
+  const data = frame.planes[0].data;
+  for (let i = 0; i < data.length; i++) data[i] = 255 - data[i];
+}
+"#,
+    )
+    .unwrap();
+
+    let host = load(HostConfig::new(plugins_dir, root.join("data")));
+    let p = pipeline(&host, r#"processors = ["dev.example.invert/invert"]"#);
     let before = gradient(17, 5);
+    let mut image = before.clone();
+    let failures = p.process_rgb(&mut image);
+    assert!(failures.is_empty(), "{failures:?}");
     let expected: Vec<u8> = before.data.iter().map(|b| 255 - b).collect();
-    {
-        let host = load(config.clone());
-        let p = pipeline(&host, r#"processors = ["dev.marin.frame-filters/invert"]"#);
-        let mut image = before.clone();
-        let failures = p.process_rgb(&mut image);
-        assert!(failures.is_empty(), "{failures:?}");
-        assert_eq!(image.data, expected);
-    }
-    let first_cache = std::fs::read(&cache_path).expect("cache file should exist");
-    assert!(first_cache.len() > 32, "cache file should hold header + cwasm");
+    assert_eq!(image.data, expected);
+}
 
-    // 2. Second Host::load + call succeeds using the cached artifact.
-    {
-        let host = load(config.clone());
-        let p = pipeline(&host, r#"processors = ["dev.marin.frame-filters/invert"]"#);
-        let mut image = before.clone();
-        let failures = p.process_rgb(&mut image);
-        assert!(failures.is_empty(), "{failures:?}");
-        assert_eq!(image.data, expected);
+#[test]
+fn lgd_delogo_restores_blended_logo_in_yuv420p() {
+    // Build a minimal valid AviUtl .lgd v0.1 file with a 4x4 semi-transparent logo at (8, 4).
+    let mut lgd = Vec::new();
+    let mut magic = [0u8; 32];
+    magic[..24].copy_from_slice(b"<Logo Data File ver 0.1>");
+    lgd.extend_from_slice(&magic);
+    lgd.extend_from_slice(&1u32.to_be_bytes()); // logonum = 1
+    lgd.extend_from_slice(&[0u8; 32]); // name (v0.1 = 32 bytes)
+    // x=8, y=4, h=4, w=4, fi=0, fo=0, start=0, end=0
+    for val in [8i16, 4, 4, 4, 0, 0, 0, 0] {
+        lgd.extend_from_slice(&val.to_le_bytes());
     }
-    assert_eq!(
-        std::fs::read(&cache_path).unwrap(),
-        first_cache,
-        "valid cache should be reused without rewriting"
+    // 16 pixels: dp_y=500 (50% opacity), y=4096 (white), chroma dp=0
+    for _ in 0..16 {
+        for val in [500i16, 4096, 0, 0, 0, 0] {
+            lgd.extend_from_slice(&val.to_le_bytes());
+        }
+    }
+
+    // Standard base64 encode helper
+    const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::new();
+    for chunk in lgd.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        b64.push(TBL[((n >> 18) & 0x3f) as usize] as char);
+        b64.push(TBL[((n >> 12) & 0x3f) as usize] as char);
+        b64.push(if chunk.len() > 1 {
+            TBL[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        b64.push(if chunk.len() > 2 {
+            TBL[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+
+    let config = install("lgd-delogo", &["lgd-delogo"], |_, t| t);
+    let host = load(config);
+    let id = "dev.marin.lgd-delogo".to_string().try_into().unwrap();
+    host.set_settings(
+        &id,
+        serde_json::json!({ "lgd_base64": b64, "strength": 100 }),
+    )
+    .unwrap();
+    let p = pipeline(&host, r#"processors = ["dev.marin.lgd-delogo/delogo"]"#);
+    assert!(p.has_yuv_processors());
+
+    // Original frame has Y=120 everywhere. Forward-blend 50% white logo inside (8..12, 4..8):
+    // out_yc = (orig_yc * 500 + 4096 * 500) / 1000 -> ~178 in Y8.
+    let mut frame = grey_frame();
+    let blended_y = (((120.0_f64 - 16.0) * 0.5 + 219.0 * 0.5) + 16.0).round() as u8;
+    for y in 4..8 {
+        for x in 8..12 {
+            let stride = frame.planes[0].stride;
+            frame.planes[0].data[y * stride + x] = blended_y;
+        }
+    }
+
+    let failures = p.process_yuv(&mut frame);
+    assert!(failures.is_empty(), "{failures:?}");
+    let stride = frame.planes[0].stride;
+    for y in 4..8 {
+        for x in 8..12 {
+            let got = frame.planes[0].data[y * stride + x];
+            assert!(
+                (got as i32 - 120).abs() <= 1,
+                "expected restored luma ~120 at ({x},{y}), got {got}"
+            );
+        }
+    }
+    // Outside the logo must remain untouched.
+    assert_eq!(frame.planes[0].data[0], 120);
+}
+
+#[test]
+fn syobocal_enricher_matches_api_and_uses_storage_cache() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(Mutex::new(0usize));
+    let hits_ref = hits.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            loop {
+                let mut hdr = String::new();
+                let _ = reader.read_line(&mut hdr);
+                if hdr.trim().is_empty() {
+                    break;
+                }
+            }
+            *hits_ref.lock().unwrap() += 1;
+            let body = r#"{"Programs":{"1":{"Title":"灯台守のマリン","ShortTitle":"マリン","SubTitle":"霧の夜に","Count":"7","StTime":"1796472000","EdTime":"1796473800","ChName":"TOKYO MX","Cat":"1","Deleted":"0"}}}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+
+    let config = install("syobocal", &["syobocal-enricher"], |_, t| {
+        t.replace("cal.syoboi.jp", "127.0.0.1")
+    });
+    let host = load(config);
+    let id = "dev.marin.syobocal-enricher"
+        .to_string()
+        .try_into()
+        .unwrap();
+    host.set_settings(
+        &id,
+        serde_json::json!({
+            "api_base": format!("http://127.0.0.1:{port}"),
+            "cache_ttl_minutes": 60,
+            "enabled_tags": true
+        }),
+    )
+    .unwrap();
+    let p = pipeline(
+        &host,
+        r#"enrichers = ["dev.marin.syobocal-enricher/syobocal"]"#,
     );
 
-    // 3. Corrupted cache with garbage bytes falls back cleanly and rewrites cache.
-    std::fs::write(&cache_path, b"not a valid cache").unwrap();
-    {
-        let host = load(config.clone());
-        let p = pipeline(&host, r#"processors = ["dev.marin.frame-filters/invert"]"#);
-        let mut image = before.clone();
-        let failures = p.process_rgb(&mut image);
-        assert!(failures.is_empty(), "{failures:?}");
-        assert_eq!(image.data, expected);
-    }
-    assert!(std::fs::read(&cache_path).unwrap().len() > 32);
+    let program = ProgramInfo {
+        name: Some("[字]灯台守のマリン「霧の夜に」".into()),
+        service: Some("TOKYO MX1".into()),
+        broadcast_time: Some("2026-12-05T21:00:05+09:00".into()),
+    };
 
-    // 4. Corrupted payload with matching header also falls back cleanly.
-    let mut bad_payload = first_cache[..32].to_vec();
-    bad_payload.extend_from_slice(b"corrupted cwasm payload");
-    std::fs::write(&cache_path, &bad_payload).unwrap();
-    {
-        let host = load(config.clone());
-        let p = pipeline(&host, r#"processors = ["dev.marin.frame-filters/invert"]"#);
-        let mut image = before.clone();
-        let failures = p.process_rgb(&mut image);
-        assert!(failures.is_empty(), "{failures:?}");
-        assert_eq!(image.data, expected);
-    }
-    assert!(std::fs::read(&cache_path).unwrap().len() > bad_payload.len());
+    let (e1, f1) = p.enrich(&program);
+    assert!(f1.is_empty(), "{f1:?}");
+    assert_eq!(e1.work.as_deref(), Some("灯台守のマリン"));
+    assert_eq!(e1.episode.as_deref(), Some("7"));
+    assert_eq!(e1.tags, vec!["アニメ"]);
+    assert_eq!(*hits.lock().unwrap(), 1);
+
+    // Second call should hit storage cache without making another HTTP request.
+    let (e2, f2) = p.enrich(&program);
+    assert!(f2.is_empty(), "{f2:?}");
+    assert_eq!(e2, e1);
+    assert_eq!(*hits.lock().unwrap(), 1);
 }
 
 #[test]

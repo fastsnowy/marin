@@ -8,7 +8,7 @@ use jiff::Timestamp;
 use jiff::tz::{Offset, TimeZone};
 use marin_core::{Pts90k, VideoFrame};
 use marin_image::{RenderOptions, RgbImage};
-use marin_plugin_host::wit::types::{Capture, CaptureMeta, ProgramInfo};
+use marin_plugin_host::types::{Capture, CaptureMeta, ProgramInfo};
 use marin_plugin_host::{Failure, Pipeline};
 use serde_json::json;
 

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::CallError;
 use crate::manifest::{ExtensionId, PluginId, World};
 use crate::runtime::Plugin;
-use crate::wit::types::{Capture, CaptureMeta, Enrichment, Frame, PixelFormat, Plane, ProgramInfo};
+use crate::types::{Capture, CaptureMeta, Enrichment, Frame, PixelFormat, Plane, ProgramInfo};
 
 /// One extension of one plugin, written `plugin-id/extension-id` in config files.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

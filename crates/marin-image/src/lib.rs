@@ -3,7 +3,7 @@
 //! Stages run in a fixed order and each is public, so callers can insert their own:
 //! YUV filters such as delogo (mutate the [`VideoFrame`] first) → [`yuv_to_rgb`] → [`crop`] →
 //! [`resize`] → [`encode_png`] / [`encode_jpeg`]. [`render`] runs the middle three.
-//! No FFmpeg here: the crate also builds for `wasm32-wasip2` as a plugin.
+//! No FFmpeg here, so the stages stay testable without the media stack.
 
 mod color;
 mod encode;
