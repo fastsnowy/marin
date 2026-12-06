@@ -303,7 +303,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("marin-playback-test-{}", std::process::id()));
         let selection = marin_media::Selection::default();
 
-        let start = crate::tune::Tuned::start(origin.seekable_source(0, Vec::new(), 0).unwrap(), 8 << 20, dir.clone(), selection).unwrap();
+        let start = match crate::tune::Tuned::start(origin.seekable_source(0, Vec::new(), 0).unwrap(), 8 << 20, dir.clone(), selection) {
+            Ok(tuned) => tuned,
+            Err(e) if e.contains("audio output:") => {
+                eprintln!("skipping playback test (no audio device: {e})");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            Err(e) => panic!("Tuned::start failed: {e}"),
+        };
         assert!(!start.live);
         assert_eq!(start.base_elapsed_ms, 0);
         assert_eq!(indexed_span(&start).0, 0);
@@ -312,7 +320,15 @@ mod tests {
         let (source, probe) = (origin.source().unwrap().clone(), origin.probe().unwrap().clone());
         let target = marin_ts::seek::seek_keyframe(&*source, &probe, 6_000).unwrap();
         assert!(target.actual_ms <= 6_000 && target.actual_ms > 3_000, "{}", target.actual_ms);
-        let seeked = crate::tune::Tuned::start(origin.seekable_source(target.byte_offset, target.psi_packets.clone(), target.actual_ms).unwrap(), 8 << 20, dir.clone(), selection).unwrap();
+        let seeked = match crate::tune::Tuned::start(origin.seekable_source(target.byte_offset, target.psi_packets.clone(), target.actual_ms).unwrap(), 8 << 20, dir.clone(), selection) {
+            Ok(tuned) => tuned,
+            Err(e) if e.contains("audio output:") => {
+                eprintln!("skipping playback test (no audio device: {e})");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            Err(e) => panic!("Tuned::start failed after seek: {e}"),
+        };
         assert_eq!(seeked.base_elapsed_ms, target.actual_ms);
         let (oldest, newest) = indexed_span(&seeked);
         assert_eq!(oldest, 0);
