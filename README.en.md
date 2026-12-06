@@ -32,7 +32,7 @@ A desktop DTV app for watching terrestrial, BS and CS broadcasts from a [Mirakur
 | Guide | GR / BS / CS in its own window. Presets, genre filter, search. Recording reservations on EPGStation / KonomiTV |
 | Library | Recordings (local / EPGStation / KonomiTV) and captures, grouped by series |
 | Chapters | From KonomiTV's CM sections or a chapter file next to a local `.ts` (OGM, `.edl`, and others). CM skip |
-| Plugins | Add features with a single `.js` / `.ts` file. Install from a URL, zip or drag and drop |
+| Plugins | Add features in TypeScript or JavaScript, npm packages included. Install from a URL, zip or drag and drop |
 
 | Guide | Capture |
 |---|---|
@@ -101,7 +101,7 @@ Everything works with the mouse; moving it over the video shows the controls. Ke
 
 ## Plugins
 
-Add plugins from settings → **プラグイン**: a GitHub link (`owner/repo`, `tree` / `blob`, `/releases`), a direct link to a `.zip` / `.js` / `.ts`, a file picker, or drag and drop.
+Add plugins from settings → **プラグイン**: a GitHub link (`owner/repo`, `tree`, `/releases`), a direct link to a `.zip`, a file picker, or drag and drop, then turn them on with their switch.
 
 > [!NOTE]
 > marin lists every plugin it found with the permissions it asks for before installing. A plugin with an id that is already installed replaces it and keeps its settings.
@@ -112,7 +112,7 @@ Add plugins from settings → **プラグイン**: a GitHub link (`owner/repo`, 
 | `lgd-delogo` | Processor | Removes a translucent station logo with an AviUtl `.lgd` / `.lgd2` file |
 | `eagle-sink` | Sink | Sends each capture to Eagle |
 
-Writing one takes a single file and no toolchain; see [docs/plugins.md](docs/plugins.md).
+To write one, start with `marin-plugin init <id>` (an esbuild project that can bundle npm packages, or `--template minimal` with no build step); see [docs/plugins.md](docs/plugins.md).
 
 ## Build from source
 
