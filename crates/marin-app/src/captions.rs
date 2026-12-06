@@ -2,7 +2,7 @@
 //! character runs in their ARIB cells and DRCS (gaiji) patterns as cached BGRA GPU images.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use gpui::{AnyElement, Bounds, Corners, FontWeight, Hsla, Pixels, RenderImage, SharedString, Window, canvas, div, prelude::*, px, rgba};
 use marin_media::{Drcs, Glyph, Rgba, Screen};
@@ -51,9 +51,19 @@ fn rasterize_drcs(drcs: &Drcs, fg: Rgba) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
 }
 
-/// The family to set on caption glyphs: a blank name means "inherit", like `None`.
-fn caption_font_family(font_family: Option<&str>) -> Option<SharedString> {
-    font_family.map(str::trim).filter(|f| !f.is_empty()).map(|f| SharedString::from(f.to_owned()))
+/// The family to set on caption glyphs: a blank name means "inherit", like `None`. The OS
+/// default name (`prefs::DEFAULT_CAPTION_FONT`) becomes `installed_default`, the first default
+/// candidate that is installed, so a missing TV font falls back to the next broadcast-style one.
+fn caption_font_family(font_family: Option<&str>, installed_default: impl FnOnce() -> Option<&'static str>) -> Option<SharedString> {
+    let family = font_family.map(str::trim).filter(|f| !f.is_empty())?;
+    let family = if Some(family) == crate::prefs::DEFAULT_CAPTION_FONT { installed_default().unwrap_or(family) } else { family };
+    Some(SharedString::from(family.to_owned()))
+}
+
+/// The OS default caption font that is installed, looked up once per run.
+fn installed_default_font(window: &Window) -> Option<&'static str> {
+    static RESOLVED: OnceLock<Option<String>> = OnceLock::new();
+    RESOLVED.get_or_init(|| crate::prefs::resolve_default_caption_font(&window.text_system().all_font_names()).map(str::to_owned)).as_deref()
 }
 
 fn hsla_of(c: Rgba) -> Hsla {
@@ -70,7 +80,6 @@ pub fn render_caption_with_font(
     font_family: Option<&str>,
     window: &mut Window,
 ) -> Option<AnyElement> {
-    let font_family = caption_font_family(font_family);
     if screen.runs.is_empty() || screen.plane.width == 0 || screen.plane.height == 0 {
         return None;
     }
@@ -79,6 +88,7 @@ pub fn render_caption_with_font(
     if sx <= 0.0 || sy <= 0.0 {
         return None;
     }
+    let font_family = caption_font_family(font_family, || installed_default_font(window));
 
     let ox = f32::from(target.origin.x);
     let oy = f32::from(target.origin.y);
@@ -213,9 +223,19 @@ mod tests {
 
     #[test]
     fn caption_font_family_ignores_blank_names() {
-        assert_eq!(caption_font_family(None), None);
-        assert_eq!(caption_font_family(Some("")), None);
-        assert_eq!(caption_font_family(Some("   ")), None);
-        assert_eq!(caption_font_family(Some(" Hiragino Sans ")), Some(SharedString::from("Hiragino Sans")));
+        let none = || None;
+        assert_eq!(caption_font_family(None, none), None);
+        assert_eq!(caption_font_family(Some(""), none), None);
+        assert_eq!(caption_font_family(Some("   "), none), None);
+        assert_eq!(caption_font_family(Some(" Hiragino Sans "), none), Some(SharedString::from("Hiragino Sans")));
+    }
+
+    #[test]
+    fn the_os_default_caption_font_becomes_the_installed_candidate() {
+        let Some(default) = crate::prefs::DEFAULT_CAPTION_FONT else { return };
+        assert_eq!(caption_font_family(Some(default), || Some("Installed Candidate")), Some(SharedString::from("Installed Candidate")));
+        assert_eq!(caption_font_family(Some(default), || None), Some(SharedString::from(default)));
+        // A font the user picked is used as it is.
+        assert_eq!(caption_font_family(Some("Picked"), || Some("Installed Candidate")), Some(SharedString::from("Picked")));
     }
 }

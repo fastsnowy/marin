@@ -9,7 +9,7 @@ use gpui::{AnyElement, App, Div, Entity, PathPromptOptions, SharedString, div, p
 use crate::icons::Icon;
 use crate::prefs;
 use crate::search::SearchField;
-use crate::state::{CaptureSize, Format, MAX_JPEG_QUALITY, MIN_JPEG_QUALITY, Settings};
+use crate::state::{CaptureCaptionMode, CaptureSize, Format, MAX_JPEG_QUALITY, MIN_JPEG_QUALITY, Settings, SinkCaptionMode};
 use crate::theme::{self, CAPTION, SMALL, TEXT, TEXT_2, TEXT_3, WARN};
 
 const CAPTURE_WINDOW_PRESETS: &[(u32, &str)] = &[(500, "±0.5秒"), (1000, "±1.0秒"), (2000, "±2.0秒"), (3000, "±3.0秒")];
@@ -20,6 +20,21 @@ const CAPTURE_SIZE_CHOICES: &[(CaptureSize, &str)] = &[
     (CaptureSize::Uhd, "3840×2160"),
     (CaptureSize::Source, "ソース解像度"),
 ];
+const CAPTION_MODE_CHOICES: &[(CaptureCaptionMode, &str)] = &[
+    (CaptureCaptionMode::None, "なし"),
+    (CaptureCaptionMode::Burned, "字幕あり"),
+    (CaptureCaptionMode::Both, "両方（あり＋なし）"),
+];
+const SINK_CAPTION_MODE_CHOICES: &[(SinkCaptionMode, &str)] = &[
+    (SinkCaptionMode::FollowSave, "保存設定と同じ"),
+    (SinkCaptionMode::None, "なし"),
+    (SinkCaptionMode::Burned, "字幕あり"),
+    (SinkCaptionMode::Both, "両方"),
+];
+
+fn caption_mode_label(mode: CaptureCaptionMode) -> &'static str {
+    CAPTION_MODE_CHOICES.iter().find(|(m, _)| *m == mode).map_or("なし", |(_, label)| label)
+}
 
 /// The text fields of the capture section, owned by the view that shows it.
 #[derive(Clone)]
@@ -48,7 +63,8 @@ pub struct CaptureItem {
     pub control: AnyElement,
 }
 
-/// Save format, JPEG quality (for JPEG), output size, copy-on-save and decode range.
+/// Save format, JPEG quality (for JPEG), output size, caption burn-in for saves and for send
+/// plugins, copy-on-save and decode range.
 pub fn capture_items(cx: &App) -> Vec<CaptureItem> {
     let settings = prefs::get(cx);
     let format = settings.format;
@@ -56,6 +72,9 @@ pub fn capture_items(cx: &App) -> Vec<CaptureItem> {
     let capture_size = settings.capture_size;
     let copy_on_save = settings.copy_on_save;
     let window_ms = settings.clamped_capture_window_ms();
+    let caption_mode = settings.capture_caption_mode;
+    let sink_mode = settings.sink_caption_mode;
+    let sink_effective = settings.effective_sink_caption_mode();
     let format_control = theme::segmented([Format::Png, Format::Jpeg].map(|f| {
         let label = match f {
             Format::Png => "PNG",
@@ -119,12 +138,38 @@ pub fn capture_items(cx: &App) -> Vec<CaptureItem> {
             window_ms == ms,
         )
     }));
+    let caption_control = theme::segmented(CAPTION_MODE_CHOICES.iter().map(|&(mode, text)| {
+        (
+            div().id(("cap-caption", mode as usize)).on_click(move |_, _, cx: &mut App| prefs::edit(cx, |s| s.capture_caption_mode = mode)).child(text),
+            caption_mode == mode,
+        )
+    }));
+    let sink_control = div()
+        .flex()
+        .flex_col()
+        .items_end()
+        .gap(px(4.))
+        .child(theme::segmented(SINK_CAPTION_MODE_CHOICES.iter().map(|&(mode, text)| {
+            (
+                div().id(("sink-caption", mode as usize)).on_click(move |_, _, cx: &mut App| prefs::edit(cx, |s| s.sink_caption_mode = mode)).child(text),
+                sink_mode == mode,
+            )
+        })))
+        .when(sink_mode == SinkCaptionMode::FollowSave, |d| {
+            d.child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).child(format!("現在: {}", caption_mode_label(sink_effective))))
+        });
     let item = |title, description, control: AnyElement| CaptureItem { title, description, control };
     let mut items = vec![item("保存形式", None, format_control.into_any_element())];
     if format == Format::Jpeg {
         items.push(item("JPEG 品質", Some("50–100。数値が大きいほど高画質でファイルが大きくなります"), quality_control.into_any_element()));
     }
     items.push(item("出力サイズ", None, size_control.into_any_element()));
+    items.push(item(
+        "字幕の焼き込み",
+        Some("キャプチャ保存・コピー時に放送字幕を画像へ焼き込む（両方は字幕あり/なしの2枚を保存）"),
+        caption_control.into_any_element(),
+    ));
+    items.push(item("外部送信の字幕", Some("送信プラグインへ渡す画像の字幕設定"), sink_control.into_any_element()));
     items.push(item("保存時にクリップボードへコピー", None, copy_control.into_any_element()));
     items.push(item("前後デコード範囲", Some("キャプチャ画面で前後に選べるフレームの範囲"), window_control.into_any_element()));
     items
@@ -145,7 +190,7 @@ pub fn capture_dir_block(fields: &CaptureFields, cx: &App) -> Div {
         .child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).truncate().child(in_use))
 }
 
-/// Save format, JPEG quality, output size, copy-on-save, decode range and save folder.
+/// Every control of `capture_items` and the save folder.
 pub fn capture_section(fields: &CaptureFields, cx: &App) -> Div {
     div()
         .flex()
