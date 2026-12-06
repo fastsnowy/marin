@@ -9,6 +9,7 @@ use gpui::{
 };
 use marin_core::chapter::ChapterKind;
 use marin_guide::Band;
+use marin_plugin_host::types::NotifyLevel;
 use marin_plugin_host::{StepRef, World};
 
 use crate::icons::Icon;
@@ -121,8 +122,13 @@ impl Marin {
 
     /// Pills in the top right corner, below the top bar: a notice and a capture being prepared.
     pub fn render_corner(&self) -> Option<AnyElement> {
-        let notice = self.notice.as_ref().map(|(text, _)| {
-            corner_pill().max_w(px(520.)).child(theme::icon(Icon::Check, 13., ACCENT)).child(div().min_w_0().truncate().child(SharedString::from(text.clone())))
+        let notice = self.notice.as_ref().map(|n| {
+            let (glyph, color) = match n.level {
+                NotifyLevel::Info => (Icon::Check, ACCENT),
+                NotifyLevel::Warn => (Icon::Alert, theme::WARN),
+                NotifyLevel::Error => (Icon::Alert, LIVE),
+            };
+            corner_pill().max_w(px(520.)).child(theme::icon(glyph, 13., color)).child(div().min_w_0().truncate().child(SharedString::from(n.text.clone())))
         });
         let capture = self.opening_capture.is_some().then(|| corner_pill().child(theme::icon(Icon::Camera, 13., ACCENT)).child("キャプチャを準備中..."));
         if notice.is_none() && capture.is_none() {
@@ -286,7 +292,7 @@ impl Marin {
         let always_on_top = settings.always_on_top;
         let vol = if settings.muted { 0.0 } else { settings.volume };
         let has_panels = !settings.pipeline.panels.is_empty();
-        let has_overlays_installed = !plugin_ui::manifests_for_world(World::Overlay, cx).is_empty();
+        let has_overlays_installed = !plugin_ui::manifests_for_world(World::Overlay, cx).is_empty() || !plugin_ui::manifests_for_world(World::Command, cx).is_empty();
         let any_overlay_active = !settings.pipeline.overlays.is_empty();
         let vol_icon = if settings.muted || vol <= 0.001 {
             Icon::Muted
@@ -846,18 +852,34 @@ impl Marin {
             return None;
         }
         let manifests = plugin_ui::manifests_for_world(World::Overlay, cx);
-        if manifests.is_empty() {
+        let commands: Vec<(StepRef, String)> = plugin_ui::manifests_for_world(World::Command, cx)
+            .iter()
+            .flat_map(|m| m.extensions_for(World::Command).map(|e| (StepRef { plugin: m.id.clone(), extension: e.id.clone() }, e.label.clone())))
+            .collect();
+        if manifests.is_empty() && commands.is_empty() {
             return None;
         }
         let active_list = plugins::steps(&prefs::get(cx).pipeline, World::Overlay).to_vec();
+        let command_section = (!commands.is_empty()).then(|| {
+            let buttons = commands.into_iter().enumerate().map(|(i, (step, label))| {
+                theme::button(("plugin-command", i), label, Some(Icon::Play), false).on_click(cx.listener(move |this, _, _, cx| {
+                    this.run_plugin_command(&step, cx);
+                }))
+            });
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(theme::section_label("コマンド"))
+                .child(div().flex().flex_row().flex_wrap().gap(px(6.)).children(buttons))
+        });
 
         let cards: Vec<_> = manifests
             .into_iter()
             .enumerate()
             .map(|(mi, manifest)| {
                 let ext_rows: Vec<_> = manifest
-                    .extensions
-                    .iter()
+                    .extensions_for(World::Overlay)
                     .enumerate()
                     .map(|(ei, ext)| {
                         let step = StepRef {
@@ -885,7 +907,7 @@ impl Marin {
                             )
                             .child(
                                 theme::switch(("overlay-ext", mi * 32 + ei), enabled).on_click(cx.listener(move |_, _, _, cx| {
-                                    prefs::edit(cx, |s| plugins::toggle(&mut s.pipeline, &m_clone, s_clone.clone()));
+                                    plugins::toggle_saved(cx, &m_clone, &s_clone);
                                 })),
                             )
                     })
@@ -950,7 +972,7 @@ impl Marin {
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .child(div().text_size(px(BODY)).font_weight(FontWeight::SEMIBOLD).child("オーバーレイ"))
+                        .child(div().text_size(px(BODY)).font_weight(FontWeight::SEMIBOLD).child("プラグイン"))
                         .child(theme::icon_button("overlay-menu-close", Icon::Close, 26.).on_click(cx.listener(|this, _, _, _| {
                             this.overlay_menu_open = false;
                         }))),
@@ -965,6 +987,7 @@ impl Marin {
                         .flex()
                         .flex_col()
                         .gap(px(10.))
+                        .children(command_section)
                         .children(cards),
                 )
                 .into_any_element(),

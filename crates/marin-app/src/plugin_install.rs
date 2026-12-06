@@ -344,6 +344,9 @@ impl SettingsWindow {
             return;
         };
         self.set_install_state(State::Busy("アンインストールしています..."));
+        if let Some(host) = plugins::host(cx) {
+            host.dispose_plugin(&id);
+        }
         cx.notify();
         cx.spawn(async move |this, cx| {
             let id_bg = id.clone();
@@ -534,20 +537,7 @@ fn review_row(i: usize, p: &StagedPlugin, on: bool) -> gpui::Stateful<gpui::Div>
             None => "置き換え".to_owned(),
         },
     };
-    let mut perms: Vec<String> = Vec::new();
-    if !m.permissions.hosts.is_empty() {
-        let hosts: Vec<String> = m.permissions.hosts.iter().map(|h| h.to_string()).collect();
-        perms.push(format!("通信: {}", hosts.join(", ")));
-    }
-    if m.permissions.storage {
-        perms.push("ストレージ".into());
-    }
-    if m.permissions.capture {
-        perms.push("キャプチャ画像".into());
-    }
-    if m.permissions.program {
-        perms.push("番組情報".into());
-    }
+    let perms: Vec<String> = plugins::permission_labels(&m.permissions).into_iter().map(|(_, label)| label).collect();
     let perms = if perms.is_empty() { "権限なし".to_owned() } else { format!("権限: {}", perms.join(" / ")) };
     div()
         .id(("plugin-install-row", i))
@@ -582,7 +572,7 @@ fn review_row(i: usize, p: &StagedPlugin, on: bool) -> gpui::Stateful<gpui::Div>
                                 .text_color(theme::c(theme::ACCENT))
                                 .child(status),
                         )
-                        .child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_2)).child(plugins::world_label(m.world))),
+                        .child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_2)).child(m.worlds().into_iter().map(plugins::world_label).collect::<Vec<_>>().join(" / "))),
                 )
                 .child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).child(SharedString::from(m.id.to_string())))
                 .child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_2)).child(perms)),

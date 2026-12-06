@@ -1,7 +1,10 @@
 //! User-configurable keyboard shortcuts: one registry table (`COMMANDS`) for every built-in
-//! command plus dynamically discovered commands for every installed plugin extension (sinks,
-//! processors, enrichers, overlays, panels), fallible keystroke loading, conflict detection
-//! within each key context, and app-level rebinding when `Prefs` or `Plugins` changes.
+//! command plus dynamically discovered commands for every installed plugin extension (a sink
+//! sends, a command runs, any other extension toggles), fallible keystroke loading, conflict
+//! detection within each key context, and app-level rebinding when `Prefs` or `Plugins` changes.
+//!
+//! Player shortcuts apply in `Player && !Search`, so typing in a plugin panel's text field never
+//! pauses the video or opens the capture picker.
 //!
 //! Fixed editing and dialog bindings (text backspace/paste, guide search Enter/Esc, settings Esc,
 //! setup Enter) stay out of `COMMANDS` so users cannot lock themselves out of text fields or
@@ -20,7 +23,7 @@ use crate::state::Settings;
 use crate::{
     BackSecond, Capture, CloseCapture, CloseGuide, ClosePanel, CloseSearch, CopyFrame, ForwardSecond, GuideDown, GuideLeft, GuideNow, GuidePageDown,
     GuidePageUp, GuideRight, GuideUp, NextBand, NextChannel, NextChapter, NextFrame, OpenFile, OpenGuide, OpenLibrary, OpenSearch, PrevChannel,
-    PrevChapter, PrevFrame, SaveFrame, SearchNext, SendToSink, ToggleAlwaysOnTop, ToggleAnime, TogglePause, TogglePluginStep, ToggleProgramInfo,
+    PrevChapter, PrevFrame, RunPluginCommand, SaveFrame, SearchNext, SendToSink, ToggleAlwaysOnTop, ToggleAnime, TogglePause, TogglePluginStep, ToggleProgramInfo,
     ToggleRecording, search, settings, setup,
 };
 
@@ -93,19 +96,19 @@ pub const GROUPS: &[&str] = &["再生", "番組表", "キャプチャ"];
 /// Single source of truth for every user-rebindable built-in shortcut.
 pub const COMMANDS: &[Spec] = &[
     // 再生
-    Spec { command: Command::TogglePause, context: "Player", group: "再生", label: "再生 / 一時停止", defaults: &["space"], action: || Box::new(TogglePause) },
-    Spec { command: Command::PrevChannel, context: "Player", group: "再生", label: "前のチャンネル", defaults: &["up"], action: || Box::new(PrevChannel) },
-    Spec { command: Command::NextChannel, context: "Player", group: "再生", label: "次のチャンネル", defaults: &["down"], action: || Box::new(NextChannel) },
-    Spec { command: Command::Capture, context: "Player", group: "再生", label: "キャプチャを開く", defaults: &["c"], action: || Box::new(Capture) },
-    Spec { command: Command::ToggleRecording, context: "Player", group: "再生", label: "録画を開始/停止", defaults: &["r"], action: || Box::new(ToggleRecording) },
-    Spec { command: Command::ToggleAlwaysOnTop, context: "Player", group: "再生", label: "最前面に固定", defaults: &["t"], action: || Box::new(ToggleAlwaysOnTop) },
-    Spec { command: Command::OpenGuide, context: "Player", group: "再生", label: "番組表を開く", defaults: &["g"], action: || Box::new(OpenGuide) },
-    Spec { command: Command::OpenLibrary, context: "Player", group: "再生", label: "ライブラリを開く", defaults: &["l"], action: || Box::new(OpenLibrary) },
-    Spec { command: Command::OpenFile, context: "Player", group: "再生", label: "TS ファイルを開く", defaults: &["secondary-o"], action: || Box::new(OpenFile) },
-    Spec { command: Command::ToggleProgramInfo, context: "Player", group: "再生", label: "番組情報を表示", defaults: &["i"], action: || Box::new(ToggleProgramInfo) },
-    Spec { command: Command::PrevChapter, context: "Player", group: "再生", label: "前のチャプター", defaults: &["["], action: || Box::new(PrevChapter) },
-    Spec { command: Command::NextChapter, context: "Player", group: "再生", label: "次のチャプター", defaults: &["]"], action: || Box::new(NextChapter) },
-    Spec { command: Command::ClosePanel, context: "Player", group: "再生", label: "パネルを閉じる", defaults: &["escape"], action: || Box::new(ClosePanel) },
+    Spec { command: Command::TogglePause, context: "Player && !Search", group: "再生", label: "再生 / 一時停止", defaults: &["space"], action: || Box::new(TogglePause) },
+    Spec { command: Command::PrevChannel, context: "Player && !Search", group: "再生", label: "前のチャンネル", defaults: &["up"], action: || Box::new(PrevChannel) },
+    Spec { command: Command::NextChannel, context: "Player && !Search", group: "再生", label: "次のチャンネル", defaults: &["down"], action: || Box::new(NextChannel) },
+    Spec { command: Command::Capture, context: "Player && !Search", group: "再生", label: "キャプチャを開く", defaults: &["c"], action: || Box::new(Capture) },
+    Spec { command: Command::ToggleRecording, context: "Player && !Search", group: "再生", label: "録画を開始/停止", defaults: &["r"], action: || Box::new(ToggleRecording) },
+    Spec { command: Command::ToggleAlwaysOnTop, context: "Player && !Search", group: "再生", label: "最前面に固定", defaults: &["t"], action: || Box::new(ToggleAlwaysOnTop) },
+    Spec { command: Command::OpenGuide, context: "Player && !Search", group: "再生", label: "番組表を開く", defaults: &["g"], action: || Box::new(OpenGuide) },
+    Spec { command: Command::OpenLibrary, context: "Player && !Search", group: "再生", label: "ライブラリを開く", defaults: &["l"], action: || Box::new(OpenLibrary) },
+    Spec { command: Command::OpenFile, context: "Player && !Search", group: "再生", label: "TS ファイルを開く", defaults: &["secondary-o"], action: || Box::new(OpenFile) },
+    Spec { command: Command::ToggleProgramInfo, context: "Player && !Search", group: "再生", label: "番組情報を表示", defaults: &["i"], action: || Box::new(ToggleProgramInfo) },
+    Spec { command: Command::PrevChapter, context: "Player && !Search", group: "再生", label: "前のチャプター", defaults: &["["], action: || Box::new(PrevChapter) },
+    Spec { command: Command::NextChapter, context: "Player && !Search", group: "再生", label: "次のチャプター", defaults: &["]"], action: || Box::new(NextChapter) },
+    Spec { command: Command::ClosePanel, context: "Player && !Search", group: "再生", label: "パネルを閉じる", defaults: &["escape"], action: || Box::new(ClosePanel) },
     // 番組表
     Spec { command: Command::CloseGuide, context: "Guide && !Search", group: "番組表", label: "番組表を閉じる", defaults: &["g", "escape"], action: || Box::new(CloseGuide) },
     Spec { command: Command::GuideUp, context: "Guide && !Search", group: "番組表", label: "上に移動", defaults: &["up"], action: || Box::new(GuideUp) },
@@ -137,11 +140,11 @@ pub fn plugin_commands(host: Option<&Host>) -> Vec<PluginCommand> {
     let Some(host) = host else { return Vec::new() };
     let mut out = Vec::new();
     for manifest in host.manifests() {
-        let (context, context_label) = plugin_context(manifest.world);
         for ext in &manifest.extensions {
-            let label = match manifest.world {
-                World::Sink => ext.label.clone(),
-                World::Processor | World::Enricher | World::Overlay | World::Panel => format!("{} を切替", ext.label),
+            let (context, context_label) = plugin_context(ext.world);
+            let label = match ext.world {
+                World::Sink | World::Command => ext.label.clone(),
+                World::Processor | World::Enricher | World::Overlay | World::Panel | World::Hook | World::Chapter => format!("{} を切替", ext.label),
             };
             out.push(PluginCommand {
                 step: StepRef {
@@ -150,7 +153,7 @@ pub fn plugin_commands(host: Option<&Host>) -> Vec<PluginCommand> {
                 },
                 plugin_name: manifest.name.clone(),
                 label,
-                world: manifest.world,
+                world: ext.world,
                 context,
                 context_label,
             });
@@ -162,14 +165,15 @@ pub fn plugin_commands(host: Option<&Host>) -> Vec<PluginCommand> {
 fn plugin_context(world: World) -> (&'static str, &'static str) {
     match world {
         World::Sink | World::Processor | World::Enricher => ("Capture && !Search", "キャプチャ"),
-        World::Overlay | World::Panel => ("Player", "再生"),
+        World::Command | World::Overlay | World::Panel | World::Hook | World::Chapter => ("Player && !Search", "再生"),
     }
 }
 
 fn plugin_action(world: World, step: StepRef) -> Box<dyn Action> {
     match world {
         World::Sink => Box::new(SendToSink { step }),
-        World::Processor | World::Enricher | World::Overlay | World::Panel => Box::new(TogglePluginStep { step }),
+        World::Command => Box::new(RunPluginCommand { step }),
+        World::Processor | World::Enricher | World::Overlay | World::Panel | World::Hook | World::Chapter => Box::new(TogglePluginStep { step }),
     }
 }
 
@@ -425,7 +429,7 @@ mod tests {
         let settings = Settings::default();
         for os in [OperatingSystem::Mac, OperatingSystem::Windows, OperatingSystem::Linux] {
             assert!(conflicts(&settings, None, os).is_empty(), "{os:?}");
-            let player: Vec<_> = valid_entries(&settings, os).into_iter().filter(|(_, ctx, _)| *ctx == "Player").collect();
+            let player: Vec<_> = valid_entries(&settings, os).into_iter().filter(|(_, ctx, _)| *ctx == "Player && !Search").collect();
             for command in [Command::OpenFile, Command::OpenLibrary, Command::ToggleProgramInfo, Command::PrevChapter, Command::NextChapter] {
                 assert!(player.iter().any(|(c, _, _)| *c == command), "{command:?} has a valid Player binding on {os:?}");
             }
@@ -520,13 +524,13 @@ name = "Send to Eagle"
 version = "0.1.0"
 app_min_version = "0.1.0"
 entry = "main.js"
-world = "sink"
 
 [permissions]
 capture = true
 
 [[extension]]
 id = "send"
+world = "sink"
 label = "Eagleに送信"
 "#,
         )
@@ -540,11 +544,22 @@ name = "番組HUD"
 version = "0.1.0"
 app_min_version = "0.1.0"
 entry = "main.js"
-world = "overlay"
 
 [[extension]]
 id = "hud"
+world = "overlay"
 label = "番組HUD"
+
+[[extension]]
+id = "copy-title"
+world = "command"
+label = "番組名をコピー"
+
+[[extension]]
+id = "log"
+world = "hook"
+label = "ログ"
+events = ["program-changed"]
 "#,
         )
         .unwrap();
@@ -554,7 +569,13 @@ label = "番組HUD"
         assert!(errs.is_empty(), "{errs:?}");
 
         let cmds = plugin_commands(Some(&host));
-        assert_eq!(cmds.len(), 2);
+        assert_eq!(cmds.len(), 4);
+        let by_step = |s: &str| cmds.iter().find(|c| c.step.to_string() == s).unwrap();
+        assert_eq!((by_step("dev.test.eagle/send").world, by_step("dev.test.eagle/send").context), (World::Sink, "Capture && !Search"));
+        assert_eq!((by_step("dev.test.hud/copy-title").world, by_step("dev.test.hud/copy-title").context), (World::Command, "Player && !Search"));
+        assert_eq!(by_step("dev.test.hud/copy-title").label, "番組名をコピー");
+        assert_eq!(by_step("dev.test.hud/log").label, "ログ を切替");
+        assert_eq!(plugin_action(World::Command, by_step("dev.test.hud/copy-title").step.clone()).name(), RunPluginCommand { step: by_step("dev.test.hud/copy-title").step.clone() }.name());
 
         let eagle_step: StepRef = "dev.test.eagle/send".parse().unwrap();
         let hud_step: StepRef = "dev.test.hud/hud".parse().unwrap();

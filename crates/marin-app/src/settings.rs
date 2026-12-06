@@ -13,7 +13,7 @@ use gpui::{
 use marin_capture::{DEFAULT_TEMPLATE, Format, Meta, NameTemplate, Timestamp};
 use marin_core::Pts90k;
 use marin_plugin_host::install::UpdateStatus;
-use marin_plugin_host::types::ProgramInfo;
+use marin_plugin_host::types::{LogLevel, ProgramInfo};
 use marin_plugin_host::{Manifest, Permissions, PluginId, StepRef, World};
 use marin_source::{BaseUrl, RecorderClient, RecorderInfo, RecorderKind};
 
@@ -26,7 +26,7 @@ use crate::plugin_ui::{self, PluginForms};
 use crate::plugins::{self, Plugins};
 use crate::prefs::{self, Prefs};
 use crate::prefs_ui::{self, CaptureFields, Probe};
-use crate::record;
+use crate::{jst, record};
 use crate::search::SearchField;
 use crate::state::Settings;
 use crate::theme::{
@@ -467,7 +467,7 @@ impl SettingsWindow {
                 let on = self.page == Page::Plugin(m.id.clone());
                 let dot = self.updates.available(&m.id).is_some();
                 let id = m.id.clone();
-                nav_item(("settings-plugin-page", i), world_icon(m.world), m.name, on, dot)
+                nav_item(("settings-plugin-page", i), primary_icon(&m), m.name, on, dot)
                     .on_click(cx.listener(move |this, _, _, cx| this.go_to(Page::Plugin(id.clone()), cx)))
             })
             .collect();
@@ -1446,7 +1446,7 @@ impl SettingsWindow {
                 }
 
                 let pipeline = prefs::get(cx).pipeline.clone();
-                for world in [World::Enricher, World::Processor, World::Sink, World::Overlay, World::Panel] {
+                for world in [World::Enricher, World::Processor, World::Sink, World::Overlay, World::Panel, World::Hook, World::Chapter] {
                     let list = plugins::steps(&pipeline, world);
                     if list.len() > 1 {
                         body = body.child(self.render_stage_order(world, list, cx));
@@ -1485,10 +1485,10 @@ impl SettingsWindow {
                             .flex_row()
                             .items_center()
                             .gap(px(8.))
-                            .child(theme::icon(world_icon(manifest.world), 15., ACCENT))
+                            .child(theme::icon(primary_icon(&manifest), 15., ACCENT))
                             .child(div().text_size(px(BODY)).font_weight(FontWeight::SEMIBOLD).truncate().child(SharedString::from(manifest.name.clone())))
                             .child(div().flex_none().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).child(format!("v{}", manifest.version)))
-                            .child(pill(plugins::world_label(manifest.world), TEXT_2, FILL))
+                            .children(manifest.worlds().into_iter().map(|w| pill(plugins::world_label(w), TEXT_2, FILL)))
                             .children(update.as_ref().map(|(label, _)| pill(label.clone(), ACCENT, ACCENT_SOFT))),
                     )
                     .child(
@@ -1514,29 +1514,102 @@ impl SettingsWindow {
             .children(ext_rows)
     }
 
-    /// A switch per extension of `manifest`, turning it on or off in its pipeline stage.
+    /// A switch per extension of `manifest`, turning it on or off in its own world's stage. A
+    /// command has no stage: it gets a button that runs it in the player instead.
     fn extension_switches(&self, scope: &'static str, mi: usize, manifest: &Manifest, cx: &mut Context<Self>) -> Vec<Div> {
-        let active_list = plugins::steps(&prefs::get(cx).pipeline, manifest.world).to_vec();
+        let pipeline = prefs::get(cx).pipeline.clone();
         manifest
             .extensions
             .iter()
             .enumerate()
             .map(|(ei, ext)| {
                 let step = StepRef { plugin: manifest.id.clone(), extension: ext.id.clone() };
-                let enabled = active_list.contains(&step);
-                let m_clone = manifest.clone();
-                let s_clone = step.clone();
-                theme::setting_item(
-                    ext.label.clone(),
-                    Some(step.to_string()),
-                    theme::switch((scope, mi * 32 + ei), enabled).on_click(cx.listener(move |_, _, _, cx| {
-                        prefs::edit(cx, |s| plugins::toggle(&mut s.pipeline, &m_clone, s_clone.clone()));
-                    })),
-                )
-                .py(px(8.))
-                .border_b_0()
+                let description = match &ext.description {
+                    Some(d) => format!("{} · {}  {step}", plugins::world_label(ext.world), d),
+                    None => format!("{}  {step}", plugins::world_label(ext.world)),
+                };
+                let control = if ext.world == World::Command {
+                    let marin = self.marin.clone();
+                    theme::button((scope, mi * 32 + ei), "実行", Some(Icon::Play), false)
+                        .h(px(28.))
+                        .on_click(move |_, _, cx: &mut App| {
+                            let _ = marin.update(cx, |marin, cx| marin.run_plugin_command(&step, cx));
+                        })
+                        .into_any_element()
+                } else {
+                    let enabled = plugins::steps(&pipeline, ext.world).contains(&step);
+                    let m_clone = manifest.clone();
+                    theme::switch((scope, mi * 32 + ei), enabled)
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            plugins::toggle_saved(cx, &m_clone, &step);
+                        }))
+                        .into_any_element()
+                };
+                theme::setting_item(ext.label.clone(), Some(description), control).py(px(8.)).border_b_0()
             })
             .collect()
+    }
+
+    /// The plugin's recent log lines, newest last, with refresh and clear.
+    fn render_plugin_logs(&self, id: &marin_plugin_host::PluginId, cx: &mut Context<Self>) -> Div {
+        let host = plugins::host(cx);
+        let logs = host.as_ref().map(|h| h.logs(id)).unwrap_or_default();
+        let shown = logs.len().min(LOG_LINES);
+        let lines = logs[logs.len() - shown..].iter().map(|entry| {
+            let (label, color) = log_level_style(entry.level);
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(8.))
+                .py(px(2.))
+                .font_family("monospace")
+                .text_size(px(CAPTION))
+                .child(div().flex_none().text_color(theme::c(TEXT_3)).child(log_time(entry.timestamp_ms)))
+                .child(div().flex_none().w(px(40.)).text_color(theme::c(color)).child(label))
+                .child(div().min_w_0().flex_1().text_color(theme::c(TEXT)).child(SharedString::from(entry.message.clone())))
+        });
+        let clear_id = id.clone();
+        div()
+            .py(px(8.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_size(px(SMALL)).text_color(theme::c(TEXT_2)).child(if logs.is_empty() { "ログはありません".to_owned() } else { format!("{} 行", logs.len()) }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(6.))
+                            .child(theme::button("plugin-logs-refresh", "更新", Some(Icon::Back), false).h(px(28.)).on_click(cx.listener(|_, _, _, cx| cx.notify())))
+                            .child(theme::button("plugin-logs-clear", "クリア", Some(Icon::Close), false).h(px(28.)).on_click(cx.listener(move |_, _, _, cx| {
+                                if let Some(host) = plugins::host(cx) {
+                                    host.clear_logs(&clear_id);
+                                }
+                                cx.notify();
+                            }))),
+                    ),
+            )
+            .when(!logs.is_empty(), |d| {
+                d.child(
+                    div()
+                        .id("plugin-logs")
+                        .max_h(px(260.))
+                        .overflow_y_scroll()
+                        .p(px(8.))
+                        .rounded(px(R_SM))
+                        .bg(theme::c(0x0000004D))
+                        .border_1()
+                        .border_color(theme::c(BORDER))
+                        .children(lines),
+                )
+            })
     }
 
     /// The page of one installed plugin: what it is and where it came from, its update, its
@@ -1564,6 +1637,15 @@ impl SettingsWindow {
             None => div().into_any_element(),
         };
         let perms = permission_badges(&manifest.permissions);
+        let logs = self.render_plugin_logs(&manifest.id, cx);
+        let worlds = manifest.worlds().into_iter().map(plugins::world_label).collect::<Vec<_>>().join(" / ");
+        let web_link = |label: &'static str, url: Option<String>| {
+            url.filter(|u| !u.trim().is_empty()).map(|url| {
+                let open = url.clone();
+                let ok = crate::plugin_bridge::is_web_url(&url);
+                info_row(label, url).when(ok, |d| d.cursor_pointer().on_mouse_down(gpui::MouseButton::Left, move |_, _, cx: &mut App| cx.open_url(open.trim())))
+            })
+        };
         let ext_rows = self.extension_switches("plugin-page-ext", 0, &manifest, cx);
         let form = self
             .plugin_forms
@@ -1605,9 +1687,14 @@ impl SettingsWindow {
             .flex()
             .flex_col()
             .child(theme::setting_group_heading("情報"))
+            .children(manifest.description.clone().filter(|d| !d.trim().is_empty()).map(|d| div().py(px(8.)).text_size(px(SMALL)).text_color(theme::c(TEXT_2)).child(d)))
             .child(info_row("バージョン", format!("v{version}")))
             .child(info_row("ID", manifest.id.to_string()))
-            .child(info_row("種類", plugins::world_label(manifest.world).to_owned()))
+            .child(info_row("種類", worlds))
+            .children(manifest.author.clone().map(|a| info_row("作者", a)))
+            .children(manifest.license.clone().map(|l| info_row("ライセンス", l)))
+            .children(web_link("ホームページ", manifest.homepage.clone()))
+            .children(web_link("リポジトリ", manifest.repository.clone()))
             .children(source.as_ref().map(|s| info_row("取得元", plugin_ui::install_source_label(s))))
             .children(source.as_ref().filter(|s| s.kind != marin_plugin_host::install::InstallSourceKind::Direct).map(|s| info_row("URL", s.url.clone())))
             .child(theme::setting_item("更新", Some(status_text), update_control))
@@ -1618,6 +1705,8 @@ impl SettingsWindow {
             ))
             .when(!ext_rows.is_empty(), |d| d.child(theme::setting_group_heading("機能")).children(ext_rows))
             .when_some(form, |d, form| d.child(theme::setting_group_heading("設定")).child(div().py(px(8.)).child(form)))
+            .child(theme::setting_group_heading("ログ"))
+            .child(logs)
             .child(theme::setting_group_heading("削除"))
             .child(theme::setting_item("アンインストール", Some("プラグインと保存データを削除します"), uninstall_control))
     }
@@ -1626,13 +1715,7 @@ impl SettingsWindow {
         let rows = list.iter().enumerate().map(|(i, step)| {
             let s_up = step.clone();
             let s_dn = step.clone();
-            let base_id = match world {
-                World::Enricher => 1000,
-                World::Processor => 2000,
-                World::Sink => 3000,
-                World::Overlay => 4000,
-                World::Panel => 5000,
-            } + i * 2;
+            let base_id = (World::ALL.iter().position(|w| *w == world).unwrap_or(0) + 1) * 1000 + i * 2;
             div()
                 .flex()
                 .flex_row()
@@ -1667,37 +1750,50 @@ impl SettingsWindow {
 }
 
 fn permission_badges(p: &Permissions) -> Vec<Div> {
-    let mut out = Vec::new();
-    let badge = |glyph: Icon, label: String| {
-        div()
-            .px(px(7.))
-            .py(px(2.))
-            .rounded_full()
-            .bg(theme::c(0xFFFFFF0A))
-            .border_1()
-            .border_color(theme::c(BORDER))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(4.))
-            .text_size(px(CAPTION))
-            .text_color(theme::c(TEXT_2))
-            .child(theme::icon(glyph, 11., TEXT_2))
-            .child(label)
-    };
-    if !p.hosts.is_empty() {
-        out.push(badge(Icon::Network, format!("通信 ({})", p.hosts.len())));
+    plugins::permission_labels(p)
+        .into_iter()
+        .map(|(glyph, label)| {
+            div()
+                .px(px(7.))
+                .py(px(2.))
+                .rounded_full()
+                .bg(theme::c(0xFFFFFF0A))
+                .border_1()
+                .border_color(theme::c(BORDER))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.))
+                .text_size(px(CAPTION))
+                .text_color(theme::c(TEXT_2))
+                .child(theme::icon(glyph, 11., TEXT_2))
+                .child(label)
+        })
+        .collect()
+}
+
+/// How many of a plugin's log lines its page shows.
+const LOG_LINES: usize = 200;
+
+fn log_level_style(level: LogLevel) -> (&'static str, u32) {
+    match level {
+        LogLevel::Debug => ("DEBUG", TEXT_3),
+        LogLevel::Info => ("INFO", ACCENT),
+        LogLevel::Warn => ("WARN", theme::WARN),
+        LogLevel::Error => ("ERROR", theme::LIVE),
     }
-    if p.storage {
-        out.push(badge(Icon::Storage, "ストレージ".into()));
-    }
-    if p.capture {
-        out.push(badge(Icon::Image, "キャプチャ画像".into()));
-    }
-    if p.program {
-        out.push(badge(Icon::Info, "番組情報".into()));
-    }
-    out
+}
+
+/// `21:34:05` in JST.
+fn log_time(timestamp_ms: u64) -> String {
+    let t = i64::try_from(timestamp_ms).unwrap_or(i64::MAX);
+    let secs = (t / 1000).rem_euclid(60);
+    format!("{}:{secs:02}", jst::hhmm(t))
+}
+
+/// The icon of a plugin's first world, for lists that show one icon per plugin.
+fn primary_icon(m: &Manifest) -> Icon {
+    m.worlds().first().copied().map_or(Icon::Plugin, plugins::world_icon)
 }
 
 fn format_duration_ja(secs: u64) -> String {
@@ -1736,15 +1832,6 @@ fn nav_item(id: impl Into<gpui::ElementId>, glyph: Icon, label: impl Into<Shared
 
 fn sidebar_heading(text: &'static str) -> Div {
     div().px(px(10.)).pt(px(4.)).pb(px(6.)).text_size(px(CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(theme::c(TEXT_3)).child(text)
-}
-
-fn world_icon(world: World) -> Icon {
-    match world {
-        World::Processor => Icon::Processor,
-        World::Enricher => Icon::Enricher,
-        World::Sink => Icon::Sink,
-        World::Overlay | World::Panel => Icon::Plugin,
-    }
 }
 
 /// The button that shows the chosen font, in that font, and opens the picker under its row.
