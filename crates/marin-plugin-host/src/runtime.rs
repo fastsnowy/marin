@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 use rquickjs::context::EvalOptions;
 use rquickjs::function::Args;
+use rquickjs::loader::{ImportAttributes, Loader, Resolver};
+use rquickjs::module::Declared;
 use rquickjs::{
     Array, Context as JsContext, Ctx, Error as JsError, Exception, Function, Module, Object,
     Runtime as JsRuntime, TypedArray, Value,
@@ -40,6 +42,9 @@ const MAX_GUIDE_RESULTS: usize = 1000;
 /// Script names of the preludes, which error locations skip so they point at plugin code.
 const PURE_PRELUDE_NAME: &str = "__marin_pure_prelude.js";
 const HOST_PRELUDE_NAME: &str = "__marin_host_prelude.js";
+/// Built-in ES module specifier and compiled source for `marin-plugin-sdk`.
+const MARIN_PLUGIN_SDK_NAME: &str = "marin-plugin-sdk";
+const MARIN_PLUGIN_SDK_JS: &str = include_str!("../vendor/marin-plugin-sdk.js");
 
 /// Web-compatible helpers and `marin.{apiVersion, app, plugin, log, crypto}`, installed in every
 /// plugin context, processors included. `N` is the native function table, removed afterwards.
@@ -992,6 +997,7 @@ impl Plugin {
             .map_err(|e| CallError::Load(format!("QuickJS runtime init failed: {e}")))?;
         rt.set_memory_limit(self.limits().memory_bytes);
         rt.set_max_stack_size(MAX_STACK_BYTES);
+        rt.set_loader(BuiltinSdkResolver, BuiltinSdkLoader);
 
         let epoch = Instant::now();
         let deadline_ns = Arc::new(AtomicU64::new(u64::MAX));
@@ -1088,6 +1094,55 @@ impl Plugin {
         })?;
         drop(_guard);
         Ok(live)
+    }
+}
+
+/// Resolves only the built-in `"marin-plugin-sdk"` module; rejects all other imports.
+struct BuiltinSdkResolver;
+
+impl Resolver for BuiltinSdkResolver {
+    fn resolve<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        _base: &str,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<String> {
+        if name == MARIN_PLUGIN_SDK_NAME {
+            Ok(MARIN_PLUGIN_SDK_NAME.to_string())
+        } else {
+            Err(Exception::throw_message(
+                ctx,
+                &format!(
+                    "unsupported import \"{name}\": only built-in \"marin-plugin-sdk\" can be \
+                     imported directly; bundle third-party packages into the entry file"
+                ),
+            ))
+        }
+    }
+}
+
+/// Declares the vendored `"marin-plugin-sdk"` ES module when requested.
+struct BuiltinSdkLoader;
+
+impl Loader for BuiltinSdkLoader {
+    fn load<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<Module<'js, Declared>> {
+        if name == MARIN_PLUGIN_SDK_NAME {
+            Module::declare(ctx.clone(), MARIN_PLUGIN_SDK_NAME, MARIN_PLUGIN_SDK_JS)
+        } else {
+            Err(Exception::throw_message(
+                ctx,
+                &format!(
+                    "unsupported import \"{name}\": only built-in \"marin-plugin-sdk\" can be \
+                     imported directly; bundle third-party packages into the entry file"
+                ),
+            ))
+        }
     }
 }
 
@@ -1970,7 +2025,10 @@ fn top_frame(stack: &str) -> Option<String> {
     });
     let first = frames.next()?;
     let is_marin = |loc: &str| {
-        loc.starts_with("__marin_") || loc.starts_with("eval_script") || loc.starts_with("<eval>")
+        loc.starts_with("__marin_")
+            || loc.starts_with("marin-plugin-sdk:")
+            || loc.starts_with("eval_script")
+            || loc.starts_with("<eval>")
     };
     let pick = if is_marin(first) {
         frames.find(|loc| !is_marin(loc)).unwrap_or(first)

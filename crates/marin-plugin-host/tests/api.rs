@@ -1475,3 +1475,205 @@ export default {
     assert_eq!(items[0].action.as_ref().unwrap().id, "seek");
     assert!(items[1].secondary_action.is_none());
 }
+
+#[test]
+fn typescript_and_js_plugins_import_builtin_marin_plugin_sdk_without_bundling() {
+    let ts = r#"
+import {
+  DiscordIpcOpcode,
+  buildMultipartFormData,
+  createJsonCache,
+  decodeDiscordIpcFrame,
+  definePlugin,
+  encodeDiscordIpcFrame,
+  stripAribMarkers,
+  type PlayerContext,
+} from "marin-plugin-sdk";
+
+interface Settings {
+  prefix?: string;
+}
+
+const cache = createJsonCache<string>("sdk", 300);
+
+export default definePlugin<Settings>({
+  commands: {
+    check: {
+      run(_ctx: PlayerContext) {
+        eq(stripAribMarkers("[新]🈟灯台守のマリン"), "灯台守のマリン", "stripAribMarkers");
+
+        const mp = buildMultipartFormData(
+          [
+            { name: "payload_json", value: "{\"ok\":true}" },
+            { name: "file", value: new Uint8Array([1, 2, 3]), filename: "a.bin", contentType: "application/octet-stream" },
+          ],
+          "boundary123",
+        );
+        eq(mp.contentType, "multipart/form-data; boundary=boundary123", "contentType");
+        eq(mp.body.byteLength > 40, true, "multipart body");
+
+        const frame = encodeDiscordIpcFrame(DiscordIpcOpcode.FRAME, { cmd: "SET_ACTIVITY" });
+        const decoded = decodeDiscordIpcFrame(frame);
+        eq(decoded?.opcode, DiscordIpcOpcode.FRAME, "ipc opcode");
+        eq(decoded?.payload, { cmd: "SET_ACTIVITY" }, "ipc payload");
+
+        eq(cache.set("greeting", "hello", 100), true, "cache set");
+        eq(cache.get("greeting", 120), "hello", "cache get");
+      },
+    },
+  },
+});
+"#;
+    let js = r#"
+import { definePlugin, foldFullwidth } from "marin-plugin-sdk";
+
+export default definePlugin({
+  commands: {
+    check: {
+      run() {
+        eq(foldFullwidth("ＡＢＣ　１２３"), "ABC 123", "foldFullwidth");
+      },
+    },
+  },
+});
+"#;
+    let (host, _) = load(
+        "builtin-sdk",
+        &[
+            (
+                "sdk_plugin.ts",
+                single(
+                    "dev.test.sdkts",
+                    "storage = true",
+                    &[ext("check", "command")],
+                    ts,
+                ),
+            ),
+            (
+                "sdk_plugin.js",
+                single("dev.test.sdkjs", "", &[ext("check", "command")], js),
+            ),
+        ],
+    );
+    run_ok(&host, "dev.test.sdkts/check");
+    run_ok(&host, "dev.test.sdkjs/check");
+}
+
+#[test]
+fn processor_plugin_uses_sdk_helpers_and_denies_storage_cache() {
+    let pure_proc_ts = r#"
+import { bytesToBase64, definePlugin, defineProcessor } from "marin-plugin-sdk";
+
+export default definePlugin({
+  processors: {
+    p: defineProcessor({
+      accepts: () => ["rgb8"],
+      process(frame) {
+        const encoded = bytesToBase64(new Uint8Array([1, 2, 3]));
+        eq(encoded, "AQID", "bytesToBase64");
+        frame.planes[0].data[0] = encoded.length;
+      },
+    }),
+  },
+});
+"#;
+    let denied_proc_ts = r#"
+import { createJsonCache, definePlugin } from "marin-plugin-sdk";
+
+const cache = createJsonCache<number>("proc", 60);
+
+export default definePlugin({
+  processors: {
+    p: {
+      accepts: () => ["rgb8"],
+      process() {
+        cache.get("x");
+      },
+    },
+  },
+  commands: {
+    c: { run() {} },
+  },
+});
+"#;
+    let (host, _) = load(
+        "sdk-processor",
+        &[
+            (
+                "pure.ts",
+                single(
+                    "dev.test.pureproc",
+                    "",
+                    &[ext("p", "processor")],
+                    pure_proc_ts,
+                ),
+            ),
+            (
+                "denied.ts",
+                single(
+                    "dev.test.deniedproc",
+                    "storage = true",
+                    &[ext("p", "processor"), ext("c", "command")],
+                    denied_proc_ts,
+                ),
+            ),
+        ],
+    );
+    let config: PipelineConfig =
+        toml::from_str(r#"processors = ["dev.test.pureproc/p", "dev.test.deniedproc/p"]"#).unwrap();
+    let (pipeline, errors) = host.pipeline(&config);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let mut img = RgbImage {
+        width: 1,
+        height: 1,
+        data: vec![0, 0, 0],
+    };
+    let failures = pipeline.process_rgb(&mut img, None);
+    assert_eq!(img.data[0], 4);
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(failures[0].step, step("dev.test.deniedproc/p"));
+    match &failures[0].error {
+        CallError::Denied(m) => assert!(m.contains("while a processor runs"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn unsupported_imports_fail_load_with_marin_plugin_sdk_message() {
+    let (host, _) = load(
+        "bad-imports",
+        &[
+            (
+                "npm.ts",
+                single(
+                    "dev.test.badnpm",
+                    "",
+                    &[ext("c", "command")],
+                    r#"import x from "left-pad"; export default { commands: { c: { run() { void x; } } } };"#,
+                ),
+            ),
+            (
+                "rel.js",
+                single(
+                    "dev.test.badrel",
+                    "",
+                    &[ext("c", "command")],
+                    r#"import x from "./other.js"; export default { commands: { c: { run() { void x; } } } };"#,
+                ),
+            ),
+        ],
+    );
+    for (plugin_id, bad_spec) in [
+        ("dev.test.badnpm", "left-pad"),
+        ("dev.test.badrel", "./other.js"),
+    ] {
+        match host.warm(&id(plugin_id)) {
+            Err(CallError::Load(m)) => {
+                assert!(m.contains(bad_spec), "{m}");
+                assert!(m.contains("marin-plugin-sdk"), "{m}");
+            }
+            other => panic!("{plugin_id}: expected CallError::Load, got {other:?}"),
+        }
+    }
+}

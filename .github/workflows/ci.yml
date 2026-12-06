@@ -222,3 +222,46 @@ jobs:
 
       - name: Package plugins
         run: scripts/build-plugins.sh
+
+  sdk:
+    name: Plugin SDK (TypeScript)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6.1.1
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: sdk/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm --dir sdk install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm --dir sdk run typecheck
+
+      - name: Lint
+        run: pnpm --dir sdk run lint
+
+      - name: Test
+        run: pnpm --dir sdk run test
+
+      - name: Build
+        run: pnpm --dir sdk run build
+
+      - name: Verify vendored SDK is up to date
+        run: |
+          scripts/vendor-sdk.sh
+          git diff --exit-code crates/marin-plugin-host/vendor/marin-plugin-sdk.js
+
+      - name: Verify npm pack
+        working-directory: sdk
+        run: npm pack --dry-run

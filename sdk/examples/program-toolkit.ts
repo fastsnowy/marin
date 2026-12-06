@@ -78,7 +78,7 @@ import type {
   PlayerContext,
   PluginDefinition,
   PluginEvent,
-} from "../src/index.ts";
+} from "marin-plugin-sdk";
 
 interface ToolkitSettings {
   overlay_corner: Corner;

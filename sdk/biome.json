@@ -1,7 +1,15 @@
 {
   "$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
   "files": {
-    "includes": ["src/**/*.ts", "examples/**/*.ts", "package.json", "tsconfig.json", "biome.json"]
+    "includes": [
+      "src/**/*.ts",
+      "examples/**/*.ts",
+      "scripts/**/*.mjs",
+      "package.json",
+      "tsconfig.json",
+      "tsconfig.build.json",
+      "biome.json"
+    ]
   },
   "formatter": {
     "enabled": true,

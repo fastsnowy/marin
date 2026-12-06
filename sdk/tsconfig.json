@@ -12,7 +12,10 @@
     "verbatimModuleSyntax": true,
     "isolatedModules": true,
     "noEmit": true,
-    "skipLibCheck": true
+    "skipLibCheck": true,
+    "paths": {
+      "marin-plugin-sdk": ["./src/index.ts"]
+    }
   },
   "include": ["src/**/*.ts", "examples/**/*.ts"]
 }

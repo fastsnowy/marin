@@ -130,6 +130,10 @@ fn every_world_scaffolds_validates_and_runs_as_folder_and_single_file() {
                 let src = std::fs::read_to_string(&path).unwrap();
                 assert!(src.starts_with("/* @marin-plugin"), "{src}");
                 assert!(src.contains("[settings_schema]"), "{src}");
+                assert!(
+                    src.contains("import { definePlugin } from \"marin-plugin-sdk\";"),
+                    "{src}"
+                );
             } else {
                 for f in ["plugin.toml", "settings.schema.json"] {
                     assert!(path.join(f).is_file(), "{f}");
@@ -140,6 +144,11 @@ fn every_world_scaffolds_validates_and_runs_as_folder_and_single_file() {
                     "main.ts"
                 };
                 assert!(path.join(entry).is_file(), "{entry}");
+                let src = std::fs::read_to_string(path.join(entry)).unwrap();
+                assert!(
+                    src.contains("import { definePlugin } from \"marin-plugin-sdk\";"),
+                    "{src}"
+                );
             }
             let v = ok_json(&["validate", s(&path)]);
             let p = &v["plugins"][0];

@@ -168,115 +168,99 @@ fn module(world: World, ts: bool) -> String {
         "let settings = { greeting: \"Hello\" };\n"
     };
     let body = match world {
-        World::Processor => format!(
-            r#"    main: {{
-      accepts(){strs} {{
+        World::Processor => {
+            r#"    main: {
+      accepts() {
         return ["rgb8"];
-      }},
+      },
       // Inverts every pixel; editing frame.planes in place and returning nothing also works.
-      process(frame{frame}) {{
-        for (const plane of frame.planes) {{
+      process(frame) {
+        for (const plane of frame.planes) {
           const d = plane.data;
-          for (let i = 0; i < d.length; i++) d[i] = 255 - d[i];
-        }}
+          for (let i = 0; i < d.length; i++) d[i] = 255 - (d[i] ?? 0);
+        }
         return frame;
-      }},
-    }},"#,
-            strs = t(": string[]"),
-            frame = t(": { planes: { data: Uint8Array; stride: number }[] }"),
-        ),
-        World::Enricher => format!(
-            r#"    main: {{
-      enrich(program{any}) {{
-        return {{ tags: program.name ? [settings.greeting] : [], extra: {{ greeting: settings.greeting }} }};
-      }},
-    }},"#,
-            any = t(": { name?: string | null }"),
-        ),
-        World::Sink => format!(
-            r#"    main: {{
-      send(capture{cap}) {{
-        console.log(`${{settings.greeting}}: ${{capture.path}} (${{capture.data.length}} bytes, ${{capture.mime}})`);
-      }},
-    }},"#,
-            cap = t(": { path: string; mime: string; data: Uint8Array }"),
-        ),
-        World::Overlay => format!(
-            r#"    main: {{
-      render(ctx{ctx}) {{
-        return [{{ corner: "top-right", text: settings.greeting, subtext: ctx.playback.mode }}];
-      }},
-    }},"#,
-            ctx = t(": { playback: { mode: string } }"),
-        ),
-        World::Panel => format!(
-            r#"    main: {{
-      render(ctx{ctx}) {{
-        return {{
+      },
+    },"#
+        }
+        World::Enricher => {
+            r#"    main: {
+      enrich(program) {
+        return { tags: program.name ? [settings.greeting] : [], extra: { greeting: settings.greeting } };
+      },
+    },"#
+        }
+        World::Sink => {
+            r#"    main: {
+      send(capture) {
+        console.log(`${settings.greeting}: ${capture.path} (${capture.data.length} bytes, ${capture.mime})`);
+      },
+    },"#
+        }
+        World::Overlay => {
+            r#"    main: {
+      render(ctx) {
+        return [{ corner: "top-right", text: settings.greeting, subtext: ctx.playback.mode }];
+      },
+    },"#
+        }
+        World::Panel => {
+            r#"    main: {
+      render(ctx) {
+        return {
           title: settings.greeting,
           rows: [
-            {{ label: "Playback", value: ctx.playback.mode }},
-            {{ label: "Pressed", value: String(pressed) }},
+            { label: "Playback", value: ctx.playback.mode },
+            { label: "Pressed", value: String(pressed) },
           ],
-          actions: [{{ id: "press", label: "Press", primary: true }}],
-        }};
-      }},
-      onAction(actionId{s}, payload{u}) {{
+          actions: [{ id: "press", label: "Press", primary: true }],
+        };
+      },
+      onAction(actionId, payload) {
         if (actionId === "press") pressed += 1;
-        console.log(`action ${{actionId}} ${{JSON.stringify(payload ?? null)}}`);
-      }},
-    }},"#,
-            ctx = t(": { playback: { mode: string } }"),
-            s = t(": string"),
-            u = t(": unknown"),
-        ),
-        World::Command => format!(
-            r#"    main: {{
-      run(ctx{ctx}) {{
-        marin.ui.notify(`${{settings.greeting}} (${{ctx.playback.mode}})`);
-      }},
-    }},"#,
-            ctx = t(": { playback: { mode: string } }"),
-        ),
-        World::Hook => format!(
-            r#"    main: {{
-      onEvent(event{ev}) {{
-        console.log(`${{settings.greeting}}: ${{event.type}}`);
-      }},
-    }},"#,
-            ev = t(": { type: string }"),
-        ),
-        World::Chapter => format!(
-            r#"    main: {{
-      provide(media{m}) {{
-        return [{{ startMs: 0, kind: "main", title: media.title ?? settings.greeting }}];
-      }},
-    }},"#,
-            m = t(": { title?: string | null }"),
-        ),
+        console.log(`action ${actionId} ${JSON.stringify(payload ?? null)}`);
+      },
+    },"#
+        }
+        World::Command => {
+            r#"    main: {
+      run(ctx) {
+        marin.ui.notify(`${settings.greeting} (${ctx.playback.mode})`);
+      },
+    },"#
+        }
+        World::Hook => {
+            r#"    main: {
+      onEvent(event) {
+        console.log(`${settings.greeting}: ${event.type}`);
+      },
+    },"#
+        }
+        World::Chapter => {
+            r#"    main: {
+      provide(media) {
+        return [{ startMs: 0, kind: "main", title: media.title ?? settings.greeting }];
+      },
+    },"#
+        }
     };
     let state = if world == World::Panel {
         format!("let pressed{} = 0;\n", t(": number"))
     } else {
         String::new()
     };
-    let declare = if ts {
-        "declare const marin: { ui: { notify(message: string, level?: string): void } };\n\n"
-    } else {
-        ""
-    };
     format!(
-        "{declare}{header}{state}
-export default {{
-  configure(raw{raw}) {{
+        "import {{ definePlugin }} from \"marin-plugin-sdk\";\n\n{header}{state}
+export default definePlugin{gen}({{
+  configure(raw) {{
     settings = {{ ...settings, ...raw }};
   }},
   {coll}: {{
 {body}
   }},
-}};
+}});
 ",
-        raw = t(": Partial<Settings>"),
+        gen = t("<Partial<Settings>>"),
         coll = world.collection(),
     )
 }

@@ -47,11 +47,11 @@ world = "processor"
 label = "Invert colors"
 */
 
-import type { PluginDefinition } from "./marin-plugin";
+import { definePlugin } from "marin-plugin-sdk";
 
 let strength = 1;
 
-const plugin: PluginDefinition<{ strength?: number }> = {
+export default definePlugin<{ strength?: number }>({
   configure(raw) {
     strength = typeof raw.strength === "number" ? raw.strength : 1;
   },
@@ -67,14 +67,12 @@ const plugin: PluginDefinition<{ strength?: number }> = {
       },
     },
   },
-};
-
-export default plugin;
+});
 ```
 
-## TypeScript and `@marin/plugin-sdk`
+## TypeScript and `marin-plugin-sdk`
 
-### Built-in TypeScript stripping (Sucrase)
+### Built-in TypeScript stripping (Sucrase) and module loader
 
 Entry files ending in `.ts` or `.mts` have their TypeScript syntax stripped at load time by [Sucrase](https://github.com/alangpierce/sucrase) (`crates/marin-plugin-host/vendor/sucrase.js`, regenerated via `scripts/vendor-sucrase.sh`).
 
@@ -82,22 +80,35 @@ Entry files ending in `.ts` or `.mts` have their TypeScript syntax stripped at l
 - `import type`, `interface`, `type`, `as`, `satisfies`, `enum`, and constructor parameter properties work directly.
 - Decorators are unsupported and fail to load. Value-holding `namespace` blocks are not supported; use plain objects or functions.
 - Line numbers are preserved so runtime stack traces report the original `.ts` line.
-- QuickJS does not resolve multi-file runtime `import` statements on disk. Type-only imports (`import type { ... }`) are erased on load, while runtime library imports must be bundled into a single ES module (for example with `esbuild --bundle --format=esm`).
+- marin's QuickJS module loader embeds `marin-plugin-sdk` (`crates/marin-plugin-host/vendor/marin-plugin-sdk.js`, regenerated via `scripts/vendor-sdk.sh`), so `import { definePlugin, ... } from "marin-plugin-sdk"` works directly at runtime in both `.ts` and `.js` plugins without a bundler.
+- Type-only imports (`import type { ... }`) are erased on load. Any runtime `import` specifier other than `"marin-plugin-sdk"` (such as third-party npm packages or relative `./other.js` files) is rejected at load time and must be bundled into the entry file.
 
-### Standalone types (`plugins/marin-plugin.d.ts`)
+### Official SDK (`marin-plugin-sdk`)
 
-For single-file `.ts` or `.js` plugins without `package.json`, copy [`plugins/marin-plugin.d.ts`](../plugins/marin-plugin.d.ts) next to your plugin:
+Install [`marin-plugin-sdk`](../sdk) in your plugin project for `tsc --noEmit` type checking and editor completion:
 
-- In `.ts`: `import type { PluginDefinition, PlayerContext } from "./marin-plugin";`
-- In `.js`: add `/// <reference path="./marin-plugin.d.ts" />` and `/** @type {import("./marin-plugin").PluginDefinition} */` above `export default`.
+```sh
+pnpm add -D marin-plugin-sdk
+```
 
-### Official SDK (`@marin/plugin-sdk`)
+Import builders, types, and runtime helpers from `"marin-plugin-sdk"`:
 
-The [`sdk/`](../sdk) workspace package (`@marin/plugin-sdk`) provides:
+```ts
+import { definePlugin, stripAribMarkers, type PlayerContext } from "marin-plugin-sdk";
+```
 
-- **Exact host types** (`src/types.ts`): `PluginDefinition`, per-world handler interfaces, `MarinHostApi`, `PlayerContext`, `PluginEvent`, `PanelView`, `SettingsSchema`, and global `marin` typing.
-- **Zero-overhead typed builders** (`src/define.ts`): `definePlugin`, `defineProcessor`, `defineEnricher`, `defineSink`, `defineOverlay`, `definePanel`, `defineCommand`, `defineHook`, `defineChapterProvider`.
-- **Runtime helpers** (`src/utils.ts`) compatible with both QuickJS and Node.js:
+- **Zero-build workflow**: when your plugin only imports `"marin-plugin-sdk"`, point `plugin.toml` (`entry = "main.ts"`) or a single-file `.ts` / `.js` plugin directly at marin. QuickJS resolves `"marin-plugin-sdk"` from its built-in module, and `marin-plugin pack` excludes `node_modules` automatically.
+- **Bundler workflow**: when your plugin also imports third-party npm packages or multiple local source files, bundle into a single ES module entry (`entry = "dist/main.js"`):
+  ```sh
+  esbuild src/main.ts --bundle --format=esm --outfile=dist/main.js
+  ```
+  You may keep `marin-plugin-sdk` bundled or pass `--external:marin-plugin-sdk` to use marin's built-in module.
+
+`marin-plugin-sdk` provides:
+
+- **Exact host types** (`marin-plugin-sdk` and `marin-plugin-sdk/types`): `PluginDefinition`, per-world handler interfaces, `MarinHostApi`, `PlayerContext`, `PluginEvent`, `PanelView`, `SettingsSchema`, and global `marin` typing.
+- **Zero-overhead typed builders**: `definePlugin`, `defineProcessor`, `defineEnricher`, `defineSink`, `defineOverlay`, `definePanel`, `defineCommand`, `defineHook`, `defineChapterProvider`.
+- **Runtime helpers** compatible with both QuickJS and Node.js:
   - `createJsonCache<T>(prefix, ttlSeconds)`: wraps `marin.storage.getJson`/`setJson` with TTL expiration and a 1 MiB UTF-8 byte-length guard.
   - `stripAribMarkers(input)` / `foldFullwidth(input)`: cleans enclosed ARIB symbols (`🈟`, `🈑`, `🅍`) and bracketed EPG flags (`[新]`, `［字］`), and folds fullwidth ASCII.
   - `extractSeriesTitle(raw)` / `extractEpisode(raw)`: splits raw Japanese/English EPG titles into work title and episode/subtitle.
@@ -109,6 +120,13 @@ The [`sdk/`](../sdk) workspace package (`@marin/plugin-sdk`) provides:
   - `encodeDiscordIpcFrame(opcode, payload)` / `decodeDiscordIpcFrame(bytes)`: encodes and decodes 8-byte little-endian Discord local IPC frames for `marin.ipc`.
 
 See [`sdk/examples/program-toolkit.ts`](../sdk/examples/program-toolkit.ts) for a complete single-file multi-world TypeScript plugin combining `overlay`, `panel`, `command`, and `hook`.
+
+### Standalone types (`plugins/marin-plugin.d.ts`)
+
+For standalone single-file `.ts` or `.js` plugins without `package.json`, copy [`plugins/marin-plugin.d.ts`](../plugins/marin-plugin.d.ts) next to your plugin:
+
+- In `.ts`: `import type { PluginDefinition, PlayerContext } from "./marin-plugin";`
+- In `.js`: add `/// <reference path="./marin-plugin.d.ts" />` and `/** @type {import("./marin-plugin").PluginDefinition} */` above `export default`.
 
 ## Module structure and lifecycle
 
@@ -476,7 +494,7 @@ Available in every world, including `processor`:
 - `structuredClone` (supports plain objects, arrays, `Date`, `RegExp`, `Map`, `Set`, `ArrayBuffer`, `DataView`, TypedArrays, `Error`, and cyclic references)
 - `marin.crypto` (SHA-256; see above)
 
-`plugins/marin-plugin.d.ts` and `@marin/plugin-sdk` declare these globals, so a plugin type-checks with `tsc --strict --lib es2022` and no DOM types. In projects that also load DOM or Node types, those libraries' declarations take over for the shared names.
+`plugins/marin-plugin.d.ts` and `marin-plugin-sdk` declare these globals, so a plugin type-checks with `tsc --strict --lib es2022` and no DOM types. In projects that also load DOM or Node types, those libraries' declarations take over for the shared names.
 
 ## Manifest, permissions, and settings schema
 

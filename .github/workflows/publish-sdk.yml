@@ -1,0 +1,89 @@
+name: Publish SDK
+
+on:
+  push:
+    tags:
+      - 'sdk-v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Run npm publish with --dry-run'
+        type: boolean
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    name: Publish marin-plugin-sdk
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6.1.1
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: sdk/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm --dir sdk install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm --dir sdk run typecheck
+
+      - name: Lint
+        run: pnpm --dir sdk run lint
+
+      - name: Test
+        run: pnpm --dir sdk run test
+
+      - name: Build
+        run: pnpm --dir sdk run build
+
+      - name: Verify vendored SDK is up to date
+        run: |
+          scripts/vendor-sdk.sh
+          git diff --exit-code crates/marin-plugin-host/vendor/marin-plugin-sdk.js
+
+      - name: Verify tag matches package.json version
+        if: startsWith(github.ref, 'refs/tags/sdk-v')
+        run: |
+          set -euo pipefail
+          tag_version="${GITHUB_REF_NAME#sdk-v}"
+          pkg_version="$(node -p "require('./sdk/package.json').version")"
+          if [[ "$tag_version" != "$pkg_version" ]]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} (${tag_version}) does not match sdk/package.json version (${pkg_version})"
+            exit 1
+          fi
+
+      - name: Publish to npm
+        working-directory: sdk
+        env:
+          NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          args=(--provenance --access public)
+          if [[ "$DRY_RUN" == "true" ]]; then
+            args+=(--dry-run)
+          elif [[ -n "${NODE_AUTH_TOKEN:-}" ]]; then
+            npm config set //registry.npmjs.org/:_authToken "${NODE_AUTH_TOKEN}"
+          else
+            npm install -g npm@^11.5.1
+          fi
+          npm publish "${args[@]}"
