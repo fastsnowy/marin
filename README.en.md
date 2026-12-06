@@ -147,10 +147,10 @@ marin builds on these projects and services.
 
 | Project | Used for |
 |---|---|
-| [Mirakurun](https://github.com/Chinachu/Mirakurun) | Tuner server: broadcasts and program data |
-| [EPGStation](https://github.com/l3tnun/EPGStation) | Recording playback, reservations |
-| [KonomiTV](https://github.com/tsukumijima/KonomiTV) | Recording playback, CM-section chapters, reservations |
-| [EDCB](https://github.com/xtne6f/EDCB) | Backend for reservations through KonomiTV |
+| [Chinachu/Mirakurun](https://github.com/Chinachu/Mirakurun) | Tuner server: broadcasts and program data |
+| [l3tnun/EPGStation](https://github.com/l3tnun/EPGStation) | Recording playback, reservations |
+| [tsukumijima/KonomiTV](https://github.com/tsukumijima/KonomiTV) | Recording playback, CM-section chapters, reservations |
+| [xtne6f/EDCB](https://github.com/xtne6f/EDCB) | Backend for reservations through KonomiTV |
 | [しょぼいカレンダー](https://cal.syoboi.jp/) | Program data for `syobocal-enricher` |
 | [Eagle](https://eagle.cool/) | Destination for `eagle-sink` |
 
@@ -158,12 +158,12 @@ marin builds on these projects and services.
 
 | Project | Used for |
 |---|---|
-| [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) | UI framework |
-| [FFmpeg](https://ffmpeg.org/) / [ffmpeg-next](https://github.com/zmwangx/rust-ffmpeg) | Video and audio decoding (LGPL build shipped) |
-| [QuickJS](https://bellard.org/quickjs/) / [rquickjs](https://github.com/DelSkayn/rquickjs) | Plugin runtime |
-| [Sucrase](https://github.com/alangpierce/sucrase) | TypeScript plugin transform ([vendored](crates/marin-plugin-host/vendor/README.md)) |
-| [cpal](https://github.com/RustAudio/cpal) | Audio output |
-| [resvg](https://github.com/linebender/resvg) | Rendering burned-in captions |
-| [Lucide](https://lucide.dev/) | Icons ([ISC License](crates/marin-app/assets/icons/LICENSE)) |
+| [zed-industries/zed](https://github.com/zed-industries/zed/tree/main/crates/gpui) (GPUI) | UI framework |
+| [FFmpeg/FFmpeg](https://github.com/FFmpeg/FFmpeg) / [zmwangx/rust-ffmpeg](https://github.com/zmwangx/rust-ffmpeg) | Video and audio decoding (LGPL build shipped) |
+| [bellard/quickjs](https://github.com/bellard/quickjs) / [DelSkayn/rquickjs](https://github.com/DelSkayn/rquickjs) | Plugin runtime |
+| [alangpierce/sucrase](https://github.com/alangpierce/sucrase) | TypeScript plugin transform ([vendored](crates/marin-plugin-host/vendor/README.md)) |
+| [RustAudio/cpal](https://github.com/RustAudio/cpal) | Audio output |
+| [linebender/resvg](https://github.com/linebender/resvg) | Rendering burned-in captions |
+| [lucide-icons/lucide](https://github.com/lucide-icons/lucide) | Icons ([ISC License](crates/marin-app/assets/icons/LICENSE)) |
 
 Licenses of the other dependencies are in `THIRD-PARTY-NOTICES.txt` in the release archives.

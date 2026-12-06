@@ -149,10 +149,10 @@ marin は次のプロジェクトとサービスを利用しています。
 
 | プロジェクト | 用途 |
 |---|---|
-| [Mirakurun](https://github.com/Chinachu/Mirakurun) | チューナーサーバー。放送の受信と番組情報 |
-| [EPGStation](https://github.com/l3tnun/EPGStation) | 録画番組の再生、録画予約 |
-| [KonomiTV](https://github.com/tsukumijima/KonomiTV) | 録画番組の再生、CM 区間のチャプター、録画予約 |
-| [EDCB](https://github.com/xtne6f/EDCB) | KonomiTV 経由の録画予約のバックエンド |
+| [Chinachu/Mirakurun](https://github.com/Chinachu/Mirakurun) | チューナーサーバー。放送の受信と番組情報 |
+| [l3tnun/EPGStation](https://github.com/l3tnun/EPGStation) | 録画番組の再生、録画予約 |
+| [tsukumijima/KonomiTV](https://github.com/tsukumijima/KonomiTV) | 録画番組の再生、CM 区間のチャプター、録画予約 |
+| [xtne6f/EDCB](https://github.com/xtne6f/EDCB) | KonomiTV 経由の録画予約のバックエンド |
 | [しょぼいカレンダー](https://cal.syoboi.jp/) | `syobocal-enricher` の番組情報 |
 | [Eagle](https://eagle.cool/) | `eagle-sink` の送信先 |
 
@@ -160,12 +160,12 @@ marin は次のプロジェクトとサービスを利用しています。
 
 | プロジェクト | 用途 |
 |---|---|
-| [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) | UI フレームワーク |
-| [FFmpeg](https://ffmpeg.org/) / [ffmpeg-next](https://github.com/zmwangx/rust-ffmpeg) | 映像・音声のデコード（LGPL ビルドを同梱） |
-| [QuickJS](https://bellard.org/quickjs/) / [rquickjs](https://github.com/DelSkayn/rquickjs) | プラグインの実行 |
-| [Sucrase](https://github.com/alangpierce/sucrase) | TypeScript プラグインの変換（[同梱](crates/marin-plugin-host/vendor/README.md)） |
-| [cpal](https://github.com/RustAudio/cpal) | 音声出力 |
-| [resvg](https://github.com/linebender/resvg) | 字幕焼き込みの描画 |
-| [Lucide](https://lucide.dev/) | アイコン（[ISC License](crates/marin-app/assets/icons/LICENSE)） |
+| [zed-industries/zed](https://github.com/zed-industries/zed/tree/main/crates/gpui)（GPUI） | UI フレームワーク |
+| [FFmpeg/FFmpeg](https://github.com/FFmpeg/FFmpeg) / [zmwangx/rust-ffmpeg](https://github.com/zmwangx/rust-ffmpeg) | 映像・音声のデコード（LGPL ビルドを同梱） |
+| [bellard/quickjs](https://github.com/bellard/quickjs) / [DelSkayn/rquickjs](https://github.com/DelSkayn/rquickjs) | プラグインの実行 |
+| [alangpierce/sucrase](https://github.com/alangpierce/sucrase) | TypeScript プラグインの変換（[同梱](crates/marin-plugin-host/vendor/README.md)） |
+| [RustAudio/cpal](https://github.com/RustAudio/cpal) | 音声出力 |
+| [linebender/resvg](https://github.com/linebender/resvg) | 字幕焼き込みの描画 |
+| [lucide-icons/lucide](https://github.com/lucide-icons/lucide) | アイコン（[ISC License](crates/marin-app/assets/icons/LICENSE)） |
 
 その他の依存クレートのライセンスは、リリースアーカイブ内の `THIRD-PARTY-NOTICES.txt` にあります。
