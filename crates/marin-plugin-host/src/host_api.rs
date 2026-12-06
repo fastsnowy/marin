@@ -26,6 +26,8 @@ pub(crate) const MAX_LOG_ENTRIES: usize = 200;
 const MAX_RESPONSE: u64 = 16 << 20;
 /// Longest `timeoutMs` a plugin may ask for on one blocking call.
 const MAX_IO_TIMEOUT: Duration = Duration::from_secs(60);
+/// Largest data.json `saveData` writes (4 MiB).
+const MAX_DATA: usize = 4 << 20;
 /// Effects waiting for the app; more are refused until it drains them.
 const MAX_PENDING_EFFECTS: usize = 256;
 const MAX_CLIPBOARD: usize = 1 << 20;
@@ -40,6 +42,14 @@ pub(crate) struct Shared {
     pub(crate) ipc_overrides: BTreeMap<String, PathBuf>,
     pub(crate) guide: RwLock<GuideSnapshot>,
     pub(crate) effects: Mutex<VecDeque<HostEffect>>,
+    /// Prepared module sources of every plugin.
+    pub(crate) sources: Arc<crate::loader::SourceCache>,
+    /// Threads running plugins' blocking I/O.
+    pub(crate) io: crate::io::IoPool,
+    /// Wakes the timer thread.
+    pub(crate) signal: Arc<crate::event_loop::Signal>,
+    /// Bumped whenever any plugin's registrations change.
+    pub(crate) generation: std::sync::atomic::AtomicU64,
 }
 
 /// What host functions need to know about the calling plugin. Outlives its JS instances.
@@ -49,6 +59,17 @@ pub(crate) struct PluginInfo {
     pub(crate) data_dir: PathBuf,
     pub(crate) shared: Arc<Shared>,
     pub(crate) logs: Mutex<VecDeque<LogEntry>>,
+    /// When the plugin next has timer or request work between calls.
+    pub(crate) wake: Arc<crate::event_loop::Wake>,
+    /// What the running instance registered; empty while none runs.
+    pub(crate) registry: RwLock<Registry>,
+}
+
+/// The extensions and event subscriptions of a running instance.
+#[derive(Default)]
+pub(crate) struct Registry {
+    pub(crate) items: Vec<crate::manifest::Extension>,
+    pub(crate) events: std::collections::BTreeSet<crate::types::HookEventKind>,
 }
 
 impl PluginInfo {
@@ -58,7 +79,37 @@ impl PluginInfo {
             data_dir,
             shared,
             logs: Mutex::new(VecDeque::new()),
+            wake: Default::default(),
+            registry: Default::default(),
         }
+    }
+
+    /// Changes the registry and bumps the host's generation.
+    pub(crate) fn edit_registry(&self, f: impl FnOnce(&mut Registry)) {
+        f(&mut self
+            .registry
+            .write()
+            .unwrap_or_else(PoisonError::into_inner));
+        self.shared
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn registered(&self, world: crate::manifest::World, id: &str) -> bool {
+        self.registry
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .items
+            .iter()
+            .any(|e| e.world == world && e.id.as_str() == id)
+    }
+
+    pub(crate) fn subscribed(&self, kind: crate::types::HookEventKind) -> bool {
+        self.registry
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .events
+            .contains(&kind)
     }
 
     /// Adds a line to the plugin's ring buffer and to stderr.
@@ -150,6 +201,33 @@ impl HostState {
         &self.plugin.manifest.permissions
     }
 
+    // ---- data.json ----
+
+    pub(crate) fn load_data(&mut self) -> Result<Option<String>, String> {
+        self.gate(true, "loadData", "")?;
+        match std::fs::read_to_string(self.plugin.data_dir.join("data.json")) {
+            Ok(t) => Ok(Some(t)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("loadData: {e}")),
+        }
+    }
+
+    pub(crate) fn save_data(&mut self, text: &str) -> Result<(), String> {
+        self.gate(true, "saveData", "")?;
+        if text.len() > MAX_DATA {
+            return Err(format!(
+                "saveData: the data is {} bytes, the limit is {MAX_DATA}",
+                text.len()
+            ));
+        }
+        let dir = &self.plugin.data_dir;
+        let io = |e: std::io::Error| format!("saveData: {e}");
+        std::fs::create_dir_all(dir).map_err(io)?;
+        let tmp = dir.join("data.json.tmp~");
+        std::fs::write(&tmp, text).map_err(io)?;
+        std::fs::rename(&tmp, dir.join("data.json")).map_err(io)
+    }
+
     // ---- storage ----
 
     fn storage_dir(&mut self) -> Result<PathBuf, StorageError> {
@@ -233,7 +311,9 @@ impl HostState {
 
     // ---- http ----
 
-    pub(crate) fn http_request(&mut self, req: Request) -> Result<Response, HttpError> {
+    /// Checks that `req` may be sent: http(s), a host in `permissions.hosts`, no `Host` header,
+    /// and not inside a processor. Returns the timeout to send it with.
+    pub(crate) fn http_check(&mut self, req: &Request) -> Result<Duration, HttpError> {
         let url = url::Url::parse(&req.url)
             .map_err(|e| HttpError::InvalidRequest(format!("{}: {e}", req.url)))?;
         if !matches!(url.scheme(), "http" | "https") {
@@ -249,7 +329,7 @@ impl HostState {
             None => host.clone(),
         };
         if !self.allow_side_effects {
-            let _ = self.gate(false, "marin.http", "hosts");
+            let _ = self.gate(false, "fetch", "hosts");
             return Err(HttpError::Denied(what));
         }
         if !self.permissions().allows_host(&host, port) {
@@ -258,70 +338,28 @@ impl HostState {
             ));
             return Err(HttpError::Denied(what));
         }
-
-        let invalid = |e: &dyn std::fmt::Display| HttpError::InvalidRequest(e.to_string());
-        let mut builder = ureq::http::Request::builder()
-            .method(req.method.as_str())
-            .uri(url.as_str());
-        for (name, value) in &req.headers {
-            // The Host header must name the host the allowlist checked.
-            if name.eq_ignore_ascii_case("host") {
-                return Err(HttpError::InvalidRequest(
-                    "the host header is set from the URL".into(),
-                ));
-            }
-            builder = builder.header(name, value);
-        }
-        let shared = self.plugin.shared.clone();
-        let timeout = self.io_timeout(
-            req.timeout_ms.map(Duration::from_millis),
-            shared.limits.http_timeout,
-        );
-        let agent = &shared.http;
-        let sent = match req.body {
-            Some(body) => {
-                let r = builder.body(body).map_err(|e| invalid(&e))?;
-                agent.run(
-                    agent
-                        .configure_request(r)
-                        .timeout_global(Some(timeout))
-                        .build(),
-                )
-            }
-            None => {
-                let r = builder.body(()).map_err(|e| invalid(&e))?;
-                agent.run(
-                    agent
-                        .configure_request(r)
-                        .timeout_global(Some(timeout))
-                        .build(),
-                )
-            }
-        };
-        let mut response = sent.map_err(|e| HttpError::Transport(e.to_string()))?;
-        let status = response.status().as_u16();
-        let headers = response
-            .headers()
+        // The Host header must name the host the allowlist checked.
+        if req
+            .headers
             .iter()
-            .map(|(k, v)| {
-                (
-                    k.to_string(),
-                    String::from_utf8_lossy(v.as_bytes()).into_owned(),
-                )
-            })
-            .collect();
-        let mut body = Vec::new();
-        response
-            .body_mut()
-            .as_reader()
-            .take(MAX_RESPONSE)
-            .read_to_end(&mut body)
-            .map_err(|e| HttpError::Transport(e.to_string()))?;
-        Ok(Response {
-            status,
-            headers,
-            body,
-        })
+            .any(|(n, _)| n.eq_ignore_ascii_case("host"))
+        {
+            return Err(HttpError::InvalidRequest(
+                "the host header is set from the URL".into(),
+            ));
+        }
+        Ok(req
+            .timeout_ms
+            .map(Duration::from_millis)
+            .unwrap_or(self.plugin.shared.limits.http_timeout)
+            .clamp(Duration::from_millis(1), MAX_IO_TIMEOUT))
+    }
+
+    /// Checks and sends `req`, blocking until the response arrives.
+    #[cfg(test)]
+    pub(crate) fn http_request(&mut self, req: Request) -> Result<Response, HttpError> {
+        let timeout = self.http_check(&req)?;
+        http_perform(&self.plugin.shared.http, req, timeout)
     }
 
     // ---- websocket ----
@@ -589,6 +627,65 @@ pub(crate) fn http_agent(timeout: Duration) -> ureq::Agent {
         .into()
 }
 
+/// Sends a request [`HostState::http_check`] allowed, reading at most [`MAX_RESPONSE`] bytes.
+pub(crate) fn http_perform(
+    agent: &ureq::Agent,
+    req: Request,
+    timeout: Duration,
+) -> Result<Response, HttpError> {
+    let invalid = |e: &dyn std::fmt::Display| HttpError::InvalidRequest(e.to_string());
+    let mut builder = ureq::http::Request::builder()
+        .method(req.method.as_str())
+        .uri(req.url.as_str());
+    for (name, value) in &req.headers {
+        builder = builder.header(name, value);
+    }
+    let sent = match req.body {
+        Some(body) => {
+            let r = builder.body(body).map_err(|e| invalid(&e))?;
+            agent.run(
+                agent
+                    .configure_request(r)
+                    .timeout_global(Some(timeout))
+                    .build(),
+            )
+        }
+        None => {
+            let r = builder.body(()).map_err(|e| invalid(&e))?;
+            agent.run(
+                agent
+                    .configure_request(r)
+                    .timeout_global(Some(timeout))
+                    .build(),
+            )
+        }
+    };
+    let mut response = sent.map_err(|e| HttpError::Transport(e.to_string()))?;
+    let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.to_string(),
+                String::from_utf8_lossy(v.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
+    let mut body = Vec::new();
+    response
+        .body_mut()
+        .as_reader()
+        .take(MAX_RESPONSE)
+        .read_to_end(&mut body)
+        .map_err(|e| HttpError::Transport(e.to_string()))?;
+    Ok(Response {
+        status,
+        headers,
+        body,
+    })
+}
+
 #[cfg(test)]
 pub(crate) fn test_shared() -> Arc<Shared> {
     let limits = Limits::default();
@@ -599,6 +696,10 @@ pub(crate) fn test_shared() -> Arc<Shared> {
         ipc_overrides: BTreeMap::new(),
         guide: RwLock::new(GuideSnapshot::default()),
         effects: Mutex::new(VecDeque::new()),
+        sources: Default::default(),
+        io: Default::default(),
+        signal: Default::default(),
+        generation: Default::default(),
     })
 }
 
@@ -611,19 +712,10 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("marin-host-api-{test}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        // `permissions` are more JSON members after `"program": true`.
         let text = format!(
-            r#"id = "dev.example.t"
-            name = "T"
-            version = "0.1.0"
-            app_min_version = "0.1.0"
-            entry = "t.js"
-            [[extension]]
-            id = "e"
-            world = "enricher"
-            label = "E"
-            [permissions]
-            program = true
-            {permissions}"#
+            r#"{{"id": "dev.example.t", "name": "T", "version": "0.1.0", "minAppVersion": "0.1.0",
+                "main": "t.js", "permissions": {{"program": true{permissions}}}}}"#
         );
         let manifest = crate::manifest::parse(&text, &dir, &semver::Version::new(0, 1, 0)).unwrap();
         HostState::new(Arc::new(PluginInfo::new(manifest, dir, test_shared())))
@@ -640,7 +732,7 @@ mod tests {
 
     #[test]
     fn storage_round_trips_lists_deletes_and_checks_keys_and_sizes() {
-        let mut s = state("storage-ok", "storage = true");
+        let mut s = state("storage-ok", r#", "storage": true"#);
         assert_eq!(s.storage_get("count"), Ok(None));
         assert_eq!(s.storage_list(""), Ok(vec![]));
         assert_eq!(s.storage_set("count", b"3"), Ok(()));
@@ -666,7 +758,7 @@ mod tests {
 
     #[test]
     fn side_effects_are_refused_while_a_processor_runs() {
-        let mut s = state("no-side-effects", "storage = true\nnotify = true");
+        let mut s = state("no-side-effects", r#", "storage": true, "notify": true"#);
         s.allow_side_effects = false;
         assert_eq!(s.storage_get("k"), Err(StorageError::Denied));
         assert!(s.denied.take().unwrap().contains("while a processor runs"));
@@ -687,7 +779,7 @@ mod tests {
 
     #[test]
     fn http_to_an_unlisted_host_or_scheme_never_leaves_the_host() {
-        let mut s = state("http", r#"hosts = ["127.0.0.1:9"]"#);
+        let mut s = state("http", r#", "hosts": ["127.0.0.1:9"]"#);
         let req = |url: &str| Request {
             method: Method::Get,
             url: url.into(),

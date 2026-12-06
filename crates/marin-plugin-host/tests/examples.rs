@@ -36,7 +36,7 @@ fn built() -> &'static Path {
     })
 }
 
-/// A fresh plugins and data folder holding the named plugins, each `plugin.toml` passed
+/// A fresh plugins and data folder holding the named plugins, each `manifest.json` passed
 /// through `edit` first. A name in [`fixtures`] is written from there, any other is copied
 /// from the packaged plugins/.
 fn install(test: &str, plugins: &[&str], edit: impl Fn(&str, String) -> String) -> HostConfig {
@@ -48,21 +48,35 @@ fn install(test: &str, plugins: &[&str], edit: impl Fn(&str, String) -> String) 
             continue;
         }
         let (from, to) = (built().join(name), root.join("plugins").join(name));
-        std::fs::create_dir_all(&to).unwrap();
-        for entry in std::fs::read_dir(&from).unwrap() {
-            let path = entry.unwrap().path();
-            std::fs::copy(&path, to.join(path.file_name().unwrap())).unwrap();
-        }
-        let toml = to.join("plugin.toml");
-        let text = edit(name, std::fs::read_to_string(&toml).unwrap());
-        std::fs::write(toml, text).unwrap();
+        copy_tree(&from, &to);
+        let manifest = to.join("manifest.json");
+        let text = edit(name, std::fs::read_to_string(&manifest).unwrap());
+        std::fs::write(manifest, text).unwrap();
     }
     HostConfig::new(root.join("plugins"), root.join("data"))
 }
 
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let path = entry.unwrap().path();
+        let target = to.join(path.file_name().unwrap());
+        if path.is_dir() {
+            copy_tree(&path, &target);
+        } else {
+            std::fs::copy(&path, target).unwrap();
+        }
+    }
+}
+
+/// Loads the plugins and enables each one.
 fn load(config: HostConfig) -> Host {
     let (host, errors) = Host::load(config).unwrap();
     assert!(errors.is_empty(), "load errors: {errors:?}");
+    let ids: Vec<_> = host.manifests().map(|m| m.id.clone()).collect();
+    for id in &ids {
+        host.enable(id).unwrap();
+    }
     host
 }
 
@@ -228,10 +242,10 @@ fn capture() -> Capture {
 fn sink_host(test: &str, hosts: &str, program: bool, port: u16) -> (Host, Pipeline) {
     let config = install(test, &["eagle-sink"], |_, t| {
         t.replace(
-            r#"hosts = ["localhost:41595"]"#,
-            &format!("hosts = {hosts}"),
+            "\"hosts\": [\n      \"localhost:41595\"\n    ]",
+            &format!("\"hosts\": {hosts}"),
         )
-        .replace("program = true", &format!("program = {program}"))
+        .replace("\"program\": true", &format!("\"program\": {program}"))
     });
     let host = load(config);
     let id = "dev.marin.eagle-sink".to_string().try_into().unwrap();
@@ -343,8 +357,11 @@ fn trapping_spinning_and_hogging_plugins_are_stopped_and_the_next_plugin_still_r
     let inverted: Vec<u8> = before.data.iter().map(|b| 255 - b).collect();
     assert_eq!(image.data, inverted, "invert ran after the failures");
 
-    // The trapped instance was replaced: the same plugin traps again the same way, rather
-    // than refusing to be entered.
+    // Three crashes within a minute stop the plugin; enabling it again starts a fresh
+    // instance that traps the same way, rather than refusing to be entered.
+    let misbehave = "dev.marin.test.misbehave".to_string().try_into().unwrap();
+    assert!(!host.is_running(&misbehave));
+    host.enable(&misbehave).unwrap();
     let again = pipeline(&host, r#"processors = ["dev.marin.test.misbehave/panic"]"#);
     let failures = again.process_rgb(&mut image, None);
     assert!(matches!(&failures[0].error, CallError::Trap(m) if m.contains("asked to panic")));
@@ -357,7 +374,10 @@ fn a_manifest_with_an_unknown_permission_does_not_load() {
         &["frame-filters", "episode"],
         |name, t| {
             if name == "frame-filters" {
-                t.replace("[permissions]", "[permissions]\nfilesystem = true")
+                t.replace(
+                    "\"permissions\": {",
+                    "\"permissions\": { \"filesystem\": true,",
+                )
             } else {
                 t
             }
@@ -403,44 +423,55 @@ fn the_enricher_fills_work_episode_and_tags_from_the_program_name() {
     assert_eq!(ask("ニュース7"), (None, None, vec![]));
 }
 
+/// Writes `files` into `<root>/plugins/<name>/`.
+fn write_plugin(root: &Path, name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let dir = root.join("plugins").join(name);
+    for (rel, text) in files {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+    root.join("plugins")
+}
+
+/// The minimal layout `marin-plugin init --template minimal` writes: `manifest.json`, a
+/// TypeScript entry and a module beside it, run without a build step.
 #[test]
-fn single_file_js_plugin_loads_and_runs_without_folder() {
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("single-file-js");
+fn a_typescript_plugin_split_into_modules_runs_without_a_build() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ts-modules");
     let _ = std::fs::remove_dir_all(&root);
-    let plugins_dir = root.join("plugins");
-    std::fs::create_dir_all(&plugins_dir).unwrap();
-    std::fs::write(
-        plugins_dir.join("quick-tag.js"),
-        r#"/* @marin-plugin
-id = "dev.user.quick-tag"
-name = "Quick Tag"
-version = "0.1.0"
-app_min_version = "0.1.0"
+    let plugins_dir = write_plugin(
+        &root,
+        "quick-tag",
+        &[
+            (
+                "manifest.json",
+                r#"{ "id": "dev.user.quick-tag", "name": "Quick Tag", "version": "0.1.0",
+                     "minAppVersion": "0.1.0", "main": "main.ts",
+                     "permissions": { "program": true } }"#,
+            ),
+            (
+                "main.ts",
+                r#"import { Plugin, type ProgramInfo } from "marin";
+import { tidy } from "./src/tidy";
 
-[permissions]
-program = true
-
-[[extension]]
-id = "tag"
-world = "enricher"
-label = "Add Quick Tag"
-*/
-
-export default {
-  enrichers: {
-    tag: {
-      enrich(program) {
-        return {
-          work: program.name ? program.name.trim() : null,
-          tags: ["quick-js"],
-        };
-      },
-    },
-  },
-};
+export default class QuickTag extends Plugin {
+  onload(): void {
+    this.addEnricher({
+      id: "tag",
+      name: "Add Quick Tag",
+      enrich: (program: ProgramInfo) => ({ work: tidy(program.name), tags: ["quick-ts"] }),
+    });
+  }
+}
 "#,
-    )
-    .unwrap();
+            ),
+            (
+                "src/tidy.ts",
+                "export function tidy(s: string | null): string | null {\n  return s ? s.trim() : null;\n}\n",
+            ),
+        ],
+    );
 
     let host = load(HostConfig::new(plugins_dir, root.join("data")));
     let p = pipeline(&host, r#"enrichers = ["dev.user.quick-tag/tag"]"#);
@@ -450,45 +481,44 @@ export default {
     });
     assert!(failures.is_empty(), "{failures:?}");
     assert_eq!(e.work.as_deref(), Some("テスト作品"));
-    assert_eq!(e.tags, vec!["quick-js"]);
+    assert_eq!(e.tags, vec!["quick-ts"]);
 }
 
-/// The single-file processor from docs/plugins.md: no `[permissions]` table, and `process`
-/// edits the planes in place and returns nothing.
+/// `process` edits the planes in place and returns nothing.
 #[test]
-fn single_file_processor_edits_the_frame_in_place() {
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("single-file-processor");
+fn a_processor_edits_the_frame_in_place() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("processor-in-place");
     let _ = std::fs::remove_dir_all(&root);
-    let plugins_dir = root.join("plugins");
-    std::fs::create_dir_all(&plugins_dir).unwrap();
-    std::fs::write(
-        plugins_dir.join("invert.js"),
-        r#"/* @marin-plugin
-id = "dev.example.invert"
-name = "Invert"
-version = "0.1.0"
-app_min_version = "0.1.0"
+    let plugins_dir = write_plugin(
+        &root,
+        "invert",
+        &[
+            (
+                "manifest.json",
+                r#"{ "id": "dev.example.invert", "name": "Invert", "version": "0.1.0",
+                     "minAppVersion": "0.1.0" }"#,
+            ),
+            (
+                "main.js",
+                r#"import { Plugin } from "marin";
 
-[[extension]]
-id = "invert"
-world = "processor"
-label = "Invert colours"
-*/
-
-export default {
-  processors: {
-    invert: {
-      accepts: () => ["rgb8"],
+export default class Invert extends Plugin {
+  onload() {
+    this.addProcessor({
+      id: "invert",
+      name: "Invert colours",
+      format: "rgb8",
       process(frame) {
         const data = frame.planes[0].data;
         for (let i = 0; i < data.length; i++) data[i] = 255 - data[i];
       },
-    },
-  },
-};
+    });
+  }
+}
 "#,
-    )
-    .unwrap();
+            ),
+        ],
+    );
 
     let host = load(HostConfig::new(plugins_dir, root.join("data")));
     let p = pipeline(&host, r#"processors = ["dev.example.invert/invert"]"#);
@@ -647,7 +677,10 @@ fn syobocal_enricher_matches_api_and_uses_storage_cache() {
     assert_eq!(e1.episode.as_deref(), Some("7"));
     assert_eq!(e1.tags, vec!["アニメ"]);
     assert_eq!(e1.subtitle.as_deref(), Some("霧の夜に"));
-    assert_eq!(e1.extra.get("syobocalChName").map(String::as_str), Some("TOKYO MX"));
+    assert_eq!(
+        e1.extra.get("syobocalChName").map(String::as_str),
+        Some("TOKYO MX")
+    );
     assert_eq!(e1.extra.get("syobocalCat").map(String::as_str), Some("1"));
     assert_eq!(*hits.lock().unwrap(), 1);
     let line = requests.lock().unwrap()[0].clone();
@@ -725,7 +758,7 @@ fn hud_overlay_renders_program_and_elapsed_with_settings() {
 #[test]
 fn overlay_without_program_permission_receives_blanked_program_info() {
     let config = install("overlay-no-program", &["hud"], |_, t| {
-        t.replace("program = true", "program = false")
+        t.replace("\"program\": true", "\"program\": false")
     });
     let host = load(config);
     let steps: Vec<StepRef> = vec!["dev.marin.test.hud/hud".parse().unwrap()];

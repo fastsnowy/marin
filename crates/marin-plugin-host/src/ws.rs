@@ -1,5 +1,5 @@
 //! `marin.ws`: blocking WebSocket clients a plugin opens to hosts in `permissions.hosts` (the
-//! same allowlist as `marin.http`). `wss://` uses rustls with the ring provider and the
+//! same allowlist as `fetch`). `wss://` uses rustls with the ring provider and the
 //! webpki root store.
 
 use std::collections::BTreeMap;

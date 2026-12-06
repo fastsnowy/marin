@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
-/// A folder plugin: its folder name, `plugin.toml` and `main.js`.
+/// A folder plugin: its folder name, `manifest.json` and `main.js`.
 pub struct Fixture {
     pub name: &'static str,
     pub manifest: &'static str,
@@ -17,12 +17,12 @@ pub struct Fixture {
 }
 
 impl Fixture {
-    /// Writes `<plugins_dir>/<name>/{plugin.toml, main.js}`, with `plugin.toml` passed through
-    /// `edit` first, and returns the folder.
+    /// Writes `<plugins_dir>/<name>/{manifest.json, main.js}`, with `manifest.json` passed
+    /// through `edit` first, and returns the folder.
     pub fn write_with(&self, plugins_dir: &Path, edit: impl Fn(String) -> String) -> PathBuf {
         let dir = plugins_dir.join(self.name);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("plugin.toml"), edit(self.manifest.to_owned())).unwrap();
+        std::fs::write(dir.join("manifest.json"), edit(self.manifest.to_owned())).unwrap();
         std::fs::write(dir.join("main.js"), self.main).unwrap();
         dir
     }
@@ -42,25 +42,17 @@ pub fn by_name(name: &str) -> Option<&'static Fixture> {
 /// `settings.rect` (default `[1200, 40, 200, 100]`) black.
 pub const FRAME_FILTERS: Fixture = Fixture {
     name: "frame-filters",
-    manifest: r#"id = "dev.marin.test.frame-filters"
-name = "Frame filters (test)"
-version = "0.1.0"
-app_min_version = "0.1.0"
-entry = "main.js"
-
-[permissions]
-
-[[extension]]
-id = "invert"
-world = "processor"
-label = "Invert colours (RGB)"
-
-[[extension]]
-id = "blank-rect"
-world = "processor"
-label = "Blank a rectangle (YUV)"
+    manifest: r#"{
+  "id": "dev.marin.test.frame-filters",
+  "name": "Frame filters (test)",
+  "version": "0.1.0",
+  "minAppVersion": "0.1.0",
+  "permissions": {}
+}
 "#,
-    main: r#"const DEFAULT_RECT = [1200, 40, 200, 100];
+    main: r#"import { Plugin } from "marin";
+
+const DEFAULT_RECT = [1200, 40, 200, 100];
 let rect = DEFAULT_RECT;
 
 function configure(settings) {
@@ -75,7 +67,6 @@ function configure(settings) {
 }
 
 const invert = {
-  accepts: () => ["rgb8"],
   process(frame) {
     const data = frame.planes[0].data;
     for (let i = 0; i < data.length; i++) data[i] = 255 - data[i];
@@ -84,7 +75,6 @@ const invert = {
 };
 
 const blankRect = {
-  accepts: () => ["yuv420p"],
   process(frame) {
     const [x, y, w, h] = rect;
     const x1 = Math.min(x + w, frame.width);
@@ -102,31 +92,34 @@ const blankRect = {
   },
 };
 
-export default {
-  configure,
-  processors: { invert, "blank-rect": blankRect },
-};
+export default class FrameFilters extends Plugin {
+  onload() {
+    configure(this.settings);
+    this.addProcessor({ id: "invert", name: "Invert colours (RGB)", format: "rgb8", process: invert.process });
+    this.addProcessor({ id: "blank-rect", name: "Blank a rectangle (YUV)", format: "yuv420p", process: blankRect.process });
+  }
+
+  onSettingsChange(settings) {
+    configure(settings);
+  }
+}
 "#,
 };
 
 /// Reads work, episode and 新/終/再 tags from names such as `[新]作品 #1` and `作品 第９話`.
 pub const EPISODE: Fixture = Fixture {
     name: "episode",
-    manifest: r#"id = "dev.marin.test.episode"
-name = "Episode from program name (test)"
-version = "0.1.0"
-app_min_version = "0.1.0"
-entry = "main.js"
-
-[permissions]
-program = true
-
-[[extension]]
-id = "episode"
-world = "enricher"
-label = "Work and episode"
+    manifest: r#"{
+  "id": "dev.marin.test.episode",
+  "name": "Episode from program name (test)",
+  "version": "0.1.0",
+  "minAppVersion": "0.1.0",
+  "permissions": { "program": true }
+}
 "#,
-    main: r#"const MARKER_RE = /[\[【]([^\]】]{1,3})[\]】]/g;
+    main: r#"import { Plugin } from "marin";
+
+const MARKER_RE = /[\[【]([^\]】]{1,3})[\]】]/g;
 const EPISODE_RE = /(?:#|＃)\s*([0-9]+(?:\.[0-9]+)?)|第\s*([0-9]+)\s*[話回]/;
 const MARKER_TAGS = { "新": "新番組", "終": "最終回", "再": "再放送" };
 
@@ -145,7 +138,11 @@ function enrich(program) {
   return { work: work.length > 0 ? work : null, episode: ep[1] ?? ep[2] ?? null, tags };
 }
 
-export default { enrichers: { episode: { enrich } } };
+export default class Episode extends Plugin {
+  onload() {
+    this.addEnricher({ id: "episode", name: "Work and episode", enrich });
+  }
+}
 "#,
 };
 
@@ -153,21 +150,17 @@ export default { enrichers: { episode: { enrich } } };
 /// `corner` (default `top-right`) and `show_elapsed` (default true).
 pub const HUD: Fixture = Fixture {
     name: "hud",
-    manifest: r#"id = "dev.marin.test.hud"
-name = "HUD (test)"
-version = "0.1.0"
-app_min_version = "0.1.0"
-entry = "main.js"
-
-[permissions]
-program = true
-
-[[extension]]
-id = "hud"
-world = "overlay"
-label = "Program badge"
+    manifest: r#"{
+  "id": "dev.marin.test.hud",
+  "name": "HUD (test)",
+  "version": "0.1.0",
+  "minAppVersion": "0.1.0",
+  "permissions": { "program": true }
+}
 "#,
-    main: r#"const CORNERS = ["top-left", "top-right", "bottom-left", "bottom-right"];
+    main: r#"import { Plugin } from "marin";
+
+const CORNERS = ["top-left", "top-right", "bottom-left", "bottom-right"];
 let corner = "top-right";
 let showElapsed = true;
 
@@ -199,6 +192,15 @@ function render(ctx) {
   }];
 }
 
-export default { configure, overlays: { hud: { render } } };
+export default class Hud extends Plugin {
+  onload() {
+    configure(this.settings);
+    this.addOverlay({ id: "hud", name: "Program badge", render });
+  }
+
+  onSettingsChange(raw) {
+    configure(raw);
+  }
+}
 "#,
 };

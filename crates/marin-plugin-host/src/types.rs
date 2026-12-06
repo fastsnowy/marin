@@ -475,7 +475,7 @@ pub struct PanelView {
     pub links: Vec<PanelLink>,
 }
 
-/// The events a `hook` extension can subscribe to in its manifest `events`.
+/// The player events a plugin can register callbacks for (`registerEvent`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum HookEventKind {
@@ -487,10 +487,10 @@ pub enum HookEventKind {
     CaptureSaved,
     Caption,
     ChapterChanged,
-    Tick,
 }
 
-/// One event delivered to hooks as `onEvent(event, ctx)`; `event.type` names the kind.
+/// One player event, delivered to `registerEvent` callbacks as `(event, ctx)`; `event.type`
+/// names the kind.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "type",
@@ -527,10 +527,6 @@ pub enum PluginEvent {
     ChapterChanged {
         chapter: Option<ChapterInfo>,
     },
-    Tick {
-        /// Unix milliseconds.
-        now_ms: u64,
-    },
 }
 
 impl PluginEvent {
@@ -544,7 +540,6 @@ impl PluginEvent {
             PluginEvent::CaptureSaved { .. } => HookEventKind::CaptureSaved,
             PluginEvent::Caption { .. } => HookEventKind::Caption,
             PluginEvent::ChapterChanged { .. } => HookEventKind::ChapterChanged,
-            PluginEvent::Tick { .. } => HookEventKind::Tick,
         }
     }
 
