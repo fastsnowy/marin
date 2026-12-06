@@ -15,12 +15,13 @@ use gpui::{
     px, size,
 };
 use marin_buffer::RingBuffer;
-use marin_capture::{Format, Meta, Session, Target};
+use marin_capture::{CaptionBurnMode, CaptionBurnOptions, Format, Meta, Session, Target};
 use marin_core::{Plane, VideoFrame};
 use marin_plugin_host::types::ProgramInfo;
 use marin_plugin_host::{Host, Pipeline, PipelineConfig, StepRef, World};
 
 use crate::Marin;
+use crate::captions::{self, CaptionCache};
 use crate::enrich::EnrichTracker;
 use crate::icons::Icon;
 use crate::plugin_ui::{self, PluginForms};
@@ -28,6 +29,7 @@ use crate::plugins::{self, Plugins};
 use crate::prefs::{self, Prefs};
 use crate::prefs_ui::{self, CaptureFields};
 use crate::settings::{Category, SettingsWindow};
+use crate::state::{CaptureCaptionMode, Settings};
 use crate::theme::{
     self, ACCENT, ACCENT_SOFT, BODY, BORDER, CAPTION, FILL, FILL_ACTIVE, FILL_HOVER, LIVE, R_MD, R_SM, SMALL, SURFACE, TEXT, TEXT_2, TEXT_3, WARN,
 };
@@ -43,6 +45,9 @@ const THUMB_TARGET_WIDTH: usize = 360;
 const SECOND_TICKS: i64 = 90_000;
 /// Pixel threshold for smooth trackpad scroll to nudge by one frame.
 const SCROLL_STEP_PX: f32 = 18.0;
+/// The capture caption modes offered by the quick toggle in the bottom bar.
+const CAPTION_MODE_TOGGLE: &[(CaptureCaptionMode, &str)] =
+    &[(CaptureCaptionMode::None, "字幕なし"), (CaptureCaptionMode::Burned, "字幕あり"), (CaptureCaptionMode::Both, "両方")];
 
 /// What the player knew when the capture opened. The folder, format and plugins come from the
 /// globals when a frame is saved.
@@ -50,6 +55,10 @@ pub struct CaptureConfig {
     pub meta: Meta,
     pub buffer: Option<RingBuffer>,
     pub read_before: u64,
+    /// The caption stream the player showed; `None` reads the first caption stream.
+    pub caption_pid: Option<marin_ts::Pid>,
+    /// The caption `language_tag` the player showed; 0 is the first language.
+    pub caption_language: u8,
     pub marin: WeakEntity<Marin>,
 }
 
@@ -114,19 +123,27 @@ impl Picker {
         self.saving.is_some()
     }
 
+    /// The caption shown with the selected frame, for a save, send or copy on another thread.
+    fn selected_caption(&self) -> Option<Arc<marin_capture::Screen>> {
+        let pts = self.session.frames[self.selected].pts;
+        self.session.captions().shared_at(pts).cloned()
+    }
+
     /// Renders, runs enrichers & processors, saves locally, and optionally copies to clipboard.
-    /// Sink plugins are skipped here to avoid duplicate saves;
-    /// use [`Self::send_to_sink`] from the dedicated sink button instead.
+    /// The caption on screen is burned in by `capture_caption_mode`. Sink plugins are skipped here
+    /// to avoid duplicate saves; use [`Self::send_to_sink`] from the dedicated sink button instead.
     pub fn save(&mut self, config: &CaptureConfig, cx: &App) {
         if self.saving.is_some() {
             return;
         }
         let preview = self.session.frames[self.selected].clone();
+        let caption = self.selected_caption();
         let mut meta = config.meta.clone();
         meta.broadcast_time = self.session.broadcast_time(self.selected).or(meta.broadcast_time);
         let dir = prefs::capture_dir(cx);
         let settings = prefs::get(cx);
         let options = settings.save_options();
+        let burn = build_burn_options(settings.capture_caption_mode, settings);
         let copy_on_save = settings.copy_on_save;
         let host = plugins::host(cx);
         let mut pipeline_cfg = settings.pipeline.clone();
@@ -137,23 +154,22 @@ impl Picker {
         std::thread::spawn(move || {
             let frame = decode_full_res(preview, buffer.as_ref(), read_before);
             let pipeline = resolve_pipeline(host.as_deref(), &pipeline_cfg);
-            let result = marin_capture::save_with(&frame, &meta, &dir, &options, &pipeline).and_then(|saved| {
-                println!("capture: saved path={} pts={}", saved.path.display(), frame.pts.ticks());
-                for f in &saved.plugin_failures {
-                    eprintln!("marin: plugin step {} failed: {}", f.step, f.error);
+            let caption = caption.as_deref();
+            let result = marin_capture::save_with_caption(&frame, &meta, &dir, &options, &pipeline, caption, &burn).and_then(|saved| {
+                let mut failures = 0;
+                for s in &saved {
+                    println!("capture: saved path={} pts={}", s.path.display(), frame.pts.ticks());
+                    for f in &s.plugin_failures {
+                        eprintln!("marin: plugin step {} failed: {}", f.step, f.error);
+                    }
+                    failures += s.plugin_failures.len();
                 }
-                if copy_on_save {
-                    marin_capture::copy_to_clipboard(&saved.image)?;
+                if copy_on_save && let Some(last) = saved.last() {
+                    marin_capture::copy_to_clipboard(&last.image)?;
                     println!("capture: copied to clipboard");
                 }
-                let name = saved.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                let warn = if saved.plugin_failures.is_empty() {
-                    String::new()
-                } else {
-                    format!(" (プラグイン失敗 {}件)", saved.plugin_failures.len())
-                };
-                let prefix = if copy_on_save { "保存＆コピー完了" } else { "保存完了" };
-                Ok(format!("{prefix}: {name}{warn}"))
+                let names: Vec<String> = saved.iter().map(|s| s.path.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
+                Ok(save_note(&names, copy_on_save, burns_caption(burn.mode, caption), failures))
             });
             let _ = tx.send(result.map_err(|e| e.to_string()));
         });
@@ -162,16 +178,19 @@ impl Picker {
     }
 
     /// Renders with enrichers & processors and sends to a single sink via a temporary file,
-    /// without writing to the local capture directory, so the image is not saved twice.
+    /// without writing to the local capture directory, so the image is not saved twice. The
+    /// caption on screen is burned in by `Settings::effective_sink_caption_mode`.
     pub fn send_to_sink(&mut self, step: StepRef, label: String, config: &CaptureConfig, cx: &App) {
         if self.saving.is_some() {
             return;
         }
         let preview = self.session.frames[self.selected].clone();
+        let caption = self.selected_caption();
         let mut meta = config.meta.clone();
         meta.broadcast_time = self.session.broadcast_time(self.selected).or(meta.broadcast_time);
         let settings = prefs::get(cx);
         let options = settings.save_options();
+        let burn = build_burn_options(settings.effective_sink_caption_mode(), settings);
         let host = plugins::host(cx);
         let sink_step = step.clone();
         let pipeline_cfg = PipelineConfig {
@@ -204,15 +223,17 @@ impl Picker {
                 let _ = tx.send(Ok(format!("{label} 失敗: {reason}")));
                 return;
             }
-            let result = marin_capture::send_with(&frame, &meta, &options, &pipeline).map(|sent| {
-                for f in &sent.plugin_failures {
+            let caption = caption.as_deref();
+            let result = marin_capture::send_with_caption(&frame, &meta, &options, &pipeline, caption, &burn).map(|sent| {
+                let failures: Vec<_> = sent.iter().flat_map(|s| &s.plugin_failures).collect();
+                for f in &failures {
                     eprintln!("marin: plugin step {} failed: {}", f.step, f.error);
                 }
-                if let Some(first) = sent.plugin_failures.first() {
+                if let Some(first) = failures.first() {
                     return format!("{label} 失敗: {}", first.error);
                 }
-                println!("capture: sent via {label} pts={}", frame.pts.ticks());
-                format!("{label} 完了")
+                println!("capture: sent via {label} count={} pts={}", sent.len(), frame.pts.ticks());
+                sink_note(&label, sent.len(), burns_caption(burn.mode, caption))
             });
             let _ = tx.send(result.map_err(|e| e.to_string()));
         });
@@ -220,13 +241,16 @@ impl Picker {
         self.note = Some(note);
     }
 
-    /// Renders with plugins and copies to clipboard without saving a file.
+    /// Renders with plugins and copies to clipboard without saving a file, with the caption on
+    /// screen burned in unless `capture_caption_mode` is off.
     pub fn copy_only(&mut self, config: &CaptureConfig, cx: &App) {
         if self.saving.is_some() {
             return;
         }
         let preview = self.session.frames[self.selected].clone();
         let settings = prefs::get(cx);
+        let caption = self.selected_caption().filter(|s| burns_caption(settings.capture_caption_mode.into(), Some(s)));
+        let font_family = prefs::effective_caption_font(settings).map(str::to_owned);
         let options = settings.save_options();
         let host = plugins::host(cx);
         let pipeline_cfg = settings.pipeline.clone();
@@ -236,13 +260,17 @@ impl Picker {
         std::thread::spawn(move || {
             let frame = decode_full_res(preview, buffer.as_ref(), read_before);
             let pipeline = resolve_pipeline(host.as_deref(), &pipeline_cfg);
-            let result = marin_capture::render_with(&frame, &options, &pipeline).and_then(|(image, failures)| {
+            let rendered = match caption.as_deref() {
+                Some(screen) => marin_capture::render_with_caption(&frame, &options, &pipeline, Some(screen), font_family.as_deref()),
+                None => marin_capture::render_with(&frame, &options, &pipeline),
+            };
+            let result = rendered.and_then(|(image, failures)| {
                 for f in &failures {
                     eprintln!("marin: plugin step {} failed: {}", f.step, f.error);
                 }
                 marin_capture::copy_to_clipboard(&image)?;
                 println!("capture: copied to clipboard");
-                Ok("クリップボードにコピーしました".to_owned())
+                Ok(copy_note(caption.is_some()))
             });
             let _ = tx.send(result.map_err(|e| e.to_string()));
         });
@@ -304,6 +332,8 @@ struct LoadedSession {
 struct PendingReload {
     meta: Meta,
     buffer: RingBuffer,
+    caption_pid: Option<marin_ts::Pid>,
+    caption_language: u8,
     cancel: Arc<AtomicBool>,
     rx: mpsc::Receiver<Result<LoadedSession, marin_capture::Error>>,
 }
@@ -474,6 +504,10 @@ pub struct CaptureWindow {
     plugin_forms: PluginForms,
     enrich: EnrichTracker,
     scroll_accum: f32,
+    /// DRCS images of the caption drawn over the preview, dropped on close.
+    caption_cache: CaptionCache,
+    /// Where the preview canvas painted last, for laying the caption over the picture.
+    preview_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Redraws when settings or installed plugins change from any window.
     _observers: [Subscription; 2],
     /// Refreshes the timeshift buffer bar once a second as broadcast data arrives.
@@ -535,6 +569,8 @@ impl CaptureWindow {
                     plugin_forms: PluginForms::new(),
                     enrich: EnrichTracker::new(),
                     scroll_accum: 0.0,
+                    caption_cache: CaptionCache::default(),
+                    preview_bounds: Rc::default(),
                     _observers: [
                         cx.observe_global::<Prefs>(|_, cx| cx.notify()),
                         cx.observe_global::<Plugins>(|this: &mut Self, cx| {
@@ -608,6 +644,7 @@ impl CaptureWindow {
             let _ = window.drop_image(old.image);
         }
         self.drain_retired_images(window);
+        self.caption_cache.clear(window);
         if let Some(picker) = self.picker.take() {
             picker.close(window);
             println!("capture: closed");
@@ -631,7 +668,8 @@ impl CaptureWindow {
         }
     }
 
-    fn load_target(&mut self, buffer: RingBuffer, meta: Meta, target: Target, target_elapsed: Option<i64>, cx: &mut Context<Self>) {
+    fn load_target(&mut self, buffer: RingBuffer, meta: Meta, caption: (Option<marin_ts::Pid>, u8), target: Target, target_elapsed: Option<i64>, cx: &mut Context<Self>) {
+        let (caption_pid, caption_language) = caption;
         self.cancel_loading();
         self.pending_elapsed = target_elapsed;
         if let Some(elapsed) = target_elapsed {
@@ -643,7 +681,15 @@ impl CaptureWindow {
         let bg_cancel = cancel.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let result = marin_capture::open_preview_session_immediate(&bg_buffer, target, capture_window, bg_cancel.clone()).map(|session| {
+            let result = marin_capture::open_preview_session_immediate_with_caption(
+                &bg_buffer,
+                target,
+                capture_window,
+                bg_cancel.clone(),
+                caption_pid,
+                caption_language,
+            )
+            .map(|session| {
                 let preview = picture_of(&session.frames[session.selected]);
                 let thumbs = sample_indices(session.frames.len(), FILMSTRIP_COUNT)
                     .into_iter()
@@ -655,7 +701,7 @@ impl CaptureWindow {
                 let _ = tx.send(result);
             }
         });
-        self.loading = Some(PendingReload { meta, buffer, cancel, rx });
+        self.loading = Some(PendingReload { meta, buffer, caption_pid, caption_language, cancel, rx });
         cx.notify();
     }
 
@@ -663,7 +709,8 @@ impl CaptureWindow {
         let Some(buffer) = self.config.buffer.clone() else { return };
         let Some(target) = timeshift::resolve_capture_target(&buffer, target_elapsed) else { return };
         let meta = self.config.meta.clone();
-        self.load_target(buffer, meta, target, Some(target_elapsed), cx);
+        let caption = (self.config.caption_pid, self.config.caption_language);
+        self.load_target(buffer, meta, caption, target, Some(target_elapsed), cx);
     }
 
     fn jump_relative_ticks(&mut self, delta_ticks: i64, cx: &mut Context<Self>) {
@@ -674,10 +721,13 @@ impl CaptureWindow {
     }
 
     fn jump_to_player(&mut self, cx: &mut Context<Self>) {
-        let snapshot = self.config.marin.upgrade().and_then(|m| m.read(cx).current_capture_snapshot());
-        let Some((meta, buffer, target)) = snapshot else { return };
+        let snapshot = self.config.marin.upgrade().and_then(|m| {
+            let marin = m.read(cx);
+            marin.current_capture_snapshot().map(|s| (s, marin.capture_caption_track()))
+        });
+        let Some(((meta, buffer, target), caption)) = snapshot else { return };
         let elapsed = Timeline::read(&buffer, Some((target.pts, target.read_before))).map(|t| t.at);
-        self.load_target(buffer, meta, target, elapsed, cx);
+        self.load_target(buffer, meta, caption, target, elapsed, cx);
     }
 
     fn poll_scrub_preview(&mut self, window: &mut Window) {
@@ -699,7 +749,7 @@ impl CaptureWindow {
                 return;
             }
         };
-        let PendingReload { meta, buffer, .. } = self.loading.take().expect("checked above");
+        let PendingReload { meta, buffer, caption_pid, caption_language, .. } = self.loading.take().expect("checked above");
         match result {
             Ok(loaded) => {
                 let f = &loaded.session.frames;
@@ -715,6 +765,8 @@ impl CaptureWindow {
                     meta,
                     buffer: Some(buffer),
                     read_before: loaded.session.read_before(),
+                    caption_pid,
+                    caption_language,
                     marin: self.config.marin.clone(),
                 };
                 self.replace_picker(Picker::from_loaded(loaded), config, window, cx);
@@ -1175,6 +1227,21 @@ impl Render for CaptureWindow {
             .or_else(|| picker.preview.as_ref().map(|(_, p)| p))
             .map(|p| (p.image.clone(), p.aspect));
         let selected = picker.selected;
+        let settings = prefs::get(cx);
+        let caption_mode = settings.capture_caption_mode;
+        let has_captions = picker.session.has_any_captions();
+        // The keyframe shown while scrubbing the buffer is another frame than the selected one.
+        let shown_caption =
+            if self.scrub_preview.is_none() { picker.session.caption_at(selected).filter(|s| !s.runs.is_empty()) } else { None };
+        let selected_has_caption = shown_caption.is_some();
+        let caption_layer = match (shown_caption, &preview, self.preview_bounds.get()) {
+            (Some(screen), Some((_, aspect)), Some(bounds)) if caption_mode != CaptureCaptionMode::None => {
+                let target = fit(Bounds { origin: point(px(0.), px(0.)), size: bounds.size }, *aspect);
+                let font = prefs::effective_caption_font(settings);
+                captions::render_caption_with_font(screen, target, &mut self.caption_cache, font, window)
+            }
+            _ => None,
+        };
         let origin_index = picker.session.selected;
         let total = picker.session.frames.len();
         let pts = picker.session.frames[selected].pts.ticks();
@@ -1187,7 +1254,6 @@ impl Render for CaptureWindow {
         let origin_frac = index_to_fraction(origin_index, total);
         let busy = picker.saving.is_some();
         let note = picker.note.clone();
-        let settings = prefs::get(cx);
         let format: Format = settings.format.into();
         let save_label = if settings.copy_on_save { "保存してコピー" } else { "保存" };
         let subtitle: Option<String> = match (&self.config.meta.service, &self.config.meta.program) {
@@ -1463,7 +1529,20 @@ impl Render for CaptureWindow {
                             .text_size(px(CAPTION))
                             .text_color(theme::c(TEXT_2))
                             .child(format.extension().to_uppercase()),
-                    ),
+                    )
+                    .when(selected_has_caption, |d| {
+                        d.child(
+                            div()
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded_full()
+                                .bg(theme::c(ACCENT_SOFT))
+                                .text_size(px(CAPTION))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::c(ACCENT))
+                                .child("字幕あり"),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -1471,6 +1550,7 @@ impl Render for CaptureWindow {
                     .flex_row()
                     .items_center()
                     .gap(px(8.))
+                    .when(has_captions || caption_mode != CaptureCaptionMode::None, |d| d.child(caption_mode_toggle(caption_mode)))
                     .child(
                         theme::button("picker-copy", "コピーのみ", Some(Icon::Copy), false)
                             .when(busy, |d| d.opacity(0.5))
@@ -1556,7 +1636,13 @@ impl Render for CaptureWindow {
                             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                                 this.handle_scroll(ev, cx);
                             }))
-                            .child(image_canvas(preview)),
+                            .child(
+                                div()
+                                    .relative()
+                                    .size_full()
+                                    .child(image_canvas(preview, self.preview_bounds.clone()))
+                                    .children(caption_layer),
+                            ),
                     )
                     .children(settings_drawer),
             )
@@ -1631,6 +1717,43 @@ pub fn format_ruler_time(delta_ticks: i64) -> String {
     }
 }
 
+/// How a save or send burns the caption in `mode`, in the caption font the player uses.
+pub fn build_burn_options(mode: CaptureCaptionMode, settings: &Settings) -> CaptionBurnOptions {
+    CaptionBurnOptions {
+        mode: mode.into(),
+        font_family: prefs::effective_caption_font(settings).map(str::to_owned),
+        suffix: marin_capture::DEFAULT_CAPTION_SUFFIX.to_owned(),
+    }
+}
+
+/// Whether `mode` writes a captioned image for `caption`: only a caption with text is burned.
+fn burns_caption(mode: CaptionBurnMode, caption: Option<&marin_capture::Screen>) -> bool {
+    mode != CaptionBurnMode::None && caption.is_some_and(|s| !s.runs.is_empty())
+}
+
+/// The status line after a save of `names` (the clean file first, then the captioned one).
+fn save_note(names: &[String], copied: bool, captioned: bool, plugin_failures: usize) -> String {
+    let prefix = if copied { "保存＆コピー完了" } else { "保存完了" };
+    let files = names.join(" + ");
+    let tag = if captioned && names.len() == 1 { " (字幕付き)" } else { "" };
+    let warn = if plugin_failures == 0 { String::new() } else { format!(" (プラグイン失敗 {plugin_failures}件)") };
+    format!("{prefix}: {files}{tag}{warn}")
+}
+
+/// The status line after `count` images went to the sink `label` without failures.
+fn sink_note(label: &str, count: usize, captioned: bool) -> String {
+    match (count, captioned) {
+        (2.., _) => format!("{label} 完了 (字幕あり＋なし {count}枚)"),
+        (_, true) => format!("{label} 完了 (字幕あり)"),
+        _ => format!("{label} 完了"),
+    }
+}
+
+/// The status line after a copy.
+fn copy_note(captioned: bool) -> String {
+    if captioned { "クリップボードにコピーしました (字幕あり)" } else { "クリップボードにコピーしました" }.to_owned()
+}
+
 fn decode_full_res(preview: VideoFrame, buffer: Option<&RingBuffer>, read_before: u64) -> VideoFrame {
     let Some(buffer) = buffer else {
         return preview;
@@ -1656,10 +1779,35 @@ fn resolve_pipeline(host: Option<&Host>, cfg: &PipelineConfig) -> Pipeline {
     pipeline
 }
 
-fn image_canvas(image: Option<(Arc<gpui::RenderImage>, f32)>) -> impl IntoElement {
+/// The compact segmented control for `capture_caption_mode`.
+fn caption_mode_toggle(current: CaptureCaptionMode) -> gpui::Div {
+    div().flex_none().flex().flex_row().p(px(2.)).gap(px(2.)).rounded(px(R_SM)).bg(theme::c(FILL)).children(CAPTION_MODE_TOGGLE.iter().map(|&(mode, label)| {
+        let selected = mode == current;
+        div()
+            .id(("picker-caption-mode", mode as usize))
+            .h(px(22.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .rounded(px(R_SM - 2.))
+            .text_size(px(CAPTION))
+            .cursor_pointer()
+            .when(selected, |d| d.bg(theme::c(FILL_ACTIVE)).text_color(theme::c(TEXT)).font_weight(FontWeight::MEDIUM))
+            .when(!selected, |d| d.text_color(theme::c(TEXT_2)).hover(|d| d.text_color(theme::c(TEXT))))
+            .on_click(move |_, _, cx: &mut App| prefs::edit(cx, |s| s.capture_caption_mode = mode))
+            .child(label)
+    }))
+}
+
+/// Paints the picture fitted into the canvas, and records the canvas bounds in `painted` so the
+/// caption layer can follow the picture; a change redraws once more to place it.
+fn image_canvas(image: Option<(Arc<gpui::RenderImage>, f32)>, painted: Rc<Cell<Option<Bounds<Pixels>>>>) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, (), window, _| {
+            if painted.replace(Some(bounds)) != Some(bounds) {
+                window.on_next_frame(|window, _| window.refresh());
+            }
             if let Some((image, aspect)) = image {
                 let target = fit(bounds, aspect);
                 let _ = window.paint_image(target, target, Corners::default(), image, 0, false);
@@ -1779,5 +1927,70 @@ mod tests {
         assert_eq!(format_ruler_time(SECOND_TICKS), "+1.0s");
         assert_eq!(format_ruler_time(-SECOND_TICKS), "-1.0s");
         assert_eq!(format_ruler_time(-45_000), "-0.5s");
+    }
+
+    #[test]
+    fn capture_caption_modes_map_to_burn_modes() {
+        assert_eq!(CaptionBurnMode::from(CaptureCaptionMode::None), CaptionBurnMode::None);
+        assert_eq!(CaptionBurnMode::from(CaptureCaptionMode::Burned), CaptionBurnMode::Burned);
+        assert_eq!(CaptionBurnMode::from(CaptureCaptionMode::Both), CaptionBurnMode::Both);
+    }
+
+    #[test]
+    fn burn_options_carry_the_mode_caption_font_and_default_suffix() {
+        let settings = Settings { caption_font: Some("Picked".into()), ..Settings::default() };
+        let burn = build_burn_options(CaptureCaptionMode::Both, &settings);
+        assert_eq!(burn.mode, CaptionBurnMode::Both);
+        assert_eq!(burn.font_family.as_deref(), Some("Picked"));
+        assert_eq!(burn.suffix, marin_capture::DEFAULT_CAPTION_SUFFIX);
+
+        let defaults = build_burn_options(CaptureCaptionMode::None, &Settings::default());
+        assert_eq!(defaults.font_family.as_deref(), prefs::effective_caption_font(&Settings::default()));
+    }
+
+    #[test]
+    fn only_a_caption_with_text_is_burned() {
+        let empty = marin_capture::Screen::default();
+        assert!(!burns_caption(CaptionBurnMode::Burned, None));
+        assert!(!burns_caption(CaptionBurnMode::Both, Some(&empty)));
+
+        let white = marin_media::Rgba { r: 255, g: 255, b: 255, a: 255 };
+        let run = marin_media::Run {
+            x: 0,
+            y: 0,
+            cell: Default::default(),
+            glyph: Default::default(),
+            fg: white,
+            bg: marin_media::Rgba { a: 0, ..white },
+            glyphs: vec![marin_media::Glyph::Char('字')],
+        };
+        let shown = marin_capture::Screen { plane: Default::default(), runs: vec![run] };
+        assert!(!burns_caption(CaptionBurnMode::None, Some(&shown)));
+        assert!(burns_caption(CaptionBurnMode::Burned, Some(&shown)));
+        assert!(burns_caption(CaptionBurnMode::Both, Some(&shown)));
+    }
+
+    #[test]
+    fn save_notes_name_every_file_written() {
+        let one = ["a.png".to_owned()];
+        let both = ["a.png".to_owned(), "a_sub.png".to_owned()];
+        assert_eq!(save_note(&one, false, false, 0), "保存完了: a.png");
+        assert_eq!(save_note(&one, true, false, 0), "保存＆コピー完了: a.png");
+        assert_eq!(save_note(&one, false, true, 0), "保存完了: a.png (字幕付き)");
+        assert_eq!(save_note(&both, true, true, 0), "保存＆コピー完了: a.png + a_sub.png");
+        assert_eq!(save_note(&both, false, true, 2), "保存完了: a.png + a_sub.png (プラグイン失敗 2件)");
+    }
+
+    #[test]
+    fn sink_notes_say_what_was_sent() {
+        assert_eq!(sink_note("Eagle", 1, false), "Eagle 完了");
+        assert_eq!(sink_note("Eagle", 1, true), "Eagle 完了 (字幕あり)");
+        assert_eq!(sink_note("Eagle", 2, true), "Eagle 完了 (字幕あり＋なし 2枚)");
+    }
+
+    #[test]
+    fn copy_notes_mark_a_captioned_copy() {
+        assert_eq!(copy_note(false), "クリップボードにコピーしました");
+        assert_eq!(copy_note(true), "クリップボードにコピーしました (字幕あり)");
     }
 }

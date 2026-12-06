@@ -38,24 +38,69 @@ pub fn record_dir(cx: &App) -> PathBuf {
     get(cx).record_dir.clone().unwrap_or_else(crate::record::default_dir)
 }
 
-/// Builds a `RecorderClient` when an external recording server is configured and valid.
-pub fn recorder_client(cx: &App) -> Option<RecorderClient> {
-    let s = get(cx);
-    if s.recorder_kind == RecorderKind::None {
-        return None;
-    }
-    let url = s.recorder_url.as_deref()?.trim();
-    if url.is_empty() {
-        return None;
-    }
-    RecorderClient::new(s.recorder_kind, url).ok()
+/// Builds an EPGStation `RecorderClient` when configured and valid.
+pub fn epgstation_client(cx: &App) -> Option<RecorderClient> {
+    let url = get(cx).effective_epgstation_url()?;
+    RecorderClient::new(RecorderKind::EpgStation, url).ok()
 }
 
-/// Effective caption font family (`caption_font`, else `ui_font`, else OS default).
+/// Builds a KonomiTV `RecorderClient` when configured and valid.
+pub fn konomitv_client(cx: &App) -> Option<RecorderClient> {
+    let url = get(cx).effective_konomitv_url()?;
+    RecorderClient::new(RecorderKind::KonomiTv, url).ok()
+}
+
+/// Preferred client for recording reservations: EPGStation first (native Mirakurun support),
+/// falling back to KonomiTV (EDCB backend).
+pub fn reservation_client(cx: &App) -> Option<RecorderClient> {
+    epgstation_client(cx).or_else(|| konomitv_client(cx))
+}
+
+/// Builds the primary recording-playback `RecorderClient` (KonomiTV preferred for CM chapters,
+/// falling back to EPGStation).
+pub fn recorder_client(cx: &App) -> Option<RecorderClient> {
+    konomitv_client(cx).or_else(|| epgstation_client(cx))
+}
+
+/// OS default broadcast-style caption font candidates (in priority order).
+pub const DEFAULT_CAPTION_FONT_CANDIDATES: &[&str] = if cfg!(windows) {
+    &["Windows TV 丸ゴシック", "BIZ UDPGothic", "Yu Gothic UI", "Meiryo"]
+} else if cfg!(target_os = "macos") {
+    &["Hiragino Maru Gothic ProN", "Hiragino Sans"]
+} else {
+    &["Noto Sans CJK JP", "Noto Sans JP"]
+};
+
+/// Primary OS default caption font name used when `Settings::caption_font` is `None`.
+pub const DEFAULT_CAPTION_FONT: Option<&str> = if cfg!(windows) {
+    Some("Windows TV 丸ゴシック")
+} else if cfg!(target_os = "macos") {
+    Some("Hiragino Maru Gothic ProN")
+} else {
+    None
+};
+
+/// Human-readable label for the OS default caption font shown in Settings.
+pub fn default_caption_font_label() -> &'static str {
+    DEFAULT_CAPTION_FONT.unwrap_or("システム標準")
+}
+
+/// Resolves the best available default caption font from a list of installed font family names.
+pub fn resolve_default_caption_font(installed: &[String]) -> Option<&str> {
+    for candidate in DEFAULT_CAPTION_FONT_CANDIDATES {
+        if let Some(hit) = installed.iter().find(|f| f.eq_ignore_ascii_case(candidate)) {
+            return Some(hit.as_str());
+        }
+    }
+    DEFAULT_CAPTION_FONT
+}
+
+/// Effective caption font family (`caption_font`, else OS TV default font, else `ui_font`).
 pub fn effective_caption_font(s: &Settings) -> Option<&str> {
     s.caption_font
         .as_deref()
         .filter(|f| !f.trim().is_empty())
+        .or(DEFAULT_CAPTION_FONT)
         .or_else(|| s.ui_font.as_deref().filter(|f| !f.trim().is_empty()))
 }
 
@@ -106,5 +151,14 @@ mod tests {
         assert_eq!(resolve_capture_dir(Some(&out), Some(&saved)), out);
         assert_eq!(resolve_capture_dir(None, Some(&saved)), saved);
         assert_eq!(resolve_capture_dir(None, None), marin_capture::default_dir());
+    }
+
+    #[test]
+    fn effective_caption_font_prefers_explicit_then_os_default() {
+        let defaults = Settings::default();
+        assert_eq!(effective_caption_font(&defaults), DEFAULT_CAPTION_FONT);
+
+        let custom = Settings { caption_font: Some("CustomFont".into()), ..Settings::default() };
+        assert_eq!(effective_caption_font(&custom), Some("CustomFont"));
     }
 }

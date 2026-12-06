@@ -48,6 +48,52 @@ impl From<Format> for marin_capture::Format {
     }
 }
 
+/// Whether ARIB captions are burned into saved/copied captures.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureCaptionMode {
+    /// Save clean image without captions.
+    #[default]
+    None,
+    /// Burn active captions into the captured image (clean when no caption is present).
+    Burned,
+    /// Save both clean and caption-burned images when a caption is active.
+    Both,
+}
+
+impl From<CaptureCaptionMode> for marin_capture::CaptionBurnMode {
+    fn from(mode: CaptureCaptionMode) -> Self {
+        match mode {
+            CaptureCaptionMode::None => marin_capture::CaptionBurnMode::None,
+            CaptureCaptionMode::Burned => marin_capture::CaptionBurnMode::Burned,
+            CaptureCaptionMode::Both => marin_capture::CaptionBurnMode::Both,
+        }
+    }
+}
+
+/// Caption burn policy for external sink plugins (e.g. Eagle).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SinkCaptionMode {
+    /// Follow `capture_caption_mode`.
+    #[default]
+    FollowSave,
+    None,
+    Burned,
+    Both,
+}
+
+impl SinkCaptionMode {
+    pub fn resolve(self, save_mode: CaptureCaptionMode) -> CaptureCaptionMode {
+        match self {
+            SinkCaptionMode::FollowSave => save_mode,
+            SinkCaptionMode::None => CaptureCaptionMode::None,
+            SinkCaptionMode::Burned => CaptureCaptionMode::Burned,
+            SinkCaptionMode::Both => CaptureCaptionMode::Both,
+        }
+    }
+}
+
 /// The capture output resolution, as stored.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -96,14 +142,22 @@ pub const MAX_CONTROLS_HIDE_MS: u32 = 15_000;
 pub struct Settings {
     /// The Mirakurun to watch when no source is given on the command line.
     pub mirakurun: Option<String>,
-    /// External recording server kind (EPGStation / KonomiTV / None).
+    /// Legacy single external recording server kind (fallback when `epgstation_url`/`konomitv_url` are unset).
     pub recorder_kind: RecorderKind,
-    /// Base URL for the external recording server.
+    /// Legacy single external recording server URL.
     pub recorder_url: Option<String>,
+    /// EPGStation base URL (used for recording reservations and optional recording list).
+    pub epgstation_url: Option<String>,
+    /// KonomiTV base URL (preferred for recording list, playback and CM chapter detection).
+    pub konomitv_url: Option<String>,
     /// Custom UI font family; `None` uses the OS default.
     pub ui_font: Option<String>,
-    /// Custom ARIB caption font family; `None` falls back to `ui_font` or the OS default.
+    /// Custom ARIB caption font family; `None` uses the OS default TV font (`Windows TV 丸ゴシック` on Windows, `Hiragino Maru Gothic ProN` on macOS).
     pub caption_font: Option<String>,
+    /// Whether ARIB captions are burned into saved/copied captures.
+    pub capture_caption_mode: CaptureCaptionMode,
+    /// Whether ARIB captions are burned into captures sent to sink plugins (e.g. Eagle).
+    pub sink_caption_mode: SinkCaptionMode,
     /// Automatically skip `Commercial` chapters during recorded / file playback.
     pub auto_skip_cm: bool,
     /// Save local recordings inside `<record_dir>/<series>/` subfolders.
@@ -187,6 +241,36 @@ impl Settings {
     pub fn resolved_buffer_dir(&self) -> PathBuf {
         self.buffer_dir.clone().unwrap_or_else(std::env::temp_dir)
     }
+
+    pub fn effective_epgstation_url(&self) -> Option<&str> {
+        self.epgstation_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                (self.recorder_kind == RecorderKind::EpgStation)
+                    .then(|| self.recorder_url.as_deref().map(str::trim))
+                    .flatten()
+                    .filter(|s| !s.is_empty())
+            })
+    }
+
+    pub fn effective_konomitv_url(&self) -> Option<&str> {
+        self.konomitv_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                (self.recorder_kind == RecorderKind::KonomiTv)
+                    .then(|| self.recorder_url.as_deref().map(str::trim))
+                    .flatten()
+                    .filter(|s| !s.is_empty())
+            })
+    }
+
+    pub fn effective_sink_caption_mode(&self) -> CaptureCaptionMode {
+        self.sink_caption_mode.resolve(self.capture_caption_mode)
+    }
 }
 
 impl Default for Settings {
@@ -195,8 +279,12 @@ impl Default for Settings {
             mirakurun: None,
             recorder_kind: RecorderKind::None,
             recorder_url: None,
+            epgstation_url: None,
+            konomitv_url: None,
             ui_font: None,
             caption_font: None,
+            capture_caption_mode: CaptureCaptionMode::None,
+            sink_caption_mode: SinkCaptionMode::FollowSave,
             auto_skip_cm: false,
             record_by_series: true,
             capture_dir: None,
@@ -301,10 +389,36 @@ mod tests {
         assert_eq!(partial.controls_hide_ms, DEFAULT_CONTROLS_HIDE_MS);
         assert_eq!(partial.recorder_kind, RecorderKind::None);
         assert_eq!(partial.recorder_url, None);
+        assert_eq!(partial.epgstation_url, None);
+        assert_eq!(partial.konomitv_url, None);
         assert_eq!(partial.ui_font, None);
         assert_eq!(partial.caption_font, None);
+        assert_eq!(partial.capture_caption_mode, CaptureCaptionMode::None);
+        assert_eq!(partial.sink_caption_mode, SinkCaptionMode::FollowSave);
         assert!(!partial.auto_skip_cm);
         assert!(partial.record_by_series);
+    }
+
+    #[test]
+    fn dual_recorder_urls_fall_back_to_legacy_single_recorder() {
+        let legacy_epg = Settings {
+            recorder_kind: RecorderKind::EpgStation,
+            recorder_url: Some("http://epg.local:8888".into()),
+            ..Settings::default()
+        };
+        assert_eq!(legacy_epg.effective_epgstation_url(), Some("http://epg.local:8888"));
+        assert_eq!(legacy_epg.effective_konomitv_url(), None);
+
+        let both = Settings {
+            epgstation_url: Some("http://epg.local:8888".into()),
+            konomitv_url: Some("http://konomi.local:7000".into()),
+            ..Settings::default()
+        };
+        assert_eq!(both.effective_epgstation_url(), Some("http://epg.local:8888"));
+        assert_eq!(both.effective_konomitv_url(), Some("http://konomi.local:7000"));
+
+        assert_eq!(SinkCaptionMode::FollowSave.resolve(CaptureCaptionMode::Both), CaptureCaptionMode::Both);
+        assert_eq!(SinkCaptionMode::Burned.resolve(CaptureCaptionMode::None), CaptureCaptionMode::Burned);
     }
 
     #[test]

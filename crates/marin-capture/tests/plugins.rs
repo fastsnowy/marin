@@ -9,7 +9,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use marin_capture::{Format, Meta, SaveOptions, Target, open_session, save, save_with, send_with};
+use marin_capture::{
+    CAPTION_TAG, CaptionBurnMode, CaptionBurnOptions, Format, Meta, SaveOptions, Screen, Target,
+    open_session, save, save_with, send_with, send_with_caption,
+};
 use marin_core::VideoFrame;
 use marin_image::RenderOptions;
 use marin_plugin_host::{Host, HostConfig, PipelineConfig};
@@ -18,8 +21,16 @@ use marin_plugin_host::{Host, HostConfig, PipelineConfig};
 mod fixtures;
 
 fn fixture_session_frame() -> VideoFrame {
-    let ts_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sample.ts");
-    let ts = std::fs::read(&ts_path).expect("run scripts/make-fixture.sh first");
+    fixture_frame_and_caption("sample.ts", 150 * 3003 + 1502).0
+}
+
+/// The frame `ticks` after the first picture of `fixtures/<name>`, and the caption it shows.
+fn fixture_frame_and_caption(name: &str, ticks: i64) -> (VideoFrame, Option<Screen>) {
+    let ts_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures")
+        .join(name);
+    let ts = std::fs::read(&ts_path)
+        .expect("run scripts/make-fixture.sh and scripts/make-tracks-fixture.sh first");
     // One path per call: the tests run in parallel, and on Unix `create` deletes the file it
     // just opened, so a shared path makes the second test's delete fail.
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -31,11 +42,14 @@ fn fixture_session_frame() -> VideoFrame {
     ts.chunks(50_000).for_each(|c| w.append(c).unwrap());
     let pts0 = buf.with_index(|idx| idx.frames().next().unwrap().pts);
     let target = Target {
-        pts: pts0.add_ticks(150 * 3003 + 1502),
+        pts: pts0.add_ticks(ticks),
         read_before: ts.len() as u64,
     };
     let s = open_session(&buf, target, std::time::Duration::from_secs(1)).unwrap();
-    s.frames[s.selected].clone()
+    (
+        s.frames[s.selected].clone(),
+        s.caption_at(s.selected).cloned(),
+    )
 }
 
 /// Root of a fresh test folder with the named plugins installed: a name in [`fixtures`] is
@@ -376,5 +390,86 @@ fn eagle_sink_reports_json_error_payload_on_http_200() {
         && let Some(p) = body["path"].as_str().and_then(|s| Path::new(s).parent())
     {
         let _ = std::fs::remove_dir_all(p);
+    }
+}
+
+#[test]
+fn send_with_caption_both_sends_the_clean_and_the_captioned_image_as_distinct_items() {
+    // 1 s into tracks.ts, the first caption statement is on screen.
+    let (frame, caption) = fixture_frame_and_caption("tracks.ts", 30 * 3003);
+    let caption = caption.expect("a caption is on screen 1 s in");
+    let (port, seen) = mock_sink();
+    let (host, _root) = host_with("send-caption", &["episode", "eagle-sink"], |t| {
+        t.replace("localhost:41595", "127.0.0.1")
+    });
+    let sink = "dev.marin.eagle-sink".to_string().try_into().unwrap();
+    let url = format!("http://127.0.0.1:{port}/api/item/addFromPath");
+    host.set_settings(&sink, serde_json::json!({ "url": url }))
+        .unwrap();
+    let config: PipelineConfig = toml::from_str(
+        r#"enrichers = ["dev.marin.test.episode/episode"]
+           sinks = ["dev.marin.eagle-sink/add-from-path"]"#,
+    )
+    .unwrap();
+    let (pipeline, errors) = host.pipeline(&config);
+    assert!(errors.is_empty(), "{errors:?}");
+    let meta = Meta {
+        program: Some("[新]灯台守のマリン #7「霧の夜に」".into()),
+        service: Some("マリンテレビ".into()),
+        ..Meta::default()
+    };
+    let burn = CaptionBurnOptions {
+        mode: CaptionBurnMode::Both,
+        ..CaptionBurnOptions::default()
+    };
+    let sent = send_with_caption(
+        &frame,
+        &meta,
+        &SaveOptions::default(),
+        &pipeline,
+        Some(&caption),
+        &burn,
+    )
+    .unwrap();
+    assert_eq!(sent.len(), 2);
+    for s in &sent {
+        assert!(s.plugin_failures.is_empty(), "{:?}", s.plugin_failures);
+        assert_eq!(s.meta.work.as_deref(), Some("灯台守のマリン"));
+    }
+    assert!(
+        sent[0].image != sent[1].image,
+        "the second image has the caption burned in"
+    );
+    assert!(!sent[0].meta.tags.iter().any(|t| t == CAPTION_TAG));
+    assert!(sent[1].meta.tags.iter().any(|t| t == CAPTION_TAG));
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "the sink ran once per image");
+    let leaf = |i: usize| {
+        Path::new(seen[i].0["path"].as_str().unwrap())
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(seen.iter().all(|(_, existed)| *existed));
+    assert_eq!(leaf(1), leaf(0).replace(".png", "_sub.png"));
+    let clean_name = seen[0].0["name"].as_str().unwrap();
+    let sub_name = seen[1].0["name"].as_str().unwrap();
+    assert!(clean_name.starts_with("灯台守のマリン_"), "{clean_name}");
+    assert_ne!(clean_name, sub_name);
+    assert!(sub_name.ends_with("_sub"), "{sub_name}");
+    assert_eq!(
+        seen[0].0["tags"],
+        serde_json::json!(["新番組", "灯台守のマリン"])
+    );
+    assert_eq!(
+        seen[1].0["tags"],
+        serde_json::json!(["新番組", CAPTION_TAG, "灯台守のマリン"])
+    );
+    for (body, _) in seen.iter() {
+        let _ =
+            std::fs::remove_dir_all(Path::new(body["path"].as_str().unwrap()).parent().unwrap());
     }
 }

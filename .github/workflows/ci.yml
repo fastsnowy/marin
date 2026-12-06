@@ -5,6 +5,7 @@ on:
     branches: [main]
   push:
     branches: [main]
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -28,19 +29,76 @@ jobs:
           gh extension install github/gh-actions-lock --pin v0.5.1
           gh actions-lock --verify
 
+  rust-linux:
+    name: Rust (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libclang-dev nasm ffmpeg \
+            libasound2-dev libfontconfig1-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libx11-dev libwayland-dev \
+            fonts-noto-cjk
+
+      - name: Restore FFmpeg build cache (Linux)
+        id: ffmpeg-cache
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ runner.temp }}/ffmpeg
+          key: ffmpeg-linux-x86_64-${{ hashFiles('scripts/build-ffmpeg-linux.sh') }}
+
+      - name: Build FFmpeg (LGPL, Linux)
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        run: scripts/build-ffmpeg-linux.sh "$RUNNER_TEMP/ffmpeg"
+
+      - name: Use the LGPL FFmpeg
+        run: |
+          echo "PKG_CONFIG_PATH=$RUNNER_TEMP/ffmpeg/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/ffmpeg/lib" >> "$GITHUB_ENV"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: clippy, rustfmt
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2.9.3
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Generate test fixtures
+        run: |
+          scripts/make-fixture.sh fixtures/sample.ts
+          scripts/make-tot-fixture.sh fixtures/sample.ts fixtures/sample_tot.ts
+          scripts/make-tracks-fixture.sh fixtures/tracks.ts
+
+      - name: Run tests
+        run: cargo test -- --test-threads=2
+
   rust-macos:
     name: Rust (macOS)
     runs-on: macos-15
+    if: >-
+      github.event_name == 'push' ||
+      github.event_name == 'workflow_dispatch' ||
+      contains(github.event.pull_request.labels.*.name, 'run-macos-ci')
     env:
       MACOSX_DEPLOYMENT_TARGET: '14.0'
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
 
-      # Homebrew's ffmpeg only provides the CLI that generates the test fixtures. marin builds
-      # and tests against the LGPL FFmpeg the release ships.
-      - name: Install FFmpeg CLI and pkg-config
-        run: brew install ffmpeg pkg-config
+      - name: Ensure pkg-config
+        run: command -v pkg-config >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install pkg-config
 
       - name: Check prebuilt FFmpeg release
         id: ffmpeg-prebuilt
@@ -85,15 +143,6 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
-
-      - name: Generate test fixtures
-        run: |
-          scripts/make-fixture.sh fixtures/sample.ts
-          scripts/make-tot-fixture.sh fixtures/sample.ts fixtures/sample_tot.ts
-          scripts/make-tracks-fixture.sh fixtures/tracks.ts
-
-      - name: Run tests
-        run: cargo test
 
   ffmpeg-windows:
     name: FFmpeg (Windows)
