@@ -16,7 +16,7 @@ set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 build_script="$root/scripts/build-ffmpeg.sh"
-repo="${FFMPEG_RELEASE_REPO:-${GITHUB_REPOSITORY:-howamun-day/marin}}"
+repo="${FFMPEG_RELEASE_REPO:-${GITHUB_REPOSITORY:-fastsnowy/marin}}"
 
 sha256_stdin() {
   if command -v sha256sum >/dev/null 2>&1; then

@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/howamun-day/marin/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/howamun-day/marin/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
-  <a href="https://github.com/howamun-day/marin/releases"><img src="https://img.shields.io/github/v/release/howamun-day/marin?style=flat-square" alt="Release"></a>
+  <a href="https://github.com/fastsnowy/marin/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/fastsnowy/marin/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
+  <a href="https://github.com/fastsnowy/marin/releases"><img src="https://img.shields.io/github/v/release/fastsnowy/marin?style=flat-square" alt="Release"></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows-555555?style=flat-square" alt="macOS | Windows">
   <img src="https://img.shields.io/badge/Rust-1.100-000000?style=flat-square&logo=rust&logoColor=white" alt="Rust 1.100">
   <img src="https://img.shields.io/badge/UI-GPUI-084CCF?style=flat-square" alt="GPUI">
@@ -54,11 +54,11 @@ A desktop DTV app for watching terrestrial, BS and CS broadcasts from a [Mirakur
 
 ## Quickstart
 
-1. Download a package from [Releases](https://github.com/howamun-day/marin/releases).
+1. Download a package from [Releases](https://github.com/fastsnowy/marin/releases).
    - **macOS:** open `marin-v<version>-macos-arm64.dmg` and drag `marin.app` into `Applications`
    - **Windows:** unpack `marin-v<version>-windows-x86_64.zip` and run `marin.exe`
 2. Open settings (gear icon) → **接続・録画サーバー** (Connection and recorders), enter your Mirakurun URL such as `http://192.168.1.10:40772`, and press 接続テスト＆適用 (Test and apply). EPGStation / KonomiTV are set on the same page.
-3. Optional: **プラグイン** (Plugins) → paste `https://github.com/howamun-day/marin/releases` into the URL field and press GitHub から追加 (Add from GitHub) to get the bundled plugins.
+3. Optional: **プラグイン** (Plugins) → paste `https://github.com/fastsnowy/marin/releases` into the URL field and press GitHub から追加 (Add from GitHub) to get the bundled plugins.
 
 > [!WARNING]
 > The macOS build is ad-hoc signed and not notarized. If Gatekeeper blocks it, right-click → Open, or run:

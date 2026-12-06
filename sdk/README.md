@@ -1,6 +1,6 @@
 # marin-plugin-sdk
 
-TypeScript types, typed definition builders, and runtime helpers for [marin](https://github.com/howamun-day/marin) plugins.
+TypeScript types, typed definition builders, and runtime helpers for [marin](https://github.com/fastsnowy/marin) plugins.
 
 ## Installation
 
@@ -84,4 +84,4 @@ import type { SettingsSchema } from "marin-plugin-sdk/types";
 ## Documentation
 
 Full plugin authoring guide, manifest schema, permissions, and CLI reference:
-https://github.com/howamun-day/marin/blob/main/docs/plugins.md
+https://github.com/fastsnowy/marin/blob/main/docs/plugins.md

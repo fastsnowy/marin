@@ -23,12 +23,12 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/howamun-day/marin.git",
+    "url": "git+https://github.com/fastsnowy/marin.git",
     "directory": "sdk"
   },
-  "homepage": "https://github.com/howamun-day/marin/blob/main/docs/plugins.md",
+  "homepage": "https://github.com/fastsnowy/marin/blob/main/docs/plugins.md",
   "bugs": {
-    "url": "https://github.com/howamun-day/marin/issues"
+    "url": "https://github.com/fastsnowy/marin/issues"
   },
   "keywords": [
     "marin",
