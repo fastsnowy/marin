@@ -86,6 +86,8 @@ pub struct PluginCommand {
     pub plugin_name: String,
     pub label: String,
     pub world: World,
+    /// The shortcuts the plugin registered it with, used until the user sets others.
+    pub defaults: Vec<String>,
     pub context: &'static str,
     pub context_label: &'static str,
 }
@@ -135,16 +137,16 @@ pub fn spec(command: Command) -> &'static Spec {
     COMMANDS.iter().find(|s| s.command == command).expect("every Command is in COMMANDS")
 }
 
-/// Discovers shortcut-capable commands for every installed plugin extension.
+/// Shortcut-capable commands for every extension the running plugins registered.
 pub fn plugin_commands(host: Option<&Host>) -> Vec<PluginCommand> {
     let Some(host) = host else { return Vec::new() };
     let mut out = Vec::new();
     for manifest in host.manifests() {
-        for ext in &manifest.extensions {
+        for ext in host.extensions(&manifest.id) {
             let (context, context_label) = plugin_context(ext.world);
             let label = match ext.world {
                 World::Sink | World::Command => ext.label.clone(),
-                World::Processor | World::Enricher | World::Overlay | World::Panel | World::Hook | World::Chapter => format!("{} を切替", ext.label),
+                World::Processor | World::Enricher | World::Overlay | World::Panel | World::Chapter => format!("{} を切替", ext.label),
             };
             out.push(PluginCommand {
                 step: StepRef {
@@ -154,6 +156,7 @@ pub fn plugin_commands(host: Option<&Host>) -> Vec<PluginCommand> {
                 plugin_name: manifest.name.clone(),
                 label,
                 world: ext.world,
+                defaults: ext.hotkeys.clone(),
                 context,
                 context_label,
             });
@@ -165,7 +168,7 @@ pub fn plugin_commands(host: Option<&Host>) -> Vec<PluginCommand> {
 fn plugin_context(world: World) -> (&'static str, &'static str) {
     match world {
         World::Sink | World::Processor | World::Enricher => ("Capture && !Search", "キャプチャ"),
-        World::Command | World::Overlay | World::Panel | World::Hook | World::Chapter => ("Player && !Search", "再生"),
+        World::Command | World::Overlay | World::Panel | World::Chapter => ("Player && !Search", "再生"),
     }
 }
 
@@ -173,7 +176,7 @@ fn plugin_action(world: World, step: StepRef) -> Box<dyn Action> {
     match world {
         World::Sink => Box::new(SendToSink { step }),
         World::Command => Box::new(RunPluginCommand { step }),
-        World::Processor | World::Enricher | World::Overlay | World::Panel | World::Hook | World::Chapter => Box::new(TogglePluginStep { step }),
+        World::Processor | World::Enricher | World::Overlay | World::Panel | World::Chapter => Box::new(TogglePluginStep { step }),
     }
 }
 
@@ -185,9 +188,14 @@ pub fn effective_keys(settings: &Settings, command: Command) -> Vec<String> {
     }
 }
 
-/// The active key strings for a plugin extension (empty by default).
-pub fn effective_plugin_keys(settings: &Settings, step: &StepRef) -> Vec<String> {
-    settings.plugin_keys.get(step).cloned().unwrap_or_default()
+/// The active key strings for a plugin extension: the user's, else the `defaults` it registered.
+pub fn effective_plugin_keys(settings: &Settings, step: &StepRef, defaults: &[String]) -> Vec<String> {
+    settings.plugin_keys.get(step).cloned().unwrap_or_else(|| defaults.to_vec())
+}
+
+/// The shortcuts `step`'s plugin registered it with, if it runs.
+pub fn plugin_defaults(host: Option<&Host>, step: &StepRef) -> Vec<String> {
+    host.and_then(|h| h.extension(step)).map(|e| e.hotkeys).unwrap_or_default()
 }
 
 /// Whether `command` currently differs from its default bindings.
@@ -209,9 +217,10 @@ pub fn set_keys(settings: &mut Settings, command: Command, keys: Vec<String>) {
     }
 }
 
-/// Sets a plugin extension's keys, removing the entry when empty.
-pub fn set_plugin_keys(settings: &mut Settings, step: StepRef, keys: Vec<String>) {
-    if keys.is_empty() {
+/// Sets a plugin extension's keys, removing the entry when they match its `defaults` (an
+/// empty list unbinds a command that has defaults).
+pub fn set_plugin_keys(settings: &mut Settings, step: StepRef, keys: Vec<String>, defaults: &[String]) {
+    if keys == defaults {
         settings.plugin_keys.remove(&step);
     } else {
         settings.plugin_keys.insert(step, keys);
@@ -255,7 +264,7 @@ pub fn conflicts(
     }
     for pc in plugin_commands(host) {
         let target = BindingTarget::Plugin(pc.step.clone());
-        for raw in effective_plugin_keys(settings, &pc.step) {
+        for raw in effective_plugin_keys(settings, &pc.step, &pc.defaults) {
             if let Some(norm) = normalize_key(&raw, os) {
                 let entry = by_ctx_key.entry((pc.context, norm)).or_default();
                 if !entry.iter().any(|(t, _, _)| *t == target) {
@@ -336,7 +345,7 @@ pub fn bindings(settings: &Settings, host: Option<&Host>, cx: &App) -> Vec<KeyBi
     }
     for pc in plugin_commands(host) {
         let pred = KeyBindingContextPredicate::parse(pc.context).ok().map(Rc::new);
-        for raw in effective_plugin_keys(settings, &pc.step) {
+        for raw in effective_plugin_keys(settings, &pc.step, &pc.defaults) {
             match KeyBinding::load(&raw, plugin_action(pc.world, pc.step.clone()), pred.clone(), false, None, cx) {
                 Ok(binding) => out.push(binding),
                 Err(e) => eprintln!("marin: skipping invalid keystroke {raw:?} for {}: {e}", pc.step),
@@ -352,7 +361,7 @@ fn snapshot(settings: &Settings, host: Option<&Host>) -> KeymapSnapshot {
     let plugs = plugin_commands(host)
         .into_iter()
         .map(|pc| {
-            let keys = effective_plugin_keys(settings, &pc.step);
+            let keys = effective_plugin_keys(settings, &pc.step, &pc.defaults);
             (pc.step, pc.world, keys)
         })
         .collect();
@@ -465,16 +474,23 @@ mod tests {
     fn plugin_keys_round_trip_and_clear_when_empty() {
         let mut settings = Settings::default();
         let step: StepRef = "dev.marin.eagle-sink/add-from-path".parse().unwrap();
-        assert!(effective_plugin_keys(&settings, &step).is_empty());
+        assert!(effective_plugin_keys(&settings, &step, &[]).is_empty());
 
-        set_plugin_keys(&mut settings, step.clone(), vec!["e".into()]);
-        assert_eq!(effective_plugin_keys(&settings, &step), vec!["e"]);
+        set_plugin_keys(&mut settings, step.clone(), vec!["e".into()], &[]);
+        assert_eq!(effective_plugin_keys(&settings, &step, &[]), vec!["e"]);
 
         let json = serde_json::to_string(&settings).unwrap();
         let loaded: Settings = serde_json::from_str(&json).unwrap();
-        assert_eq!(effective_plugin_keys(&loaded, &step), vec!["e"]);
+        assert_eq!(effective_plugin_keys(&loaded, &step, &[]), vec!["e"]);
 
-        set_plugin_keys(&mut settings, step.clone(), vec![]);
+        set_plugin_keys(&mut settings, step.clone(), vec![], &[]);
+        assert!(!settings.plugin_keys.contains_key(&step));
+        // With defaults, the defaults are not stored and an empty list unbinds.
+        let defaults = vec!["mod+k".to_string()];
+        assert_eq!(effective_plugin_keys(&settings, &step, &defaults), defaults);
+        set_plugin_keys(&mut settings, step.clone(), vec![], &defaults);
+        assert!(effective_plugin_keys(&settings, &step, &defaults).is_empty());
+        set_plugin_keys(&mut settings, step.clone(), defaults.clone(), &defaults);
         assert!(!settings.plugin_keys.contains_key(&step));
     }
 
@@ -512,61 +528,36 @@ mod tests {
         let root = std::env::temp_dir().join(format!("marin-keymap-plugin-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let plugins_dir = root.join("plugins");
-        let eagle_dir = plugins_dir.join("eagle");
-        let hud_dir = plugins_dir.join("hud");
-        std::fs::create_dir_all(&eagle_dir).unwrap();
-        std::fs::create_dir_all(&hud_dir).unwrap();
-        std::fs::write(
-            eagle_dir.join("plugin.toml"),
-            r#"
-id = "dev.test.eagle"
-name = "Send to Eagle"
-version = "0.1.0"
-app_min_version = "0.1.0"
-entry = "main.js"
-
-[permissions]
-capture = true
-
-[[extension]]
-id = "send"
-world = "sink"
-label = "Eagleに送信"
-"#,
-        )
-        .unwrap();
-        std::fs::write(eagle_dir.join("main.js"), "export function send() {}").unwrap();
-        std::fs::write(
-            hud_dir.join("plugin.toml"),
-            r#"
-id = "dev.test.hud"
-name = "番組HUD"
-version = "0.1.0"
-app_min_version = "0.1.0"
-entry = "main.js"
-
-[[extension]]
-id = "hud"
-world = "overlay"
-label = "番組HUD"
-
-[[extension]]
-id = "copy-title"
-world = "command"
-label = "番組名をコピー"
-
-[[extension]]
-id = "log"
-world = "hook"
-label = "ログ"
-events = ["program-changed"]
-"#,
-        )
-        .unwrap();
-        std::fs::write(hud_dir.join("main.js"), "export function render() { return []; }").unwrap();
+        let write = |dir: &str, manifest: &str, main: &str| {
+            let d = plugins_dir.join(dir);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("manifest.json"), manifest).unwrap();
+            std::fs::write(d.join("main.js"), main).unwrap();
+        };
+        write(
+            "eagle",
+            r#"{"id": "dev.test.eagle", "name": "Send to Eagle", "version": "0.1.0", "minAppVersion": "0.1.0", "permissions": {"capture": true}}"#,
+            r#"import { Plugin } from "marin";
+export default class extends Plugin { onload() { this.addSink({ id: "send", name: "Eagleに送信", send() {} }); } }"#,
+        );
+        write(
+            "hud",
+            r#"{"id": "dev.test.hud", "name": "番組HUD", "version": "0.1.0", "minAppVersion": "0.1.0"}"#,
+            r#"import { Plugin } from "marin";
+export default class extends Plugin {
+  onload() {
+    this.addOverlay({ id: "hud", name: "番組HUD", render: () => [] });
+    this.addCommand({ id: "copy-title", name: "番組名をコピー", hotkeys: ["mod+shift+c"], callback() {} });
+    this.addChapterProvider({ id: "chap", name: "チャプター", provide: () => [] });
+  }
+}"#,
+        );
 
         let (host, errs) = Host::load(marin_plugin_host::HostConfig::new(plugins_dir, root.join("data"))).unwrap();
         assert!(errs.is_empty(), "{errs:?}");
+        for id in ["dev.test.eagle", "dev.test.hud"] {
+            host.enable(&id.to_string().try_into().unwrap()).unwrap();
+        }
 
         let cmds = plugin_commands(Some(&host));
         assert_eq!(cmds.len(), 4);
@@ -574,7 +565,8 @@ events = ["program-changed"]
         assert_eq!((by_step("dev.test.eagle/send").world, by_step("dev.test.eagle/send").context), (World::Sink, "Capture && !Search"));
         assert_eq!((by_step("dev.test.hud/copy-title").world, by_step("dev.test.hud/copy-title").context), (World::Command, "Player && !Search"));
         assert_eq!(by_step("dev.test.hud/copy-title").label, "番組名をコピー");
-        assert_eq!(by_step("dev.test.hud/log").label, "ログ を切替");
+        assert_eq!(by_step("dev.test.hud/chap").label, "チャプター を切替");
+        assert_eq!(by_step("dev.test.hud/copy-title").defaults, ["mod+shift+c"]);
         assert_eq!(plugin_action(World::Command, by_step("dev.test.hud/copy-title").step.clone()).name(), RunPluginCommand { step: by_step("dev.test.hud/copy-title").step.clone() }.name());
 
         let eagle_step: StepRef = "dev.test.eagle/send".parse().unwrap();
@@ -582,9 +574,9 @@ events = ["program-changed"]
 
         let mut settings = Settings::default();
         // "enter" conflicts with SaveFrame in "Capture && !Search".
-        set_plugin_keys(&mut settings, eagle_step.clone(), vec!["enter".into()]);
+        set_plugin_keys(&mut settings, eagle_step.clone(), vec!["enter".into()], &[]);
         // "e" in Player does NOT conflict with anything in Capture.
-        set_plugin_keys(&mut settings, hud_step.clone(), vec!["e".into()]);
+        set_plugin_keys(&mut settings, hud_step.clone(), vec!["e".into()], &[]);
 
         let c = conflicts(&settings, Some(&host), OperatingSystem::Mac);
         assert!(c.contains_key(&BindingTarget::Plugin(eagle_step)));

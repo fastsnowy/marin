@@ -14,7 +14,7 @@ use marin_capture::{DEFAULT_TEMPLATE, Format, Meta, NameTemplate, Timestamp};
 use marin_core::Pts90k;
 use marin_plugin_host::install::UpdateStatus;
 use marin_plugin_host::types::{LogLevel, ProgramInfo};
-use marin_plugin_host::{Manifest, Permissions, PluginId, StepRef, World};
+use marin_plugin_host::{Permissions, PluginId, StepRef, World};
 use marin_source::{BaseUrl, RecorderClient, RecorderInfo, RecorderKind};
 
 use crate::Marin;
@@ -331,6 +331,10 @@ impl SettingsWindow {
             return;
         }
         let raw = ev.keystroke.unparse(cx.platform_info().os);
+        let defaults = match &target {
+            BindingTarget::Plugin(step) => keymap::plugin_defaults(plugins::host(cx).as_deref(), step),
+            BindingTarget::Command(_) => Vec::new(),
+        };
         prefs::edit(cx, |s| match &target {
             BindingTarget::Command(cmd) => {
                 let mut keys = keymap::effective_keys(s, *cmd);
@@ -340,11 +344,11 @@ impl SettingsWindow {
                 keymap::set_keys(s, *cmd, keys);
             }
             BindingTarget::Plugin(step) => {
-                let mut keys = keymap::effective_plugin_keys(s, step);
+                let mut keys = keymap::effective_plugin_keys(s, step, &defaults);
                 if !keys.contains(&raw) {
                     keys.push(raw);
                 }
-                keymap::set_plugin_keys(s, step.clone(), keys);
+                keymap::set_plugin_keys(s, step.clone(), keys, &defaults);
             }
         });
         self.recording = None;
@@ -459,7 +463,7 @@ impl SettingsWindow {
             nav_item(("settings-category", category as usize), category.icon(), category.label(), self.page == Page::Core(category), category == Category::Plugins && updates > 0)
                 .on_click(cx.listener(move |this, _, _, cx| this.show(category, cx)))
         });
-        let manifests: Vec<Manifest> = plugins::host(cx).map(|h| h.manifests().cloned().collect()).unwrap_or_default();
+        let manifests: Vec<plugins::PluginView> = plugins::host(cx).map(|h| plugins::views(&h)).unwrap_or_default();
         let plugin_items: Vec<_> = manifests
             .into_iter()
             .enumerate()
@@ -467,7 +471,7 @@ impl SettingsWindow {
                 let on = self.page == Page::Plugin(m.id.clone());
                 let dot = self.updates.available(&m.id).is_some();
                 let id = m.id.clone();
-                nav_item(("settings-plugin-page", i), primary_icon(&m), m.name, on, dot)
+                nav_item(("settings-plugin-page", i), primary_icon(&m), m.name.clone(), on, dot)
                     .on_click(cx.listener(move |this, _, _, cx| this.go_to(Page::Plugin(id.clone()), cx)))
             })
             .collect();
@@ -1007,8 +1011,8 @@ impl SettingsWindow {
                 .enumerate()
                 .map(|(i, pc)| {
                     let target = BindingTarget::Plugin(pc.step.clone());
-                    let keys = keymap::effective_plugin_keys(&settings, &pc.step);
-                    let overridden = !keys.is_empty();
+                    let keys = keymap::effective_plugin_keys(&settings, &pc.step, &pc.defaults);
+                    let overridden = settings.plugin_keys.contains_key(&pc.step);
                     let row_conflicts = all_conflicts.get(&target);
                     self.render_key_row(
                         10_000 + i,
@@ -1087,6 +1091,10 @@ impl SettingsWindow {
                         .on_click(move |_, _, cx: &mut App| {
                             let remove = raw_to_remove.clone();
                             let t = del_target.clone();
+                            let defaults = match &t {
+                                BindingTarget::Plugin(step) => keymap::plugin_defaults(plugins::host(cx).as_deref(), step),
+                                BindingTarget::Command(_) => Vec::new(),
+                            };
                             prefs::edit(cx, |s| match t {
                                 BindingTarget::Command(cmd) => {
                                     let mut cur = keymap::effective_keys(s, cmd);
@@ -1094,9 +1102,9 @@ impl SettingsWindow {
                                     keymap::set_keys(s, cmd, cur);
                                 }
                                 BindingTarget::Plugin(step) => {
-                                    let mut cur = keymap::effective_plugin_keys(s, &step);
+                                    let mut cur = keymap::effective_plugin_keys(s, &step, &defaults);
                                     cur.retain(|k| k != &remove);
-                                    keymap::set_plugin_keys(s, step, cur);
+                                    keymap::set_plugin_keys(s, step, cur, &defaults);
                                 }
                             });
                         })
@@ -1280,7 +1288,7 @@ impl Render for SettingsWindow {
                     Category::Plugins => self.render_plugins_section(cx),
                 },
             ),
-            Page::Plugin(id) => match plugins::host(cx).and_then(|h| h.manifests().find(|m| m.id == id).cloned()) {
+            Page::Plugin(id) => match plugins::host(cx).and_then(|h| plugins::view(&h, &id)) {
                 Some(manifest) => (manifest.name.clone().into(), self.render_plugin_page(manifest, cx)),
                 None => (
                     "プラグイン".into(),
@@ -1432,7 +1440,7 @@ impl SettingsWindow {
                 body = body.child(div().pt(px(16.)).child(status_line(error, true)));
             }
             Some(Ok((host, errors))) => {
-                let manifests: Vec<Manifest> = host.manifests().cloned().collect();
+                let manifests = plugins::views(&host);
                 body = body.child(theme::setting_group_heading(format!("インストール済み（{}）", manifests.len())));
                 for err in errors {
                     body = body.child(div().py(px(6.)).child(status_line(err, true)));
@@ -1446,7 +1454,7 @@ impl SettingsWindow {
                 }
 
                 let pipeline = prefs::get(cx).pipeline.clone();
-                for world in [World::Enricher, World::Processor, World::Sink, World::Overlay, World::Panel, World::Hook, World::Chapter] {
+                for world in [World::Enricher, World::Processor, World::Sink, World::Overlay, World::Panel, World::Chapter] {
                     let list = plugins::steps(&pipeline, world);
                     if list.len() > 1 {
                         body = body.child(self.render_stage_order(world, list, cx));
@@ -1458,11 +1466,15 @@ impl SettingsWindow {
     }
 
     /// One installed plugin in the プラグイン list: what it is, where it came from, an update if
-    /// there is one, and its extension switches. Settings and uninstall live on its own page.
-    fn render_plugin_row(&self, mi: usize, manifest: Manifest, source: Option<String>, cx: &mut Context<Self>) -> Div {
+    /// there is one, its on/off switch and the switches of what it registered. Settings and
+    /// uninstall live on its own page.
+    fn render_plugin_row(&self, mi: usize, manifest: plugins::PluginView, source: Option<String>, cx: &mut Context<Self>) -> Div {
         let update = self.updates.available(&manifest.id).map(|(latest, url)| (plugin_ui::update_badge_label(&manifest.version.to_string(), latest), url.to_owned()));
         let page_id = manifest.id.clone();
         let ext_rows = self.extension_switches("plugin-ext", mi, &manifest, cx);
+        let status = plugin_status(&manifest);
+        let enable_id = manifest.id.clone();
+        let enabled = manifest.enabled;
         div()
             .py(px(12.))
             .border_b_1()
@@ -1489,7 +1501,8 @@ impl SettingsWindow {
                             .child(div().text_size(px(BODY)).font_weight(FontWeight::SEMIBOLD).truncate().child(SharedString::from(manifest.name.clone())))
                             .child(div().flex_none().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).child(format!("v{}", manifest.version)))
                             .children(manifest.worlds().into_iter().map(|w| pill(plugins::world_label(w), TEXT_2, FILL)))
-                            .children(update.as_ref().map(|(label, _)| pill(label.clone(), ACCENT, ACCENT_SOFT))),
+                            .children(update.as_ref().map(|(label, _)| pill(label.clone(), ACCENT, ACCENT_SOFT)))
+                            .children(status.map(|t| pill(t, TEXT_2, FILL))),
                     )
                     .child(
                         div()
@@ -1503,6 +1516,9 @@ impl SettingsWindow {
                                     .h(px(28.))
                                     .on_click(cx.listener(move |this, _, _, cx| this.install_update(url.clone(), cx)))
                             }))
+                            .child(theme::switch(("plugin-enable", mi), enabled).on_click(cx.listener(move |_, _, _, cx| {
+                                plugins::set_plugin_enabled(cx, &enable_id, !enabled);
+                            })))
                             .child(
                                 theme::button(("plugin-open-page", mi), "設定", Some(Icon::ChevronRight), false)
                                     .h(px(28.))
@@ -1514,9 +1530,10 @@ impl SettingsWindow {
             .children(ext_rows)
     }
 
-    /// A switch per extension of `manifest`, turning it on or off in its own world's stage. A
-    /// command has no stage: it gets a button that runs it in the player instead.
-    fn extension_switches(&self, scope: &'static str, mi: usize, manifest: &Manifest, cx: &mut Context<Self>) -> Vec<Div> {
+    /// A switch per extension the running plugin registered, turning it on or off in its own
+    /// world's stage. A command has no stage: it gets a button that runs it in the player
+    /// instead.
+    fn extension_switches(&self, scope: &'static str, mi: usize, manifest: &plugins::PluginView, cx: &mut Context<Self>) -> Vec<Div> {
         let pipeline = prefs::get(cx).pipeline.clone();
         manifest
             .extensions
@@ -1614,7 +1631,7 @@ impl SettingsWindow {
 
     /// The page of one installed plugin: what it is and where it came from, its update, its
     /// permissions, extension switches, settings form and uninstall.
-    fn render_plugin_page(&mut self, manifest: Manifest, cx: &mut Context<Self>) -> Div {
+    fn render_plugin_page(&mut self, manifest: plugins::PluginView, cx: &mut Context<Self>) -> Div {
         let source = self.updates.source(&manifest.id).cloned();
         let schema_fields = manifest.settings_schema.as_ref().map(plugin_ui::parse_schema_fields).unwrap_or_default();
         if !schema_fields.is_empty() && !self.plugin_forms.contains(&manifest.id) {
@@ -1639,6 +1656,12 @@ impl SettingsWindow {
         let perms = permission_badges(&manifest.permissions);
         let logs = self.render_plugin_logs(&manifest.id, cx);
         let worlds = manifest.worlds().into_iter().map(plugins::world_label).collect::<Vec<_>>().join(" / ");
+        let enable_id = manifest.id.clone();
+        let enabled = manifest.enabled;
+        let enable_control = theme::switch("plugin-page-enable", enabled).on_click(cx.listener(move |_, _, _, cx| {
+            plugins::set_plugin_enabled(cx, &enable_id, !enabled);
+        }));
+        let enable_caption = plugin_status(&manifest).unwrap_or(if enabled { "起動中" } else { "停止中。有効にするとプラグインのコードが動き、機能が使えるようになります" });
         let web_link = |label: &'static str, url: Option<String>| {
             url.filter(|u| !u.trim().is_empty()).map(|url| {
                 let open = url.clone();
@@ -1690,7 +1713,8 @@ impl SettingsWindow {
             .children(manifest.description.clone().filter(|d| !d.trim().is_empty()).map(|d| div().py(px(8.)).text_size(px(SMALL)).text_color(theme::c(TEXT_2)).child(d)))
             .child(info_row("バージョン", format!("v{version}")))
             .child(info_row("ID", manifest.id.to_string()))
-            .child(info_row("種類", worlds))
+            .child(theme::setting_item("有効", Some(enable_caption), enable_control))
+            .when(!worlds.is_empty(), |d| d.child(info_row("種類", worlds)))
             .children(manifest.author.clone().map(|a| info_row("作者", a)))
             .children(manifest.license.clone().map(|l| info_row("ライセンス", l)))
             .children(web_link("ホームページ", manifest.homepage.clone()))
@@ -1732,10 +1756,18 @@ impl SettingsWindow {
                         .flex_row()
                         .gap(px(2.))
                         .child(theme::icon_button(("step-up", base_id), Icon::ArrowUp, 24.).on_click(cx.listener(move |_, _, _, cx| {
-                            prefs::edit(cx, |s| plugins::shift(plugins::steps_mut(&mut s.pipeline, world), &s_up, -1));
+                            prefs::edit(cx, |s| {
+                                if let Some(list) = plugins::steps_mut(&mut s.pipeline, world) {
+                                    plugins::shift(list, &s_up, -1);
+                                }
+                            });
                         })))
                         .child(theme::icon_button(("step-dn", base_id + 1), Icon::ArrowDown, 24.).on_click(cx.listener(move |_, _, _, cx| {
-                            prefs::edit(cx, |s| plugins::shift(plugins::steps_mut(&mut s.pipeline, world), &s_dn, 1));
+                            prefs::edit(cx, |s| {
+                                if let Some(list) = plugins::steps_mut(&mut s.pipeline, world) {
+                                    plugins::shift(list, &s_dn, 1);
+                                }
+                            });
                         }))),
                 )
         });
@@ -1792,8 +1824,14 @@ fn log_time(timestamp_ms: u64) -> String {
 }
 
 /// The icon of a plugin's first world, for lists that show one icon per plugin.
-fn primary_icon(m: &Manifest) -> Icon {
+fn primary_icon(m: &plugins::PluginView) -> Icon {
     m.worlds().first().copied().map_or(Icon::Plugin, plugins::world_icon)
+}
+
+/// A short note when an enabled plugin is not running (still starting, failed to start, or
+/// stopped after crashes; its log says which).
+fn plugin_status(m: &plugins::PluginView) -> Option<&'static str> {
+    (m.enabled && !m.running).then_some("起動していません（ログを確認）")
 }
 
 fn format_duration_ja(secs: u64) -> String {

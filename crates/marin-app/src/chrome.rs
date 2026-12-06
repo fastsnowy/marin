@@ -839,7 +839,7 @@ impl Marin {
                     .map(plugin_ui::parse_schema_fields)
                     .unwrap_or_default();
                 if !fields.is_empty() {
-                    self.overlay_forms.open(manifest.id, fields, cx);
+                    self.overlay_forms.open(manifest.id.clone(), fields, cx);
                 }
             }
         }

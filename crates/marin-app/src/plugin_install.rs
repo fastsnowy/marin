@@ -359,10 +359,7 @@ impl SettingsWindow {
                     Ok(true) => {
                         this.updates.forget(&id);
                         this.leave_plugin_page(&id, cx);
-                        prefs::edit(cx, |s| {
-                            plugins::remove_plugin_steps(&mut s.pipeline, &id);
-                            s.plugin_keys.retain(|step, _| step.plugin != id);
-                        });
+                        prefs::edit(cx, |s| plugins::forget_plugin(s, &id));
                         plugins::reload(cx);
                         State::Note(format!("「{name}」をアンインストールしました。"), false)
                     }
@@ -572,7 +569,7 @@ fn review_row(i: usize, p: &StagedPlugin, on: bool) -> gpui::Stateful<gpui::Div>
                                 .text_color(theme::c(theme::ACCENT))
                                 .child(status),
                         )
-                        .child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_2)).child(m.worlds().into_iter().map(plugins::world_label).collect::<Vec<_>>().join(" / "))),
+                        .children(m.description.clone().map(|d| div().text_size(px(CAPTION)).text_color(theme::c(TEXT_2)).truncate().child(d))),
                 )
                 .child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).child(SharedString::from(m.id.to_string())))
                 .child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_2)).child(perms)),

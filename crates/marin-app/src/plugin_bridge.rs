@@ -23,9 +23,7 @@ use crate::playback::PlaybackOrigin;
 use crate::timeshift::{self, Goal};
 use crate::{Marin, jst, plugins, prefs};
 
-/// How often hooks get a `tick` event.
-const TICK_EVERY: Duration = Duration::from_secs(15);
-/// Hooks look for changes this often; captions and chapters last seconds, so this misses none.
+/// Event callbacks look for changes this often; captions and chapters last seconds, so this misses none.
 const HOOK_POLL_EVERY: Duration = Duration::from_millis(250);
 /// The guide snapshot is rebuilt at most this often while SSE events keep changing the guide.
 const GUIDE_SYNC_EVERY: Duration = Duration::from_secs(10);
@@ -188,14 +186,13 @@ fn playback_key(p: &PlaybackState) -> PlaybackState {
 /// A notice from a thread that ran plugin code: a failed command, a saved file.
 type PluginNotice = (NotifyLevel, String);
 
-type HookJob = (Arc<Host>, Vec<StepRef>, PluginEvent, PlayerContext);
+type HookJob = (Arc<Host>, PluginEvent, PlayerContext);
 
-/// Watches the player for the changes hooks subscribe to and delivers them, in order, on one
-/// worker thread.
+/// Watches the player for the changes plugins registered event callbacks for and delivers them,
+/// in order, on one worker thread.
 #[derive(Default)]
 pub struct PluginHooks {
     seen: Option<Seen>,
-    last_tick: Option<Instant>,
     last_poll: Option<Instant>,
     worker: Option<mpsc::Sender<HookJob>>,
 }
@@ -215,16 +212,15 @@ impl PluginHooks {
     pub fn disable(&mut self) {
         if HOOKS_ON.swap(false, Ordering::Relaxed) || self.seen.is_some() {
             self.seen = None;
-            self.last_tick = None;
             self.last_poll = None;
             take_queued();
         }
     }
 
-    /// The events since the last call: changes in `ctx` and `chapter`, queued events, and a tick
-    /// every [`TICK_EVERY`]. The first call reports the program and playback as they are. A new
+    /// The events since the last call: changes in `ctx` and `chapter`, and queued events. The
+    /// first call reports the program and playback as they are. A new
     /// caption carries `caption_pts90k`, the PTS being heard while it shows.
-    fn events(&mut self, ctx: &PlayerContext, chapter: Option<&ChapterInfo>, caption_pts90k: Option<u64>, now: Instant) -> Vec<PluginEvent> {
+    fn events(&mut self, ctx: &PlayerContext, chapter: Option<&ChapterInfo>, caption_pts90k: Option<u64>) -> Vec<PluginEvent> {
         HOOKS_ON.store(true, Ordering::Relaxed);
         let mut events = Vec::new();
         let first = self.seen.is_none();
@@ -255,11 +251,6 @@ impl PluginHooks {
             events.push(PluginEvent::ChapterChanged { chapter: chapter.cloned() });
         }
         events.extend(take_queued());
-        if self.last_tick.is_none_or(|t| now.duration_since(t) >= TICK_EVERY) {
-            self.last_tick = Some(now);
-            let now_ms = u64::try_from(jst::now_ms()).unwrap_or(0);
-            events.push(PluginEvent::Tick { now_ms });
-        }
         events
     }
 
@@ -269,12 +260,12 @@ impl PluginHooks {
     }
 
     /// Hands the events since the last poll to the worker thread. Never blocks on plugin code.
-    pub fn poll(&mut self, host: &Arc<Host>, steps: &[StepRef], ctx: &PlayerContext, chapter: Option<&ChapterInfo>, caption_pts90k: Option<u64>) {
+    pub fn poll(&mut self, host: &Arc<Host>, ctx: &PlayerContext, chapter: Option<&ChapterInfo>, caption_pts90k: Option<u64>) {
         let now = Instant::now();
         self.last_poll = Some(now);
-        let events = self.events(ctx, chapter, caption_pts90k, now);
+        let events = self.events(ctx, chapter, caption_pts90k);
         for event in events {
-            let mut job = (host.clone(), steps.to_vec(), event, ctx.clone());
+            let mut job = (host.clone(), event, ctx.clone());
             if let Some(worker) = &self.worker {
                 match worker.send(job) {
                     Ok(()) => continue,
@@ -297,9 +288,9 @@ fn spawn_hook_worker() -> Option<mpsc::Sender<HookJob>> {
     std::thread::Builder::new()
         .name("marin-plugin-hooks".into())
         .spawn(move || {
-            for (host, steps, event, ctx) in rx {
-                for failure in host.dispatch_event(&steps, &event, &ctx) {
-                    eprintln!("marin: plugin hook {failure}");
+            for (host, event, ctx) in rx {
+                for (plugin, error) in host.dispatch_event(&event, &ctx) {
+                    eprintln!("marin: plugin {plugin}: {:?} callback: {error}", event.kind());
                 }
             }
         })
@@ -466,15 +457,13 @@ impl Marin {
             self.plugin_bridge.chapter_steps = pipeline.chapters.clone();
             self.refresh_plugin_chapters(cx);
         }
-        let hooks = &prefs::get(cx).pipeline.hooks;
-        if hooks.is_empty() {
+        if !host.has_event_callbacks() {
             self.plugin_bridge.hooks.disable();
         } else if self.plugin_bridge.hooks.due() {
-            let steps = hooks.clone();
             let ctx = self.current_player_context();
             let chapter = self.current_chapter_info();
             let caption_pts90k = self.tuned.as_ref().and_then(|t| t.head.player.clock()).map(|pts| pts.ticks());
-            self.plugin_bridge.hooks.poll(host, &steps, &ctx, chapter.as_ref(), caption_pts90k);
+            self.plugin_bridge.hooks.poll(host, &ctx, chapter.as_ref(), caption_pts90k);
         }
         for effect in host.drain_effects() {
             self.apply_plugin_effect(host, effect, window, cx);
@@ -575,7 +564,7 @@ impl Marin {
             self.show_notice("プラグインを読み込み中です".into(), NotifyLevel::Warn);
             return;
         };
-        let label = host.manifest(&step.plugin).and_then(|m| m.extension(&step.extension)).map_or_else(|| step.to_string(), |e| e.label.clone());
+        let label = host.extension(step).map_or_else(|| step.to_string(), |e| e.label);
         let ctx = self.current_player_context();
         let notices = self.plugin_bridge.notices.0.clone();
         let step = step.clone();
@@ -638,27 +627,26 @@ mod tests {
     }
 
     #[test]
-    fn hooks_report_changes_once_and_tick_every_fifteen_seconds() {
+    fn hooks_report_changes_once() {
         use marin_plugin_host::types::HookEventKind as K;
         let mut hooks = PluginHooks::default();
-        let t0 = Instant::now();
-        let first = hooks.events(&ctx("a"), None, None, t0);
-        assert_eq!(kinds(&first), [K::ProgramChanged, K::PlaybackChanged, K::Tick]);
-        assert!(hooks.events(&ctx("a"), None, None, t0 + Duration::from_secs(1)).is_empty());
+        let first = hooks.events(&ctx("a"), None, None);
+        assert_eq!(kinds(&first), [K::ProgramChanged, K::PlaybackChanged]);
+        assert!(hooks.events(&ctx("a"), None, None).is_empty());
 
         let mut moved = ctx("a");
         moved.playback.position_ms = Some(5_000);
-        assert!(hooks.events(&moved, None, None, t0 + Duration::from_secs(2)).is_empty(), "the position alone is no playback change");
+        assert!(hooks.events(&moved, None, None).is_empty(), "the position alone is no playback change");
 
         let mut changed = ctx("b");
         changed.playback.paused = true;
         changed.caption_text = Some("こんにちは".into());
         changed.enrichment = Some(Enrichment { work: Some("w".into()), ..Enrichment::default() });
         let chapter = ChapterInfo { start_ms: 0, ..ChapterInfo::default() };
-        let events = hooks.events(&changed, Some(&chapter), Some(270_000), t0 + Duration::from_secs(3));
+        let events = hooks.events(&changed, Some(&chapter), Some(270_000));
         assert_eq!(kinds(&events), [K::ProgramChanged, K::EnrichmentChanged, K::PlaybackChanged, K::Caption, K::ChapterChanged]);
         assert_eq!(events[3], PluginEvent::Caption { text: "こんにちは".into(), pts90k: Some(270_000) });
-        assert_eq!(kinds(&hooks.events(&changed, Some(&chapter), None, t0 + TICK_EVERY)), [K::Tick]);
+        assert!(hooks.events(&changed, Some(&chapter), None).is_empty());
         hooks.disable();
     }
 
