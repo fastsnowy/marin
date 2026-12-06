@@ -887,16 +887,16 @@ impl CaptureWindow {
 
     fn handle_send_to_sink(&mut self, step: &StepRef, cx: &mut Context<Self>) {
         let label = plugins::host(cx)
-            .and_then(|h| h.manifest(&step.plugin).and_then(|m| m.extension(&step.extension)).map(|e| e.label.clone()))
+            .and_then(|h| h.extension(step).map(|e| e.label))
             .unwrap_or_else(|| step.to_string());
         self.send_to_sink(step.clone(), label, cx);
     }
 
     fn handle_toggle_plugin_step(&mut self, step: &StepRef, cx: &mut Context<Self>) {
         let Some((manifest, ext_label)) = plugins::host(cx).and_then(|h| {
-            let m = h.manifest(&step.plugin)?;
+            let m = plugins::view(&h, &step.plugin)?;
             let label = m.extension(&step.extension)?.label.clone();
-            Some((m.clone(), label))
+            Some((m, label))
         }) else {
             return;
         };
@@ -1441,12 +1441,9 @@ impl Render for CaptureWindow {
             .iter()
             .enumerate()
             .filter_map(|(i, step)| {
-                let label = host
-                    .as_ref()
-                    .and_then(|h| h.manifest(&step.plugin))
-                    .and_then(|m| m.extension(&step.extension))
-                    .map(|e| e.label.clone())?;
-                let shortcut = crate::keymap::effective_plugin_keys(settings, step)
+                let ext = host.as_ref().and_then(|h| h.extension(step))?;
+                let label = ext.label.clone();
+                let shortcut = crate::keymap::effective_plugin_keys(settings, step, &ext.hotkeys)
                     .first()
                     .map(|k| crate::keymap::format_key(k, os));
                 let step_clone = step.clone();

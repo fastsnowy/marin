@@ -57,7 +57,7 @@ jobs:
       - name: Verify vendored SDK is up to date
         run: |
           scripts/vendor-sdk.sh
-          git diff --exit-code crates/marin-plugin-host/vendor/marin-plugin-sdk.js
+          git diff --exit-code crates/marin-plugin-host/vendor/marin.js
 
       - name: Verify tag matches package.json version
         if: startsWith(github.ref, 'refs/tags/sdk-v')

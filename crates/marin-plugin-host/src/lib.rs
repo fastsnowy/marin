@@ -1,32 +1,31 @@
 //! marin's plugin host. Plugins are JavaScript ES modules executed inside an isolated QuickJS
-//! runtime. A plugin can be either:
-//! - a folder containing `plugin.toml` + its entry file (default `main.js`) + optional
-//!   `settings.schema.json`, or
-//! - a standalone `.js` / `.ts` file starting with a `/* @marin-plugin ... */` TOML manifest block.
+//! runtime. A plugin is a folder holding `manifest.json` and its entry module (`main`, default
+//! `main.js`), which may import the plugin's other files by relative path and the built-in
+//! `"marin"` module. TypeScript files have their types stripped at load (Sucrase in QuickJS).
+//! [`install`] adds plugins from zips, folders and URLs.
 //!
-//! TypeScript entries have their types stripped at load (Sucrase in QuickJS). [`install`] adds
-//! plugins from zips, files, folders and URLs.
-//!
-//! The host discovers manifests without running plugin code, evaluates and configures a plugin on
-//! first use, and runs it under limits: a memory cap, a wall-clock deadline per call, no
-//! filesystem, and host functions (`marin.{storage, http, ws, ipc, guide, ui, clipboard,
-//! player}`) that only do what the manifest's `[permissions]` allow, and nothing at all while
-//! a processor runs. A crash, timeout, or OOM fails that one call and resets the plugin
-//! instance; the host and every other plugin carry on.
-//!
-//! One plugin may declare extensions of several worlds (see [`World`]); its module
-//! `export default`s one object holding a collection per world.
+//! The host discovers manifests without running plugin code. Enabling a plugin constructs its
+//! default-exported `Plugin` class and awaits `onload()`, where it registers its extensions
+//! (see [`World`]) and event callbacks; the host keeps it running, with its timers and
+//! `fetch` requests, until it is disabled. It runs under limits: a memory cap, a wall-clock
+//! deadline per call, no filesystem, and host functions (`fetch`, `marin.{storage, ws, ipc,
+//! guide, ui, clipboard, player}`) that only do what the manifest's `permissions` allow, and
+//! nothing at all while a processor runs. A crash, timeout, or OOM fails that one call and
+//! restarts the plugin; the host and every other plugin carry on.
 //!
 //! The data shapes:
-//! - [`Manifest`]: a parsed `plugin.toml` (or single-file frontmatter).
+//! - [`Manifest`]: a parsed `manifest.json`.
 //! - [`types`]: what crosses the boundary (frame, capture meta, program info, player context,
 //!   overlay/panel views, events, effects).
 //! - [`Host`]: the registry of loaded plugins, keyed by [`PluginId`].
 //! - [`Pipeline`]: the steps that run on a capture, resolved from a [`PipelineConfig`].
 
+mod event_loop;
 mod host_api;
 pub mod install;
+mod io;
 pub mod ipc;
+mod loader;
 mod manifest;
 mod pipeline;
 mod runtime;
@@ -42,8 +41,8 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 pub use manifest::{
-    Extension, ExtensionId, HostPattern, IpcPattern, Manifest, ManifestError, Permissions,
-    PluginId, World,
+    Extension, ExtensionId, HostPattern, IpcPattern, MANIFEST_FILE, Manifest, ManifestError,
+    Permissions, PluginId, World, parse as parse_manifest,
 };
 pub use pipeline::{Failure, Pipeline, PipelineConfig, ResolveError, StepRef};
 pub use schema::validate_settings;
@@ -66,7 +65,7 @@ pub struct Limits {
     pub call_time: Duration,
     /// Deadline for each sink, command, hook, panel action and chapter call, I/O included.
     pub sink_time: Duration,
-    /// Deadline for one `marin.http.request`.
+    /// Default timeout of one `fetch`.
     pub http_timeout: Duration,
 }
 
@@ -83,7 +82,7 @@ impl Default for Limits {
 
 #[derive(Clone, Debug)]
 pub struct HostConfig {
-    /// Holds plugin folders (`<dir>/plugin.toml`) and standalone single-file `.js` plugins.
+    /// Holds plugin folders (`<dir>/manifest.json`).
     pub plugins_dir: PathBuf,
     /// `<data_dir>/<plugin id>/` holds the plugin's `settings.json` and `storage/`, and
     /// `source.json` when it was installed from a link (see [`install::InstallSource`]).
@@ -180,12 +179,15 @@ pub struct Host {
     shared: Arc<Shared>,
     data_dir: PathBuf,
     plugins: BTreeMap<PluginId, Arc<Plugin>>,
+    /// Runs plugin timers and request callbacks between calls.
+    scheduler: Arc<event_loop::Scheduler>,
+    timer_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Host {
-    /// Discovers every `<plugins_dir>/*/plugin.toml` folder and `<plugins_dir>/*.{js,ts}` single-file
-    /// plugin. Entries that fail come back as errors; the rest load. A missing plugins folder
-    /// means no plugins. No plugin JavaScript runs yet.
+    /// Discovers every `<plugins_dir>/*/manifest.json` folder. Entries that fail come back as
+    /// errors; the rest load. A missing plugins folder means no plugins. No plugin JavaScript
+    /// runs until a plugin is [enabled](Host::enable).
     pub fn load(config: HostConfig) -> Result<(Host, Vec<LoadError>), String> {
         let shared = Arc::new(Shared {
             app_version: config.app_version.clone(),
@@ -194,17 +196,30 @@ impl Host {
             ipc_overrides: config.ipc_overrides.clone(),
             guide: RwLock::new(GuideSnapshot::default()),
             effects: Mutex::new(Default::default()),
+            sources: Default::default(),
+            io: Default::default(),
+            signal: Default::default(),
+            generation: Default::default(),
         });
+        let (scheduler, timer_thread) = event_loop::Scheduler::start(shared.signal.clone());
         let mut host = Host {
             shared,
             data_dir: config.data_dir.clone(),
             plugins: BTreeMap::new(),
+            scheduler,
+            timer_thread: Some(timer_thread),
         };
         let mut errors = Vec::new();
         let mut entries: Vec<PathBuf> = match std::fs::read_dir(&config.plugins_dir) {
             Ok(rd) => rd
                 .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.is_dir() || (p.is_file() && install::is_single_file_name(p)))
+                .filter(|p| {
+                    p.is_dir()
+                        && !p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with('.'))
+                })
                 .collect(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => {
@@ -217,12 +232,7 @@ impl Host {
         };
         entries.sort();
         for path in entries {
-            let res = if path.is_dir() {
-                host.load_dir(&path, &config)
-            } else {
-                host.load_single_file(&path, &config)
-            };
-            if let Err(reason) = res {
+            if let Err(reason) = host.load_dir(&path, &config) {
                 errors.push(LoadError { dir: path, reason });
             }
         }
@@ -230,18 +240,11 @@ impl Host {
     }
 
     fn load_dir(&mut self, dir: &Path, config: &HostConfig) -> Result<(), String> {
-        let path = dir.join("plugin.toml");
-        let text = std::fs::read_to_string(&path).map_err(|e| format!("plugin.toml: {e}"))?;
+        let path = dir.join(manifest::MANIFEST_FILE);
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("{}: {e}", manifest::MANIFEST_FILE))?;
         let manifest =
             manifest::parse(&text, dir, &config.app_version).map_err(|e| e.to_string())?;
-        self.register(manifest)
-    }
-
-    fn load_single_file(&mut self, file: &Path, config: &HostConfig) -> Result<(), String> {
-        let source =
-            std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
-        let manifest = manifest::parse_single_file(&source, file, &config.app_version)
-            .map_err(|e| e.to_string())?;
         self.register(manifest)
     }
 
@@ -266,8 +269,10 @@ impl Host {
         };
         let id = manifest.id.clone();
         let info = PluginInfo::new(manifest, data_dir, self.shared.clone());
-        self.plugins
-            .insert(id, Arc::new(Plugin::new(info, settings)));
+        let plugin = Arc::new(Plugin::new(info, settings));
+        let pumped: Arc<dyn event_loop::Pumped> = plugin.clone();
+        self.scheduler.add(Arc::downgrade(&pumped));
+        self.plugins.insert(id, plugin);
         Ok(())
     }
 
@@ -279,7 +284,74 @@ impl Host {
         self.plugins.get(id).map(|p| p.manifest())
     }
 
-    /// Evaluates and configures a plugin now, so its first real call is not the slow one.
+    /// Starts a plugin (constructing it and awaiting its `onload()`) and keeps it running,
+    /// restarting it after a crash, until [disabled](Host::disable). Blocks while `onload()`
+    /// runs, so call it off the UI thread.
+    pub fn enable(&self, id: &PluginId) -> Result<(), CallError> {
+        self.plugin(id)?.enable()
+    }
+
+    /// Unloads a plugin (`onunload()` and its registered cleanups) and keeps it stopped.
+    pub fn disable(&self, id: &PluginId) {
+        if let Some(p) = self.plugins.get(id) {
+            p.disable();
+        }
+    }
+
+    pub fn is_enabled(&self, id: &PluginId) -> bool {
+        self.plugins.get(id).is_some_and(|p| p.is_enabled())
+    }
+
+    /// Whether the plugin has a running instance.
+    pub fn is_running(&self, id: &PluginId) -> bool {
+        self.plugins.get(id).is_some_and(|p| p.is_running())
+    }
+
+    /// What the plugin's running instance registered, in registration order; empty while it
+    /// does not run.
+    pub fn extensions(&self, id: &PluginId) -> Vec<Extension> {
+        self.plugins
+            .get(id)
+            .map(|p| p.extensions())
+            .unwrap_or_default()
+    }
+
+    /// The registered extension `step` names, if its plugin runs and registered it.
+    pub fn extension(&self, step: &StepRef) -> Option<Extension> {
+        self.extensions(&step.plugin)
+            .into_iter()
+            .find(|e| e.id == step.extension)
+    }
+
+    /// Changes whenever any plugin registers or unregisters something, or stops.
+    pub fn generation(&self) -> u64 {
+        self.shared
+            .generation
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether a module the plugin loaded changed or disappeared on disk since it was read.
+    pub fn sources_changed(&self, id: &PluginId) -> bool {
+        let Some(p) = self.plugins.get(id) else {
+            return false;
+        };
+        self.shared
+            .sources
+            .files_under(&p.manifest().dir)
+            .iter()
+            .any(|(path, read_at)| path.metadata().and_then(|m| m.modified()).ok() != *read_at)
+    }
+
+    /// Unloads the plugin and, when it is enabled, starts it again from the files on disk.
+    /// Blocks while `onload()` runs, so call it off the UI thread.
+    pub fn reload_plugin(&self, id: &PluginId) -> Result<(), CallError> {
+        let p = self.plugin(id)?;
+        p.dispose();
+        self.shared.sources.forget_under(&p.manifest().dir);
+        if p.is_enabled() { p.enable() } else { Ok(()) }
+    }
+
+    /// Starts a plugin once without keeping it enabled (used by `marin-plugin validate`).
     pub fn warm(&self, id: &PluginId) -> Result<(), CallError> {
         self.plugin(id)?.warm()
     }
@@ -307,8 +379,7 @@ impl Host {
     }
 
     /// Replaces a plugin's settings (a JSON object that satisfies its schema), saves them to
-    /// its `settings.json`, and disposes the live instance so the next call's `configure` sees
-    /// them.
+    /// its `settings.json`, and hands them to the running instance's `onSettingsChange`.
     pub fn set_settings(&self, id: &PluginId, settings: serde_json::Value) -> Result<(), String> {
         let plugin = self.plugin(id).map_err(|e| e.to_string())?;
         self.validate_plugin_settings(id, &settings)
@@ -317,8 +388,7 @@ impl Host {
         let dir = &plugin.info.data_dir;
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         std::fs::write(dir.join("settings.json"), &text).map_err(|e| e.to_string())?;
-        plugin.set_settings(text);
-        Ok(())
+        plugin.set_settings(text).map_err(|e| e.to_string())
     }
 
     /// The plugin's most recent log lines (its `console`/`marin.log` output and its failed
@@ -368,8 +438,8 @@ impl Host {
             .collect()
     }
 
-    /// Calls the plugin's `dispose()` and drops its live instance with every socket it holds.
-    /// The next call starts it afresh.
+    /// Unloads the plugin's running instance (`onunload()` and its cleanups) and drops it with
+    /// every socket it holds. An enabled plugin starts again on [`Host::enable`].
     pub fn dispose_plugin(&self, id: &PluginId) {
         if let Some(p) = self.plugins.get(id) {
             p.dispose();
@@ -382,10 +452,10 @@ impl Host {
         }
     }
 
-    /// Resolves `config` against the loaded plugins. Processors are asked which formats they
-    /// take (which instantiates them) and placed at the earliest stage they accept. Entries
-    /// that fail are skipped and returned; the rest form the pipeline. Overlays, panels,
-    /// commands, hooks and chapters are run through their own `Host` methods instead.
+    /// Resolves `config` against what running plugins registered. Processors go to the stage of
+    /// the pixel format they registered with. Entries that fail are skipped and returned; the
+    /// rest form the pipeline. Overlays, panels, commands and chapters are run through their
+    /// own `Host` methods instead.
     pub fn pipeline(&self, config: &PipelineConfig) -> (Pipeline, Vec<ResolveError>) {
         let mut pipeline = Pipeline::default();
         let mut errors = Vec::new();
@@ -396,7 +466,7 @@ impl Host {
         ];
         for (world, steps) in lists {
             for step in steps {
-                let plugin = match self.resolve(step, world) {
+                let (plugin, ext) = match self.resolve(step, world) {
                     Ok(p) => p,
                     Err(e) => {
                         errors.push(e);
@@ -410,11 +480,10 @@ impl Host {
                 match world {
                     World::Enricher => pipeline.enrichers.push(s),
                     World::Sink => pipeline.sinks.push(s),
-                    _ => match s.plugin.accepts(&step.extension) {
-                        Ok(f) if f.contains(&PixelFormat::Yuv420p) => pipeline.yuv.push(s),
-                        Ok(f) if f.contains(&PixelFormat::Rgb8) => pipeline.rgb.push(s),
-                        Ok(_) => errors.push(ResolveError::NoFormat(step.clone())),
-                        Err(e) => errors.push(ResolveError::Call(step.clone(), e)),
+                    _ => match ext.format {
+                        Some(PixelFormat::Yuv420p) => pipeline.yuv.push(s),
+                        Some(PixelFormat::Rgb8) => pipeline.rgb.push(s),
+                        None => errors.push(ResolveError::NoFormat(step.clone())),
                     },
                 }
             }
@@ -436,7 +505,7 @@ impl Host {
             let result = self
                 .resolve(step, world)
                 .map_err(|e| CallError::Load(e.to_string()))
-                .and_then(|plugin| f(step, &plugin));
+                .and_then(|(plugin, _)| f(step, &plugin));
             match result {
                 Ok(v) => out.push((step.clone(), v)),
                 Err(error) => failures.push(Failure {
@@ -487,7 +556,8 @@ impl Host {
     ) -> Result<(), CallError> {
         let plugin = self
             .resolve(step, World::Panel)
-            .map_err(|e| CallError::Load(e.to_string()))?;
+            .map_err(|e| CallError::Load(e.to_string()))?
+            .0;
         plugin.panel_action(&step.extension, action_id, payload.as_ref(), ctx)
     }
 
@@ -495,32 +565,47 @@ impl Host {
     pub fn run_command(&self, step: &StepRef, ctx: &PlayerContext) -> Result<(), CallError> {
         let plugin = self
             .resolve(step, World::Command)
-            .map_err(|e| CallError::Load(e.to_string()))?;
+            .map_err(|e| CallError::Load(e.to_string()))?
+            .0;
         plugin.run_command(&step.extension, ctx)
     }
 
-    /// Delivers `event` to each hook in `steps` whose manifest `events` include its kind.
+    /// Whether any running plugin registered an event callback.
+    pub fn has_event_callbacks(&self) -> bool {
+        self.plugins.values().any(|p| {
+            !p.info
+                .registry
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .events
+                .is_empty()
+        })
+    }
+
+    /// Whether `id`'s running instance registered a callback for `kind` events.
+    pub fn has_event_callback(&self, id: &PluginId, kind: types::HookEventKind) -> bool {
+        self.plugins
+            .get(id)
+            .is_some_and(|p| p.is_running() && p.info.subscribed(kind))
+    }
+
+    /// Delivers `event` to every running plugin that registered a callback for its kind.
+    /// Returns the plugins whose callbacks failed.
     pub fn dispatch_event(
         &self,
-        steps: &[StepRef],
         event: &PluginEvent,
         ctx: &PlayerContext,
-    ) -> Vec<Failure> {
+    ) -> Vec<(PluginId, CallError)> {
         let kind = event.kind();
-        let subscribed: Vec<StepRef> = steps
-            .iter()
-            .filter(|step| {
-                self.plugins
-                    .get(&step.plugin)
-                    .and_then(|p| p.manifest().extension(&step.extension))
-                    .is_none_or(|e| e.world != World::Hook || e.events.contains(&kind))
+        self.plugins
+            .values()
+            .filter(|p| p.is_running() && p.info.subscribed(kind))
+            .filter_map(|p| {
+                p.on_event(event, ctx)
+                    .err()
+                    .map(|e| (p.manifest().id.clone(), e))
             })
-            .cloned()
-            .collect();
-        self.each(&subscribed, World::Hook, |step, p| {
-            p.on_event(&step.extension, event, ctx)
-        })
-        .1
+            .collect()
     }
 
     /// Asks every chapter extension in order about `media`; the answers are merged and sorted
@@ -538,15 +623,21 @@ impl Host {
         (chapters, failures)
     }
 
-    fn resolve(&self, step: &StepRef, listed_as: World) -> Result<Arc<Plugin>, ResolveError> {
+    fn resolve(
+        &self,
+        step: &StepRef,
+        listed_as: World,
+    ) -> Result<(Arc<Plugin>, Extension), ResolveError> {
         let plugin = self
             .plugins
             .get(&step.plugin)
             .ok_or_else(|| ResolveError::UnknownPlugin(step.clone()))?;
+        plugin.ensure_running();
         let ext = plugin
-            .manifest()
-            .extension(&step.extension)
-            .ok_or_else(|| ResolveError::UnknownExtension(step.clone()))?;
+            .extensions()
+            .into_iter()
+            .find(|e| e.id == step.extension)
+            .ok_or_else(|| ResolveError::NotRegistered(step.clone()))?;
         if ext.world != listed_as {
             return Err(ResolveError::WrongWorld {
                 step: step.clone(),
@@ -554,7 +645,7 @@ impl Host {
                 is: ext.world,
             });
         }
-        Ok(plugin.clone())
+        Ok((plugin.clone(), ext))
     }
 
     fn plugin(&self, id: &PluginId) -> Result<&Arc<Plugin>, CallError> {
@@ -567,6 +658,10 @@ impl Host {
 impl Drop for Host {
     fn drop(&mut self) {
         self.dispose_all();
+        self.scheduler.stop();
+        if let Some(t) = self.timer_thread.take() {
+            let _ = t.join();
+        }
     }
 }
 
@@ -575,5 +670,51 @@ fn settings_text(settings: serde_json::Value) -> Result<String, String> {
         Ok(settings.to_string())
     } else {
         Err("settings must be a JSON object".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_panel_action_on_unregistered_id_returns_plugin_error_without_dropping_instance() {
+        let root = std::env::temp_dir()
+            .join(format!("marin-plugin-host-test-{}", std::process::id()))
+            .join("panel-action-unregistered");
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("plugins").join("p");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("manifest.json"),
+            r#"{"id":"dev.test.p","name":"P","version":"0.1.0","minAppVersion":"0.1.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("main.js"),
+            r#"import { Plugin } from "marin";
+export default class extends Plugin {
+  onload() {
+    this.addPanel({ id: "view", name: "View", render() { return { title: "View" }; } });
+  }
+}
+"#,
+        )
+        .unwrap();
+
+        let (host, errors) =
+            Host::load(HostConfig::new(root.join("plugins"), root.join("data"))).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        let pid: PluginId = "dev.test.p".to_string().try_into().unwrap();
+        host.enable(&pid).unwrap();
+        assert!(host.is_running(&pid));
+
+        let plugin = host.plugin(&pid).unwrap();
+        let missing: ExtensionId = "missing".to_string().try_into().unwrap();
+        let err = plugin
+            .panel_action(&missing, "click", None, &PlayerContext::default())
+            .unwrap_err();
+        assert!(matches!(err, CallError::Plugin(_)), "{err:?}");
+        assert!(plugin.is_running());
     }
 }

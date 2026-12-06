@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { describe, it } from "node:test";
-import toolkitPlugin from "../examples/program-toolkit.ts";
 import {
   base64ToBytes,
   buildMultipartFormData,
@@ -9,15 +8,6 @@ import {
   createJsonCache,
   DiscordIpcOpcode,
   decodeDiscordIpcFrame,
-  defineChapterProvider,
-  defineCommand,
-  defineEnricher,
-  defineHook,
-  defineOverlay,
-  definePanel,
-  definePlugin,
-  defineProcessor,
-  defineSink,
   encodeDiscordIpcFrame,
   extractEpisode,
   extractSeriesTitle,
@@ -26,7 +16,6 @@ import {
   type MarinHostApi,
   normalizeChannelName,
   normalizeHostPath,
-  type PlayerContext,
   parseRfc3339Unix,
   stripAribMarkers,
 } from "./index.ts";
@@ -37,7 +26,7 @@ function installMockMarin(platform = "macos"): Map<string, Uint8Array> {
   const decoder = new TextDecoder();
 
   const mock: MarinHostApi = {
-    apiVersion: 1,
+    apiVersion: 2,
     app: { version: "0.1.0", platform, pid: 1234 },
     plugin: { id: "dev.test.sdk", name: "SDK Test", version: "0.1.0" },
     log() {},
@@ -86,29 +75,6 @@ function installMockMarin(platform = "macos"): Map<string, Uint8Array> {
         const n = store.size;
         store.clear();
         return n;
-      },
-    },
-    http: {
-      request: () => {
-        throw new Error("not implemented in mock");
-      },
-      get: () => {
-        throw new Error("not implemented in mock");
-      },
-      head: () => {
-        throw new Error("not implemented in mock");
-      },
-      post: () => {
-        throw new Error("not implemented in mock");
-      },
-      put: () => {
-        throw new Error("not implemented in mock");
-      },
-      patch: () => {
-        throw new Error("not implemented in mock");
-      },
-      delete: () => {
-        throw new Error("not implemented in mock");
       },
     },
     ws: {
@@ -164,44 +130,6 @@ function installMockMarin(platform = "macos"): Map<string, Uint8Array> {
   });
   return store;
 }
-
-describe("define builders", () => {
-  it("returns handler and plugin objects unchanged", () => {
-    const processor = defineProcessor({
-      accepts: () => ["rgb8"],
-      process: () => {},
-    });
-    const enricher = defineEnricher({ enrich: () => ({ work: "マリン" }) });
-    const sink = defineSink({ send: () => {} });
-    const overlay = defineOverlay({ render: () => [] });
-    const panel = definePanel({ render: () => ({ title: "Panel" }) });
-    const command = defineCommand({ run: () => {} });
-    const hook = defineHook({ onEvent: () => {} });
-    const chapter = defineChapterProvider({ provide: () => [] });
-
-    const plugin = definePlugin<{ enabled?: boolean }>({
-      configure() {},
-      dispose() {},
-      processors: { p: processor },
-      enrichers: { e: enricher },
-      sinks: { s: sink },
-      overlays: { o: overlay },
-      panels: { pnl: panel },
-      commands: { cmd: command },
-      hooks: { hk: hook },
-      chapters: { ch: chapter },
-    });
-
-    assert.equal(plugin.processors?.p, processor);
-    assert.equal(plugin.enrichers?.e, enricher);
-    assert.equal(plugin.sinks?.s, sink);
-    assert.equal(plugin.overlays?.o, overlay);
-    assert.equal(plugin.panels?.pnl, panel);
-    assert.equal(plugin.commands?.cmd, command);
-    assert.equal(plugin.hooks?.hk, hook);
-    assert.equal(plugin.chapters?.ch, chapter);
-  });
-});
 
 describe("createJsonCache", () => {
   it("stores, reads within TTL, expires after TTL, and scopes clear to prefix", () => {
@@ -450,103 +378,5 @@ describe("Discord IPC framing", () => {
       nonce: "n-1",
     });
     assert.equal(second?.bytesConsumed, activity.byteLength);
-  });
-});
-
-describe("program-toolkit reference example", () => {
-  it("exercises overlay, panel, command, and hook worlds", async () => {
-    installMockMarin();
-    await toolkitPlugin.configure?.({
-      overlay_corner: "bottom-left",
-      max_recent_captures: 3,
-      notify_on_program_change: true,
-    });
-
-    const ctx: PlayerContext = {
-      extensionId: "inspector",
-      plugin: marin.plugin,
-      app: marin.app,
-      program: {
-        name: "[新]灯台守のマリン #07「霧の夜に」",
-        service: "NHK総合1・東京",
-        broadcastTime: "2026-12-06T21:00:00+09:00",
-        description: "霧の夜に灯台を守る物語。",
-        extended: {},
-        genres: ["アニメ／特撮"],
-        startAt: "2026-12-06T21:00:00+09:00",
-        durationMs: 1_800_000,
-        serviceId: 1024,
-        networkId: 32736,
-        eventId: 7,
-        channelType: "GR",
-      },
-      nextProgram: null,
-      enrichment: {
-        work: "灯台守のマリン",
-        episode: "7",
-        subtitle: "霧の夜に",
-        tags: ["アニメ"],
-        extra: {},
-      },
-      playback: {
-        mode: "live",
-        paused: false,
-        positionMs: 450_000,
-        durationMs: 1_800_000,
-        serviceItemId: 3273601024,
-        recording: true,
-        source: "http://mirakurun:40772/api/services/3273601024/stream",
-      },
-      captionText: "字幕テスト",
-      chapters: [{ startMs: 0, endMs: 90_000, kind: "main", title: "OP" }],
-    };
-
-    const items = await toolkitPlugin.overlays?.["status-badge"]?.render(ctx);
-    assert.equal(items?.length, 1);
-    assert.equal(items?.[0]?.corner, "bottom-left");
-    assert.equal(items?.[0]?.text, "灯台守のマリン");
-
-    await toolkitPlugin.hooks?.["activity-tracker"]?.onEvent(
-      {
-        type: "capture-saved",
-        path: "/tmp/capture-01.png",
-        meta: {
-          work: "灯台守のマリン",
-          episode: "7",
-          subtitle: "霧の夜に",
-          tags: ["アニメ"],
-          extra: {},
-          program: ctx.program?.name ?? null,
-          service: "NHK総合1・東京",
-          source: "http://localhost:40772/api/services/3273601024/stream",
-          pts90k: 90_000,
-          broadcastTime: "2026-12-06T21:00:00+09:00",
-          capturedAt: "2026-12-06T21:07:30+09:00",
-          width: 1920,
-          height: 1080,
-        },
-      },
-      ctx,
-    );
-
-    await toolkitPlugin.panels?.inspector?.onAction?.(
-      "save-note",
-      { id: "note", value: "神回" },
-      ctx,
-    );
-
-    const view = await toolkitPlugin.panels?.inspector?.render(ctx);
-    assert.equal(view?.title, "灯台守のマリン");
-    assert.equal((view?.badges?.length ?? 0) >= 2, true);
-    assert.equal(view?.inputs?.length, 2);
-    assert.equal(view?.items?.length, 1);
-    assert.equal((view?.actions?.length ?? 0) >= 3, true);
-    assert.equal(view?.links?.length, 1);
-    assert.equal(
-      view?.rows?.some((r) => r.label === "Note" && r.value === "神回"),
-      true,
-    );
-
-    await toolkitPlugin.commands?.["copy-summary"]?.run(ctx);
   });
 });

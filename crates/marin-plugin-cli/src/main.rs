@@ -19,11 +19,11 @@ marin-plugin: develop marin plugins without launching the app
 Usage: marin-plugin <command> [options]
 
 Commands:
-  init <id>          Create a new plugin (folder or single file, TypeScript or JavaScript)
-  validate <path>    Load, start and check a plugin folder, .js/.ts file or .zip
-  run <path>         Run one extension against mock or real inputs
+  init <id>          Create a plugin project (esbuild + npm, or minimal)
+  validate <path>    Load and start a plugin folder or .zip, list what it registered
+  run <path>         Run one registered extension, or deliver player events
   pack <path>        Validate and package a plugin into an installable .zip
-  install-dev <path> Validate and copy a plugin into the app's plugins folder
+  install-dev <path> Validate and copy (or --link) a plugin into the app's plugins folder
 
 Options:
   -h, --help         Show help (also: marin-plugin <command> --help)

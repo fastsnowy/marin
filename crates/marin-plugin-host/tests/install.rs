@@ -13,20 +13,14 @@ use marin_plugin_host::install::{
 use marin_plugin_host::types::{PlaybackState, PlayerContext, ProgramInfo};
 use marin_plugin_host::{Host, HostConfig, PipelineConfig, PluginId};
 
-const TS_ENRICHER: &str = r#"/* @marin-plugin
-id = "dev.test.ts-tag"
-name = "TS Tag"
-version = "0.1.0"
-app_min_version = "0.1.0"
+fn tag_manifest(version: &str) -> String {
+    format!(
+        r#"{{ "id": "dev.test.ts-tag", "name": "TS Tag", "version": "{version}",
+             "minAppVersion": "0.1.0", "main": "main.ts", "permissions": {{ "program": true }} }}"#
+    )
+}
 
-[permissions]
-program = true
-
-[[extension]]
-id = "tag"
-world = "enricher"
-label = "Tag"
-*/
+const TAG_MAIN: &str = r#"import { Plugin } from "marin";
 
 interface Answer { work: string | null; tags: string[] }
 
@@ -35,32 +29,31 @@ function enrich(program: { name: string | null }): Answer {
   return { work, tags: ["from-ts"] };
 }
 
-export default { enrichers: { tag: { enrich } } };
+export default class Tag extends Plugin {
+  onload(): void {
+    this.addEnricher({ id: "tag", name: "Tag", enrich });
+  }
+}
 "#;
 
 fn folder_manifest(version: &str) -> String {
     format!(
-        r#"id = "dev.test.hud"
-name = "HUD"
-version = "{version}"
-app_min_version = "0.1.0"
-entry = "main.ts"
-
-[[extension]]
-id = "hud"
-world = "overlay"
-label = "HUD"
-"#
+        r#"{{ "id": "dev.test.hud", "name": "HUD", "version": "{version}",
+             "minAppVersion": "0.1.0", "main": "main.ts" }}"#
     )
 }
 
-const FOLDER_MAIN: &str = r#"
+const FOLDER_MAIN: &str = r#"import { Plugin } from "marin";
 type Item = { corner: string; text: string };
 type Ctx = { playback: { positionMs: number | null } };
 function render(ctx: Ctx): Item[] {
   return [{ corner: "top-left", text: `t=${ctx.playback.positionMs}` }];
 }
-export default { overlays: { hud: { render } } };
+export default class Hud extends Plugin {
+  onload(): void {
+    this.addOverlay({ id: "hud", name: "HUD", render });
+  }
+}
 "#;
 
 fn fresh(test: &str) -> (PathBuf, HostConfig) {
@@ -86,21 +79,30 @@ fn zip_of(entries: &[(&str, &str)]) -> Vec<u8> {
     out.into_inner()
 }
 
+/// Loads the plugins and enables each one.
 fn load(config: HostConfig) -> Host {
     let (host, errors) = Host::load(config).unwrap();
     assert!(errors.is_empty(), "{errors:?}");
+    let ids: Vec<_> = host.manifests().map(|m| m.id.clone()).collect();
+    for id in &ids {
+        host.enable(id).unwrap();
+    }
     host
 }
 
 #[test]
-fn a_zip_with_a_folder_and_a_ts_file_installs_and_runs() {
+fn a_zip_with_two_plugin_folders_installs_and_runs() {
     let (root, config) = fresh("zip");
     let manifest = folder_manifest("0.1.0");
     let zip = zip_of(&[
-        ("bundle/hud/plugin.toml", &manifest),
+        ("bundle/hud/manifest.json", &manifest),
         ("bundle/hud/main.ts", FOLDER_MAIN),
-        ("bundle/tag.ts", TS_ENRICHER),
-        ("bundle/broken/plugin.toml", "id = \"dev.test.broken\""),
+        ("bundle/tag/manifest.json", &tag_manifest("0.1.0")),
+        ("bundle/tag/main.ts", TAG_MAIN),
+        (
+            "bundle/broken/manifest.json",
+            r#"{"id": "dev.test.broken"}"#,
+        ),
         ("bundle/README.md", "not a plugin"),
     ]);
     let zip_path = root.join("bundle.zip");
@@ -133,10 +135,10 @@ fn a_zip_with_a_folder_and_a_ts_file_installs_and_runs() {
     assert!(
         config
             .plugins_dir
-            .join("dev.test.hud/plugin.toml")
+            .join("dev.test.hud/manifest.json")
             .is_file()
     );
-    assert!(config.plugins_dir.join("dev.test.ts-tag.ts").is_file());
+    assert!(config.plugins_dir.join("dev.test.ts-tag/main.ts").is_file());
     let staging = config.plugins_dir.with_file_name("plugin-staging");
     assert_eq!(
         std::fs::read_dir(&staging).unwrap().count(),
@@ -178,7 +180,7 @@ fn installing_the_same_id_replaces_the_old_folder_and_keeps_settings() {
     // v0.1.0, installed by hand under a folder name that is not the id.
     let old = config.plugins_dir.join("my-hud");
     std::fs::create_dir_all(&old).unwrap();
-    std::fs::write(old.join("plugin.toml"), folder_manifest("0.1.0")).unwrap();
+    std::fs::write(old.join("manifest.json"), folder_manifest("0.1.0")).unwrap();
     std::fs::write(old.join("main.ts"), FOLDER_MAIN).unwrap();
     let host = load(config.clone());
     let id = "dev.test.hud".to_string().try_into().unwrap();
@@ -190,7 +192,7 @@ fn installing_the_same_id_replaces_the_old_folder_and_keeps_settings() {
     std::fs::write(
         &new_zip,
         zip_of(&[
-            ("hud/plugin.toml", &folder_manifest("0.2.0")),
+            ("hud/manifest.json", &folder_manifest("0.2.0")),
             ("hud/main.ts", FOLDER_MAIN),
         ]),
     )
@@ -217,7 +219,7 @@ fn installing_the_same_id_replaces_the_old_folder_and_keeps_settings() {
 #[test]
 fn a_zip_entry_that_climbs_out_is_refused() {
     let (root, config) = fresh("zip-slip");
-    let zip = zip_of(&[("../evil.js", TS_ENRICHER)]);
+    let zip = zip_of(&[("../evil.js", TAG_MAIN)]);
     let zip_path = root.join("evil.zip");
     std::fs::write(&zip_path, zip).unwrap();
     let e = Installer::new(&config)
@@ -243,16 +245,17 @@ fn empty_zip_and_non_zip_or_non_github_sources_are_rejected() {
         .expect("nothing found");
     assert!(e.0.contains("no marin plugin found"), "{e}");
 
-    // Local folders and standalone files are rejected by stage_path (direct placement is read by Host::load).
+    // Local folders and plain files are rejected by stage_path (direct placement is read by
+    // Host::load).
     let dir = root.join("local-folder");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("plugin.toml"), folder_manifest("0.1.0")).unwrap();
+    std::fs::write(dir.join("manifest.json"), folder_manifest("0.1.0")).unwrap();
     std::fs::write(dir.join("main.ts"), FOLDER_MAIN).unwrap();
     assert!(!looks_like_plugin(&dir));
     assert!(installer.stage_path(&dir).is_err());
 
-    let single = root.join("tag.ts");
-    std::fs::write(&single, TS_ENRICHER).unwrap();
+    let single = root.join("main.ts");
+    std::fs::write(&single, TAG_MAIN).unwrap();
     assert!(!looks_like_plugin(&single));
     assert!(installer.stage_path(&single).is_err());
     assert!(looks_like_plugin(&empty_zip));
@@ -266,16 +269,17 @@ fn empty_zip_and_non_zip_or_non_github_sources_are_rejected() {
 }
 
 #[test]
-fn uninstall_removes_folder_and_single_file_plugins_and_optionally_data() {
+fn uninstall_removes_plugin_folders_and_optionally_data() {
     let (root, config) = fresh("uninstall");
     let manifest = folder_manifest("0.1.0");
     let zip_path = root.join("bundle.zip");
     std::fs::write(
         &zip_path,
         zip_of(&[
-            ("bundle/hud/plugin.toml", &manifest),
+            ("bundle/hud/manifest.json", &manifest),
             ("bundle/hud/main.ts", FOLDER_MAIN),
-            ("bundle/tag.ts", TS_ENRICHER),
+            ("bundle/tag/manifest.json", &tag_manifest("0.1.0")),
+            ("bundle/tag/main.ts", TAG_MAIN),
         ]),
     )
     .unwrap();
@@ -303,9 +307,9 @@ fn uninstall_removes_folder_and_single_file_plugins_and_optionally_data() {
     assert!(!config.plugins_dir.join("dev.test.hud").exists());
     assert!(!config.data_dir.join("dev.test.hud").exists());
 
-    // Uninstall single-file plugin while preserving data.
+    // Uninstall the other plugin while preserving its data.
     assert!(installer.uninstall(&tag_id, false).unwrap());
-    assert!(!config.plugins_dir.join("dev.test.ts-tag.ts").exists());
+    assert!(!config.plugins_dir.join("dev.test.ts-tag").exists());
     assert!(
         config
             .data_dir
@@ -320,15 +324,11 @@ fn uninstall_removes_folder_and_single_file_plugins_and_optionally_data() {
     assert_eq!(host.manifests().count(), 0);
 }
 
-fn ts_enricher(version: &str) -> String {
-    TS_ENRICHER.replace("version = \"0.1.0\"", &format!("version = \"{version}\""))
-}
-
 fn id(s: &str) -> PluginId {
     s.to_string().try_into().unwrap()
 }
 
-/// A local stand-in for api.github.com, codeload.github.com and raw.githubusercontent.com:
+/// A local stand-in for api.github.com and codeload.github.com:
 /// answers GET requests from `files` (keyed by path and query) and records each request.
 struct MockGithub {
     base: String,
@@ -382,7 +382,6 @@ impl MockGithub {
         GithubEndpoints {
             api: format!("{}/api", self.base),
             codeload: format!("{}/codeload", self.base),
-            raw: format!("{}/raw", self.base),
         }
     }
 
@@ -429,9 +428,10 @@ fn a_release_install_records_its_source_and_checks_the_release_tag_first() {
     let gh = MockGithub::start();
     let release = |hud: &str, tag: &str| {
         zip_of(&[
-            ("hud/plugin.toml", &folder_manifest(hud)),
+            ("hud/manifest.json", &folder_manifest(hud)),
             ("hud/main.ts", FOLDER_MAIN),
-            ("tag.ts", &ts_enricher(tag)),
+            ("tag/manifest.json", &tag_manifest(tag)),
+            ("tag/main.ts", TAG_MAIN),
         ])
     };
     gh.release("v1", release("0.1.0", "0.1.0"));
@@ -542,7 +542,10 @@ fn a_repo_install_is_checked_against_its_default_branch_and_local_installs_are_u
     let gh = MockGithub::start();
     let archive = |version: &str| {
         zip_of(&[
-            ("r2-main/plugins/hud/plugin.toml", &folder_manifest(version)),
+            (
+                "r2-main/plugins/hud/manifest.json",
+                &folder_manifest(version),
+            ),
             ("r2-main/plugins/hud/main.ts", FOLDER_MAIN),
         ])
     };
@@ -557,7 +560,14 @@ fn a_repo_install_is_checked_against_its_default_branch_and_local_installs_are_u
 
     // A plugin from a local zip and one placed by hand have no source to check.
     let zip_path = root.join("tag.zip");
-    std::fs::write(&zip_path, zip_of(&[("tag.ts", TS_ENRICHER)])).unwrap();
+    std::fs::write(
+        &zip_path,
+        zip_of(&[
+            ("tag/manifest.json", &tag_manifest("0.1.0")),
+            ("tag/main.ts", TAG_MAIN),
+        ]),
+    )
+    .unwrap();
     let staged = installer.stage_path(&zip_path).unwrap();
     installer.commit(staged, &[id("dev.test.ts-tag")]).unwrap();
     assert_eq!(installer.read_source(&id("dev.test.ts-tag")), None);
@@ -608,7 +618,7 @@ fn a_repo_install_is_checked_against_its_default_branch_and_local_installs_are_u
             std::fs::write(
                 &p,
                 zip_of(&[
-                    ("hud/plugin.toml", &folder_manifest("0.1.0")),
+                    ("hud/manifest.json", &folder_manifest("0.1.0")),
                     ("hud/main.ts", FOLDER_MAIN),
                 ]),
             )

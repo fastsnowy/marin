@@ -1,698 +1,505 @@
 # Writing marin plugins
 
-A marin plugin is an ES module (JavaScript or TypeScript) paired with a TOML manifest.
-marin runs each plugin inside an isolated QuickJS runtime, so the same source file runs on macOS, Windows, and Linux without native compilation.
-
-## Plugin layouts
-
-marin supports two plugin layouts:
-
-1. **Folder plugin**: a directory containing `plugin.toml`, an entry module (`main.js` by default, or e.g. `entry = "main.ts"`), and an optional `settings.schema.json` file (or an inline `[settings_schema]` table inside `plugin.toml`).
-2. **Single-file plugin**: a standalone `.js`, `.mjs`, `.ts`, or `.mts` file whose first comment is a `/* @marin-plugin ... */` TOML block containing the manifest fields (without `entry`).
-
-### Folder layout
+A marin plugin is a folder holding a `manifest.json` and an ES module (TypeScript or JavaScript) whose default export is a class extending `Plugin` from `"marin"`.
+In `onload()` the plugin registers what it offers: commands, panels, overlays, frame processors, metadata enrichers, capture sinks, chapter providers and player event callbacks.
+marin runs each plugin in an isolated QuickJS runtime, so the same files run on macOS, Windows and Linux without native compilation.
 
 ```text
 my-plugin/
-├── plugin.toml
-├── main.ts
+├── manifest.json
+├── main.ts            entry module ("main" in the manifest; default main.js)
+├── src/               more modules, imported by relative path
 └── settings.schema.json
 ```
 
-### Single-file layout with inline `[settings_schema]`
-
 ```ts
-/* @marin-plugin
-api_version = 1
-id = "dev.example.invert"
-name = "Invert"
-version = "0.1.0"
-app_min_version = "0.1.0"
-description = "Inverts RGB frame pixels on capture."
+import { Plugin } from "marin";
+import { summary } from "./src/summary";
 
-[settings_schema]
-type = "object"
-additionalProperties = false
-
-[settings_schema.properties.strength]
-type = "number"
-title = "Strength"
-minimum = 0
-maximum = 1
-default = 1
-
-[[extension]]
-id = "invert"
-world = "processor"
-label = "Invert colors"
-*/
-
-import { definePlugin } from "marin-plugin-sdk";
-
-let strength = 1;
-
-export default definePlugin<{ strength?: number }>({
-  configure(raw) {
-    strength = typeof raw.strength === "number" ? raw.strength : 1;
-  },
-  processors: {
-    invert: {
-      accepts: () => ["rgb8"],
-      process(frame) {
-        if (strength <= 0) return;
-        const data = frame.planes[0].data;
-        for (let i = 0; i < data.length; i++) {
-          data[i] = Math.round(data[i] * (1 - strength) + (255 - data[i]) * strength);
-        }
-      },
-    },
-  },
-});
+export default class MyPlugin extends Plugin {
+  async onload() {
+    this.addCommand({
+      id: "copy-summary",
+      name: "Copy program summary",
+      hotkeys: ["mod+shift+c"],
+      callback: (ctx) => this.app.clipboard.writeText(summary(ctx)),
+    });
+    this.registerEvent("program-changed", (event) => {
+      if (event.program?.name) this.app.ui.notify(`Now airing: ${event.program.name}`);
+    });
+  }
+}
 ```
 
-## TypeScript and `marin-plugin-sdk`
+## Getting started
 
-### Built-in TypeScript stripping (Sucrase) and module loader
-
-Entry files ending in `.ts` or `.mts` have their TypeScript syntax stripped at load time by [Sucrase](https://github.com/alangpierce/sucrase) (`crates/marin-plugin-host/vendor/sucrase.js`, regenerated via `scripts/vendor-sucrase.sh`).
-
-- Type checking does not run at load time; run `tsc --noEmit` during development.
-- `import type`, `interface`, `type`, `as`, `satisfies`, `enum`, and constructor parameter properties work directly.
-- Decorators are unsupported and fail to load. Value-holding `namespace` blocks are not supported; use plain objects or functions.
-- Line numbers are preserved so runtime stack traces report the original `.ts` line.
-- marin's QuickJS module loader embeds `marin-plugin-sdk` (`crates/marin-plugin-host/vendor/marin-plugin-sdk.js`, regenerated via `scripts/vendor-sdk.sh`), so `import { definePlugin, ... } from "marin-plugin-sdk"` works directly at runtime in both `.ts` and `.js` plugins without a bundler.
-- Type-only imports (`import type { ... }`) are erased on load. Any runtime `import` specifier other than `"marin-plugin-sdk"` (such as third-party npm packages or relative `./other.js` files) is rejected at load time and must be bundled into the entry file.
-
-### Official SDK (`marin-plugin-sdk`)
-
-Install [`marin-plugin-sdk`](../sdk) in your plugin project for `tsc --noEmit` type checking and editor completion:
+The `marin-plugin` CLI (crate `crates/marin-plugin-cli`) creates, checks, runs and packages plugins with the same runtime as the app.
 
 ```sh
-pnpm add -D marin-plugin-sdk
+marin-plugin init dev.example.my-plugin                    # esbuild project (npm packages allowed)
+marin-plugin init dev.example.quick --template minimal     # no build step
 ```
 
-Import builders, types, and runtime helpers from `"marin-plugin-sdk"`:
+**esbuild template** (default, like obsidian-sample-plugin): `manifest.json` (with `"main": "main.js"`), `package.json`, `esbuild.config.mjs`, `tsconfig.json`, `src/main.ts`, `src/format.ts`.
+`npm install`, then `npm run dev` rebuilds `main.js` on every change; `npm run build` type-checks and builds once.
+The SDK is installed as `marin` (`"marin": "npm:marin-plugin-sdk@^0.2.0"`), so types come from the same specifier the runtime provides.
 
-```ts
-import { definePlugin, stripAribMarkers, type PlayerContext } from "marin-plugin-sdk";
+**minimal template**: `manifest.json` (with `"main": "main.ts"`), `main.ts` and `src/format.ts`, loaded by marin as they are.
+
+Both templates include `AGENTS.md` and `.claude/skills/marin-plugin/SKILL.md`, which describe the plugin API to coding agents (source: [`sdk/agent/plugin-guide.md`](../sdk/agent/plugin-guide.md)).
+
+The development loop:
+
+```sh
+marin-plugin validate .            # resolves imports, runs onload(), lists what it registered
+marin-plugin install-dev . --link  # links the folder into marin's plugins folder
 ```
 
-- **Zero-build workflow**: when your plugin only imports `"marin-plugin-sdk"`, point `plugin.toml` (`entry = "main.ts"`) or a single-file `.ts` / `.js` plugin directly at marin. QuickJS resolves `"marin-plugin-sdk"` from its built-in module, and `marin-plugin pack` excludes `node_modules` automatically.
-- **Bundler workflow**: when your plugin also imports third-party npm packages or multiple local source files, bundle into a single ES module entry (`entry = "dist/main.js"`):
-  ```sh
-  esbuild src/main.ts --bundle --format=esm --outfile=dist/main.js
-  ```
-  You may keep `marin-plugin-sdk` bundled or pass `--external:marin-plugin-sdk` to use marin's built-in module.
+Reload plugins in marin (設定 → プラグイン → 再読み込み) and turn the plugin on with its switch.
+marin watches linked plugins: when a module the plugin loaded changes on disk (such as `main.js` after `npm run dev` rebuilds it), marin restarts that plugin; when its `manifest.json` changes, marin reloads all plugins.
 
-`marin-plugin-sdk` provides:
+## Modules and npm packages
 
-- **Exact host types** (`marin-plugin-sdk` and `marin-plugin-sdk/types`): `PluginDefinition`, per-world handler interfaces, `MarinHostApi`, `PlayerContext`, `PluginEvent`, `PanelView`, `SettingsSchema`, and global `marin` typing.
-- **Zero-overhead typed builders**: `definePlugin`, `defineProcessor`, `defineEnricher`, `defineSink`, `defineOverlay`, `definePanel`, `defineCommand`, `defineHook`, `defineChapterProvider`.
-- **Runtime helpers** compatible with both QuickJS and Node.js:
-  - `createJsonCache<T>(prefix, ttlSeconds)`: wraps `marin.storage.getJson`/`setJson` with TTL expiration and a 1 MiB UTF-8 byte-length guard.
-  - `stripAribMarkers(input)` / `foldFullwidth(input)`: cleans enclosed ARIB symbols (`🈟`, `🈑`, `🅍`) and bracketed EPG flags (`[新]`, `［字］`), and folds fullwidth ASCII.
-  - `extractSeriesTitle(raw)` / `extractEpisode(raw)`: splits raw Japanese/English EPG titles into work title and episode/subtitle.
-  - `normalizeChannelName(raw)`: normalizes Japanese terrestrial/BS/CS service names for schedule matching.
-  - `formatJstDate(unixSecs, dayBoundaryHour?)` / `parseRfc3339Unix(iso)`: formats JST dates (including late-night broadcast schedules such as `dayBoundaryHour = 5`) and parses RFC 3339 timestamps.
-  - `normalizeHostPath(path, platform?)`: strips Windows `\\?\` / `\\?\UNC\` prefixes and converts Windows drive backslashes to forward slashes.
-  - `bytesToBase64(bytes)` / `base64ToBytes(b64)`: binary Base64 conversion on `Uint8Array`.
-  - `buildMultipartFormData(parts, boundary?)`: builds `multipart/form-data` bodies containing text fields and binary `Uint8Array` files (such as Discord webhooks or Misskey drive uploads).
-  - `encodeDiscordIpcFrame(opcode, payload)` / `decodeDiscordIpcFrame(bytes)`: encodes and decodes 8-byte little-endian Discord local IPC frames for `marin.ipc`.
+- A plugin can import `"marin"` and relative paths inside its folder: `./src/util`, `../data.json`.
+  An import without an extension tries the path as given, then `.ts`, `.mts`, `.js`, `.mjs`, `.json`, then `/index.ts`, `/index.mts`, `/index.js`, `/index.mjs`.
+  A path that leaves the plugin folder, through `..` or a symbolic link, is refused.
+- `.ts` / `.mts` files have their types stripped at load by [Sucrase](https://github.com/alangpierce/sucrase), each file on its own: there is no type checking at load (run `tsc --noEmit`), decorators and value-holding `namespace` blocks are unsupported, and line numbers are kept so stack traces name the right `.ts` line.
+- `.json` files import as their parsed value (`import data from "./data.json"`).
+- Dynamic `import("./x.js")` works the same way.
+- Bare specifiers (`lodash`, `node:fs`) are refused at load with a hint: bundle npm packages into the entry file with esbuild and keep `marin` external, as the esbuild template does.
+- There is no Node.js API (`fs`, `path`, `process`, `Buffer`, `require`). npm packages that use only standard JavaScript and the web APIs below (such as `date-fns`, `zod`) work; ones that need Node built-ins do not.
+- Prepared module sources are cached by path, size and modification time, so restarting a plugin does not strip its TypeScript again.
 
-See [`sdk/examples/program-toolkit.ts`](../sdk/examples/program-toolkit.ts) for a complete single-file multi-world TypeScript plugin combining `overlay`, `panel`, `command`, and `hook`.
+## `manifest.json`
 
-### Standalone types (`plugins/marin-plugin.d.ts`)
+Unknown keys anywhere in the manifest are rejected at load.
 
-For standalone single-file `.ts` or `.js` plugins without `package.json`, copy [`plugins/marin-plugin.d.ts`](../plugins/marin-plugin.d.ts) next to your plugin:
-
-- In `.ts`: `import type { PluginDefinition, PlayerContext } from "./marin-plugin";`
-- In `.js`: add `/// <reference path="./marin-plugin.d.ts" />` and `/** @type {import("./marin-plugin").PluginDefinition} */` above `export default`.
-
-## Module structure and lifecycle
-
-Every plugin module must `export default` an object matching `PluginDefinition`:
-
-```ts
-export default {
-  configure(settings) {},
-  dispose() {},
-  processors: {},
-  enrichers: {},
-  sinks: {},
-  overlays: {},
-  panels: {},
-  commands: {},
-  hooks: {},
-  chapters: {},
-};
+```json
+{
+  "id": "dev.example.toolkit",
+  "name": "Example Toolkit",
+  "version": "0.1.0",
+  "minAppVersion": "0.1.0",
+  "description": "Optional summary.",
+  "author": "Author Name",
+  "authorUrl": "https://example.com",
+  "license": "MIT",
+  "homepage": "https://example.com",
+  "repository": "https://github.com/owner/repo",
+  "main": "main.ts",
+  "settingsSchema": "settings.schema.json",
+  "permissions": {
+    "hosts": ["api.example.com", "localhost:41595"],
+    "ipc": ["discord-ipc"],
+    "storage": true,
+    "capture": false,
+    "program": true,
+    "clipboard": true,
+    "notify": true,
+    "export": false,
+    "control": false
+  }
+}
 ```
 
-- **Multi-world support**: one plugin can declare extensions across multiple worlds in `plugin.toml`. Each `[[extension]]` entry specifies its `id` and `world`, and the default export provides the matching handler at `<collection>[id]`.
-- **Lazy instantiation**: marin parses manifests on discovery without executing JavaScript. A plugin runtime is created and configured on first use (or during `marin-plugin validate`).
-- **`configure(settings)`**: optional. Called once per live instance before any extension method, receiving the validated settings object (`{}` if none). Throwing aborts initialization.
-- **`dispose()`**: optional. Called (with a 500 ms deadline) before an instance is retired when settings change, when the plugin is explicitly disposed, or when the host shuts down. Dropping an instance also closes any open WebSocket and IPC handles.
-- **`async` handlers**: `configure`, `dispose`, and all extension methods may be synchronous or `async`. Returned promises are driven to completion before the call returns. Because host I/O APIs are synchronous, a promise that never resolves fails the call immediately.
+- `id`: 1-64 of `[a-z0-9._-]`, starting with `[a-z0-9]`, no `..`. It names the plugin's data folder.
+- `version` and `minAppVersion` are semver; a plugin that needs a newer marin does not load.
+- `main` defaults to `main.js` and must stay inside the folder.
+- `settingsSchema` is a path to a JSON file in the folder or an inline JSON Schema object (see [Settings](#settings)).
 
-## Extension worlds
+### Permissions
 
-| `world` | Collection | Required methods | Context type | Deadline |
-| --- | --- | --- | --- | --- |
-| `processor` | `processors` | `accepts`, `process` | `PluginContext` / `ProcessorContext` | 2 s |
-| `enricher` | `enrichers` | `enrich` | `PluginContext` | 2 s |
-| `sink` | `sinks` | `send` | `PluginContext` | 30 s |
-| `overlay` | `overlays` | `render` | `PlayerContext` | 2 s |
-| `panel` | `panels` | `render` (`onAction` optional) | `PlayerContext` | 2 s (`render`), 30 s (`onAction`) |
-| `command` | `commands` | `run` | `PlayerContext` | 30 s |
-| `hook` | `hooks` | `onEvent` | `PlayerContext` | 30 s |
-| `chapter` | `chapters` | `provide` | `PluginContext` | 30 s |
-
-Every `PluginContext` carries `{ extensionId, plugin: { id, name, version }, app: { version, platform, pid } }`.
-`PlayerContext` extends `PluginContext` with `{ program, nextProgram, enrichment, playback, captionText, chapters }`.
-`playback` is a `PlaybackState`: `{ mode, paused, positionMs, durationMs, serviceItemId, recording, source }`. `source` is the file path or Mirakurun stream URL being played, the same string as `MediaInfo.source` and `CaptureMeta.source`, so a command or panel can find what a chapter extension stored for the current recording. It is `null` while idle and without `permissions.program`.
-
-### 1. `processor`
-
-Edits captured video frames before PNG/JPEG encoding.
-
-```js
-export default {
-  processors: {
-    luma_clamp: {
-      accepts: () => ["yuv420p"],
-      process(frame, ctx) {
-        const y = frame.planes[0].data;
-        for (let i = 0; i < y.length; i++) {
-          if (y[i] < 16) y[i] = 16;
-        }
-      },
-    },
-  },
-};
-```
-
-- `accepts(ctx)` returns an array containing `"yuv420p"`, `"rgb8"`, or both. The host places the processor at the earliest stage it accepts (`yuv420p` runs on the decoded frame before RGB conversion; `rgb8` runs on the packed RGB image).
-- `frame` is `{ width, height, format, planes: [{ data: Uint8Array, stride }] }`. `yuv420p` has 3 planes (Y at full size, U and V at half width/height); `rgb8` has 1 packed RGB plane.
-- Edit `planes[i].data` in place and return nothing, or return a `Frame` with the same `width`, `height`, and `format`.
-- `ctx.program` contains `ProgramInfo` when `permissions.program = true`, otherwise `null`.
-- Side-effect APIs (`storage`, `http`, `ws`, `ipc`, `guide`, `ui`, `clipboard`, `player`) are blocked while `accepts` or `process` runs. `console`, `marin.log`, and pure built-in globals remain available.
-
-### 2. `enricher`
-
-Supplies structured work and episode metadata before a capture file is named and saved. Requires `permissions.program = true`.
-
-```js
-export default {
-  enrichers: {
-    parser: {
-      enrich(program) {
-        if (!program.name) return null;
-        return {
-          work: "灯台守のマリン",
-          episode: "7",
-          subtitle: "霧の夜に",
-          tags: ["アニメ"],
-          extra: { station: program.service ?? "" },
-        };
-      },
-    },
-  },
-};
-```
-
-- `program` is `ProgramInfo` (`name`, `service`, `broadcastTime`, `description`, `extended`, `genres`, `startAt`, `durationMs`, `serviceId`, `networkId`, `eventId`, `channelType`).
-- Multiple enrichers merge in configured order: for `work`, `episode`, `subtitle`, and each `extra` key, the first non-empty string wins; `tags` are unioned in order of first appearance.
-
-### 3. `sink`
-
-Receives each capture after the host writes it to disk. Requires `permissions.capture = true`.
-
-```js
-export default {
-  sinks: {
-    webhook: {
-      send(capture) {
-        const res = marin.http.post("http://localhost:8080/captures", {
-          json: { path: capture.path, mime: capture.mime, work: capture.meta.work },
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      },
-    },
-  },
-};
-```
-
-- `capture` is `{ path, mime, data: Uint8Array, meta: CaptureMeta }`.
-- Without `permissions.program = true`, the host blanks `work`, `episode`, `subtitle`, `tags`, `extra`, `program`, `service`, and `source` on `capture.meta`.
-
-### 4. `overlay`
-
-Renders corner status badges over the video viewport.
-
-```js
-export default {
-  overlays: {
-    badge: {
-      render(ctx) {
-        if (!ctx.program?.name) return [];
-        return [
-          {
-            corner: "top-right",
-            text: ctx.program.name,
-            subtext: ctx.playback.mode.toUpperCase(),
-            accentRgba: 0x3db2ffff,
-          },
-        ];
-      },
-    },
-  },
-};
-```
-
-- `corner` is `"top-left"`, `"top-right"`, `"bottom-left"`, or `"bottom-right"`.
-- `accentRgba` is an optional `0xRRGGBBAA` integer.
-
-### 5. `panel`
-
-Renders an interactive side panel and optionally handles button, input, and list item actions.
-
-```js
-let count = 0;
-
-export default {
-  panels: {
-    counter: {
-      render(ctx) {
-        return {
-          title: ctx.program?.name ?? "Counter",
-          badges: [{ text: ctx.playback.mode.toUpperCase() }],
-          progress: { value: 0.5, label: "50%" },
-          rows: [{ label: "Clicks", value: String(count) }],
-          inputs: [{ id: "q", label: "Note", actionId: "set-note", submitLabel: "Save" }],
-          items: [{ title: "Reset to 0", action: { id: "reset", payload: { value: 0 } } }],
-          actions: [{ id: "inc", label: "Increment", primary: true }],
-          links: [{ label: "Documentation", url: "https://example.com" }],
-          body: ctx.captionText,
-        };
-      },
-      onAction(actionId, payload, ctx) {
-        if (actionId === "inc") count += 1;
-        if (actionId === "reset" && payload) count = payload.value;
-      },
-    },
-  },
-};
-```
-
-- Submitting a `PanelInput` invokes `onAction(input.actionId, { id: input.id, value }, ctx)`.
-- Clicking a `PanelAction` or `PanelItem.action` invokes `onAction(action.id, action.payload ?? null, ctx)`.
-- `PanelItem.secondaryAction` is a `PanelAction` (`{ id, label, primary?, payload? }`) drawn as a small button at the right end of the row, such as a delete button next to a seekable memo. Clicking it invokes `onAction` with its own `id` and `payload` only; the row's `action` does not run.
-
-### 6. `command`
-
-Runs an on-demand action invoked by the user.
-
-```js
-export default {
-  commands: {
-    copy_title: {
-      run(ctx) {
-        const title = ctx.program?.name ?? "(No program)";
-        marin.clipboard.writeText(title);
-        marin.ui.notify(`Copied: ${title}`);
-      },
-    },
-  },
-};
-```
-
-### 7. `hook`
-
-Subscribes to player lifecycle events. Hook extensions must declare `events = [...]` in `plugin.toml`.
-
-```js
-export default {
-  hooks: {
-    logger: {
-      onEvent(event, ctx) {
-        if (event.type === "capture-saved") {
-          marin.log("info", "saved capture:", event.path);
-        } else if (event.type === "program-changed") {
-          marin.log("info", "program:", event.program?.name);
-        }
-      },
-    },
-  },
-};
-```
-
-Supported `HookEventKind` values and `PluginEvent` shapes:
-
-| `event.type` | Event fields | Redacted without `program` |
-| --- | --- | --- |
-| `"program-changed"` | `program: ProgramInfo \| null` | `program` becomes `null` |
-| `"enrichment-changed"` | `enrichment: Enrichment` | fields become empty |
-| `"playback-changed"` | `playback: PlaybackState` | `playback.source` becomes `null` |
-| `"recording-started"` | `path: string` | No |
-| `"recording-finished"` | `path: string, durationMs: number \| null` | No |
-| `"capture-saved"` | `path: string, meta: CaptureMeta` | `meta` program fields blanked |
-| `"caption"` | `text: string, pts90k: number \| null` (the 90 kHz PTS of the audio heard while the caption showed) | `text` becomes `""` |
-| `"chapter-changed"` | `chapter: ChapterInfo \| null` | No |
-| `"tick"` | `nowMs: number` | No |
-
-### 8. `chapter`
-
-Supplies chapters for a media source; results from all chapter providers are merged and sorted by `startMs`.
-
-```js
-export default {
-  chapters: {
-    intro: {
-      provide(media) {
-        if (!media.durationMs || media.durationMs < 90_000) return [];
-        return [
-          { startMs: 0, endMs: 90_000, kind: "main", title: "Intro" },
-          { startMs: 90_000, kind: "main", title: "Main" },
-        ];
-      },
-    },
-  },
-};
-```
-
-- `kind` is `"main"`, `"commercial"`, or `"marker"`.
-
-## Host API reference (`marin.*`)
-
-Every plugin context exposes `marin` and web-compatible globals. Side-effect methods verify `[permissions]` first and throw if called without permission or while a processor runs.
-
-### Metadata and logging
-
-| API | Permission | Description |
-| --- | --- | --- |
-| `marin.apiVersion` | None | Constant `1`. |
-| `marin.app` | None | Frozen `{ version, platform, pid }` (`platform` is `"macos"`, `"windows"`, `"linux"`, etc.). |
-| `marin.plugin` | None | Frozen `{ id, name, version }` from the manifest. |
-| `marin.log(level, ...args)` | None | Appends to the plugin ring buffer (200 entries max, 4096 bytes per line) and stderr. `level` is `"debug"`, `"info"`, `"warn"`, or `"error"`. |
-
-Errors name the plugin line that called into marin. When a `marin.*` helper throws (a bad argument, a refused request), the location in the message is the first stack frame in the plugin's own file, such as `boom (at main.ts:42:7)`, not a line of marin's built-in scripts.
-
-### Hashing (`marin.crypto`)
-
-Pure functions, available in every world including `processor`, with no permission. A string input is hashed as its UTF-8 bytes; any other input than a string or `Uint8Array` throws a `TypeError`.
-
-| API | Returns |
-| --- | --- |
-| `marin.crypto.sha256(input)` | The 32-byte digest as a `Uint8Array`. |
-| `marin.crypto.sha256Hex(input)` | 64 lowercase hex digits. |
-| `marin.crypto.sha256Base64(input)` | Padded standard base64 (44 characters). |
-
-```js
-const key = `memo-${marin.crypto.sha256Hex(ctx.playback.source ?? "")}`;
-```
-
-### Storage (`marin.storage`)
-
-Requires `permissions.storage = true`. Data is stored in `<data_dir>/<plugin_id>/storage/`. Keys must be 1–128 characters of `[A-Za-z0-9._-]` and must not start with `.`. Values are capped at 1 MiB (`1,048,576` bytes) and written atomically.
-
-- `marin.storage.get(key): Uint8Array | null`
-- `marin.storage.getText(key): string | null`
-- `marin.storage.getJson<T>(key): T | null`
-- `marin.storage.set(key, value: string | Uint8Array | ArrayBuffer | ArrayBufferView): void`
-- `marin.storage.setJson(key, value: unknown): void`
-- `marin.storage.delete(key): boolean`
-- `marin.storage.list(prefix?: string): string[]` (sorted)
-- `marin.storage.clear(): number` (returns number of deleted keys)
-
-### HTTP (`marin.http`)
-
-Requires a matching pattern in `permissions.hosts`. Synchronous; `http://` and `https://` only; redirects are not followed; the `Host` header cannot be overridden; response bodies are capped at 16 MiB. Non-2xx statuses return normally without throwing.
-
-- `marin.http.request(req): HttpResponse`
-- `marin.http.get(url, opts?)`, `head`, `post`, `put`, `patch`, `delete`
-
-Request options: `{ method?, url, query?, headers?, body?, json?, timeoutMs? }`. Passing `json` serializes the value and sets `content-type: application/json; charset=utf-8` unless already specified (`body` and `json` are mutually exclusive).
-Response object: `{ status, ok, headers, rawHeaders, body: Uint8Array, text(), json() }`.
-
-### WebSocket (`marin.ws`)
-
-Requires a matching pattern in `permissions.hosts`. Supports `ws://` and `wss://` (TLS via rustls). Up to 8 concurrent connections per plugin instance; max 4 MiB per message.
-
-- `marin.ws.connect(url, { headers?, timeoutMs? }?): number`
-- `marin.ws.send(handle, data): void` (`string` sends a text frame; byte views send a binary frame)
-- `marin.ws.recv(handle, timeoutMs?): WsMessage | null` (`timeoutMs` defaults to `0`; returns `null` on timeout, or `{ type: "text", data }`, `{ type: "binary", data: Uint8Array }`, or `{ type: "close", code, reason }`)
-- `marin.ws.close(handle): boolean`
-- `marin.ws.isOpen(handle): boolean`
-
-### Local IPC (`marin.ipc`)
-
-Requires a matching pattern in `permissions.ipc`. Connects to Unix domain sockets on macOS/Linux and named pipes on Windows. Up to 8 concurrent connections per plugin instance; max 1 MiB per `read`.
-
-- `marin.ipc.connect(target, { timeoutMs? }?): number`
-- `marin.ipc.write(handle, data): number`
-- `marin.ipc.read(handle, maxBytes?, timeoutMs?): Uint8Array | null` (`maxBytes` defaults to `65536`; `timeoutMs` defaults to `0`; returns `null` on timeout and throws when the peer closes the stream)
-- `marin.ipc.close(handle): boolean`
-- `marin.ipc.isOpen(handle): boolean`
-
-Target resolution order:
-1. `HostConfig::ipc_overrides[target]` (set via `marin-plugin run --ipc-override <target>=<path>`).
-2. Environment variable `MARIN_IPC_OVERRIDE_<TARGET>` (uppercase, `-` and `.` replaced with `_`).
-3. Built-in well-known endpoints: `"discord-ipc"` probes `discord-ipc-0` through `discord-ipc-9`; `"discord-ipc-N"` (`0`–`9`) connects to that slot directly.
-
-### Program guide (`marin.guide`)
-
-Requires `permissions.program = true`. Reads from the host's current EPG snapshot (`limit` defaults to `50`, capped at `1000`).
-
-- `marin.guide.services(): ServiceInfo[]`
-- `marin.guide.nowNext(): NowNext[]`
-- `marin.guide.programs(serviceId, { limit? }?): GuideEntry[]`
-- `marin.guide.search(query, { limit? }?): GuideEntry[]`
-
-### UI, clipboard, and player effects
-
-Effects are queued during a call and executed by the app on its main thread:
-
-- `marin.ui.notify(message, level = "info")` (`permissions.notify = true`; `level` is `"info"`, `"warn"`, or `"error"`; truncated at 1024 bytes).
-- `marin.ui.saveFile({ suggestedName, content, mime? })` (`permissions.export = true`; `suggestedName` must be a plain filename of 1–255 chars without path separators; max 16 MiB).
-- `marin.clipboard.writeText(text)` (`permissions.clipboard = true`; max 1 MiB).
-- `marin.player` (`permissions.control = true`):
-  - `pause()`, `resume()`, `togglePause()`
-  - `seekMs(ms)`, `seekRelativeMs(deltaMs)`
-  - `nextChapter()`, `prevChapter()`
-  - `nextChannel()`, `prevChannel()`, `tune(serviceId)`
-  - `capture()`, `toggleRecording()`
-  - `refreshChapters()`, `refreshEnrichment()`
-  - `openUrl(url)` (`http://` and `https://` only)
-
-### Built-in pure globals
-
-Available in every world, including `processor`:
-
-- `console.{debug, log, info, warn, error}` (writes to the plugin log)
-- `TextEncoder` and `TextDecoder` (UTF-8)
-- `atob` and `btoa`
-- `URL` and `URLSearchParams` (WHATWG URL parsing and query serialization)
-- `structuredClone` (supports plain objects, arrays, `Date`, `RegExp`, `Map`, `Set`, `ArrayBuffer`, `DataView`, TypedArrays, `Error`, and cyclic references)
-- `marin.crypto` (SHA-256; see above)
-
-`plugins/marin-plugin.d.ts` and `marin-plugin-sdk` declare these globals, so a plugin type-checks with `tsc --strict --lib es2022` and no DOM types. In projects that also load DOM or Node types, those libraries' declarations take over for the shared names.
-
-## Manifest, permissions, and settings schema
-
-### `plugin.toml` format
-
-Unknown keys anywhere in `plugin.toml` or `[permissions]` are rejected at load time.
-
-```toml
-api_version = 1                           # optional, defaults to 1 (only 1 is supported)
-id = "dev.example.toolkit"                # 1-64 chars of [a-z0-9._-], starting with [a-z0-9], no ".."
-name = "Example Toolkit"
-version = "0.1.0"                         # semver
-app_min_version = "0.1.0"                 # minimum marin version required
-description = "Optional summary."
-author = "Author Name"
-license = "MIT"
-homepage = "https://example.com"
-repository = "https://github.com/owner/repo"
-entry = "main.ts"                         # optional, defaults to "main.js" (folder plugins only)
-settings_schema = "settings.schema.json"  # optional path, or use an inline [settings_schema] table
-
-[permissions]
-hosts = ["api.example.com", "localhost:41595"]
-ipc = ["discord-ipc"]
-storage = true
-capture = false
-program = true
-clipboard = true
-notify = true
-export = false
-control = false
-
-[[extension]]
-id = "panel"
-world = "panel"
-label = "Toolkit Panel"
-description = "Optional extension description."
-
-[[extension]]
-id = "on-change"
-world = "hook"
-label = "Program Change Hook"
-events = ["program-changed"]
-```
-
-### Permissions reference
-
-All permissions default to `false` / empty.
+All permissions default to off. Each `marin.*` call and `fetch` checks them when called and throws `permission denied: ...` naming the missing one.
 
 | Key | Type | Grants |
 | --- | --- | --- |
-| `hosts` | `string[]` | Network access for `marin.http` and `marin.ws`. Patterns: `example.com`, `example.com:8080`, `*.example.com` (subdomains only), `[::1]:8080`, or `*`. |
-| `ipc` | `string[]` | Local socket/pipe access for `marin.ipc`. Patterns: `1-64` of `[a-z0-9._-]` with an optional trailing `*` (e.g. `"discord-ipc"`, `"discord-ipc-*"`, `"*"`). |
-| `storage` | `bool` | `marin.storage.*` access. |
-| `capture` | `bool` | Required for plugins declaring any `sink` extension. |
-| `program` | `bool` | Required for `enricher` extensions and `marin.guide.*`. Reveals program, enrichment, source, and caption fields in `PlayerContext`, `CaptureMeta`, `MediaInfo`, and `PluginEvent`. |
+| `hosts` | `string[]` | `fetch` and `marin.ws` to these hosts. Patterns: `example.com`, `example.com:8080`, `*.example.com` (subdomains only), `[::1]:8080`, or `*`. |
+| `ipc` | `string[]` | `marin.ipc` local sockets and pipes. Patterns: 1-64 of `[a-z0-9._-]` with an optional trailing `*` (`"discord-ipc"`, `"discord-ipc-*"`, `"*"`). |
+| `storage` | `bool` | `marin.storage.*`. (`loadData` / `saveData` need no permission.) |
+| `capture` | `bool` | Required to register a sink (`addSink` throws without it). |
+| `program` | `bool` | Required to register an enricher. Program info, the guide (`marin.guide`), enrichment, captions and source paths in contexts, captures, media info and events; without it they arrive blanked. |
 | `clipboard` | `bool` | `marin.clipboard.writeText`. |
 | `notify` | `bool` | `marin.ui.notify`. |
 | `export` | `bool` | `marin.ui.saveFile`. |
 | `control` | `bool` | `marin.player.*`. |
 
-A **processor-only** plugin (one whose extensions are all `world = "processor"`) may set `program = true` (or `capture = true`), but is rejected if it requests `hosts`, `ipc`, `storage`, `clipboard`, `notify`, `export`, or `control`. A multi-world plugin combining a processor with another world may declare those permissions and use them outside `accepts`/`process`.
+marin shows the requested permissions before installing a plugin. What a plugin registers is only known once it runs.
 
-### Settings schema and validation
+## The `Plugin` class and lifecycle
 
-Settings live in `<data_dir>/<plugin_id>/settings.json` as a JSON object. When settings are saved (`Host::set_settings` or `marin-plugin validate --settings`), marin validates them recursively against `settings_schema`:
+```ts
+import { Plugin } from "marin";
 
-- Validated keywords: `type` (single type or array of types: `"string"`, `"number"`, `"integer"`, `"boolean"`, `"array"`, `"object"`, `"null"`), `enum`, `minimum`, `maximum`, `minLength`, `maxLength`, `items`, `properties`, `required`, and `additionalProperties: false`.
-- An optional property set to `null` is treated as unset.
-- UI rendering keywords supported in marin's settings form:
-  - `title` and `description`: field label and help text.
-  - `default`: default value shown or prefilled in the form.
-  - `format = "password"`: masked password/token input.
-  - `format = "textarea"`: multi-line text input.
-  - `format = "file-base64"`: file picker storing selected file bytes as Base64.
-  - `enum` + optional `enumNames`: dropdown selector with display labels matching `enum` order.
-  - `type = "array"` with `items`: list editor validated per item.
-  - `minimum` / `maximum`: numeric bounds enforced on save.
+interface Settings { greeting?: string }
 
-## Sandbox, limits, and security boundaries
+export default class MyPlugin extends Plugin<Settings> {
+  async onload() {}                       // register here
+  onSettingsChange(settings: Settings) {} // after the user saves settings
+  onunload() {}                           // before the instance retires
+}
+```
 
-- **Resource caps**:
-  - QuickJS heap limit: **256 MiB** per plugin instance; stack limit: **2 MiB**.
-  - Call deadlines: **2 s** for module load + `configure`, `processor`, `enricher`, `overlay`, and `panel.render`; **30 s** for `sink`, `command`, `hook`, `panel.onAction`, and `chapter`; **500 ms** for `dispose()`.
-  - HTTP timeout: **10 s** default per request (`timeoutMs` configurable up to **60 s**, bounded by the active call deadline).
-  - Queue cap: up to **256** pending host effects before new effect calls are refused until drained.
-- **Crash isolation**: an uncaught exception, timeout, or out-of-memory error fails only that call, logs the error, and drops the QuickJS instance. On the next call, marin creates a fresh runtime and re-runs `configure`.
-- **Processor performance**: QuickJS is an interpreter. Touching a small region (such as `lgd-delogo`) takes minimal time, whereas looping over every pixel of a 1920x1080 RGB frame takes ~270 ms on Apple Silicon (measured with `crates/marin-plugin-host/examples/measure.rs`).
-- **Intentionally out of scope**:
-  - No direct filesystem read/write (`marin.storage` is key-value scoped to the plugin's data folder; `marin.ui.saveFile` delegates file export to the app).
-  - No child process execution, shell commands, environment variable access, or native FFI/addons.
-  - No raw TCP/UDP sockets, HTTP redirect following, or `Host` header spoofing.
-  - No `fetch`, `setTimeout`, or `setInterval`; use `marin.http` for HTTP requests and subscribe to `events = ["tick"]` in a `hook` extension for periodic work.
+- marin parses manifests without running any plugin code. A newly installed plugin is off; turning it on (the switch in 設定 → プラグイン, remembered across launches) constructs the class, sets `this.settings` to the saved settings (`{}` if none) and awaits `onload()`. Enabled plugins start when marin launches.
+- `this.app` is marin's host API (the same object as the global `marin`); `this.manifest` is `{ id, name, version }`.
+- Every `add*` call returns `{ id, unregister() }`. Registrations can be added and removed at any time (from a timer, an event, a command); marin's menus, settings and shortcuts follow.
+- `register(cleanup)`, `registerInterval(setInterval(...))` and `registerEvent(...)` are undone automatically on unload, after `onunload()`.
+- `loadData()` returns what `saveData(data)` saved last (the plugin's `data.json`, up to 4 MiB, written atomically), or `null`.
+- A settings change calls `onSettingsChange(settings)` on the running instance (it is not restarted).
+- Unload happens when the plugin is turned off, reloaded, uninstalled or marin quits; `onunload()` gets 500 ms.
+- A failed `onload()` (an exception, a timeout) leaves the plugin stopped with nothing registered; its log says why.
+- An uncaught exception or timeout in a call, or running out of memory, fails that call and drops the instance. An enabled plugin restarts (on its next call, or after 1 s / 5 s / 30 s); after 3 crashes within a minute it stays stopped until it is turned off and on again.
+
+## Registrations
+
+| Method | Called as | Time limit |
+| --- | --- | --- |
+| `addProcessor({ id, name, format, process })` | `process(frame, ctx)` on each capture | 2 s |
+| `addEnricher({ id, name, enrich })` | `enrich(program, ctx)` before a capture is named | 2 s |
+| `addSink({ id, name, send })` | `send(capture, ctx)` after a capture is saved | 30 s |
+| `addOverlay({ id, name, render })` | `render(ctx)` about once a second | 2 s |
+| `addPanel({ id, name, render, onAction? })` | `render(ctx)` about once a second; `onAction(actionId, payload, ctx)` | 2 s / 30 s |
+| `addCommand({ id, name, hotkeys?, callback })` | `callback(ctx)` when the user runs it | 30 s |
+| `addChapterProvider({ id, name, provide })` | `provide(media, ctx)` when a recording opens | 30 s |
+| `registerEvent(type, callback)` | `callback(event, ctx)` for each player event of `type` | 30 s |
+
+Every spec takes an `id` (1-64 of `[a-z0-9._-]`, unique per kind within the plugin), a `name` shown in marin and an optional `description`.
+Registering an id twice throws. Handlers may be `async` except processors.
+marin refers to an extension as `plugin-id/extension-id`, for example in its saved pipeline and shortcuts.
+
+Commands are available while their plugin runs. Processors, enrichers, sinks, overlays, panels and chapter providers are also switched on one by one in marin, and processors, enrichers, sinks and chapter providers run in the order the user sets.
+
+Contexts: every handler gets `{ extensionId, plugin: { id, name, version }, app: { version, platform, pid } }`.
+`PlayerContext` (overlays, panels, commands, events) adds `{ program, nextProgram, enrichment, playback, captionText, chapters }`.
+`playback` is `{ mode, paused, positionMs, durationMs, serviceItemId, recording, source }`; `source` is the file path or Mirakurun stream URL playing (the same string as `MediaInfo.source` and `CaptureMeta.source`), `null` while idle and without `permissions.program`.
+
+### Processors
+
+```ts
+this.addProcessor({
+  id: "luma-clamp",
+  name: "Clamp black level",
+  format: "yuv420p",
+  process(frame) {
+    const y = frame.planes[0].data;
+    for (let i = 0; i < y.length; i++) if (y[i] < 16) y[i] = 16;
+  },
+});
+```
+
+- `format` is `"yuv420p"` (runs on the decoded frame before RGB conversion) or `"rgb8"` (runs on the packed RGB image).
+- `frame` is `{ width, height, format, planes: [{ data: Uint8Array, stride }] }`: `yuv420p` has 3 planes (Y full size, U and V at half width and height), `rgb8` one packed plane.
+- Edit `planes[i].data` in place and return nothing, or return a frame with the same `width`, `height` and `format`.
+- `ctx.program` is the `ProgramInfo` with `permissions.program`, otherwise `null`.
+- Processors must be synchronous and have no side effects: `fetch`, timers, `marin.storage`, `loadData`/`saveData` and every other side-effect API throw while one runs (`console` and pure helpers work). A promise that does not settle right away fails the call.
+- QuickJS is an interpreter: touching a small region (as `lgd-delogo` does) is quick, looping over every pixel of a 1920x1080 RGB frame takes about 270 ms on Apple Silicon (`crates/marin-plugin-host/examples/measure.rs`).
+
+### Enrichers
+
+```ts
+this.addEnricher({
+  id: "parser",
+  name: "Work and episode",
+  enrich: async (program) => (program.name ? { work: "灯台守のマリン", episode: "7", subtitle: "霧の夜に", tags: ["アニメ"], extra: {} } : null),
+});
+```
+
+- Requires `permissions.program`.
+- `program` is `ProgramInfo` (`name`, `service`, `broadcastTime`, `description`, `extended`, `genres`, `startAt`, `durationMs`, `serviceId`, `networkId`, `eventId`, `channelType`).
+- Several enrichers merge in the configured order: for `work`, `episode`, `subtitle` and each `extra` key the first non-empty string wins; `tags` are unioned in order of first appearance.
+
+### Sinks
+
+```ts
+this.addSink({
+  id: "webhook",
+  name: "Send to webhook",
+  send: async (capture) => {
+    const res = await fetch("http://localhost:8080/captures", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ path: capture.path, mime: capture.mime, work: capture.meta.work }),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  },
+});
+```
+
+- Requires `permissions.capture`.
+- `capture` is `{ path, mime, data: Uint8Array, meta: CaptureMeta }`.
+- Without `permissions.program`, `meta.work`, `episode`, `subtitle`, `tags`, `extra`, `program`, `service` and `source` are blanked.
+
+### Overlays
+
+```ts
+this.addOverlay({
+  id: "badge",
+  name: "Program badge",
+  render: (ctx) => (ctx.program?.name ? [{ corner: "top-right", text: ctx.program.name, subtext: ctx.playback.mode, accentRgba: 0x3db2ffff }] : []),
+});
+```
+
+`corner` is `"top-left"`, `"top-right"`, `"bottom-left"` or `"bottom-right"`; `accentRgba` is an optional `0xRRGGBBAA` integer.
+
+### Panels
+
+```ts
+let count = 0;
+this.addPanel({
+  id: "counter",
+  name: "Counter",
+  render: (ctx) => ({
+    title: ctx.program?.name ?? "Counter",
+    badges: [{ text: ctx.playback.mode.toUpperCase() }],
+    progress: { value: 0.5, label: "50%" },
+    rows: [{ label: "Clicks", value: String(count) }],
+    inputs: [{ id: "q", label: "Note", actionId: "set-note", submitLabel: "Save" }],
+    items: [{ title: "Reset to 0", action: { id: "reset", payload: { value: 0 } } }],
+    actions: [{ id: "inc", label: "Increment", primary: true }],
+    links: [{ label: "Documentation", url: "https://example.com" }],
+    body: ctx.captionText,
+  }),
+  onAction: (actionId, payload) => {
+    if (actionId === "inc") count += 1;
+    if (actionId === "reset") count = (payload as { value: number }).value;
+  },
+});
+```
+
+- Submitting a `PanelInput` calls `onAction(input.actionId, { id: input.id, value }, ctx)`.
+- Clicking a `PanelAction` or a `PanelItem.action` calls `onAction(action.id, action.payload ?? null, ctx)`.
+- `PanelItem.secondaryAction` is a small button at the right end of the row (such as delete next to a memo); clicking it calls `onAction` with its own `id` and `payload` only.
+
+### Commands
+
+```ts
+this.addCommand({
+  id: "copy-title",
+  name: "Copy title",
+  hotkeys: ["mod+shift+c"],
+  callback: (ctx) => {
+    this.app.clipboard.writeText(ctx.program?.name ?? "");
+    this.app.ui.notify("Copied");
+  },
+});
+```
+
+Commands appear in the player's plugin menu, on the plugin's settings page and in the keyboard settings. `hotkeys` are default shortcuts (`mod` is ⌘ on macOS and Ctrl elsewhere); the user can change or remove them.
+
+### Chapter providers
+
+```ts
+this.addChapterProvider({
+  id: "intro",
+  name: "Intro",
+  provide: (media) =>
+    media.durationMs && media.durationMs >= 90_000
+      ? [{ startMs: 0, endMs: 90_000, kind: "main", title: "Intro" }, { startMs: 90_000, kind: "main", title: "Main" }]
+      : [],
+});
+```
+
+`kind` is `"main"`, `"commercial"` or `"marker"`. The answers of all enabled chapter providers are merged and sorted by `startMs`.
+
+### Player events
+
+```ts
+this.registerEvent("capture-saved", (event) => {
+  marin.log("info", "saved capture:", event.path);
+});
+```
+
+| `event.type` | Event fields | Without `program` |
+| --- | --- | --- |
+| `"program-changed"` | `program: ProgramInfo \| null` | `program` becomes `null` |
+| `"enrichment-changed"` | `enrichment: Enrichment` | fields become empty |
+| `"playback-changed"` | `playback: PlaybackState` | `playback.source` becomes `null` |
+| `"recording-started"` | `path: string` | unchanged |
+| `"recording-finished"` | `path: string, durationMs: number \| null` | unchanged |
+| `"capture-saved"` | `path: string, meta: CaptureMeta` | `meta` program fields blanked |
+| `"caption"` | `text: string, pts90k: number \| null` (the 90 kHz PTS of the audio heard while the caption showed) | `text` becomes `""` |
+| `"chapter-changed"` | `chapter: ChapterInfo \| null` | unchanged |
+
+Events are delivered in order on one worker. For periodic work use `this.registerInterval(setInterval(...))`.
+
+## Timers, `fetch` and the event loop
+
+A plugin instance keeps running between calls.
+Its timers and requests run on an event loop: while a call waits on a promise, marin runs the instance's due timers and finished requests until the promise settles; between calls, one host thread wakes the instance when a timer is due or a request finishes.
+
+- `setTimeout`, `setInterval`, `clearTimeout`, `clearInterval` and `queueMicrotask` behave as in browsers. An exception in a timer callback is logged, not thrown.
+- `fetch(input, init)` returns a `Response` (`status`, `ok`, `headers`, `url`, `text()`, `json()`, `arrayBuffer()`, `bytes()`, `clone()`); `Headers`, `Request`, `Response.json()` and `AbortController` / `AbortSignal` (`AbortSignal.timeout(ms)`) are available.
+  - Only `http://` and `https://`, and only hosts in `permissions.hosts`; redirects are not followed; the `Host` header cannot be set; response bodies are read in full, up to 16 MiB; non-2xx statuses resolve normally.
+  - `init.timeoutMs` bounds the whole request (default 10 s, at most 60 s). Requests run on host I/O threads, several at a time.
+- A call's promise that nothing pending can settle (no timer, no request) fails at once with "the returned promise never settled". One that is still waiting when the call's time limit passes fails as a timeout, which restarts the instance.
+- Code between awaits runs under the same time limit; a loop that never yields is stopped there.
+
+Add `"types": ["marin/globals"]` to a tsconfig that compiles without DOM or Node types to get these globals' types (the esbuild template does).
+
+## Host API (`this.app` / `marin`)
+
+### Metadata and logging
+
+| API | Description |
+| --- | --- |
+| `marin.apiVersion` | `2`. |
+| `marin.app` | Frozen `{ version, platform, pid }` (`platform`: `"macos"`, `"windows"`, `"linux"`, ...). |
+| `marin.plugin` | Frozen `{ id, name, version }`. |
+| `marin.log(level, ...args)` | Appends to the plugin's log (200 entries, 4096 bytes per line) and stderr. `level` is `"debug"`, `"info"`, `"warn"` or `"error"`. `console.*` writes there too. |
+
+An error thrown by a `marin.*` helper names the plugin line that called it, such as `boom (at src/util.ts:42:7)`.
+
+### Hashing (`marin.crypto`)
+
+Pure, available everywhere (processors included), no permission. Strings are hashed as UTF-8.
+
+| API | Returns |
+| --- | --- |
+| `marin.crypto.sha256(input)` | The 32-byte digest as a `Uint8Array`. |
+| `marin.crypto.sha256Hex(input)` | 64 lowercase hex digits. |
+| `marin.crypto.sha256Base64(input)` | Padded standard base64. |
+
+### Storage (`marin.storage`)
+
+Requires `permissions.storage`. Stored under `<data dir>/<plugin id>/storage/`. Keys are 1-128 of `[A-Za-z0-9._-]` not starting with `.`; values are at most 1 MiB, written atomically.
+
+`get(key): Uint8Array | null`, `getText(key)`, `getJson<T>(key)`, `set(key, value)`, `setJson(key, value)`, `delete(key): boolean`, `list(prefix?): string[]` (sorted), `clear(): number`.
+
+For one JSON document per plugin, `this.loadData()` / `this.saveData()` need no permission.
+
+### WebSocket (`marin.ws`)
+
+Requires a matching pattern in `permissions.hosts`. `ws://` and `wss://` (rustls). Up to 8 connections per instance, 4 MiB per message. Synchronous and polled:
+
+`connect(url, { headers?, timeoutMs? }?): number`, `send(handle, data)` (a string sends a text frame, bytes a binary frame), `recv(handle, timeoutMs = 0): WsMessage | null` (`{ type: "text", data }`, `{ type: "binary", data }` or `{ type: "close", code, reason }`), `close(handle): boolean`, `isOpen(handle): boolean`.
+
+### Local IPC (`marin.ipc`)
+
+Requires a matching pattern in `permissions.ipc`. Unix domain sockets on macOS/Linux, named pipes on Windows. Up to 8 connections per instance, 1 MiB per read. Synchronous and polled:
+
+`connect(target, { timeoutMs? }?): number`, `write(handle, data): number`, `read(handle, maxBytes = 65536, timeoutMs = 0): Uint8Array | null` (throws when the peer closes), `close(handle)`, `isOpen(handle)`.
+
+Targets resolve in order: `HostConfig::ipc_overrides[target]` (`marin-plugin run --ipc-override <target>=<path>`), the environment variable `MARIN_IPC_OVERRIDE_<TARGET>` (upper case, `-` and `.` as `_`), then built-ins: `"discord-ipc"` probes `discord-ipc-0` to `-9`, `"discord-ipc-N"` connects to that slot.
+
+### Program guide (`marin.guide`)
+
+Requires `permissions.program`. Reads marin's current EPG snapshot (`limit` defaults to 50, at most 1000).
+
+`services(): ServiceInfo[]`, `nowNext(): NowNext[]`, `programs(serviceId, { limit? }?): GuideEntry[]`, `search(query, { limit? }?): GuideEntry[]`.
+
+### UI, clipboard and player
+
+Effects are queued and carried out by the app on its main thread.
+
+- `marin.ui.notify(message, level = "info")` (`permissions.notify`; truncated at 1024 bytes).
+- `marin.ui.saveFile({ suggestedName, content, mime? })` (`permissions.export`; a plain file name of 1-255 characters; at most 16 MiB).
+- `marin.clipboard.writeText(text)` (`permissions.clipboard`; at most 1 MiB).
+- `marin.player` (`permissions.control`): `pause()`, `resume()`, `togglePause()`, `seekMs(ms)`, `seekRelativeMs(deltaMs)`, `nextChapter()`, `prevChapter()`, `nextChannel()`, `prevChannel()`, `tune(serviceId)`, `capture()`, `toggleRecording()`, `refreshChapters()`, `refreshEnrichment()`, `openUrl(url)` (`http://` / `https://` only).
+
+### Globals
+
+Everywhere, processors included: `console`, `TextEncoder` / `TextDecoder` (UTF-8), `atob` / `btoa`, `URL` / `URLSearchParams`, `structuredClone` (plain objects, arrays, `Date`, `RegExp`, `Map`, `Set`, `ArrayBuffer`, `DataView`, typed arrays, `Error`, cycles), `Event` / `EventTarget`, and outside processors the timer and `fetch` globals above.
+
+### Helpers from `"marin"`
+
+`createJsonCache<T>(prefix, ttlSeconds)` (TTL cache on `marin.storage`), `stripAribMarkers`, `foldFullwidth`, `extractSeriesTitle`, `extractEpisode`, `normalizeChannelName`, `formatJstDate(unixSecs, dayBoundaryHour?)`, `parseRfc3339Unix`, `normalizeHostPath`, `bytesToBase64` / `base64ToBytes`, `buildMultipartFormData(parts, boundary?)`, `encodeDiscordIpcFrame` / `decodeDiscordIpcFrame`, plus every type (`PlayerContext`, `ProgramInfo`, `PanelView`, `Frame`, `PluginEvent`, `PluginEventOf<K>`, the `*Spec` types, ...).
+
+## Settings
+
+Settings live in `<data dir>/<plugin id>/settings.json` as a JSON object and reach the plugin as `this.settings`.
+When they are saved (in marin, or with `marin-plugin validate --settings` / `run --settings`), marin validates them against `settingsSchema`:
+
+- Checked keywords: `type` (one type or an array of `"string"`, `"number"`, `"integer"`, `"boolean"`, `"array"`, `"object"`, `"null"`), `enum`, `minimum`, `maximum`, `minLength`, `maxLength`, `items`, `properties`, `required`, `additionalProperties: false`. An optional property set to `null` counts as unset.
+- The settings form in marin uses `title`, `description`, `default`, `format = "password"` (masked), `format = "textarea"`, `format = "file-base64"` (a file picker storing the file as Base64), `enum` with optional `enumNames`, arrays with `items`, and `minimum` / `maximum`.
+
+## Sandbox and limits
+
+- QuickJS heap: 256 MiB per instance; stack: 2 MiB.
+- Time limits: 2 s for processors, enrichers, overlay and panel renders; 30 s for `onload()`, sinks, commands, panel actions, events and chapter providers; 500 ms for `onunload()`; 2 s for timer callbacks and request callbacks run between calls.
+- Up to 256 pending host effects before further effect calls are refused until the app drains them.
+- No filesystem access (`marin.storage` and `loadData`/`saveData` are scoped to the plugin's data folder, `marin.ui.saveFile` hands the file to the app), no processes, environment variables, native code, raw TCP/UDP or Node.js APIs.
 
 ## `marin-plugin` CLI
 
-The `marin-plugin` CLI scaffolds, validates, executes, packages, and installs plugins locally using the same `marin-plugin-host` runtime and sandbox as the app.
-
 ### `init`
 
-Creates a working plugin scaffold that passes `validate` immediately:
-
 ```sh
-marin-plugin init dev.example.my-plugin
-marin-plugin init dev.example.quick --world overlay --single-file
-marin-plugin init dev.example.legacy --world sink --js --out ./plugins
+marin-plugin init dev.example.my-plugin [--template esbuild|minimal] [--out <dir>]
 ```
 
-Options: `--world <processor|enricher|sink|overlay|panel|command|hook|chapter>` (default `panel`), `--single-file`, `--js` (JavaScript instead of TypeScript), `--out <dir>`.
+See [Getting started](#getting-started).
 
 ### `validate`
 
-Parses the manifest, strips TypeScript, starts the module in QuickJS, runs `configure()`, verifies all declared extensions export their required functions, and checks settings against `settings_schema`:
+Loads a plugin folder or `.zip` the way the app does, resolves its imports, starts it (running `onload()`), lists what it registered and checks the settings against `settingsSchema`:
 
 ```sh
-marin-plugin validate ./dev.example.my-plugin
-marin-plugin validate ./sdk/examples/program-toolkit.ts --settings '{"overlay_corner":"bottom-left"}'
+marin-plugin validate ./my-plugin
+marin-plugin validate ./my-plugin --settings '{"greeting":"Hi"}'
 marin-plugin validate ./my-plugin.zip --json
 ```
 
-Options: `--settings <file|json>` (JSON string, `@path`, or file path), `--json`.
-
 ### `run`
 
-Executes one extension in the QuickJS sandbox against mock or file inputs and prints the return value, queued `HostEffect` items, logs, and elapsed duration:
+Starts a plugin and runs one registered extension the way marin calls it, or delivers player events to its callbacks, then prints the result, the effects it queued, its logs and the time taken:
 
 ```sh
-marin-plugin run ./sdk/examples/program-toolkit.ts --ext inspector --input '{"playback":{"mode":"live"}}'
-marin-plugin run ./sdk/examples/program-toolkit.ts --ext inspector --action capture-now --json
-marin-plugin run ./sdk/examples/program-toolkit.ts --ext activity-tracker --event '{"type":"program-changed","program":{"name":"A"}}'
-marin-plugin run ./sdk/examples/program-toolkit.ts --ext activity-tracker --event '{"type":"program-changed","program":{"name":"A"}}' --event '{"type":"program-changed","program":{"name":"B"}}'
+marin-plugin run ./my-plugin --list
+marin-plugin run ./my-plugin --ext copy-title --input '{"program":{"name":"A"}}'
+marin-plugin run ./my-plugin --ext now --action reset --payload '{"n":1}'
+marin-plugin run ./my-plugin --event '{"type":"program-changed","program":{"name":"A"}}' --event '{"type":"caption","text":"x"}'
+marin-plugin run ./my-plugin --ext later --wait 2000
 marin-plugin run ./plugins/lgd-delogo --format yuv420p --size 1920x1080
 ```
 
-Options:
-- `--ext <ext-id>`: target extension ID (optional when the plugin has only one extension).
-- `--settings <file|json>`: settings passed to `configure()`.
-- `--input <file|json>`: `ProgramInfo` (`processor`, `enricher`), `CaptureMeta` (`sink`), `PlayerContext` (`overlay`, `panel`, `command`, `hook`), or `MediaInfo` (`chapter`).
-- `--guide <file|json>`: `GuideSnapshot` served by `marin.guide`.
-- `--event <file|json>`: `PluginEvent` for `hook` extensions. Repeat it to deliver several events, in order, to one live instance, for testing deduplication, backoff or other state kept between events. With one `--event` the output is `{ event }`; with several it is `{ events: [...] }`. Every event must be one the hook subscribes to, and the run stops at the first event that fails, naming it (`event 2 of 3 ("caption"): ...`).
-- `--action <action-id>` and `--payload <json>`: invoke `panel.onAction` before rendering.
-- `--format <yuv420p|rgb8>` and `--size <WxH>`: synthetic frame options for `processor`.
-- `--capture <image-file>`: image file passed to `sink`.
-- `--ipc-override <target>=<path>`: repeatable override mapping an IPC target name to a local socket/pipe path.
-- `--data-dir <dir>`: persist `settings.json` and `storage/` across CLI runs.
-- `--dispose`: run `dispose()` before collecting effects and logs.
-- `--json`: emit `{ ok, world, extension, durationMs, output, effects, logs }`.
+Options: `--list`, `--ext <id>` (optional when the plugin registered one), `--settings`, `--input` (`ProgramInfo` for processors and enrichers, `CaptureMeta` for sinks, `PlayerContext` for overlays, panels, commands and events, `MediaInfo` for chapters), `--guide <GuideSnapshot>`, `--event` (repeatable; delivered in order to one live instance, stopping at the first failure), `--action` / `--payload` (panels), `--format` / `--size` (processors), `--capture <image>` (sinks), `--ipc-override <target>=<path>`, `--data-dir <dir>` (keep settings, storage and `data.json` across runs), `--wait <ms>` (keep timers and requests running before collecting results), `--dispose` (unload before collecting), `--json`.
+
+`<file|json>` arguments take JSON text, `@path` or the path of an existing file.
 
 ### `pack`
 
-Validates a plugin folder or single-file plugin and writes an installable `.zip` archive (excluding hidden files and `node_modules`):
+Validates a plugin folder and writes an installable `.zip` under `<plugin-id>/`.
+A project with a `package.json` is packed as released: `manifest.json`, the built entry file, the settings schema file, `LICENSE*` and `README*` (with a warning when a file under `src/` is newer than the build). Any other folder is packed whole, without hidden files and `node_modules`.
 
 ```sh
-marin-plugin pack ./dev.example.my-plugin
-marin-plugin pack ./sdk/examples/program-toolkit.ts --out ./dist/program-toolkit.zip
+marin-plugin pack ./my-plugin [--out ./dist/my-plugin.zip]
 ```
 
 ### `install-dev`
 
-Validates a plugin and copies it into marin's local `plugins` folder, preserving existing `plugin-data/<id>/` settings and storage:
+Validates a plugin and copies (or with `--link`, links) it into marin's plugins folder, replacing an installed plugin with the same id and keeping its `plugin-data/<id>/` settings and data:
 
 ```sh
-marin-plugin install-dev ./dev.example.my-plugin
-marin-plugin install-dev ./sdk/examples/program-toolkit.ts --dir /custom/plugins
+marin-plugin install-dev ./my-plugin --link
+marin-plugin install-dev ./my-plugin.zip --dir /custom/plugins
 ```
 
-Defaults to `$MARIN_STATE_DIR/plugins` when `MARIN_STATE_DIR` is set, otherwise the platform plugins directory:
+The default folder is `$MARIN_STATE_DIR/plugins` when `MARIN_STATE_DIR` is set, otherwise:
+
 - macOS: `~/Library/Application Support/marin/plugins/`
 - Windows: `%APPDATA%\marin\plugins\`
 - Linux: `${XDG_DATA_HOME:-~/.local/share}/marin/plugins/`
 
 ## Bundled examples
 
-- [`sdk/examples/program-toolkit.ts`](../sdk/examples/program-toolkit.ts): single-file multi-world TypeScript plugin (`overlay`, `panel`, `command`, `hook`) with inline `[settings_schema]`.
-- [`plugins/lgd-delogo`](../plugins/lgd-delogo): `yuv420p` frame processor removing transparent station logos from `.lgd` / `.lgd2` files (`format = "file-base64"`).
-- [`plugins/syobocal-enricher`](../plugins/syobocal-enricher): enricher querying Syoboi Calendar with `marin.storage` caching and offline title fallback.
-- [`plugins/eagle-sink`](../plugins/eagle-sink): sink sending saved captures to Eagle's local HTTP API.
+- [`plugins/syobocal-enricher`](../plugins/syobocal-enricher): an enricher split into `main.js` and `src/match.js`, querying Syoboi Calendar with `fetch` and caching in `marin.storage`, with an offline title fallback.
+- [`plugins/eagle-sink`](../plugins/eagle-sink): a sink posting saved captures to Eagle's local HTTP API.
+- [`plugins/lgd-delogo`](../plugins/lgd-delogo): a `yuv420p` processor removing transparent station logos using `.lgd` / `.lgd2` files (`format = "file-base64"`).
+- [`sdk/examples/program-toolkit`](../sdk/examples/program-toolkit): a TypeScript plugin combining an overlay, a panel with inputs and actions, a command and event callbacks.
 
-`scripts/build-plugins.sh` packages the folder plugins under `plugins/` into `plugins/dist/`.
+`scripts/build-plugins.sh` lays out the folder plugins under `plugins/` as installable folders in `plugins/dist/`.
 
-## Installing, updating, and sharing plugins
+## Installing, updating and sharing
 
 ### Installing in marin
 
-Open **設定 → プラグイン**:
+In **設定 → プラグイン**:
 
-- **URL から追加** accepts:
-  - `owner/repo` or `https://github.com/owner/repo` (default branch)
-  - `https://github.com/owner/repo/tree/<ref>/<path>` (subfolder)
-  - `https://github.com/owner/repo/blob/<ref>/<file>.ts` (single file)
-  - `https://github.com/owner/repo/releases` or `.../releases/tag/<tag>` (downloads a `.zip` release asset, preferring `*plugin*.zip`, or falls back to the release source archive)
-  - Direct `http(s)` URL to a `.zip`, `.js`, or `.ts` file
-- **ファイルから追加...** (or drag-and-drop onto the window) accepts a `.zip` archive. For local folder or single-file development without zipping, use `marin-plugin install-dev` or copy directly into the plugins folder via **フォルダを開く**.
+- **URL から追加** accepts `owner/repo` or `https://github.com/owner/repo` (default branch), `https://github.com/owner/repo/tree/<ref>/<path>` (a folder), `https://github.com/owner/repo/releases` or `.../releases/tag/<tag>` (a `.zip` release asset, preferring `*plugin*.zip`, else the source archive), or a direct `http(s)` link to a `.zip`.
+- **ファイルから追加...** (or dropping a file on the window) accepts a `.zip`. For a local folder, use `marin-plugin install-dev`.
 
-marin stages downloads first (64 MiB download limit, 256 MiB unpacked limit, scanning up to 6 directories deep while skipping dot-folders and `node_modules`) and displays the plugin ID, version, and requested permissions before any code runs. Installed plugins start with their extensions disabled until enabled by the user.
+marin stages downloads first (64 MiB download limit, 256 MiB unpacked, folders searched up to 6 levels deep skipping dot-folders and `node_modules`) and shows each plugin's id, version and permissions before installing. Installed plugins start turned off.
 
 ### Updates and sharing
 
-- Plugins installed from GitHub store provenance in `plugin-data/<id>/source.json` (`github_release`, `github_repo`, `github_tree`, `github_blob`, or `direct`).
-- Update checks compare the remote manifest `version` against the installed version by semver and offer an update only when the remote version is higher. Updating preserves `settings.json` and `storage/`.
-- To publish a plugin, host a single `.ts`/`.js` file or `plugin.toml` folder in a public GitHub repository, or attach a `.zip` created by `marin-plugin pack` to a GitHub Release, and increment `version` on each release.
+- Plugins installed from GitHub remember where they came from (`plugin-data/<id>/source.json`). An update check compares the remote manifest's `version` by semver and offers an update only when it is higher; updating keeps `settings.json`, `data.json` and `storage/`.
+- To publish a plugin, put its folder in a public GitHub repository, or attach a `.zip` made by `marin-plugin pack` to a GitHub Release, and raise `version` with each release.

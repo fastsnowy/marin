@@ -1,0 +1,18 @@
+{
+  "id": "dev.marin.syobocal-enricher",
+  "name": "しょぼいカレンダー",
+  "version": "0.3.0",
+  "minAppVersion": "0.1.0",
+  "description": "しょぼいカレンダーの番組表から作品名・話数・サブタイトルを補完します。",
+  "author": "marin",
+  "license": "MIT",
+  "homepage": "https://cal.syoboi.jp",
+  "settingsSchema": "settings.schema.json",
+  "permissions": {
+    "hosts": [
+      "cal.syoboi.jp"
+    ],
+    "storage": true,
+    "program": true
+  }
+}

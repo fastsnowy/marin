@@ -4,10 +4,10 @@
 //! `MARIN_STATE_DIR` overrides the folder, so check scripts start from a known channel and
 //! default settings, and find plugins in `$MARIN_STATE_DIR/plugins`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use marin_plugin_host::{PipelineConfig, StepRef};
+use marin_plugin_host::{PipelineConfig, PluginId, StepRef};
 use marin_source::{BaseUrl, RecorderKind, ServiceItemId};
 use serde::{Deserialize, Serialize};
 
@@ -199,6 +199,8 @@ pub struct Settings {
     pub keys: BTreeMap<Command, Vec<String>>,
     /// Keyboard shortcuts assigned to installed plugin extensions (`plugin-id/extension-id`).
     pub plugin_keys: BTreeMap<StepRef, Vec<String>>,
+    /// The plugins started at launch. A newly installed plugin is off until turned on.
+    pub enabled_plugins: BTreeSet<PluginId>,
 }
 
 impl Settings {
@@ -307,6 +309,7 @@ impl Default for Settings {
             pipeline: PipelineConfig::default(),
             keys: BTreeMap::new(),
             plugin_keys: BTreeMap::new(),
+            enabled_plugins: BTreeSet::new(),
         }
     }
 }

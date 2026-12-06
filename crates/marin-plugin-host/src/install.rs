@@ -8,7 +8,7 @@
 //!    folder, so they survive an update.
 //!
 //! For local development, plugins can also be placed directly in the plugins folder as
-//! `<plugins dir>/<name>/plugin.toml` or `<plugins dir>/<name>.{js,ts}` and loaded by [`Host`].
+//! `<plugins dir>/<name>/manifest.json` and loaded by [`Host`].
 //! [`Installer::uninstall`] removes any installed plugin by id.
 //!
 //! A plugin installed from a link gets `<data dir>/<id>/source.json` ([`InstallSource`]), which
@@ -34,8 +34,6 @@ const MAX_UNPACKED: u64 = 256 << 20;
 const MAX_ENTRIES: usize = 10_000;
 /// How deep the search for plugins goes below the archive or folder root.
 const MAX_DEPTH: usize = 6;
-/// Largest single-file plugin read while looking for its manifest header.
-const MAX_SCRIPT: u64 = 8 << 20;
 
 #[derive(Debug, Clone)]
 pub struct InstallError(pub String);
@@ -69,8 +67,6 @@ pub enum InstallSourceKind {
     GithubRepo,
     /// `.../tree/<ref>/<path>`.
     GithubTree,
-    /// `.../blob/<ref>/<file>` or `.../raw/<ref>/<file>`.
-    GithubBlob,
     /// A fixed file such as `.../releases/download/...` or `.../archive/...`. Not checked for
     /// updates.
     Direct,
@@ -84,9 +80,9 @@ pub struct InstallSource {
     pub kind: InstallSourceKind,
     pub owner: Option<String>,
     pub repo: Option<String>,
-    /// The branch, tag or commit of a tree or blob link.
+    /// The branch, tag or commit of a tree link.
     pub git_ref: Option<String>,
-    /// The folder of a tree link or the file of a blob link.
+    /// The folder of a tree link.
     pub subpath: Option<String>,
     /// The release the plugin was downloaded from, for a releases link.
     pub release_tag: Option<String>,
@@ -116,8 +112,6 @@ pub struct GithubEndpoints {
     pub api: String,
     /// Branch and tag archives, `https://codeload.github.com`.
     pub codeload: String,
-    /// Single files, `https://raw.githubusercontent.com`.
-    pub raw: String,
 }
 
 impl Default for GithubEndpoints {
@@ -125,24 +119,8 @@ impl Default for GithubEndpoints {
         GithubEndpoints {
             api: "https://api.github.com".into(),
             codeload: "https://codeload.github.com".into(),
-            raw: "https://raw.githubusercontent.com".into(),
         }
     }
-}
-
-/// Whether a file in the plugins folder is loaded as a single-file plugin: `.js`, `.mjs`, `.ts`
-/// or `.mts`, but not a `.d.ts` type declaration.
-pub fn is_single_file_name(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".d.ts") || lower.ends_with(".d.mts") {
-        return false;
-    }
-    [".js", ".mjs", ".ts", ".mts"]
-        .iter()
-        .any(|ext| lower.ends_with(ext))
 }
 
 /// Whether a dropped path is a local plugin archive (`.zip`).
@@ -181,7 +159,6 @@ pub struct StagedPlugin {
     /// The version installed under the same id, when this is an update.
     pub replaces: Option<Installed>,
     path: PathBuf,
-    folder: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -226,7 +203,6 @@ impl Installer {
         self.github = GithubEndpoints {
             api: trim(github.api),
             codeload: trim(github.codeload),
-            raw: trim(github.raw),
         };
         self
     }
@@ -282,8 +258,8 @@ impl Installer {
         self.stage_download(&url, subdir, source)
     }
 
-    /// Downloads `url` into a new staging folder: a zip is unpacked and searched (below
-    /// `subdir` if given), anything else is one plugin file.
+    /// Downloads the zip at `url` into a new staging folder, unpacks it and searches it (below
+    /// `subdir` if given).
     fn stage_download(
         &self,
         url: &str,
@@ -295,7 +271,10 @@ impl Installer {
         staged.origin = Some(source);
         let src = staged.root.join("src");
         std::fs::create_dir_all(&src).map_err(io(&src))?;
-        let search = if is_zip(&bytes) {
+        if !is_zip(&bytes) {
+            return fail(format!("{url} is not a .zip file"));
+        }
+        let search = {
             unzip(&bytes, &src)?;
             let root = single_top_dir(&src)?;
             match subdir {
@@ -308,16 +287,12 @@ impl Installer {
                     dir
                 }
             }
-        } else {
-            let name = file_name_for(url, &bytes)?;
-            std::fs::write(src.join(&name), &bytes).map_err(io(&src))?;
-            src
         };
         self.discover(&mut staged, &search)?;
         Ok(staged)
     }
 
-    /// Removes an installed plugin (folder or single file) by id. When `remove_data` is true,
+    /// Removes an installed plugin folder by id. When `remove_data` is true,
     /// its settings, storage and `source.json` under `data_dir/<id>` are also deleted. Returns
     /// `Ok(true)` if the plugin existed and was removed.
     pub fn uninstall(&self, id: &PluginId, remove_data: bool) -> Result<bool, InstallError> {
@@ -358,17 +333,7 @@ impl Installer {
             .enumerate()
         {
             let id = &plugin.manifest.id;
-            let target = if plugin.folder {
-                self.plugins_dir.join(id.as_str())
-            } else {
-                let ext = plugin
-                    .path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("js")
-                    .to_ascii_lowercase();
-                self.plugins_dir.join(format!("{}.{ext}", id.as_str()))
-            };
+            let target = self.plugins_dir.join(id.as_str());
             let old = installed.get(id.as_str()).map(|i| i.path.clone());
             if target.exists() && old.as_deref() != Some(target.as_path()) {
                 let msg = format!(
@@ -517,16 +482,13 @@ impl Installer {
             return out;
         };
         for path in rd.filter_map(|e| e.ok().map(|e| e.path())) {
-            let text = if path.is_dir() {
-                std::fs::read_to_string(path.join("plugin.toml")).ok()
-            } else if is_single_file_name(&path) {
-                std::fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|s| manifest::extract_manifest_block(&s).map(str::to_owned))
-            } else {
-                None
-            };
-            let Some(table) = text.and_then(|t| t.parse::<toml::Table>().ok()) else {
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(table) = std::fs::read_to_string(path.join(manifest::MANIFEST_FILE))
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            else {
                 continue;
             };
             let Some(id) = table.get("id").and_then(|v| v.as_str()) else {
@@ -610,13 +572,13 @@ impl Installer {
         }
     }
 
-    /// Finds plugin folders (`plugin.toml`) and single-file plugins below `dir`.
+    /// Finds plugin folders (holding `manifest.json`) below `dir`.
     fn discover(&self, staged: &mut Staged, dir: &Path) -> Result<(), InstallError> {
         let installed = self.installed();
         let mut found = Vec::new();
         walk(dir, 0, &mut found);
         found.sort();
-        for (path, folder) in found {
+        for path in found {
             let shown = path
                 .strip_prefix(dir)
                 .unwrap_or(&path)
@@ -627,7 +589,7 @@ impl Installer {
             } else {
                 shown
             };
-            match self.parse_found(&path, folder) {
+            match self.parse_found(&path) {
                 Ok(manifest) => {
                     if staged.plugins.iter().any(|p| p.manifest.id == manifest.id) {
                         staged
@@ -640,31 +602,22 @@ impl Installer {
                         manifest,
                         replaces,
                         path,
-                        folder,
                     });
                 }
                 Err(reason) => staged.problems.push(format!("{shown}: {reason}")),
             }
         }
         if staged.plugins.is_empty() && staged.problems.is_empty() {
-            return fail(
-                "no marin plugin found: no folder with plugin.toml and no .js/.ts file that \
-                 starts with a /* @marin-plugin */ header",
-            );
+            return fail("no marin plugin found: no folder with a manifest.json");
         }
         Ok(())
     }
 
-    fn parse_found(&self, path: &Path, folder: bool) -> Result<Manifest, String> {
-        let manifest = if folder {
-            let text = std::fs::read_to_string(path.join("plugin.toml"))
-                .map_err(|e| format!("plugin.toml: {e}"))?;
-            manifest::parse(&text, path, &self.app_version).map_err(|e| e.to_string())?
-        } else {
-            let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-            manifest::parse_single_file(&text, path, &self.app_version)
-                .map_err(|e| e.to_string())?
-        };
+    fn parse_found(&self, path: &Path) -> Result<Manifest, String> {
+        let text = std::fs::read_to_string(path.join(manifest::MANIFEST_FILE))
+            .map_err(|e| format!("{}: {e}", manifest::MANIFEST_FILE))?;
+        let manifest =
+            manifest::parse(&text, path, &self.app_version).map_err(|e| e.to_string())?;
         let entry = &manifest.entry;
         let source = std::fs::read_to_string(entry).map_err(|e| {
             let shown = entry.strip_prefix(path).unwrap_or(entry);
@@ -743,11 +696,6 @@ fn update_url(source: &InstallSource) -> Option<String> {
                 None => format!("{base}/tree/{r}"),
             })
         }
-        InstallSourceKind::GithubBlob => Some(format!(
-            "{base}/blob/{}/{}",
-            source.git_ref.as_deref()?,
-            source.subpath.as_deref()?
-        )),
         InstallSourceKind::Direct => None,
     }
 }
@@ -806,9 +754,9 @@ fn partial(msg: String, done: &[PluginId]) -> InstallError {
     }
 }
 
-fn walk(dir: &Path, depth: usize, found: &mut Vec<(PathBuf, bool)>) {
-    if dir.join("plugin.toml").is_file() {
-        found.push((dir.to_path_buf(), true));
+fn walk(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) {
+    if dir.join(manifest::MANIFEST_FILE).is_file() {
+        found.push(dir.to_path_buf());
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -821,25 +769,10 @@ fn walk(dir: &Path, depth: usize, found: &mut Vec<(PathBuf, bool)>) {
         let Ok(kind) = entry.file_type() else {
             continue;
         };
-        if kind.is_dir() {
-            if depth < MAX_DEPTH && !name.starts_with('.') && name != "node_modules" {
-                walk(&path, depth + 1, found);
-            }
-        } else if kind.is_file() && is_single_file_name(&path) && has_header(&path) {
-            found.push((path, false));
+        if kind.is_dir() && depth < MAX_DEPTH && !name.starts_with('.') && name != "node_modules" {
+            walk(&path, depth + 1, found);
         }
     }
-}
-
-fn has_header(path: &Path) -> bool {
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut text = String::new();
-    if file.take(MAX_SCRIPT).read_to_string(&mut text).is_err() {
-        return false;
-    }
-    manifest::extract_manifest_block(&text).is_some()
 }
 
 fn is_zip(bytes: &[u8]) -> bool {
@@ -950,26 +883,9 @@ fn move_path(from: &Path, to: &Path) -> Result<(), InstallError> {
     Ok(())
 }
 
-/// A downloaded non-zip is one plugin file; keep its name when it has a plugin extension.
-fn file_name_for(url: &str, bytes: &[u8]) -> Result<String, InstallError> {
-    let last = url::Url::parse(url)
-        .ok()
-        .and_then(|u| u.path_segments()?.next_back().map(str::to_owned))
-        .unwrap_or_default();
-    if is_single_file_name(Path::new(&last)) {
-        return Ok(last);
-    }
-    let text = String::from_utf8_lossy(bytes);
-    if manifest::extract_manifest_block(&text).is_some() {
-        return Ok("plugin.js".to_owned());
-    }
-    fail(format!("{url} is not a .zip, .js or .ts file"))
-}
-
 #[derive(Debug, PartialEq)]
 enum Fetch {
-    /// Download this; a zip is unpacked (and searched below `subdir`), anything else is one
-    /// plugin file.
+    /// Download this zip, unpack it and search it (below `subdir`).
     Direct { url: String, subdir: Option<String> },
     /// Ask the GitHub API for a release.
     GithubRelease { api: String },
@@ -1067,13 +983,10 @@ fn resolve(input: &str, gh: &GithubEndpoints) -> Result<Resolved, InstallError> 
                 source(InstallSourceKind::GithubTree, Some(r), subdir),
             )
         }
-        ["blob" | "raw", r, file @ ..] if !file.is_empty() => {
-            let file = file.join("/");
-            resolved(
-                direct(format!("{}/{owner}/{repo}/{r}/{file}", gh.raw)),
-                source(InstallSourceKind::GithubBlob, Some(r), Some(file)),
-            )
-        }
+        ["blob" | "raw", ..] => fail(format!(
+            "{text}: link to the plugin's folder (.../tree/<branch>/<folder>), the repository \
+             or its releases instead of one file"
+        )),
         ["releases"] | ["releases", "latest"] => resolved(
             api(""),
             source(InstallSourceKind::GithubRelease, None, None),
@@ -1112,7 +1025,7 @@ mod tests {
     }
 
     #[test]
-    fn github_links_resolve_to_archives_raw_files_and_releases() {
+    fn github_links_resolve_to_archives_and_releases() {
         assert_eq!(
             r("https://github.com/o/r"),
             direct("https://codeload.github.com/o/r/zip/HEAD", None)
@@ -1132,10 +1045,7 @@ mod tests {
                 Some("plugins/hud")
             )
         );
-        assert_eq!(
-            r("https://github.com/o/r/blob/main/x/p.ts"),
-            direct("https://raw.githubusercontent.com/o/r/main/x/p.ts", None)
-        );
+        assert!(rejected("https://github.com/o/r/blob/main/x/p.ts"));
         assert_eq!(
             r("https://github.com/o/r/releases"),
             Fetch::GithubRelease {
@@ -1180,12 +1090,7 @@ mod tests {
             Some("https://github.com/o/r/tree/main/plugins/hud")
         );
 
-        let blob = source("https://github.com/o/r/raw/v1/x/p.ts");
-        assert_eq!(blob.kind, InstallSourceKind::GithubBlob);
-        assert_eq!(
-            update_url(&blob).as_deref(),
-            Some("https://github.com/o/r/blob/v1/x/p.ts")
-        );
+        assert!(rejected("https://github.com/o/r/raw/v1/x/p.ts"));
 
         // A pinned tag is checked against the newest release.
         for link in [
@@ -1209,16 +1114,11 @@ mod tests {
         let gh = GithubEndpoints {
             api: "http://127.0.0.1:1/api".into(),
             codeload: "http://127.0.0.1:1/codeload".into(),
-            raw: "http://127.0.0.1:1/raw".into(),
         };
         let r = |s| resolve(s, &gh).unwrap().fetch;
         assert_eq!(
             r("o/r"),
             direct("http://127.0.0.1:1/codeload/o/r/zip/HEAD", None)
-        );
-        assert_eq!(
-            r("https://github.com/o/r/blob/main/p.js"),
-            direct("http://127.0.0.1:1/raw/o/r/main/p.js", None)
         );
         assert_eq!(
             r("https://github.com/o/r/releases"),
@@ -1290,7 +1190,7 @@ mod tests {
         let video = dir.join("recording.ts");
         std::fs::write(&video, [0x47u8, 0x40, 0x00, 0x10, 0xff, 0xfe]).unwrap();
         let plugin = dir.join("p.ts");
-        std::fs::write(&plugin, "/* @marin-plugin\nid = \"a\"\n*/\n").unwrap();
+        std::fs::write(&plugin, "export default class {}\n").unwrap();
         let archive = dir.join("plugins.zip");
         std::fs::write(&archive, b"PK\x03\x04").unwrap();
         assert!(!looks_like_plugin(&video));
@@ -1298,14 +1198,5 @@ mod tests {
         assert!(!looks_like_plugin(&dir));
         assert!(looks_like_plugin(&archive));
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn single_file_names_exclude_type_declarations() {
-        assert!(is_single_file_name(Path::new("p.js")));
-        assert!(is_single_file_name(Path::new("p.TS")));
-        assert!(is_single_file_name(Path::new("p.mjs")));
-        assert!(!is_single_file_name(Path::new("marin-plugin.d.ts")));
-        assert!(!is_single_file_name(Path::new("p.json")));
     }
 }

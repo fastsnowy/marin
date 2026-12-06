@@ -1,4 +1,5 @@
-//! `marin-plugin validate`: load, strip types, start in QuickJS, check extensions and settings.
+//! `marin-plugin validate`: load, start in QuickJS (running `onload()`), list what the plugin
+//! registered and check its settings.
 
 use std::path::Path;
 
@@ -20,13 +21,13 @@ pub const SPEC: Spec = Spec {
 pub const HELP: &str = "\
 marin-plugin validate <path> [--settings <file|json>] [--json]
 
-Loads a plugin folder, a single .js/.ts file or a .zip the way the app does, strips its
-TypeScript, starts it in QuickJS (running configure()), checks every declared extension is
-exported with its world's functions, and checks the settings against settings_schema.
+Loads a plugin folder or a .zip the way the app does, resolves its imports, strips its
+TypeScript, starts it in QuickJS the way enabling it does (constructing its Plugin class and
+running onload()), lists what it registered, and checks the settings against settingsSchema.
 
 Options:
-  --settings <file|json>  Settings to check and configure with (JSON text, @file or a file
-                          path). Without it the plugin is configured with {}.
+  --settings <file|json>  Settings to check and start with (JSON text, @file or a file
+                          path). Without it the plugin starts with {}.
   --json                  Print a machine-readable report.
 ";
 
@@ -97,15 +98,8 @@ fn check_one(loaded: &Loaded, id: &PluginId, settings: Option<&Value>) -> Result
     let effective = host.settings(id)?;
     host.validate_plugin_settings(id, &effective)
         .map_err(|e| format!("{id}: settings: {}", e.join("; ")))?;
-    let started = host.warm(id);
+    loaded.start(id)?;
     let logs = host.logs(id);
-    if let Err(e) = started {
-        let mut msg = format!("{id}: {}", loaded.shown(&e.to_string()));
-        for l in &logs {
-            msg.push_str(&format!("\n  [{}] {}", l.level.as_str(), l.message));
-        }
-        return Err(msg);
-    }
     let p = &m.permissions;
     let list = |v: Vec<String>| Value::from(v);
     Ok(Report {
@@ -119,8 +113,8 @@ fn check_one(loaded: &Loaded, id: &PluginId, settings: Option<&Value>) -> Result
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("ts") || e.eq_ignore_ascii_case("mts")),
-        extensions: m
-            .extensions
+        extensions: host
+            .extensions(id)
             .iter()
             .map(|e| {
                 json!({
@@ -128,7 +122,8 @@ fn check_one(loaded: &Loaded, id: &PluginId, settings: Option<&Value>) -> Result
                     "world": e.world.as_str(),
                     "label": e.label,
                     "description": e.description,
-                    "events": e.events,
+                    "format": e.format.map(|f| f.as_str()),
+                    "hotkeys": e.hotkeys,
                 })
             })
             .collect(),
@@ -168,6 +163,29 @@ fn schema_defaults(schema: Option<&Value>) -> Option<Value> {
     Some(Value::Object(map))
 }
 
+/// `id [world] label (format, hotkeys)` for one registered extension.
+pub fn extension_line(e: &Value) -> String {
+    let mut extra = Vec::new();
+    if let Some(f) = e["format"].as_str() {
+        extra.push(f.to_string());
+    }
+    if let Some(keys) = e["hotkeys"].as_array().filter(|a| !a.is_empty()) {
+        let keys: Vec<&str> = keys.iter().filter_map(Value::as_str).collect();
+        extra.push(keys.join(" "));
+    }
+    format!(
+        "{} [{}] {}{}",
+        e["id"].as_str().unwrap_or_default(),
+        e["world"].as_str().unwrap_or_default(),
+        e["label"].as_str().unwrap_or_default(),
+        if extra.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", extra.join(", "))
+        }
+    )
+}
+
 fn print_report(r: &Report) {
     println!("✓ {} {} ({})", r.id, r.version, r.name);
     if let Some(d) = &r.description {
@@ -178,19 +196,12 @@ fn print_report(r: &Report) {
         r.entry,
         if r.typescript { " (TypeScript)" } else { "" }
     );
-    println!("  extensions:");
+    println!("  registered:");
+    if r.extensions.is_empty() {
+        println!("    (nothing)");
+    }
     for e in &r.extensions {
-        let events = e["events"].as_array().filter(|a| !a.is_empty()).map(|a| {
-            let names: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
-            format!(" events: {}", names.join(", "))
-        });
-        println!(
-            "    - {} [{}] {}{}",
-            e["id"].as_str().unwrap_or_default(),
-            e["world"].as_str().unwrap_or_default(),
-            e["label"].as_str().unwrap_or_default(),
-            events.unwrap_or_default()
-        );
+        println!("    - {}", extension_line(e));
     }
     let p = &r.permissions;
     let names = |k: &str| {

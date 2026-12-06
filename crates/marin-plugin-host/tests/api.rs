@@ -1,7 +1,9 @@
 //! The plugin API as plugins see it: every world, the web helpers, each `marin.*` service
-//! against real local servers, permissions, effects, lifecycle and diagnostics. Plugins here are
-//! single-file `.js` plugins written into a fresh plugins folder per test; their JavaScript
-//! asserts with `eq`, so a failed check comes back as the call's error.
+//! against real local servers, permissions, effects, lifecycle and diagnostics. Most plugins
+//! here are written as one handler object per test (`{ configure, dispose, commands: {...},
+//! ... }`), which [`single`] lays out as a folder plugin whose `Plugin` class registers those
+//! handlers; their JavaScript asserts with `eq`, so a failed check comes back as the call's
+//! error.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -37,12 +39,100 @@ fn hook(id: &str, events: &str) -> String {
     format!("{}events = {events}\n", ext(id, "hook"))
 }
 
-/// A single-file plugin: frontmatter, then [`EQ`], then `js`.
+/// Marks a [`single`] plugin for [`load_with`].
+const HANDLERS: &str = "@@handlers\n";
+
+/// The `main.js` of a [`single`] plugin: registers the handler object of its handlers file
+/// through the `Plugin` API, one registration per declared extension.
+const ADAPTER: &str = r#"import def from "./__HANDLERS__";
+import { Plugin } from "marin";
+const EXTS = __EXTS__;
+const COLL = { processor: "processors", enricher: "enrichers", sink: "sinks", overlay: "overlays",
+  panel: "panels", command: "commands", hook: "hooks", chapter: "chapters" };
+export default class extends Plugin {
+  async onload() {
+    if (def.configure) await def.configure(this.settings);
+    for (const e of EXTS) {
+      const h = (def[COLL[e.world]] ?? {})[e.id];
+      if (!h) throw new Error(`${COLL[e.world]}["${e.id}"] is missing from the handlers`);
+      const id = e.id, name = e.label;
+      switch (e.world) {
+        case "command": this.addCommand({ id, name, callback: (ctx) => h.run(ctx) }); break;
+        case "panel": this.addPanel({ id, name, render: (ctx) => h.render(ctx),
+          onAction: h.onAction ? (a, p, c) => h.onAction(a, p, c) : undefined }); break;
+        case "overlay": this.addOverlay({ id, name, render: (ctx) => h.render(ctx) }); break;
+        case "enricher": this.addEnricher({ id, name, enrich: (p, c) => h.enrich(p, c) }); break;
+        case "sink": this.addSink({ id, name, send: (c, x) => h.send(c, x) }); break;
+        case "chapter": this.addChapterProvider({ id, name, provide: (m, c) => h.provide(m, c) }); break;
+        case "processor": {
+          const f = await h.accepts({ extensionId: id });
+          this.addProcessor({ id, name, format: f.includes("yuv420p") ? "yuv420p" : f[0],
+            process: (fr, c) => h.process(fr, c) });
+          break;
+        }
+        case "hook":
+          for (const ev of e.events) this.registerEvent(ev, (event, ctx) => h.onEvent(event, ctx));
+          break;
+      }
+    }
+  }
+  onSettingsChange(s) { return def.configure?.(s); }
+  onunload() { return def.dispose?.(); }
+}
+"#;
+
+/// A plugin given as `[permissions]` TOML (which may also hold a `[settings_schema]` table),
+/// `[[extension]]` entries and `js` that `export default`s a handler object. [`load_with`]
+/// writes it as a folder plugin named after its file.
 fn single(id: &str, permissions: &str, extensions: &[String], js: &str) -> String {
-    format!(
-        "/* @marin-plugin\nid = \"{id}\"\nname = \"{id}\"\nversion = \"0.1.0\"\napp_min_version = \"0.1.0\"\n\n[permissions]\n{permissions}\n\n{}*/\n{EQ}\n{js}",
-        extensions.concat()
-    )
+    let mut perms: toml::Table = toml::from_str(permissions).unwrap();
+    let schema = perms.remove("settings_schema");
+    let exts: toml::Table = toml::from_str(&extensions.concat()).unwrap();
+    let exts = exts
+        .get("extension")
+        .cloned()
+        .unwrap_or(toml::Value::Array(Vec::new()));
+    let mut manifest = serde_json::json!({
+        "id": id,
+        "name": id,
+        "version": "0.1.0",
+        "minAppVersion": "0.1.0",
+        "permissions": perms,
+    });
+    if let Some(schema) = schema {
+        manifest["settingsSchema"] = serde_json::to_value(schema).unwrap();
+    }
+    let spec = serde_json::json!({
+        "manifest": manifest,
+        "extensions": exts,
+        "js": format!("{EQ}\n{js}"),
+    });
+    format!("{HANDLERS}{spec}")
+}
+
+/// Writes a plugin folder `<plugins>/<name>` holding `manifest.json` and `files`.
+fn plugin_folder(plugins: &Path, name: &str, manifest: &serde_json::Value, files: &[(&str, &str)]) {
+    let dir = plugins.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+    for (rel, text) in files {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+}
+
+/// The line of a [`single`] plugin's handlers file that contains `needle`.
+fn js_line(source: &str, needle: &str) -> usize {
+    let spec: serde_json::Value =
+        serde_json::from_str(source.strip_prefix(HANDLERS).unwrap()).unwrap();
+    spec["js"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .position(|l| l.contains(needle))
+        .unwrap()
+        + 1
 }
 
 fn root(test: &str) -> PathBuf {
@@ -54,6 +144,9 @@ fn root(test: &str) -> PathBuf {
     root
 }
 
+/// Loads `files` (each a [`single`] plugin, named by file) into a fresh plugins folder and
+/// enables every plugin, ignoring start failures (tests that expect one call `warm`). The
+/// handlers go to a file of that name (`crash.js`) in a folder named after it (`crash_js`).
 fn load_with(
     test: &str,
     files: &[(&str, String)],
@@ -61,12 +154,27 @@ fn load_with(
 ) -> (Host, PathBuf) {
     let root = root(test);
     for (name, text) in files {
-        std::fs::write(root.join("plugins").join(name), text).unwrap();
+        let spec: serde_json::Value =
+            serde_json::from_str(text.strip_prefix(HANDLERS).expect("a single() plugin")).unwrap();
+        let folder = name.replace('.', "_");
+        let main = ADAPTER
+            .replace("__EXTS__", &spec["extensions"].to_string())
+            .replace("__HANDLERS__", name);
+        plugin_folder(
+            &root.join("plugins"),
+            &folder,
+            &spec["manifest"],
+            &[("main.js", &main), (name, spec["js"].as_str().unwrap())],
+        );
     }
     let mut config = HostConfig::new(root.join("plugins"), root.join("data"));
     edit(&mut config);
     let (host, errors) = Host::load(config).unwrap();
     assert!(errors.is_empty(), "load errors: {errors:?}");
+    let ids: Vec<PluginId> = host.manifests().map(|m| m.id.clone()).collect();
+    for id in &ids {
+        let _ = host.enable(id);
+    }
     (host, root)
 }
 
@@ -144,9 +252,13 @@ export default {
             ),
         )],
     );
-    let m = host.manifest(&id("dev.test.multi")).unwrap();
+    let worlds: Vec<World> = host
+        .extensions(&id("dev.test.multi"))
+        .iter()
+        .map(|e| e.world)
+        .collect();
     assert_eq!(
-        m.worlds(),
+        worlds,
         [
             World::Enricher,
             World::Overlay,
@@ -195,80 +307,225 @@ export default {
 }
 
 #[test]
-fn a_missing_extension_export_fails_the_load_with_its_name() {
-    let js = r#"export default { commands: { present: { run() {} } } };"#;
-    let (host, _) = load(
-        "missing-export",
+fn a_plugin_must_export_a_plugin_class_and_onload_errors_fail_the_start() {
+    let root = root("plugin-class");
+    let manifest = |id: &str| serde_json::json!({ "id": id, "name": id, "version": "0.1.0", "minAppVersion": "0.1.0" });
+    let plugins = root.join("plugins");
+    plugin_folder(
+        &plugins,
+        "obj",
+        &manifest("dev.test.obj"),
+        &[("main.js", "export default { commands: {} };")],
+    );
+    plugin_folder(
+        &plugins,
+        "none",
+        &manifest("dev.test.none"),
+        &[("main.js", "export const x = 1;")],
+    );
+    plugin_folder(
+        &plugins,
+        "other",
+        &manifest("dev.test.other"),
+        &[("main.js", "export default class { onload() {} }")],
+    );
+    plugin_folder(
+        &plugins,
+        "boom",
+        &manifest("dev.test.boom"),
         &[(
-            "m.js",
+            "main.js",
+            "import { Plugin } from \"marin\";\nexport default class extends Plugin {\n  onload() { this.addCommand({ id: \"c\", name: \"C\", callback() {} }); throw new Error(\"boom\"); }\n}\n",
+        )],
+    );
+    plugin_folder(
+        &plugins,
+        "dup",
+        &manifest("dev.test.dup"),
+        &[(
+            "main.js",
+            "import { Plugin } from \"marin\";\nexport default class extends Plugin {\n  onload() { this.addCommand({ id: \"c\", name: \"C\", callback() {} }); this.addCommand({ id: \"c\", name: \"C\", callback() {} }); }\n}\n",
+        )],
+    );
+    let (host, errors) = Host::load(HostConfig::new(plugins, root.join("data"))).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    for (pid, want) in [
+        ("dev.test.obj", "export default"),
+        ("dev.test.none", "export default"),
+        ("dev.test.other", "extend Plugin"),
+        ("dev.test.boom", "boom (at main.js:3"),
+        ("dev.test.dup", "already registered"),
+    ] {
+        match host.enable(&id(pid)) {
+            Err(CallError::Load(m)) => assert!(m.contains(want), "{pid}: {m}"),
+            other => panic!("{pid}: {other:?}"),
+        }
+        assert!(!host.is_running(&id(pid)), "{pid}");
+        assert!(
+            host.extensions(&id(pid)).is_empty(),
+            "{pid}: a failed start registers nothing"
+        );
+    }
+}
+
+#[test]
+fn registrations_follow_onload_unregister_and_onunload() {
+    let root = root("registry");
+    let js = r#"import { Plugin } from "marin";
+export default class extends Plugin {
+  onload() {
+    this.cmd = this.addCommand({ id: "a", name: "A", hotkeys: ["mod+k"], callback: () => this.cmd.unregister() });
+    this.addProcessor({ id: "p", name: "P", format: "rgb8", process() {} });
+    this.addCommand({ id: "late", name: "Late", callback: () => {
+      setTimeout(() => this.addCommand({ id: "added", name: "Added", callback() {} }), 0);
+    } });
+    this.registerInterval(setInterval(() => {}, 1000));
+    this.register(() => this.saveData({ unloaded: true }));
+  }
+  onunload() { marin.ui.notify("bye"); }
+}
+"#;
+    plugin_folder(
+        &root.join("plugins"),
+        "reg",
+        &serde_json::json!({ "id": "dev.test.reg", "name": "Reg", "version": "0.1.0",
+                             "minAppVersion": "0.1.0", "permissions": { "notify": true } }),
+        &[("main.js", js)],
+    );
+    let (host, errors) =
+        Host::load(HostConfig::new(root.join("plugins"), root.join("data"))).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    let pid = id("dev.test.reg");
+    assert!(
+        host.extensions(&pid).is_empty(),
+        "nothing runs before enable"
+    );
+    let g0 = host.generation();
+    host.enable(&pid).unwrap();
+    assert!(host.generation() > g0);
+    let exts = host.extensions(&pid);
+    let ids: Vec<&str> = exts.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, ["a", "p", "late"]);
+    assert_eq!(exts[0].hotkeys, ["mod+k"]);
+    assert_eq!(
+        exts[1].format,
+        Some(marin_plugin_host::types::PixelFormat::Rgb8)
+    );
+    run_ok(&host, "dev.test.reg/a");
+    assert!(
+        host.extension(&step("dev.test.reg/a")).is_none(),
+        "unregistered itself"
+    );
+    run_ok(&host, "dev.test.reg/late");
+    let start = Instant::now();
+    while host.extension(&step("dev.test.reg/added")).is_none() {
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "the timer registered nothing"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    host.disable(&pid);
+    assert!(host.extensions(&pid).is_empty());
+    assert!(!host.is_enabled(&pid));
+    assert!(
+        matches!(&host.drain_effects()[..], [HostEffect::Notify { message, .. }] if message == "bye")
+    );
+    let data = std::fs::read_to_string(root.join("data/dev.test.reg/data.json")).unwrap();
+    assert_eq!(data, r#"{"unloaded":true}"#);
+}
+
+#[test]
+fn a_crashed_plugin_restarts_and_three_crashes_stop_it() {
+    let js = r#"
+export default {
+  commands: {
+    spin: { run() { for (;;) {} } },
+    ok: { run() {} },
+  },
+};
+"#;
+    let (host, _) = load_with(
+        "crash-restart",
+        &[(
+            "c.js",
             single(
-                "dev.test.missing",
+                "dev.test.crash",
                 "",
-                &[ext("present", "command"), ext("absent", "command")],
+                &[ext("spin", "command"), ext("ok", "command")],
                 js,
             ),
         )],
+        |c| c.limits.sink_time = Duration::from_millis(100),
     );
-    match host.warm(&id("dev.test.missing")) {
-        Err(CallError::Load(m)) => assert!(m.contains("absent"), "{m}"),
-        other => panic!("{other:?}"),
-    }
-    let (host, _) = load(
-        "no-default",
-        &[(
-            "m.js",
-            single(
-                "dev.test.nodefault",
-                "",
-                &[ext("c", "command")],
-                "export const x = 1;",
-            ),
-        )],
+    let pid = id("dev.test.crash");
+    assert!(matches!(
+        host.run_command(&step("dev.test.crash/spin"), &ctx()),
+        Err(CallError::Timeout)
+    ));
+    assert!(!host.is_running(&pid));
+    // A call restarts it at once.
+    run_ok(&host, "dev.test.crash/ok");
+    assert!(host.is_running(&pid));
+    assert!(
+        host.run_command(&step("dev.test.crash/spin"), &ctx())
+            .is_err()
     );
-    match host.warm(&id("dev.test.nodefault")) {
-        Err(CallError::Load(m)) => assert!(m.contains("export default"), "{m}"),
-        other => panic!("{other:?}"),
-    }
+    assert!(
+        host.run_command(&step("dev.test.crash/spin"), &ctx())
+            .is_err()
+    );
+    // Third crash within a minute: it stays stopped until enabled again.
+    assert!(
+        host.run_command(&step("dev.test.crash/ok"), &ctx())
+            .is_err()
+    );
+    assert!(!host.is_running(&pid));
+    assert!(
+        host.logs(&pid)
+            .iter()
+            .any(|l| l.message.contains("stopped after crashing 3 times"))
+    );
+    host.enable(&pid).unwrap();
+    run_ok(&host, "dev.test.crash/ok");
 }
 
 #[test]
 fn settings_are_checked_against_the_schema_file_and_an_inline_schema() {
     let root = root("settings-schema");
-    let folder = root.join("plugins/folder");
-    std::fs::create_dir_all(&folder).unwrap();
-    std::fs::write(
-        folder.join("plugin.toml"),
-        r#"id = "dev.test.folder"
-name = "Folder"
-version = "0.1.0"
-app_min_version = "0.1.0"
-settings_schema = "settings.schema.json"
-
-[[extension]]
-id = "c"
-world = "command"
-label = "C"
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-        folder.join("settings.schema.json"),
-        r#"{ "type": "object", "additionalProperties": false,
-             "properties": { "n": { "type": "integer", "maximum": 5 } } }"#,
-    )
-    .unwrap();
-    std::fs::write(
-        folder.join("main.js"),
-        "export default { commands: { c: { run() {} } } };",
-    )
-    .unwrap();
-    let inline = format!(
-        "/* @marin-plugin\nid = \"dev.test.inline\"\nname = \"Inline\"\nversion = \"0.1.0\"\napp_min_version = \"0.1.0\"\n\n[settings_schema]\ntype = \"object\"\nrequired = [\"mode\"]\n[settings_schema.properties.mode]\ntype = \"string\"\nenum = [\"fast\", \"slow\"]\n\n{}*/\n{EQ}\nlet mode;\nexport default {{ configure(s) {{ mode = s.mode; }}, commands: {{ c: {{ run() {{ eq(mode, \"slow\", \"mode\"); }} }} }} }};\n",
-        ext("c", "command")
+    let plugins = root.join("plugins");
+    plugin_folder(
+        &plugins,
+        "folder",
+        &serde_json::json!({ "id": "dev.test.folder", "name": "Folder", "version": "0.1.0",
+                             "minAppVersion": "0.1.0", "settingsSchema": "settings.schema.json" }),
+        &[
+            (
+                "settings.schema.json",
+                r#"{ "type": "object", "additionalProperties": false,
+                     "properties": { "n": { "type": "integer", "maximum": 5 } } }"#,
+            ),
+            (
+                "main.js",
+                "import { Plugin } from \"marin\";\nexport default class extends Plugin {}\n",
+            ),
+        ],
     );
-    std::fs::write(root.join("plugins/inline.js"), inline).unwrap();
-    let (host, errors) =
-        Host::load(HostConfig::new(root.join("plugins"), root.join("data"))).unwrap();
+    plugin_folder(
+        &plugins,
+        "inline",
+        &serde_json::json!({ "id": "dev.test.inline", "name": "Inline", "version": "0.1.0",
+                             "minAppVersion": "0.1.0",
+                             "settingsSchema": { "type": "object", "required": ["mode"],
+                               "properties": { "mode": { "type": "string", "enum": ["fast", "slow"] } } } }),
+        &[(
+            "main.js",
+            &format!(
+                "{EQ}\nimport {{ Plugin }} from \"marin\";\nlet changes = 0;\nexport default class extends Plugin {{\n  onload() {{ this.addCommand({{ id: \"c\", name: \"C\", callback: () => {{ eq([this.settings.mode, changes], [\"slow\", 1], \"mode\"); }} }}); }}\n  onSettingsChange(s) {{ changes += 1; eq(s, this.settings, \"settings\"); }}\n}}\n"
+            ),
+        )],
+    );
+    let (host, errors) = Host::load(HostConfig::new(plugins, root.join("data"))).unwrap();
     assert!(errors.is_empty(), "{errors:?}");
 
     let folder_id = id("dev.test.folder");
@@ -282,6 +539,7 @@ label = "C"
         .unwrap();
 
     let inline_id = id("dev.test.inline");
+    host.enable(&inline_id).unwrap();
     let schema = host.manifest(&inline_id).unwrap().settings_schema.clone();
     assert_eq!(schema.unwrap()["required"], serde_json::json!(["mode"]));
     let errors = host
@@ -395,7 +653,7 @@ function check() {
 
   eq(new TextDecoder().decode(new TextEncoder().encode("マリン")), "マリン", "utf-8");
   eq(atob(btoa("hi")), "hi", "base64");
-  eq([marin.apiVersion, marin.plugin.id, marin.plugin.version], [1, "dev.test.web", "0.1.0"], "marin");
+  eq([marin.apiVersion, marin.plugin.id, marin.plugin.version], [2, "dev.test.web", "0.1.0"], "marin");
   eq([typeof marin.app.version, typeof marin.app.platform, typeof marin.app.pid],
      ["string", "string", "number"], "app");
   console.info("web helpers ok");
@@ -489,7 +747,7 @@ fn echo_server() -> (u16, Arc<Mutex<Vec<String>>>) {
 }
 
 #[test]
-fn http_supports_query_json_ok_raw_headers_and_shorthands() {
+fn fetch_sends_headers_and_bodies_and_reads_responses() {
     let (port, lines) = echo_server();
     let js = r#"
 let base;
@@ -497,29 +755,33 @@ export default {
   configure(s) { base = `http://127.0.0.1:${s.port}`; },
   commands: {
     http: {
-      run() {
-        const g = marin.http.get(`${base}/echo?x=1`, {
-          query: { q: "a b", list: [1, 2], skip: null },
-          headers: { "x-test": "yes" },
-        });
+      async run() {
+        const u = new URL(`${base}/echo?x=1`);
+        u.searchParams.append("q", "a b");
+        const g = await fetch(u, { headers: { "x-test": "yes" } });
         eq([g.status, g.ok], [200, true], "get status");
-        const e = g.json();
-        eq([e.method, e.target, e.headers["x-test"]], ["GET", "/echo?x=1&q=a+b&list=1&list=2", "yes"], "get echo");
-        eq(g.headers["x-multi"], "a, b", "merged headers");
-        eq(g.rawHeaders.filter(([k]) => k.toLowerCase() === "x-multi").map(([, v]) => v), ["a", "b"], "raw headers");
+        const e = await g.json();
+        eq([e.method, e.target, e.headers["x-test"]], ["GET", "/echo?x=1&q=a+b", "yes"], "get echo");
+        eq(g.headers.get("x-multi"), "a, b", "merged headers");
 
-        const p = marin.http.post(`${base}/items`, { json: { n: 1 } });
+        const p = await fetch(`${base}/items`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ n: 1 }),
+        });
         eq([p.status, p.ok], [201, true], "post status");
-        const pe = p.json();
+        const pe = await p.json();
         eq([pe.method, JSON.parse(pe.body), pe.headers["content-type"]],
-           ["POST", { n: 1 }, "application/json; charset=utf-8"], "post echo");
+           ["POST", { n: 1 }, "application/json"], "post echo");
 
-        eq(marin.http.put(`${base}/m`, { body: "x" }).json().method, "PUT", "put");
-        eq(marin.http.patch(`${base}/m`, { body: new Uint8Array([65]) }).json().body, "A", "patch");
-        eq(marin.http.delete(`${base}/m`).json().method, "DELETE", "delete");
-
-        const miss = marin.http.request({ url: `${base}/missing`, timeoutMs: 2000 });
-        eq([miss.status, miss.ok, miss.json().target], [404, false, "/missing"], "404");
+        eq((await (await fetch(`${base}/m`, { method: "PUT", body: "x" })).json()).method, "PUT", "put");
+        eq((await (await fetch(`${base}/m`, { method: "PATCH", body: new Uint8Array([65]) })).json()).body, "A", "patch");
+        const [d1, d2] = await Promise.all([
+          fetch(`${base}/m`, { method: "DELETE" }).then((r) => r.json()),
+          fetch(`${base}/missing`, { timeoutMs: 2000 }),
+        ]);
+        eq(d1.method, "DELETE", "delete");
+        eq([d2.status, d2.ok, (await d2.json()).target], [404, false, "/missing"], "404");
       },
     },
   },
@@ -542,7 +804,177 @@ export default {
     run_ok(&host, "dev.test.http/http");
     let lines = lines.lock().unwrap();
     assert_eq!(lines.len(), 6, "{lines:?}");
-    assert_eq!(lines[0], "GET /echo?x=1&q=a+b&list=1&list=2 HTTP/1.1");
+    assert_eq!(lines[0], "GET /echo?x=1&q=a+b HTTP/1.1");
+}
+
+#[test]
+fn fetch_to_an_unlisted_host_is_denied_and_abort_rejects() {
+    let (port, _) = echo_server();
+    let js = r#"
+let base;
+export default {
+  configure(s) { base = `http://127.0.0.1:${s.port}`; },
+  commands: {
+    denied: { async run() { await fetch("http://example.invalid/"); } },
+    abort: {
+      async run() {
+        const c = new AbortController();
+        const p = fetch(`${base}/slow`, { signal: c.signal });
+        c.abort();
+        try { await p; throw new Error("not aborted"); }
+        catch (e) { eq(e.name, "AbortError", "abort error"); }
+        try { await fetch(`${base}/x`, { signal: AbortSignal.abort() }); throw new Error("not aborted"); }
+        catch (e) { eq(e.name, "AbortError", "pre-aborted"); }
+      },
+    },
+  },
+};
+"#;
+    let (host, _) = load(
+        "fetch-denied",
+        &[(
+            "f.js",
+            single(
+                "dev.test.fetchdeny",
+                "hosts = [\"127.0.0.1\"]",
+                &[ext("denied", "command"), ext("abort", "command")],
+                js,
+            ),
+        )],
+    );
+    host.set_settings(
+        &id("dev.test.fetchdeny"),
+        serde_json::json!({ "port": port }),
+    )
+    .unwrap();
+    match host.run_command(&step("dev.test.fetchdeny/denied"), &ctx()) {
+        Err(CallError::Denied(m)) => assert!(m.contains("example.invalid"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    run_ok(&host, "dev.test.fetchdeny/abort");
+}
+
+#[test]
+fn timers_run_in_order_inside_a_call_and_between_calls() {
+    let js = r#"
+let ticks = 0;
+let handle = null;
+export default {
+  commands: {
+    order: {
+      async run() {
+        const seen = [];
+        setTimeout(() => seen.push("t20"), 20);
+        setTimeout(() => seen.push("t0"), 0);
+        const cleared = setTimeout(() => seen.push("cleared"), 5);
+        clearTimeout(cleared);
+        queueMicrotask(() => seen.push("micro"));
+        await new Promise((r) => setTimeout(r, 40));
+        eq(seen, ["micro", "t0", "t20"], "order");
+      },
+    },
+    start: { run() { handle = setInterval(() => { ticks += 1; }, 10); } },
+    stop: { run() { clearInterval(handle); marin.ui.notify(String(ticks)); } },
+  },
+};
+"#;
+    let (host, _) = load(
+        "timers",
+        &[(
+            "t.js",
+            single(
+                "dev.test.timers",
+                "notify = true",
+                &[
+                    ext("order", "command"),
+                    ext("start", "command"),
+                    ext("stop", "command"),
+                ],
+                js,
+            ),
+        )],
+    );
+    run_ok(&host, "dev.test.timers/order");
+    run_ok(&host, "dev.test.timers/start");
+    std::thread::sleep(Duration::from_millis(200));
+    run_ok(&host, "dev.test.timers/stop");
+    let ticks: u32 = match &host.drain_effects()[..] {
+        [HostEffect::Notify { message, .. }] => message.parse().unwrap(),
+        other => panic!("{other:?}"),
+    };
+    assert!(ticks >= 5, "the interval ran {ticks} times between calls");
+}
+
+#[test]
+fn a_promise_nothing_can_settle_fails_fast_and_a_slow_one_hits_the_deadline() {
+    let js = r#"
+export default {
+  commands: {
+    never: { run() { return new Promise(() => {}); } },
+    slow: { run() { return new Promise((r) => setTimeout(r, 60_000)); } },
+  },
+};
+"#;
+    let (host, _) = load_with(
+        "unsettled",
+        &[(
+            "u.js",
+            single(
+                "dev.test.unsettled",
+                "",
+                &[ext("never", "command"), ext("slow", "command")],
+                js,
+            ),
+        )],
+        |c| c.limits.sink_time = Duration::from_millis(300),
+    );
+    let start = Instant::now();
+    match host.run_command(&step("dev.test.unsettled/never"), &ctx()) {
+        Err(e) => assert!(e.to_string().contains("never settled"), "{e}"),
+        Ok(()) => panic!("settled"),
+    }
+    assert!(start.elapsed() < Duration::from_millis(200));
+    let start = Instant::now();
+    match host.run_command(&step("dev.test.unsettled/slow"), &ctx()) {
+        Err(CallError::Timeout) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn a_timer_that_spins_is_cut_off_and_the_plugin_recovers() {
+    let js = r#"
+export default {
+  commands: {
+    spin: { run() { setTimeout(() => { for (;;) {} }, 0); } },
+    ok: { run() {} },
+  },
+};
+"#;
+    let (host, _) = load_with(
+        "timer-spin",
+        &[(
+            "s.js",
+            single(
+                "dev.test.spin",
+                "",
+                &[ext("spin", "command"), ext("ok", "command")],
+                js,
+            ),
+        )],
+        |c| c.limits.call_time = Duration::from_millis(200),
+    );
+    run_ok(&host, "dev.test.spin/spin");
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(
+        host.logs(&id("dev.test.spin"))
+            .iter()
+            .any(|l| l.message.contains("timer")),
+        "{:?}",
+        host.logs(&id("dev.test.spin"))
+    );
+    run_ok(&host, "dev.test.spin/ok");
 }
 
 #[cfg(unix)]
@@ -938,7 +1370,7 @@ export default {
                     "dev.test.hooks",
                     "storage = true\nprogram = true",
                     &[
-                        hook("ticks", "[\"tick\"]"),
+                        hook("ticks", "[\"recording-started\"]"),
                         hook("programs", "[\"program-changed\", \"caption\"]"),
                     ],
                     js,
@@ -955,25 +1387,23 @@ export default {
             ),
         ],
     );
-    let steps = [
-        step("dev.test.hooks/ticks"),
-        step("dev.test.hooks/programs"),
-        step("dev.test.blindhook/h"),
-    ];
-    let failures = host.dispatch_event(&steps, &PluginEvent::Tick { now_ms: 5 }, &ctx());
+    let started = PluginEvent::RecordingStarted {
+        path: "/r.ts".into(),
+    };
+    let failures = host.dispatch_event(&started, &ctx());
     assert!(failures.is_empty(), "{failures:?}");
     let event = PluginEvent::ProgramChanged {
         program: Some(program("新番組")),
     };
-    let failures = host.dispatch_event(&steps, &event, &ctx());
+    let failures = host.dispatch_event(&event, &ctx());
     assert!(failures.is_empty(), "{failures:?}");
     assert_eq!(
         stored(&root, "dev.test.hooks", "ticks"),
-        Some(serde_json::json!([{ "type": "tick", "nowMs": 5 }]))
+        Some(serde_json::json!([{ "type": "recording-started", "path": "/r.ts" }]))
     );
     assert_eq!(
         stored(&root, "dev.test.hooks", "programs"),
-        Some(serde_json::json!([["新番組", "programs"]]))
+        Some(serde_json::json!([["新番組", ""]]))
     );
     assert_eq!(
         stored(&root, "dev.test.blindhook", "seen"),
@@ -1126,9 +1556,10 @@ export default {
 }
 
 #[test]
-fn dispose_runs_on_settings_changes_explicit_disposal_and_host_drop() {
+fn onunload_runs_on_disposal_and_host_drop_but_not_on_settings_changes() {
     let js = r#"
 export default {
+  configure(s) { marin.storage.setJson("configured", s); },
   dispose() {
     const n = marin.storage.getJson("disposed") ?? 0;
     marin.storage.setJson("disposed", n + 1);
@@ -1150,18 +1581,24 @@ export default {
     );
     let count = || stored(&root, "dev.test.dispose", "disposed");
     let pid = id("dev.test.dispose");
-    host.dispose_plugin(&pid);
-    assert_eq!(count(), None, "nothing live, nothing to dispose");
-    run_ok(&host, "dev.test.dispose/c");
     host.set_settings(&pid, serde_json::json!({ "a": 1 }))
         .unwrap();
-    assert_eq!(count(), Some(serde_json::json!(1)));
-    run_ok(&host, "dev.test.dispose/c");
+    assert_eq!(count(), None, "a settings change keeps the instance");
+    assert_eq!(
+        stored(&root, "dev.test.dispose", "configured"),
+        Some(serde_json::json!({ "a": 1 }))
+    );
     host.dispose_plugin(&pid);
-    assert_eq!(count(), Some(serde_json::json!(2)));
+    assert_eq!(count(), Some(serde_json::json!(1)));
+    host.dispose_plugin(&pid);
+    assert_eq!(
+        count(),
+        Some(serde_json::json!(1)),
+        "nothing live, nothing to unload"
+    );
     run_ok(&host, "dev.test.dispose/c");
     drop(host);
-    assert_eq!(count(), Some(serde_json::json!(3)));
+    assert_eq!(count(), Some(serde_json::json!(2)));
 }
 
 #[test]
@@ -1185,11 +1622,7 @@ export default {
         &[ext("boom", "command"), ext("chatty", "command")],
         js,
     );
-    let line = source
-        .lines()
-        .position(|l| l.contains("throw new Error(\"boom\")"))
-        .unwrap()
-        + 1;
+    let line = js_line(&source, "throw new Error(\"boom\")");
     let (host, _) = load("crash", &[("crash.js", source)]);
     let pid = id("dev.test.crash");
     match host.run_command(&step("dev.test.crash/boom"), &ctx()) {
@@ -1205,7 +1638,7 @@ export default {
     assert_eq!(logs[0].message, r#"before boom {"n":1}"#);
     assert_eq!(logs[1].level, LogLevel::Error);
     assert!(
-        logs[1].message.contains("commands.boom.run"),
+        logs[1].message.contains("command boom: run"),
         "{}",
         logs[1].message
     );
@@ -1359,7 +1792,7 @@ export default {
         &[ext("json", "command"), ext("hash", "command")],
         ts,
     );
-    let line_of = |needle: &str| source.lines().position(|l| l.contains(needle)).unwrap() + 1;
+    let line_of = |needle: &str| js_line(&source, needle);
     let (json_line, hash_line) = (
         line_of("marin.storage.setJson(\"note\""),
         line_of("marin.crypto.sha256(7"),
@@ -1413,8 +1846,7 @@ export default {
         text: "こんにちは".into(),
         pts90k: Some(123_456),
     };
-    let steps = [step("dev.test.capsees/h"), step("dev.test.capblind/h")];
-    let failures = host.dispatch_event(&steps, &event, &pc);
+    let failures = host.dispatch_event(&event, &pc);
     assert!(failures.is_empty(), "{failures:?}");
     assert_eq!(
         stored(&root, "dev.test.capsees", "seen"),
@@ -1477,18 +1909,17 @@ export default {
 }
 
 #[test]
-fn typescript_and_js_plugins_import_builtin_marin_plugin_sdk_without_bundling() {
+fn typescript_and_js_plugins_import_the_builtin_marin_module_without_bundling() {
     let ts = r#"
 import {
   DiscordIpcOpcode,
   buildMultipartFormData,
   createJsonCache,
   decodeDiscordIpcFrame,
-  definePlugin,
   encodeDiscordIpcFrame,
   stripAribMarkers,
   type PlayerContext,
-} from "marin-plugin-sdk";
+} from "marin";
 
 interface Settings {
   prefix?: string;
@@ -1496,7 +1927,7 @@ interface Settings {
 
 const cache = createJsonCache<string>("sdk", 300);
 
-export default definePlugin<Settings>({
+export default ({
   commands: {
     check: {
       run(_ctx: PlayerContext) {
@@ -1525,9 +1956,9 @@ export default definePlugin<Settings>({
 });
 "#;
     let js = r#"
-import { definePlugin, foldFullwidth } from "marin-plugin-sdk";
+import { foldFullwidth } from "marin";
 
-export default definePlugin({
+export default ({
   commands: {
     check: {
       run() {
@@ -1562,11 +1993,11 @@ export default definePlugin({
 #[test]
 fn processor_plugin_uses_sdk_helpers_and_denies_storage_cache() {
     let pure_proc_ts = r#"
-import { bytesToBase64, definePlugin, defineProcessor } from "marin-plugin-sdk";
+import { bytesToBase64 } from "marin";
 
-export default definePlugin({
+export default ({
   processors: {
-    p: defineProcessor({
+    p: ({
       accepts: () => ["rgb8"],
       process(frame) {
         const encoded = bytesToBase64(new Uint8Array([1, 2, 3]));
@@ -1578,11 +2009,11 @@ export default definePlugin({
 });
 "#;
     let denied_proc_ts = r#"
-import { createJsonCache, definePlugin } from "marin-plugin-sdk";
+import { createJsonCache } from "marin";
 
 const cache = createJsonCache<number>("proc", 60);
 
-export default definePlugin({
+export default ({
   processors: {
     p: {
       accepts: () => ["rgb8"],
@@ -1640,40 +2071,413 @@ export default definePlugin({
 }
 
 #[test]
-fn unsupported_imports_fail_load_with_marin_plugin_sdk_message() {
+fn bare_imports_fail_load_with_a_bundling_hint() {
     let (host, _) = load(
         "bad-imports",
-        &[
-            (
-                "npm.ts",
-                single(
-                    "dev.test.badnpm",
-                    "",
-                    &[ext("c", "command")],
-                    r#"import x from "left-pad"; export default { commands: { c: { run() { void x; } } } };"#,
-                ),
+        &[(
+            "npm.ts",
+            single(
+                "dev.test.badnpm",
+                "",
+                &[ext("c", "command")],
+                r#"import x from "left-pad"; export default { commands: { c: { run() { void x; } } } };"#,
             ),
-            (
-                "rel.js",
-                single(
-                    "dev.test.badrel",
-                    "",
-                    &[ext("c", "command")],
-                    r#"import x from "./other.js"; export default { commands: { c: { run() { void x; } } } };"#,
-                ),
-            ),
-        ],
+        )],
     );
-    for (plugin_id, bad_spec) in [
-        ("dev.test.badnpm", "left-pad"),
-        ("dev.test.badrel", "./other.js"),
+    match host.warm(&id("dev.test.badnpm")) {
+        Err(CallError::Load(m)) => {
+            assert!(m.contains("left-pad"), "{m}");
+            assert!(m.contains("esbuild"), "{m}");
+        }
+        other => panic!("expected CallError::Load, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_folder_plugin_imports_its_own_modules() {
+    let root = root("relative-imports");
+    let dir = root.join("plugins").join("multi");
+    let write = |rel: &str, text: &str| {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    };
+    write(
+        "manifest.json",
+        r#"{"id": "dev.test.multi", "name": "m", "version": "0.1.0", "minAppVersion": "0.1.0",
+            "main": "main.ts", "permissions": {"notify": true}}"#,
+    );
+    write(
+        "main.ts",
+        "import { greet } from \"./src/greet\";\nimport data from \"./data.json\";\nimport { Plugin, foldFullwidth } from \"marin\";\nexport default class extends Plugin {\n  onload(): void { this.addCommand({ id: \"c\", name: \"C\", callback: async () => { const m = await import(\"./src/late.js\"); marin.ui.notify(greet(data.name) + m.late + foldFullwidth(\"\\uff21\")); } }); }\n}\n",
+    );
+    write(
+        "src/greet.ts",
+        "import { suffix } from \"./util/index\";\nexport function greet(n: string): string { return `hi ${n}${suffix}`; }\n",
+    );
+    write(
+        "src/util/index.ts",
+        "export const suffix: string = \"!\";\n",
+    );
+    write("src/late.js", "export const late = \"+late\";\n");
+    write("data.json", "{\"name\": \"marin\"}");
+    let (host, errors) = Host::load(HostConfig {
+        app_version: semver::Version::new(0, 1, 0),
+        ..HostConfig::new(root.join("plugins"), root.join("data"))
+    })
+    .unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    host.enable(&id("dev.test.multi")).unwrap();
+    host.run_command(&step("dev.test.multi/c"), &PlayerContext::default())
+        .unwrap();
+    let effects = host.drain_effects();
+    assert!(
+        matches!(&effects[..], [HostEffect::Notify { message, .. }] if message == "hi marin!+lateA"),
+        "{effects:?}"
+    );
+}
+
+#[test]
+fn a_changed_module_is_noticed_and_reloading_runs_the_new_code() {
+    let root = root("dev-reload");
+    let main = |n: u32| {
+        format!(
+            "import {{ Plugin }} from \"marin\";\nimport {{ n }} from \"./src/n.js\";\nexport default class extends Plugin {{ onload() {{ this.addCommand({{ id: \"c{n}\", name: \"C\", callback: () => marin.ui.notify(String(n)) }}); }} }}\n"
+        )
+    };
+    plugin_folder(
+        &root.join("plugins"),
+        "dev",
+        &serde_json::json!({ "id": "dev.test.dev", "name": "Dev", "version": "0.1.0",
+                             "minAppVersion": "0.1.0", "permissions": { "notify": true } }),
+        &[("main.js", &main(1)), ("src/n.js", "export const n = 1;\n")],
+    );
+    let (host, errors) =
+        Host::load(HostConfig::new(root.join("plugins"), root.join("data"))).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    let pid = id("dev.test.dev");
+    host.enable(&pid).unwrap();
+    assert!(!host.sources_changed(&pid));
+    // A change to an imported module, with a different size so it shows even on coarse clocks.
+    std::fs::write(
+        root.join("plugins/dev/src/n.js"),
+        "export const n = 22; // changed\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("plugins/dev/main.js"), main(2)).unwrap();
+    assert!(host.sources_changed(&pid));
+    host.reload_plugin(&pid).unwrap();
+    assert!(!host.sources_changed(&pid));
+    let ids: Vec<String> = host
+        .extensions(&pid)
+        .iter()
+        .map(|e| e.id.to_string())
+        .collect();
+    assert_eq!(ids, ["c2"]);
+    run_ok(&host, "dev.test.dev/c2");
+    assert!(
+        matches!(&host.drain_effects()[..], [HostEffect::Notify { message, .. }] if message == "22")
+    );
+    // A disabled plugin reloads into nothing.
+    host.disable(&pid);
+    host.reload_plugin(&pid).unwrap();
+    assert!(!host.is_running(&pid));
+}
+
+#[test]
+fn sinks_need_capture_and_enrichers_need_program() {
+    let root = root("world-permissions");
+    for (name, perms, add) in [
+        (
+            "sink",
+            serde_json::json!({}),
+            "this.addSink({ id: \"s\", name: \"S\", send() {} })",
+        ),
+        (
+            "enricher",
+            serde_json::json!({}),
+            "this.addEnricher({ id: \"e\", name: \"E\", enrich() {} })",
+        ),
+        (
+            "ok",
+            serde_json::json!({ "capture": true, "program": true }),
+            "this.addSink({ id: \"s\", name: \"S\", send() {} }); this.addEnricher({ id: \"e\", name: \"E\", enrich() {} })",
+        ),
     ] {
-        match host.warm(&id(plugin_id)) {
-            Err(CallError::Load(m)) => {
-                assert!(m.contains(bad_spec), "{m}");
-                assert!(m.contains("marin-plugin-sdk"), "{m}");
-            }
-            other => panic!("{plugin_id}: expected CallError::Load, got {other:?}"),
+        plugin_folder(
+            &root.join("plugins"),
+            name,
+            &serde_json::json!({ "id": format!("dev.test.{name}"), "name": name, "version": "0.1.0",
+                                 "minAppVersion": "0.1.0", "permissions": perms }),
+            &[(
+                "main.js",
+                &format!(
+                    "import {{ Plugin }} from \"marin\";\nexport default class extends Plugin {{ onload() {{ {add}; }} }}\n"
+                ),
+            )],
+        );
+    }
+    let (host, errors) =
+        Host::load(HostConfig::new(root.join("plugins"), root.join("data"))).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    for (pid, want) in [
+        ("dev.test.sink", "permissions.capture"),
+        ("dev.test.enricher", "permissions.program"),
+    ] {
+        match host.enable(&id(pid)) {
+            Err(CallError::Load(m)) => assert!(m.contains(want), "{m}"),
+            other => panic!("{pid}: {other:?}"),
         }
     }
+    host.enable(&id("dev.test.ok")).unwrap();
+    assert_eq!(host.extensions(&id("dev.test.ok")).len(), 2);
+}
+
+#[test]
+fn huge_timer_delays_do_not_panic() {
+    let js = r#"
+export default {
+  commands: {
+    run: {
+      run() {
+        const t1 = setTimeout(() => {}, Number.MAX_VALUE);
+        const t2 = setTimeout(() => {}, 1e20);
+        const t3 = setInterval(() => {}, Number.MAX_VALUE);
+        clearTimeout(t1);
+        clearTimeout(t2);
+        clearInterval(t3);
+      },
+    },
+  },
+};
+"#;
+    let (host, _) = load(
+        "huge-timer-delays",
+        &[(
+            "timers.js",
+            single("dev.test.timers", "", &[ext("run", "command")], js),
+        )],
+    );
+    run_ok(&host, "dev.test.timers/run");
+}
+
+#[test]
+fn crashed_plugin_restarts_automatically_via_scheduler() {
+    let root = root("auto-restart");
+    plugin_folder(
+        &root.join("plugins"),
+        "crasher",
+        &serde_json::json!({
+            "id": "dev.test.crasher",
+            "name": "Crasher",
+            "version": "0.1.0",
+            "minAppVersion": "0.1.0",
+            "permissions": { "notify": true }
+        }),
+        &[(
+            "main.js",
+            r#"import { Plugin } from "marin";
+export default class extends Plugin {
+  onload() {
+    marin.ui.notify("loaded");
+    this.addCommand({
+      id: "crash",
+      name: "Crash",
+      callback() { throw new Error("boom"); },
+    });
+  }
+}
+"#,
+        )],
+    );
+    let (host, errors) =
+        Host::load(HostConfig::new(root.join("plugins"), root.join("data"))).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    let pid = id("dev.test.crasher");
+    host.enable(&pid).unwrap();
+    assert!(
+        matches!(&host.drain_effects()[..], [HostEffect::Notify { message, .. }] if message == "loaded")
+    );
+
+    let err = host
+        .run_command(&step("dev.test.crasher/crash"), &ctx())
+        .unwrap_err();
+    assert!(matches!(err, CallError::Trap(_)), "{err:?}");
+    assert!(!host.is_running(&pid));
+
+    // Without any external call into the plugin, the scheduler should restart it after RESTART_AFTER[0] (1s).
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(3) {
+        if host.is_running(&pid) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        host.is_running(&pid),
+        "plugin did not restart automatically via scheduler"
+    );
+    let effects = host.drain_effects();
+    assert!(
+        matches!(&effects[..], [HostEffect::Notify { message, .. }] if message == "loaded"),
+        "{effects:?}"
+    );
+}
+
+#[test]
+fn panel_action_errors_without_crashing_plugin() {
+    let js = r#"
+let counter = 0;
+export default {
+  panels: {
+    view: {
+      render() { return { title: "View" }; },
+    },
+  },
+  commands: {
+    bump: {
+      run() {
+        counter += 1;
+        marin.ui.notify(String(counter));
+      },
+    },
+  },
+};
+"#;
+    let (host, _) = load(
+        "panel-action-no-crash",
+        &[(
+            "panel.js",
+            single(
+                "dev.test.panel",
+                "notify = true",
+                &[ext("view", "panel"), ext("bump", "command")],
+                js,
+            ),
+        )],
+    );
+    let pid = id("dev.test.panel");
+    run_ok(&host, "dev.test.panel/bump");
+    assert!(
+        matches!(&host.drain_effects()[..], [HostEffect::Notify { message, .. }] if message == "1")
+    );
+
+    // Unregistered panel ID should return an error without dropping the instance.
+    let err = host
+        .invoke_panel_action(&step("dev.test.panel/missing"), "click", None, &ctx())
+        .unwrap_err();
+    assert!(matches!(err, CallError::Load(_)), "{err:?}");
+    assert!(host.is_running(&pid));
+
+    // Registered panel without onAction should return CallError::Plugin without dropping the instance.
+    let err = host
+        .invoke_panel_action(&step("dev.test.panel/view"), "click", None, &ctx())
+        .unwrap_err();
+    assert!(matches!(err, CallError::Plugin(_)), "{err:?}");
+    assert!(host.is_running(&pid));
+
+    // Instance state is still intact (not restarted).
+    run_ok(&host, "dev.test.panel/bump");
+    assert!(
+        matches!(&host.drain_effects()[..], [HostEffect::Notify { message, .. }] if message == "2")
+    );
+}
+
+#[test]
+fn nested_main_can_import_from_plugin_root() {
+    let root = root("nested-main");
+    plugin_folder(
+        &root.join("plugins"),
+        "nested",
+        &serde_json::json!({
+            "id": "dev.test.nested",
+            "name": "Nested",
+            "version": "0.1.0",
+            "minAppVersion": "0.1.0",
+            "main": "src/main.js",
+            "permissions": { "notify": true }
+        }),
+        &[
+            (
+                "src/main.js",
+                r#"import { Plugin } from "marin";
+import { value } from "../shared.js";
+export default class extends Plugin {
+  onload() {
+    this.addCommand({
+      id: "go",
+      name: "Go",
+      callback() { marin.ui.notify(value); },
+    });
+  }
+}
+"#,
+            ),
+            ("shared.js", "export const value = \"from-root\";\n"),
+        ],
+    );
+    let (host, errors) =
+        Host::load(HostConfig::new(root.join("plugins"), root.join("data"))).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    let pid = id("dev.test.nested");
+    host.enable(&pid).unwrap();
+    run_ok(&host, "dev.test.nested/go");
+    assert!(
+        matches!(&host.drain_effects()[..], [HostEffect::Notify { message, .. }] if message == "from-root")
+    );
+}
+
+#[test]
+fn cloned_get_request_stays_bodyless() {
+    let (port, _) = echo_server();
+    let js = format!(
+        r#"
+export default {{
+  commands: {{
+    check: {{
+      async run() {{
+        const req = new Request("http://127.0.0.1:{port}/ok");
+        eq(req.__hasBody, false, "orig __hasBody");
+
+        const copy = new Request(req);
+        eq(copy.__hasBody, false, "new Request(req) __hasBody");
+
+        const cloned = req.clone();
+        eq(cloned.__hasBody, false, "req.clone() __hasBody");
+
+        const r1 = await (await fetch(copy)).json();
+        eq(r1.method, "GET", "copy method");
+        eq(r1.body, "", "copy body");
+        eq(r1.headers["content-length"] ?? null, null, "copy content-length");
+
+        const r2 = await (await fetch(cloned)).json();
+        eq(r2.method, "GET", "cloned method");
+        eq(r2.body, "", "cloned body");
+        eq(r2.headers["content-length"] ?? null, null, "cloned content-length");
+
+        const post = new Request("http://127.0.0.1:{port}/post", {{ method: "POST", body: "hello" }});
+        const postClone = post.clone();
+        eq(postClone.__hasBody, true, "post clone __hasBody");
+        const r3 = await (await fetch(postClone)).json();
+        eq(r3.method, "POST", "post clone method");
+        eq(r3.body, "hello", "post clone body");
+      }},
+    }},
+  }},
+}};
+"#
+    );
+    let (host, _) = load(
+        "cloned-get-request",
+        &[(
+            "req.js",
+            single(
+                "dev.test.req",
+                "hosts = [\"127.0.0.1\"]",
+                &[ext("check", "command")],
+                &js,
+            ),
+        )],
+    );
+    run_ok(&host, "dev.test.req/check");
 }

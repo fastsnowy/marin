@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use gpui::{App, Context, Div, Entity, FontWeight, PathPromptOptions, SharedString, div, prelude::*, px};
 use marin_plugin_host::install::{InstallSource, InstallSourceKind};
-use marin_plugin_host::{Manifest, PluginId, StepRef, World};
+use marin_plugin_host::{PluginId, StepRef, World};
 
 use crate::icons::Icon;
 use crate::plugins;
@@ -488,12 +488,12 @@ fn field_title(field: &SchemaField) -> Div {
         .children(field.caption().map(|c| div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).child(SharedString::from(c))))
 }
 
-/// Installed plugin manifests matching `world`, in deterministic manifest order.
-pub fn manifests_for_world(world: World, cx: &App) -> Vec<Manifest> {
+/// Running plugins that registered an extension of `world`, in plugin id order.
+pub fn manifests_for_world(world: World, cx: &App) -> Vec<plugins::PluginView> {
     let Some(host) = plugins::host(cx) else {
         return Vec::new();
     };
-    host.manifests().filter(|m| m.has_world(world)).cloned().collect()
+    plugins::views(&host).into_iter().filter(|p| p.has_world(world)).collect()
 }
 
 /// Compact cards for all installed plugins of `world`, with extension toggle switches and

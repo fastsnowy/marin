@@ -30,12 +30,7 @@ fn plugins_folder(built: &Path) -> PathBuf {
         if !from.is_dir() {
             continue;
         }
-        let to = dir.join(from.file_name().unwrap());
-        std::fs::create_dir_all(&to).unwrap();
-        for file in std::fs::read_dir(&from).unwrap() {
-            let file = file.unwrap().path();
-            std::fs::copy(&file, to.join(file.file_name().unwrap())).unwrap();
-        }
+        copy_tree(&from, &dir.join(from.file_name().unwrap()));
     }
     for fixture in fixtures::ALL {
         fixture.write(&dir);
@@ -43,12 +38,36 @@ fn plugins_folder(built: &Path) -> PathBuf {
     dir
 }
 
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let path = entry.unwrap().path();
+        let target = to.join(path.file_name().unwrap());
+        if path.is_dir() {
+            copy_tree(&path, &target);
+        } else {
+            std::fs::copy(&path, target).unwrap();
+        }
+    }
+}
+
+/// Loads the plugins without starting any.
 fn host(built: &Path, limits: Limits) -> Host {
     let data = std::env::temp_dir().join(format!("marin-measure-{}", std::process::id()));
     let mut config = HostConfig::new(built.to_path_buf(), data);
     config.limits = limits;
     let (host, errors) = Host::load(config).unwrap();
     assert!(errors.is_empty(), "{errors:?}");
+    host
+}
+
+/// Loads the plugins and starts every one.
+fn started(built: &Path, limits: Limits) -> Host {
+    let host = host(built, limits);
+    let ids: Vec<_> = host.manifests().map(|m| m.id.clone()).collect();
+    for id in &ids {
+        host.enable(id).unwrap();
+    }
     host
 }
 
@@ -94,12 +113,12 @@ fn main() {
             .collect();
         report(&format!("cold start {id}"), samples);
 
-        // Already compiled: a settings change drops only the instance.
+        // Sources already prepared: an unload drops only the instance.
         let h = host(&built, limits);
         h.warm(&id).unwrap();
         let samples = (0..RUNS)
             .map(|_| {
-                h.set_settings(&id, serde_json::json!({})).unwrap();
+                h.dispose_plugin(&id);
                 let t = Instant::now();
                 h.warm(&id).unwrap();
                 t.elapsed()
@@ -108,7 +127,7 @@ fn main() {
         report(&format!("re-instantiate {id}"), samples);
     }
 
-    let h = host(&built, limits);
+    let h = started(&built, limits);
     let invert = pipeline(
         &h,
         r#"processors = ["dev.marin.test.frame-filters/invert"]"#,
@@ -236,7 +255,7 @@ fn main() {
 
     // How long a runaway plugin holds a capture up.
     let budget = Duration::from_millis(100);
-    let strict = host(
+    let strict = started(
         &built,
         Limits {
             call_time: budget,
@@ -251,6 +270,10 @@ fn main() {
                 height: 1,
                 data: vec![0; 3],
             };
+            // Three crashes stop a plugin; start it again so each run times a real cut-off.
+            strict
+                .enable(&"dev.marin.test.misbehave".to_string().try_into().unwrap())
+                .unwrap();
             let t = Instant::now();
             let failures = spin.process_rgb(&mut img, None);
             let d = t.elapsed();

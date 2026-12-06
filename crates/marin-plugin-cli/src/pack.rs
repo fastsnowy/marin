@@ -2,13 +2,15 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
+use marin_plugin_host::MANIFEST_FILE;
 use zip::write::SimpleFileOptions;
 
 use crate::Outcome;
 use crate::args::{Args, Spec};
-use crate::load::{Source, absolute, sources};
-use crate::util::{TempDir, plugin_files};
+use crate::load::absolute;
+use crate::util::plugin_files;
 
 pub const SPEC: Spec = Spec {
     values: &["out"],
@@ -18,9 +20,12 @@ pub const SPEC: Spec = Spec {
 pub const HELP: &str = "\
 marin-plugin pack <path> [--out <zip>]
 
-Validates a plugin folder or single .js/.ts file, then packages it into a .zip that marin's
-\"add plugin from file\" accepts. A folder is stored under <plugin-id>/ with every file except
-hidden ones and node_modules; a single file is stored as is.
+Validates a plugin folder, then packages it into a .zip that marin's \"add plugin from file\"
+accepts, under <plugin-id>/.
+
+A project with a package.json (the esbuild template) is packed the way it is released: its
+manifest.json, the built entry file, the settings schema file and any LICENSE / README. Any
+other folder is packed whole, except hidden files and node_modules.
 
 Options:
   --out <zip>   Where to write the archive (default ./<plugin-id>-<version>.zip)
@@ -29,44 +34,82 @@ Options:
 pub fn main(argv: &[String]) -> Outcome {
     let args = Args::parse(argv, &SPEC).map_err(crate::usage)?;
     let path = absolute(Path::new(args.one("path").map_err(crate::usage)?));
-    let out = pack(&path, args.value("out").map(PathBuf::from))?;
-    println!("✓ wrote {}", out.display());
+    let packed = pack(&path, args.value("out").map(PathBuf::from))?;
+    for w in &packed.warnings {
+        eprintln!("warning: {w}");
+    }
+    println!("✓ wrote {}", packed.path.display());
     Ok(())
 }
 
+pub struct Packed {
+    pub path: PathBuf,
+    pub warnings: Vec<String>,
+}
+
 /// Validates and packs; returns the archive path.
-pub fn pack(path: &Path, out: Option<PathBuf>) -> Result<PathBuf, String> {
-    if is_zip(path) {
-        return Err(format!("{} is already an archive", path.display()));
+pub fn pack(path: &Path, out: Option<PathBuf>) -> Result<Packed, String> {
+    if !path.is_dir() {
+        return Err(format!(
+            "{}: pack takes a plugin folder (holding {MANIFEST_FILE})",
+            path.display()
+        ));
     }
-    let scratch = TempDir::new("pack")?;
-    let source = sources(path, scratch.path())?.remove(0);
     let reports = crate::validate::check(path, None)?;
     let report = &reports[0];
     let out = absolute(
         &out.unwrap_or_else(|| PathBuf::from(format!("{}-{}.zip", report.id, report.version))),
     );
-    let files: Vec<(String, PathBuf)> = match &source {
-        Source::Folder(dir) => plugin_files(dir)?
-            .into_iter()
-            .filter(|(_, p)| absolute(p) != out)
-            .map(|(rel, p)| (format!("{}/{}", report.id, zip_name(&rel)), p))
-            .collect(),
-        Source::File(file) => {
-            let name = file
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .ok_or("the plugin file has no name")?;
-            vec![(name, file.clone())]
+    let mut warnings = Vec::new();
+    let all = plugin_files(path)?;
+    let chosen: Vec<(PathBuf, PathBuf)> = if path.join("package.json").is_file() {
+        let manifest: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(path.join(MANIFEST_FILE)).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| format!("{MANIFEST_FILE}: {e}"))?;
+        let main = manifest["main"].as_str().unwrap_or("main.js").to_string();
+        let schema = manifest["settingsSchema"].as_str().map(str::to_string);
+        if let Some(w) = stale_build(path, &main, &all) {
+            warnings.push(w);
         }
+        all.into_iter()
+            .filter(|(rel, _)| {
+                let name = zip_name(rel);
+                let upper = name.to_ascii_uppercase();
+                name == MANIFEST_FILE
+                    || name == main
+                    || Some(&name) == schema.as_ref()
+                    || upper.starts_with("LICENSE")
+                    || upper.starts_with("README")
+            })
+            .collect()
+    } else {
+        all
     };
+    let files: Vec<(String, PathBuf)> = chosen
+        .into_iter()
+        .filter(|(_, p)| absolute(p) != out)
+        .map(|(rel, p)| (format!("{}/{}", report.id, zip_name(&rel)), p))
+        .collect();
     write_zip(&out, &files)?;
-    Ok(out)
+    Ok(Packed {
+        path: out,
+        warnings,
+    })
 }
 
-fn is_zip(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+/// A warning when a file under `src/` is newer than the built entry file.
+fn stale_build(dir: &Path, main: &str, files: &[(PathBuf, PathBuf)]) -> Option<String> {
+    let modified = |p: &Path| p.metadata().and_then(|m| m.modified()).ok();
+    let built = modified(&dir.join(main)).unwrap_or(SystemTime::UNIX_EPOCH);
+    let newer = files
+        .iter()
+        .filter(|(rel, _)| rel.starts_with("src"))
+        .find(|(_, p)| modified(p).is_some_and(|m| m > built))?;
+    Some(format!(
+        "{} is newer than {main}; run `npm run build` before packing",
+        newer.0.display()
+    ))
 }
 
 /// A relative path with `/` separators, as zip entries are named.

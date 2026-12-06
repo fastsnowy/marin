@@ -1,40 +1,24 @@
-//! Turns a plugin path (folder, single `.js`/`.ts` file or `.zip`) into a loaded [`Host`] that
-//! holds only that plugin, staged in a temp folder so the developer's files are never touched.
+//! Turns a plugin path (a folder holding `manifest.json`, or a `.zip`) into a loaded [`Host`]
+//! that holds only those plugins, staged in a temp folder so the developer's files are never
+//! touched.
 
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use marin_plugin_host::install::{self, Installer};
-use marin_plugin_host::{Host, HostConfig, Manifest, PluginId};
+use marin_plugin_host::install::Installer;
+use marin_plugin_host::{Host, HostConfig, MANIFEST_FILE, Manifest, PluginId};
 
 use crate::util::{TempDir, copy_tree, skipped};
 
-/// Where a plugin lives on disk.
-#[derive(Clone, Debug)]
-pub enum Source {
-    /// A folder with `plugin.toml`.
-    Folder(PathBuf),
-    /// A `.js`/`.ts` file with a `/* @marin-plugin */` header.
-    File(PathBuf),
-}
-
-impl Source {
-    pub fn path(&self) -> &Path {
-        match self {
-            Source::Folder(p) | Source::File(p) => p,
-        }
-    }
-}
-
-/// What `path` names, before anything is copied. A `.zip` is unpacked into `scratch`.
-pub fn sources(path: &Path, scratch: &Path) -> Result<Vec<Source>, String> {
+/// The plugin folders `path` names, before anything is copied. A `.zip` is unpacked into
+/// `scratch`.
+pub fn sources(path: &Path, scratch: &Path) -> Result<Vec<PathBuf>, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if meta.is_dir() {
-        if !path.join("plugin.toml").is_file() {
-            return Err(format!("{} has no plugin.toml", path.display()));
+        if !path.join(MANIFEST_FILE).is_file() {
+            return Err(format!("{} has no {MANIFEST_FILE}", path.display()));
         }
-        return Ok(vec![Source::Folder(path.to_path_buf())]);
+        return Ok(vec![path.to_path_buf()]);
     }
     let lower = path
         .file_name()
@@ -45,61 +29,36 @@ pub fn sources(path: &Path, scratch: &Path) -> Result<Vec<Source>, String> {
         unzip(path, &dir)?;
         let mut found = Vec::new();
         find(&dir, 0, &mut found);
-        found.sort_by(|a, b| a.path().cmp(b.path()));
+        found.sort();
         if found.is_empty() {
             return Err(format!(
-                "{}: no folder with plugin.toml and no .js/.ts file with a /* @marin-plugin */ header",
+                "{}: no folder with a {MANIFEST_FILE}",
                 path.display()
             ));
         }
         return Ok(found);
     }
-    if install::is_single_file_name(path) {
-        return Ok(vec![Source::File(path.to_path_buf())]);
-    }
     Err(format!(
-        "{}: expected a plugin folder, a .js/.ts plugin file or a .zip",
+        "{}: expected a plugin folder (holding {MANIFEST_FILE}) or a .zip",
         path.display()
     ))
 }
 
 /// The same search the installer runs on an unpacked archive.
-fn find(dir: &Path, depth: usize, out: &mut Vec<Source>) {
-    if dir.join("plugin.toml").is_file() {
-        out.push(Source::Folder(dir.to_path_buf()));
+fn find(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if dir.join(MANIFEST_FILE).is_file() {
+        out.push(dir.to_path_buf());
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in rd.filter_map(Result::ok) {
-        let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        if kind.is_dir() && depth < 4 && !skipped(&name) {
-            find(&path, depth + 1, out);
-        } else if kind.is_file() && install::is_single_file_name(&path) && has_header(&path) {
-            out.push(Source::File(path));
+        if entry.file_type().is_ok_and(|k| k.is_dir()) && depth < 4 && !skipped(&name) {
+            find(&entry.path(), depth + 1, out);
         }
     }
-}
-
-fn has_header(path: &Path) -> bool {
-    let mut text = String::new();
-    let ok = std::fs::File::open(path)
-        .and_then(|f| f.take(64 << 10).read_to_string(&mut text))
-        .is_ok();
-    ok && text
-        .trim_start_matches('\u{feff}')
-        .trim_start()
-        .strip_prefix("/*")
-        .is_some_and(|r| {
-            r.trim_start_matches('*')
-                .trim_start()
-                .starts_with("@marin-plugin")
-        })
 }
 
 fn unzip(zip_path: &Path, dest: &Path) -> Result<(), String> {
@@ -164,24 +123,14 @@ impl Loaded {
         let plugins_dir = scratch.path().join("plugins");
         std::fs::create_dir_all(&plugins_dir).map_err(|e| e.to_string())?;
         let mut rewrites = Vec::new();
-        for (n, source) in found.iter().enumerate() {
-            let name = source
-                .path()
+        for (n, dir) in found.iter().enumerate() {
+            let name = dir
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "plugin".into());
-            match source {
-                Source::Folder(dir) => {
-                    let to = plugins_dir.join(format!("{n}-{name}"));
-                    copy_tree(dir, &to)?;
-                    rewrites.push((display(&to), display(dir)));
-                }
-                Source::File(file) => {
-                    let to = plugins_dir.join(format!("{n}-{name}"));
-                    std::fs::copy(file, &to).map_err(|e| format!("{}: {e}", file.display()))?;
-                    rewrites.push((display(&to), display(file)));
-                }
-            }
+            let to = plugins_dir.join(format!("{n}-{name}"));
+            copy_tree(dir, &to)?;
+            rewrites.push((display(&to), display(dir)));
         }
         let data_dir = match opts.data_dir {
             Some(d) => absolute(&d),
@@ -210,8 +159,8 @@ impl Loaded {
             .map(|(s, _)| PathBuf::from(s))
             .collect();
         loaded.ids.sort_by_key(|id| {
-            let entry = &loaded.host.manifest(id).expect("loaded").entry;
-            order.iter().position(|s| entry.starts_with(s))
+            let dir = &loaded.host.manifest(id).expect("loaded").dir;
+            order.iter().position(|s| dir.starts_with(s))
         });
         Ok(loaded)
     }
@@ -227,6 +176,23 @@ impl Loaded {
             out = out.replace(staged.as_str(), original);
         }
         out
+    }
+
+    /// Starts a plugin the way enabling it in the app does; a failure names the developer's
+    /// paths and carries the plugin's log.
+    pub fn start(&self, id: &PluginId) -> Result<(), String> {
+        let started = self.host.enable(id);
+        started.map_err(|e| {
+            let mut msg = format!("{id}: {}", self.shown(&e.to_string()));
+            for l in self.host.logs(id) {
+                msg.push_str(&format!(
+                    "\n  [{}] {}",
+                    l.level.as_str(),
+                    self.shown(&l.message)
+                ));
+            }
+            msg
+        })
     }
 
     /// The only plugin, for commands that act on one.

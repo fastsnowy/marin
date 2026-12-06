@@ -14,7 +14,7 @@
     "noEmit": true,
     "skipLibCheck": true,
     "paths": {
-      "marin-plugin-sdk": ["./src/index.ts"]
+      "marin": ["./src/index.ts"]
     }
   },
   "include": ["src/**/*.ts", "examples/**/*.ts"]

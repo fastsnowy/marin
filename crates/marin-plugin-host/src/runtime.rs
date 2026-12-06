@@ -2,20 +2,19 @@
 //! instance, memory cap and wall-clock interrupt limits on every call, and crash isolation
 //! (a throwing / timed-out / OOM instance is dropped and rebuilt on the next call).
 //!
-//! A plugin module must `export default { ... }` an object holding optional `configure(settings)`
-//! and `dispose()` functions plus one collection per world (`processors`, `enrichers`, `sinks`,
-//! `overlays`, `panels`, `commands`, `hooks`, `chapters`), each mapping extension ids to objects
-//! with that world's functions. Functions are called with the extension object as `this`; an
-//! `async` function's promise is run to completion within the same call.
+//! A plugin module must `export default` a class extending `Plugin` from `"marin"`. The host
+//! constructs it, sets `settings`, and awaits `onload()`, where the plugin registers its
+//! extensions (`addCommand`, `addPanel`, ...) and event callbacks. Calls go to the registered
+//! handlers; an `async` handler's promise is driven, with the instance's timers and requests,
+//! until it settles. `onunload()` and every registered cleanup run when the instance retires.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use rquickjs::context::EvalOptions;
 use rquickjs::function::Args;
-use rquickjs::loader::{ImportAttributes, Loader, Resolver};
-use rquickjs::module::Declared;
 use rquickjs::{
     Array, Context as JsContext, Ctx, Error as JsError, Exception, Function, Module, Object,
     Runtime as JsRuntime, TypedArray, Value,
@@ -24,12 +23,13 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::CallError;
+use crate::event_loop::{Events, EventsHandle};
 use crate::host_api::{HostState, PluginInfo};
-use crate::manifest::{ExtensionId, Manifest, World};
+use crate::manifest::{Extension, ExtensionId, World};
 use crate::types::{
-    Capture, ChapterInfo, Enrichment, Frame, LogLevel, MediaInfo, Method, NotifyLevel, OverlayItem,
-    PanelView, PixelFormat, Plane, PlayerCommand, PlayerContext, PluginEvent, ProgramInfo, Request,
-    WsMessage,
+    Capture, ChapterInfo, Enrichment, Frame, HookEventKind, LogLevel, MediaInfo, Method,
+    NotifyLevel, OverlayItem, PanelView, PixelFormat, Plane, PlayerCommand, PlayerContext,
+    PluginEvent, ProgramInfo, Request, WsMessage,
 };
 
 /// Max QuickJS call stack (2 MiB).
@@ -42,9 +42,21 @@ const MAX_GUIDE_RESULTS: usize = 1000;
 /// Script names of the preludes, which error locations skip so they point at plugin code.
 const PURE_PRELUDE_NAME: &str = "__marin_pure_prelude.js";
 const HOST_PRELUDE_NAME: &str = "__marin_host_prelude.js";
-/// Built-in ES module specifier and compiled source for `marin-plugin-sdk`.
-const MARIN_PLUGIN_SDK_NAME: &str = "marin-plugin-sdk";
-const MARIN_PLUGIN_SDK_JS: &str = include_str!("../vendor/marin-plugin-sdk.js");
+const PLUGIN_PRELUDE_NAME: &str = "__marin_plugin_prelude.js";
+/// The `Plugin` base class and the registry the host calls into.
+const PLUGIN_PRELUDE: &str = include_str!("prelude/plugin.js");
+/// Crashes within [`CRASH_WINDOW`] after which an enabled plugin stays stopped.
+const MAX_CRASHES: usize = 3;
+const CRASH_WINDOW: Duration = Duration::from_secs(60);
+/// How long after its n-th recent crash an enabled plugin restarts.
+const RESTART_AFTER: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+];
+const ASYNC_PRELUDE_NAME: &str = "__marin_async_prelude.js";
+/// Timers and `fetch` (with `Headers`, `Request`, `Response`, `AbortController`).
+const ASYNC_PRELUDE: &str = include_str!("prelude/async.js");
 
 /// Web-compatible helpers and `marin.{apiVersion, app, plugin, log, crypto}`, installed in every
 /// plugin context, processors included. `N` is the native function table, removed afterwards.
@@ -301,7 +313,7 @@ const crypto = Object.freeze({
 });
 
 globalThis.marin = {
-  apiVersion: 1,
+  apiVersion: 2,
   app: Object.freeze({ ...N.app }),
   plugin: Object.freeze({ ...N.plugin }),
   log(level, ...args) { N.log(String(level), line(args)); },
@@ -350,48 +362,6 @@ const storage = {
 };
 marin.storage = storage;
 
-const http = {
-  request(req) {
-    if (req === null || typeof req !== "object") throw new TypeError("marin.http.request expects an object");
-    let url = String(req.url);
-    if (req.query != null) {
-      const u = new URL(url);
-      for (const [k, v] of Object.entries(req.query)) {
-        if (v == null) continue;
-        for (const x of Array.isArray(v) ? v : [v]) u.searchParams.append(k, String(x));
-      }
-      url = u.href;
-    }
-    const headers = pairs(req.headers);
-    let body = req.body == null ? undefined : bytes(req.body, "body");
-    if (req.json !== undefined) {
-      if (body !== undefined) throw new TypeError("marin.http.request: pass body or json, not both");
-      body = JSON.stringify(req.json);
-      if (!headers.some(([k]) => k.toLowerCase() === "content-type")) {
-        headers.push(["content-type", "application/json; charset=utf-8"]);
-      }
-    }
-    const raw = N.http({ method: req.method == null ? "GET" : String(req.method), url, headers, body, timeoutMs: ms(req.timeoutMs) });
-    const merged = {};
-    for (const [k, v] of raw.headers) {
-      const key = k.toLowerCase();
-      merged[key] = key in merged ? `${merged[key]}, ${v}` : v;
-    }
-    return {
-      status: raw.status,
-      ok: raw.status >= 200 && raw.status < 300,
-      headers: merged,
-      rawHeaders: raw.headers,
-      body: raw.body,
-      text() { return new TextDecoder().decode(this.body); },
-      json() { return JSON.parse(new TextDecoder().decode(this.body)); },
-    };
-  },
-};
-for (const m of ["get", "head", "post", "put", "patch", "delete"]) {
-  http[m] = (url, opts = {}) => http.request({ ...opts, method: m.toUpperCase(), url });
-}
-marin.http = http;
 
 marin.ws = {
   connect(url, opts = {}) { return N.wsConnect(String(url), pairs(opts.headers), ms(opts.timeoutMs)); },
@@ -454,6 +424,7 @@ struct Live {
     _rt: JsRuntime,
     ctx: JsContext,
     state: Arc<Mutex<HostState>>,
+    events: EventsHandle,
     epoch: Instant,
     deadline_ns: Arc<AtomicU64>,
     timed_out: Arc<AtomicBool>,
@@ -468,6 +439,7 @@ impl Live {
             st.allow_side_effects = side_effects;
             st.deadline = Some(Instant::now() + budget);
         }
+        self.events.lock().deadline = Some(Instant::now() + budget);
         self.timed_out.store(false, Ordering::Relaxed);
         let now_ns = self.epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         let budget_ns = budget.as_nanos().min(u64::MAX as u128) as u64;
@@ -478,18 +450,18 @@ impl Live {
         }
     }
 
-    /// Calls the plugin's `dispose()` if it has one, briefly, ignoring what happens.
+    /// Runs the plugin's `onunload()` and registered cleanups, briefly, ignoring what happens.
     fn dispose(&self) {
         let _guard = self.begin(DISPOSE_BUDGET, true);
         self.ctx.with(|ctx| {
             let Ok(plugin) = ctx.globals().get::<_, Object>("__marin_plugin") else {
                 return;
             };
-            if let Ok(f) = plugin.get::<_, Function>("dispose") {
-                let res = call_this(&ctx, &f, &plugin, |_| Ok(()));
-                if res.is_err() {
-                    let _ = ctx.catch();
-                }
+            let Ok(unload) = ctx.globals().get::<_, Function>("__marin_unload") else {
+                return;
+            };
+            if call_this(&ctx, &unload, &plugin, |a| a.push_arg(plugin.clone())).is_err() {
+                let _ = ctx.catch();
             }
         });
     }
@@ -497,10 +469,10 @@ impl Live {
 
 impl Drop for Live {
     fn drop(&mut self) {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .close_all();
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.plugin.wake.clear();
+        st.plugin.edit_registry(|r| *r = Default::default());
+        st.close_all();
     }
 }
 
@@ -515,8 +487,6 @@ impl Drop for DeadlineGuard {
 }
 
 struct Slot {
-    /// Source read on first use.
-    source: Option<String>,
     /// Instantiated and configured on first use; dropped after a trap or settings change.
     live: Option<Live>,
     /// JSON object passed to `configure`.
@@ -527,6 +497,12 @@ struct Slot {
 pub(crate) struct Plugin {
     pub(crate) info: Arc<PluginInfo>,
     slot: Mutex<Slot>,
+    /// Started at load and restarted after crashes.
+    enabled: AtomicBool,
+    /// When the instance recently crashed, oldest first.
+    crashes: Mutex<VecDeque<Instant>>,
+    /// When a crashed enabled plugin restarts.
+    restart_at: Mutex<Option<Instant>>,
 }
 
 impl Plugin {
@@ -534,15 +510,95 @@ impl Plugin {
         Plugin {
             info: Arc::new(info),
             slot: Mutex::new(Slot {
-                source: None,
                 live: None,
                 settings,
             }),
+            enabled: AtomicBool::new(false),
+            crashes: Mutex::new(VecDeque::new()),
+            restart_at: Mutex::new(None),
         }
     }
 
-    pub(crate) fn manifest(&self) -> &Manifest {
+    pub(crate) fn manifest(&self) -> &crate::Manifest {
         &self.info.manifest
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        self.slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .live
+            .is_some()
+    }
+
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    /// Starts the plugin and keeps it running (restarting it after a crash) until disabled.
+    pub(crate) fn enable(&self) -> Result<(), CallError> {
+        self.enabled.store(true, Ordering::Release);
+        self.crashes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        *self
+            .restart_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.warm()
+    }
+
+    /// Unloads the plugin and keeps it stopped.
+    pub(crate) fn disable(&self) {
+        self.enabled.store(false, Ordering::Release);
+        *self
+            .restart_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.dispose();
+    }
+
+    /// What the running instance registered.
+    pub(crate) fn extensions(&self) -> Vec<Extension> {
+        self.info
+            .registry
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .items
+            .clone()
+    }
+
+    /// Starts an enabled plugin that is not running (after a crash) unless it crashed too
+    /// often lately; true when it runs afterwards.
+    pub(crate) fn ensure_running(&self) -> bool {
+        if self.is_running() {
+            return true;
+        }
+        if !self.is_enabled() {
+            return false;
+        }
+        let stopped = {
+            let now = Instant::now();
+            let mut crashes = self.crashes.lock().unwrap_or_else(PoisonError::into_inner);
+            crashes.retain(|t| now.duration_since(*t) < CRASH_WINDOW);
+            crashes.len() >= MAX_CRASHES
+        };
+        if stopped {
+            return false;
+        }
+        *self
+            .restart_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.warm().is_ok()
+    }
+
+    pub(crate) fn restart_due(&self) -> Option<Instant> {
+        *self
+            .restart_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn limits(&self) -> crate::Limits {
@@ -557,11 +613,29 @@ impl Plugin {
             .clone()
     }
 
-    /// Disposes the live instance; the next call re-instantiates with these settings.
-    pub(crate) fn set_settings(&self, settings: String) {
-        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
-        slot.settings = settings;
-        retire(&mut slot);
+    /// Stores new settings and hands them to the running instance's `onSettingsChange`.
+    pub(crate) fn set_settings(&self, settings: String) -> Result<(), CallError> {
+        {
+            let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+            slot.settings = settings.clone();
+            if slot.live.is_none() {
+                return Ok(());
+            }
+        }
+        self.call(
+            "onSettingsChange",
+            self.limits().sink_time,
+            true,
+            move |ctx, plugin| {
+                let apply: Function = ctx.globals().get("__marin_settings")?;
+                let value = ctx.json_parse(settings.as_bytes())?;
+                call_this(ctx, &apply, plugin, |a| {
+                    a.push_arg(plugin.clone())?;
+                    a.push_arg(value)
+                })?;
+                Ok(Ok(()))
+            },
+        )
     }
 
     /// Calls `dispose()` on the live instance, if any, and drops it with its connections.
@@ -576,13 +650,11 @@ impl Plugin {
     }
 
     fn check_world(&self, ext: &ExtensionId, world: World) -> Result<(), CallError> {
-        match self.info.manifest.extension(ext) {
-            Some(e) if e.world == world => Ok(()),
-            Some(e) => Err(CallError::Plugin(format!(
-                "extension {ext} is a {}, not a {world}",
-                e.world
-            ))),
-            None => Err(CallError::Plugin(format!("no extension {ext}"))),
+        self.ensure_running();
+        if self.info.registered(world, ext.as_str()) {
+            Ok(())
+        } else {
+            Err(CallError::Plugin(format!("no {world} {ext} is registered")))
         }
     }
 
@@ -603,7 +675,7 @@ impl Plugin {
         out: impl for<'js> FnOnce(&Ctx<'js>, Value<'js>) -> Result<R, CallError>,
     ) -> Result<R, CallError> {
         self.check_world(ext, world)?;
-        let what = format!("{}.{ext}.{method}", world.collection());
+        let what = format!("{world} {ext}: {method}");
         let id = ext.as_str().to_string();
         self.call(&what, budget, side_effects, move |ctx, plugin| {
             let target = extension_object(plugin, world, &id)?;
@@ -637,33 +709,6 @@ impl Plugin {
         Ok(obj)
     }
 
-    pub(crate) fn accepts(&self, ext: &ExtensionId) -> Result<Vec<PixelFormat>, CallError> {
-        let id = ext.as_str().to_string();
-        self.invoke(
-            ext,
-            World::Processor,
-            "accepts",
-            self.limits().call_time,
-            false,
-            |ctx, a| a.push_arg(self.base_ctx(ctx, &id)?),
-            |_, val| {
-                let arr = val.into_array().ok_or_else(|| {
-                    CallError::BadOutput("accepts() must return an array of pixel formats".into())
-                })?;
-                let mut out = Vec::new();
-                for item in arr.iter::<Value>() {
-                    let s = item
-                        .ok()
-                        .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()));
-                    if let Some(fmt) = s.as_deref().and_then(PixelFormat::parse) {
-                        out.push(fmt);
-                    }
-                }
-                Ok(out)
-            },
-        )
-    }
-
     pub(crate) fn process(
         &self,
         ext: &ExtensionId,
@@ -673,7 +718,7 @@ impl Plugin {
         self.check_world(ext, World::Processor)?;
         let id = ext.as_str().to_string();
         let program = program.filter(|_| self.sees_program());
-        let what = format!("processors.{id}.process");
+        let what = format!("processor {id}: process");
         self.call(&what, self.limits().call_time, false, |ctx, plugin| {
             let target = extension_object(plugin, World::Processor, &id)?;
             let func: Function = target.get("process")?;
@@ -803,37 +848,30 @@ impl Plugin {
         payload: Option<&serde_json::Value>,
         player: &PlayerContext,
     ) -> Result<(), CallError> {
+        self.check_world(ext, World::Panel)?;
         let id = ext.as_str().to_string();
-        let has_handler = self.call(
-            "panel lookup",
-            self.limits().call_time,
-            true,
-            |_, plugin| {
-                let target = extension_object(plugin, World::Panel, ext.as_str())?;
-                Ok(Ok(target.get::<_, Function>("onAction").is_ok()))
-            },
-        )?;
-        if !has_handler {
-            return Err(CallError::Plugin(format!(
-                "panel {ext} has no onAction to handle {action_id:?}"
-            )));
-        }
-        self.invoke(
-            ext,
-            World::Panel,
-            "onAction",
-            self.limits().sink_time,
-            true,
-            |ctx, a| {
+        let what = format!("panel {ext}: onAction");
+        self.call(&what, self.limits().sink_time, true, |ctx, plugin| {
+            let target = extension_object(plugin, World::Panel, &id)?;
+            let func = match target.get::<_, Value>("onAction")? {
+                v if v.is_function() => v.into_function().expect("checked is_function"),
+                _ => {
+                    return Ok(Err(CallError::Plugin(format!(
+                        "panel {ext} has no onAction to handle {action_id:?}"
+                    ))));
+                }
+            };
+            let c = self.player_ctx(ctx, &id, player)?;
+            call_this(ctx, &func, &target, |a| {
                 a.push_arg(action_id)?;
                 match payload {
                     Some(p) => a.push_arg(to_js(ctx, p)?)?,
                     None => a.push_arg(Value::new_null(ctx.clone()))?,
                 }
-                a.push_arg(self.player_ctx(ctx, &id, player)?)
-            },
-            |_, _| Ok(()),
-        )
+                a.push_arg(c)
+            })?;
+            Ok(Ok(()))
+        })
     }
 
     pub(crate) fn run_command(
@@ -853,13 +891,15 @@ impl Plugin {
         )
     }
 
+    /// Hands `event` to the callbacks the plugin registered for its kind.
     pub(crate) fn on_event(
         &self,
-        ext: &ExtensionId,
         event: &PluginEvent,
         player: &PlayerContext,
     ) -> Result<(), CallError> {
-        let id = ext.as_str().to_string();
+        if !self.info.subscribed(event.kind()) {
+            return Ok(());
+        }
         let redacted;
         let event = if self.sees_program() {
             event
@@ -867,18 +907,15 @@ impl Plugin {
             redacted = event.without_program();
             &redacted
         };
-        self.invoke(
-            ext,
-            World::Hook,
-            "onEvent",
-            self.limits().sink_time,
-            true,
-            |ctx, a| {
+        self.call("event", self.limits().sink_time, true, |ctx, plugin| {
+            let emit: Function = ctx.globals().get("__marin_emit")?;
+            let c = self.player_ctx(ctx, "", player)?;
+            call_this(ctx, &emit, plugin, |a| {
                 a.push_arg(to_js(ctx, event)?)?;
-                a.push_arg(self.player_ctx(ctx, &id, player)?)
-            },
-            |_, _| Ok(()),
-        )
+                a.push_arg(c)
+            })?;
+            Ok(Ok(()))
+        })
     }
 
     pub(crate) fn provide_chapters(
@@ -930,17 +967,90 @@ impl Plugin {
     ) -> Result<R, CallError> {
         let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
         let result = self.call_locked(&mut slot, budget, side_effects, f);
-        if let Err(err) = &result {
+        self.after_run(&mut slot, what, &result);
+        result
+    }
+
+    /// Logs a failure, drops the instance after a trap, timeout or OOM, and tells the timer
+    /// thread when the instance next has work.
+    fn after_run<R>(&self, slot: &mut Slot, what: &str, result: &Result<R, CallError>) {
+        if let Err(err) = result {
             self.info.log(LogLevel::Error, format!("{what}: {err}"));
             // Reset the JS instance on traps, timeouts, or OOM so future calls start clean.
             if matches!(
                 err,
                 CallError::Trap(_) | CallError::Timeout | CallError::OutOfMemory
-            ) {
-                slot.live = None;
+            ) && slot.live.take().is_some()
+            {
+                self.schedule_restart();
             }
         }
-        result
+        if let Some(live) = &slot.live {
+            live.events.lock().publish_wake();
+        }
+    }
+
+    /// After a crash: restarts an enabled plugin after a pause that grows with each recent
+    /// crash, or leaves it stopped after [`MAX_CRASHES`] within [`CRASH_WINDOW`].
+    fn schedule_restart(&self) {
+        if !self.is_enabled() {
+            return;
+        }
+        let now = Instant::now();
+        let mut crashes = self.crashes.lock().unwrap_or_else(PoisonError::into_inner);
+        crashes.retain(|t| now.duration_since(*t) < CRASH_WINDOW);
+        crashes.push_back(now);
+        let mut restart = self
+            .restart_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if crashes.len() >= MAX_CRASHES {
+            *restart = None;
+            self.info.log(
+                LogLevel::Error,
+                format!(
+                    "stopped after crashing {MAX_CRASHES} times within {}s; turn it off and on \
+                     to start it again",
+                    CRASH_WINDOW.as_secs()
+                ),
+            );
+        } else {
+            *restart = Some(now + RESTART_AFTER[crashes.len() - 1]);
+            self.info.shared.signal.notify();
+        }
+    }
+
+    /// Runs due timers and finished requests between calls, and restarts a crashed enabled
+    /// plugin when its pause is over. False when a call holds the plugin, so the timer thread
+    /// should retry shortly.
+    pub(crate) fn pump_now(&self) -> bool {
+        let Ok(mut slot) = self.slot.try_lock() else {
+            return false;
+        };
+        if slot.live.is_none() {
+            self.info.wake.clear();
+            let due = self.restart_due().is_some_and(|t| t <= Instant::now());
+            if due && self.is_enabled() {
+                *self
+                    .restart_at
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = None;
+                let result =
+                    self.call_locked(&mut slot, self.limits().sink_time, true, |_, _| Ok(Ok(())));
+                self.after_run(&mut slot, "restart", &result);
+            }
+            return true;
+        }
+        let live = slot.live.as_ref().expect("checked above");
+        let result = {
+            let _guard = live.begin(self.limits().call_time, true);
+            live.ctx.with(|ctx| {
+                crate::event_loop::pump(&ctx)
+                    .map_err(|e| classify_js_error(&ctx, e, &live.state, &live.timed_out))
+            })
+        };
+        self.after_run(&mut slot, "timer", &result);
+        true
     }
 
     fn call_locked<R>(
@@ -975,29 +1085,24 @@ impl Plugin {
     }
 
     fn instantiate(&self, slot: &mut Slot) -> Result<Live, CallError> {
-        let source = match &slot.source {
-            Some(s) => s.clone(),
-            None => {
-                let entry_path = &self.info.manifest.entry;
-                let mut s = std::fs::read_to_string(entry_path)
-                    .map_err(|e| CallError::Load(format!("{}: {e}", entry_path.display())))?;
-                if crate::typescript::is_typescript(entry_path) {
-                    let name = entry_path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("plugin.ts");
-                    s = crate::typescript::strip_types(&s, name).map_err(CallError::Load)?;
-                }
-                slot.source = Some(s.clone());
-                s
-            }
-        };
+        let manifest = &self.info.manifest;
+        let root = manifest.dir.clone();
+        let module_name = crate::loader::entry_name(&root, &manifest.entry);
+        let modules = Arc::new(crate::loader::PluginModules {
+            root,
+            cache: self.info.shared.sources.clone(),
+        });
+        let source =
+            crate::loader::entry_source(&modules, &module_name).map_err(CallError::Load)?;
 
         let rt = JsRuntime::new()
             .map_err(|e| CallError::Load(format!("QuickJS runtime init failed: {e}")))?;
         rt.set_memory_limit(self.limits().memory_bytes);
         rt.set_max_stack_size(MAX_STACK_BYTES);
-        rt.set_loader(BuiltinSdkResolver, BuiltinSdkLoader);
+        rt.set_loader(
+            crate::loader::PluginResolver(modules.clone()),
+            crate::loader::PluginLoader(modules),
+        );
 
         let epoch = Instant::now();
         let deadline_ns = Arc::new(AtomicU64::new(u64::MAX));
@@ -1023,23 +1128,24 @@ impl Plugin {
         let ctx = JsContext::full(&rt)
             .map_err(|e| CallError::Load(format!("QuickJS context init failed: {e}")))?;
         let state = Arc::new(Mutex::new(HostState::new(self.info.clone())));
+        let events = EventsHandle(Arc::new(Mutex::new(Events::new(
+            self.info.wake.clone(),
+            self.info.shared.signal.clone(),
+            timed_out.clone(),
+        ))));
+        ctx.with(|ctx| ctx.store_userdata(events.clone()).map(|_| ()))
+            .map_err(|_| CallError::Load("could not attach the event queue".into()))?;
         let live = Live {
             _rt: rt,
             ctx,
             state: state.clone(),
+            events: events.clone(),
             epoch,
             deadline_ns,
             timed_out: timed_out.clone(),
         };
-        let _guard = live.begin(self.limits().call_time, true);
+        let _guard = live.begin(self.limits().sink_time, true);
 
-        let manifest = &self.info.manifest;
-        let module_name = manifest
-            .entry
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("plugin.js")
-            .to_string();
         let settings_json = slot.settings.clone();
         let load_err = |ctx: &Ctx<'_>, stage: &str, e: JsError| {
             let err = classify_js_error(ctx, e, &state, &timed_out);
@@ -1053,43 +1159,68 @@ impl Plugin {
         };
 
         live.ctx.with(|ctx| -> Result<(), CallError> {
-            install_api(&ctx, &self.info, state.clone()).map_err(|e| {
+            install_api(&ctx, &self.info, state.clone(), events.clone()).map_err(|e| {
                 CallError::Load(format!("install host api: {}", describe_error(&ctx, e)))
             })?;
 
-            let module = Module::declare(ctx.clone(), module_name, source)
+            let module = Module::declare(ctx.clone(), module_name, source.as_bytes().to_vec())
                 .map_err(|e| load_err(&ctx, "syntax/module error", e))?;
             let (evaluated, promise) =
                 module.eval().map_err(|e| load_err(&ctx, "eval error", e))?;
-            promise
-                .finish::<()>()
+            crate::event_loop::drive(&ctx, &promise)
                 .map_err(|e| load_err(&ctx, "module init error", e))?;
             let ns = evaluated
                 .namespace()
                 .map_err(|e| CallError::Load(format!("namespace: {}", describe_error(&ctx, e))))?;
-            let plugin = match ns.get::<_, Value>("default") {
-                Ok(v) if v.is_object() && !v.is_function() => {
-                    v.into_object().expect("checked is_object")
+            let class = match ns.get::<_, Value>("default") {
+                Ok(v) if v.is_constructor() => {
+                    v.into_constructor().expect("checked is_constructor")
                 }
                 _ => {
                     return Err(CallError::Load(
-                        "the plugin must `export default { ... }` an object".into(),
+                        "the plugin must `export default` a class extending Plugin from \"marin\""
+                            .into(),
                     ));
                 }
             };
-            check_required_exports(&plugin, manifest)?;
-
-            if let Ok(configure) = plugin.get::<_, Function>("configure") {
-                let settings_val = ctx.json_parse(settings_json.as_bytes()).map_err(|e| {
-                    CallError::Load(format!("settings json: {}", describe_error(&ctx, e)))
-                })?;
-                call_this(&ctx, &configure, &plugin, |a| a.push_arg(settings_val))
-                    .map_err(|e| load_err(&ctx, "configure", e))?;
-            }
-
-            ctx.globals().set("__marin_plugin", plugin).map_err(|e| {
-                CallError::Load(format!("store exports: {}", describe_error(&ctx, e)))
+            let base: Value = ctx.globals().get("__marin_Plugin").map_err(|e| {
+                CallError::Load(format!("Plugin class: {}", describe_error(&ctx, e)))
             })?;
+            let marin: Object = ctx
+                .globals()
+                .get("marin")
+                .map_err(|e| CallError::Load(describe_error(&ctx, e)))?;
+            let manifest_info: Value = marin
+                .get("plugin")
+                .map_err(|e| CallError::Load(describe_error(&ctx, e)))?;
+            let plugin: Object = class
+                .construct((marin.clone(), manifest_info))
+                .map_err(|e| load_err(&ctx, "constructor", e))?;
+            let is_plugin = base
+                .as_constructor()
+                .and_then(|b| b.get::<_, Object>("prototype").ok())
+                .is_some_and(|proto| plugin_has_proto(&plugin, &proto));
+            if !is_plugin {
+                return Err(CallError::Load(
+                    "the default export must extend Plugin from \"marin\"".into(),
+                ));
+            }
+            let settings_val = ctx.json_parse(settings_json.as_bytes()).map_err(|e| {
+                CallError::Load(format!("settings json: {}", describe_error(&ctx, e)))
+            })?;
+            plugin
+                .set("settings", settings_val)
+                .map_err(|e| CallError::Load(describe_error(&ctx, e)))?;
+            ctx.globals()
+                .set("__marin_plugin", plugin.clone())
+                .map_err(|e| {
+                    CallError::Load(format!("store the plugin: {}", describe_error(&ctx, e)))
+                })?;
+            let onload: Function = plugin
+                .get("onload")
+                .map_err(|e| load_err(&ctx, "onload", e))?;
+            call_this(&ctx, &onload, &plugin, |_| Ok(()))
+                .map_err(|e| load_err(&ctx, "onload", e))?;
             Ok(())
         })?;
         drop(_guard);
@@ -1097,52 +1228,20 @@ impl Plugin {
     }
 }
 
-/// Resolves only the built-in `"marin-plugin-sdk"` module; rejects all other imports.
-struct BuiltinSdkResolver;
+impl crate::event_loop::Pumped for Plugin {
+    fn wake(&self) -> &crate::event_loop::Wake {
+        &self.info.wake
+    }
 
-impl Resolver for BuiltinSdkResolver {
-    fn resolve<'js>(
-        &mut self,
-        ctx: &Ctx<'js>,
-        _base: &str,
-        name: &str,
-        _attributes: Option<ImportAttributes<'js>>,
-    ) -> rquickjs::Result<String> {
-        if name == MARIN_PLUGIN_SDK_NAME {
-            Ok(MARIN_PLUGIN_SDK_NAME.to_string())
-        } else {
-            Err(Exception::throw_message(
-                ctx,
-                &format!(
-                    "unsupported import \"{name}\": only built-in \"marin-plugin-sdk\" can be \
-                     imported directly; bundle third-party packages into the entry file"
-                ),
-            ))
+    fn due(&self, now: Instant) -> Option<Instant> {
+        match (self.info.wake.due(now), self.restart_due()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
     }
-}
 
-/// Declares the vendored `"marin-plugin-sdk"` ES module when requested.
-struct BuiltinSdkLoader;
-
-impl Loader for BuiltinSdkLoader {
-    fn load<'js>(
-        &mut self,
-        ctx: &Ctx<'js>,
-        name: &str,
-        _attributes: Option<ImportAttributes<'js>>,
-    ) -> rquickjs::Result<Module<'js, Declared>> {
-        if name == MARIN_PLUGIN_SDK_NAME {
-            Module::declare(ctx.clone(), MARIN_PLUGIN_SDK_NAME, MARIN_PLUGIN_SDK_JS)
-        } else {
-            Err(Exception::throw_message(
-                ctx,
-                &format!(
-                    "unsupported import \"{name}\": only built-in \"marin-plugin-sdk\" can be \
-                     imported directly; bundle third-party packages into the entry file"
-                ),
-            ))
-        }
+    fn pump(&self) -> bool {
+        self.pump_now()
     }
 }
 
@@ -1153,8 +1252,8 @@ fn retire(slot: &mut Slot) {
     }
 }
 
-/// Calls `func` with `this` and the arguments `push` adds; a returned promise is run to
-/// completion.
+/// Calls `func` with `this` and the arguments `push` adds; a returned promise is driven, with
+/// the instance's timers and requests, until it settles.
 fn call_this<'js>(
     ctx: &Ctx<'js>,
     func: &Function<'js>,
@@ -1166,60 +1265,32 @@ fn call_this<'js>(
     push(&mut args)?;
     let ret: Value = func.call_arg(args)?;
     match ret.as_promise() {
-        Some(p) => match p.finish::<Value>() {
-            Err(JsError::WouldBlock) => Err(Exception::throw_message(
-                ctx,
-                "the returned promise never settled (marin's APIs are synchronous; nothing \
-                 else can resolve it)",
-            )),
-            other => other,
-        },
+        Some(p) => crate::event_loop::drive(ctx, p),
         None => Ok(ret),
     }
 }
 
+/// The handler object the plugin registered for `world` `id`.
 fn extension_object<'js>(
     plugin: &Object<'js>,
     world: World,
     id: &str,
 ) -> rquickjs::Result<Object<'js>> {
-    let coll: Object = plugin.get(world.collection())?;
-    coll.get(id)
+    let handler: Function = plugin.ctx().globals().get("__marin_handler")?;
+    handler.call((world.as_str(), id))
 }
 
-/// Every `[[extension]]` must be in its world's collection with that world's functions.
-fn check_required_exports(plugin: &Object<'_>, manifest: &Manifest) -> Result<(), CallError> {
-    for ext in &manifest.extensions {
-        let coll_name = ext.world.collection();
-        let coll = match plugin.get::<_, Value>(coll_name) {
-            Ok(v) if v.is_object() => v.into_object().expect("checked is_object"),
-            _ => {
-                return Err(CallError::Load(format!(
-                    "the default export has no `{coll_name}` object, but the manifest declares \
-                     {} extension `{}`",
-                    ext.world, ext.id
-                )));
-            }
-        };
-        let target = match coll.get::<_, Value>(ext.id.as_str()) {
-            Ok(v) if v.is_object() => v.into_object().expect("checked is_object"),
-            _ => {
-                return Err(CallError::Load(format!(
-                    "`{coll_name}[\"{}\"]` is missing from the default export",
-                    ext.id
-                )));
-            }
-        };
-        for &name in ext.world.required_functions() {
-            if target.get::<_, Function>(name).is_err() {
-                return Err(CallError::Load(format!(
-                    "`{coll_name}[\"{}\"]` has no `{name}` function",
-                    ext.id
-                )));
-            }
+/// Whether `proto` is on `obj`'s prototype chain.
+fn plugin_has_proto<'js>(obj: &Object<'js>, proto: &Object<'js>) -> bool {
+    let mut cur = obj.get_prototype();
+    for _ in 0..64 {
+        match cur {
+            Some(p) if p == *proto => return true,
+            Some(p) => cur = p.get_prototype(),
+            None => return false,
         }
     }
-    Ok(())
+    false
 }
 
 fn fill_base_ctx<'js>(ctx: &Ctx<'js>, obj: &Object<'js>, ext: &str) -> rquickjs::Result<()> {
@@ -1257,13 +1328,18 @@ fn install_api<'js>(
     ctx: &Ctx<'js>,
     info: &Arc<PluginInfo>,
     state: Arc<Mutex<HostState>>,
+    events: EventsHandle,
 ) -> rquickjs::Result<()> {
     let n = Object::new(ctx.clone())?;
     install_pure_natives(ctx, &n, info, &state)?;
+    install_async_natives(ctx, &n, &state, events)?;
+    install_plugin_natives(ctx, &n, info, &state)?;
     install_host_natives(ctx, &n, state)?;
     ctx.globals().set("__marin_native", n)?;
     eval_prelude(ctx, PURE_PRELUDE, PURE_PRELUDE_NAME)?;
     eval_prelude(ctx, HOST_PRELUDE, HOST_PRELUDE_NAME)?;
+    eval_prelude(ctx, ASYNC_PRELUDE, ASYNC_PRELUDE_NAME)?;
+    eval_prelude(ctx, PLUGIN_PRELUDE, PLUGIN_PRELUDE_NAME)?;
     ctx.globals().remove("__marin_native")?;
     Ok(())
 }
@@ -1471,6 +1547,188 @@ fn url_parts<'js>(ctx: &Ctx<'js>, u: &url::Url) -> rquickjs::Result<Object<'js>>
     Ok(o)
 }
 
+/// The registry the `Plugin` class reports to, and `loadData` / `saveData`.
+fn install_plugin_natives<'js>(
+    ctx: &Ctx<'js>,
+    n: &Object<'js>,
+    info: &Arc<PluginInfo>,
+    state: &Arc<Mutex<HostState>>,
+) -> rquickjs::Result<()> {
+    let inf = info.clone();
+    n.set(
+        "register",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, spec: Object<'js>| -> rquickjs::Result<()> {
+                let world_name: String = spec.get("world")?;
+                let world = World::parse(&world_name)
+                    .ok_or_else(|| throw(&ctx, format!("unknown world {world_name:?}")))?;
+                let id: String = spec.get("id")?;
+                let id = ExtensionId::try_from(id).map_err(|e| throw(&ctx, e))?;
+                let format = match spec.get::<_, Option<String>>("format")? {
+                    Some(f) => Some(
+                        PixelFormat::parse(&f)
+                            .ok_or_else(|| throw(&ctx, format!("unknown pixel format {f:?}")))?,
+                    ),
+                    None => None,
+                };
+                let p = &inf.manifest.permissions;
+                let needs = match world {
+                    World::Sink if !p.capture => Some(("a sink receives captures", "capture")),
+                    World::Enricher if !p.program => {
+                        Some(("an enricher reads program info", "program"))
+                    }
+                    _ => None,
+                };
+                if let Some((why, permission)) = needs {
+                    return Err(throw(
+                        &ctx,
+                        format!("{why}, so the manifest must set permissions.{permission}"),
+                    ));
+                }
+                let ext = Extension {
+                    id,
+                    world,
+                    label: spec.get("label")?,
+                    description: spec.get("description")?,
+                    format,
+                    hotkeys: spec.get("hotkeys")?,
+                };
+                inf.edit_registry(|r| {
+                    r.items
+                        .retain(|e| !(e.world == ext.world && e.id == ext.id));
+                    r.items.push(ext);
+                });
+                Ok(())
+            },
+        )?,
+    )?;
+    let inf = info.clone();
+    n.set(
+        "unregister",
+        Function::new(ctx.clone(), move |world: String, id: String| {
+            inf.edit_registry(|r| {
+                r.items
+                    .retain(|e| !(e.world.as_str() == world && e.id.as_str() == id));
+            });
+        })?,
+    )?;
+    let inf = info.clone();
+    n.set(
+        "subscribe",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, kind: String, on: bool| -> rquickjs::Result<()> {
+                let kind: HookEventKind = serde_json::from_value(serde_json::Value::String(kind))
+                    .map_err(|e| throw(&ctx, e))?;
+                inf.edit_registry(|r| {
+                    if on {
+                        r.events.insert(kind);
+                    } else {
+                        r.events.remove(&kind);
+                    }
+                });
+                Ok(())
+            },
+        )?,
+    )?;
+    let st = state.clone();
+    n.set(
+        "loadData",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+            lock(&st).load_data().map_err(|e| throw(&ctx, e))
+        })?,
+    )?;
+    let st = state.clone();
+    n.set(
+        "saveData",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: String| {
+            lock(&st).save_data(&text).map_err(|e| throw(&ctx, e))
+        })?,
+    )?;
+    Ok(())
+}
+
+/// Timers and `fetch`: they queue work on the instance's [`Events`] and return at once.
+fn install_async_natives<'js>(
+    ctx: &Ctx<'js>,
+    n: &Object<'js>,
+    state: &Arc<Mutex<HostState>>,
+    events: EventsHandle,
+) -> rquickjs::Result<()> {
+    let st = state.clone();
+    let ev = events.clone();
+    n.set(
+        "timerSet",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, id: u32, ms: f64, repeat: bool| -> rquickjs::Result<()> {
+                lock(&st)
+                    .gate(true, if repeat { "setInterval" } else { "setTimeout" }, "")
+                    .map_err(|e| throw(&ctx, e))?;
+                const MAX_TIMER_MS: f64 = i32::MAX as f64;
+                let ms = if ms.is_finite() && ms > 0.0 {
+                    ms.min(MAX_TIMER_MS)
+                } else {
+                    0.0
+                };
+                ev.lock()
+                    .set_timer(id, Duration::from_secs_f64(ms / 1000.0), repeat);
+                Ok(())
+            },
+        )?,
+    )?;
+    let ev = events.clone();
+    n.set(
+        "timerClear",
+        Function::new(ctx.clone(), move |id: u32| ev.lock().clear_timer(id))?,
+    )?;
+    let st = state.clone();
+    let ev = events;
+    n.set(
+        "fetch",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, req: Object<'js>| -> rquickjs::Result<f64> {
+                let method_str: String = req.get("method")?;
+                let method = Method::parse(&method_str).ok_or_else(|| {
+                    throw(&ctx, format!("unsupported HTTP method {method_str:?}"))
+                })?;
+                let url: String = req.get("url")?;
+                let headers = header_pairs(&req.get::<_, Value>("headers")?)?;
+                let body = match req.get::<_, Value>("body")? {
+                    v if v.is_undefined() || v.is_null() => None,
+                    v => Some(value_to_bytes(&ctx, v)?),
+                };
+                let timeout_ms =
+                    opt_ms(req.get::<_, f64>("timeoutMs")?).map(|d| d.as_millis() as u64);
+                let request = Request {
+                    method,
+                    url,
+                    headers,
+                    body,
+                    timeout_ms,
+                };
+                let (timeout, shared) = {
+                    let mut st = lock(&st);
+                    let timeout = st.http_check(&request).map_err(|e| throw(&ctx, e))?;
+                    (timeout, st.plugin.shared.clone())
+                };
+                let done = ev.lock().start_op();
+                let op = done.op();
+                let pool = shared.clone();
+                pool.io.submit(move || {
+                    let result = crate::host_api::http_perform(&shared.http, request, timeout)
+                        .map_err(|e| e.to_string());
+                    done.finish(result);
+                });
+                Ok(op as f64)
+            },
+        )?,
+    )?;
+    Ok(())
+}
+
 fn install_host_natives<'js>(
     ctx: &Ctx<'js>,
     n: &Object<'js>,
@@ -1527,50 +1785,6 @@ fn install_host_natives<'js>(
                 .map(|n| n as u32)
                 .map_err(|e| throw(&ctx, e))
         })?,
-    )?;
-
-    // http
-    let st = state.clone();
-    n.set(
-        "http",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, req: Object<'js>| -> rquickjs::Result<Object<'js>> {
-                let method_str: String = req.get("method")?;
-                let method = Method::parse(&method_str).ok_or_else(|| {
-                    throw(&ctx, format!("unsupported HTTP method {method_str:?}"))
-                })?;
-                let url: String = req.get("url")?;
-                let headers = header_pairs(&req.get::<_, Value>("headers")?)?;
-                let body = match req.get::<_, Value>("body")? {
-                    v if v.is_undefined() || v.is_null() => None,
-                    v => Some(value_to_bytes(&ctx, v)?),
-                };
-                let timeout_ms =
-                    opt_ms(req.get::<_, f64>("timeoutMs")?).map(|d| d.as_millis() as u64);
-                let resp = lock(&st)
-                    .http_request(Request {
-                        method,
-                        url,
-                        headers,
-                        body,
-                        timeout_ms,
-                    })
-                    .map_err(|e| throw(&ctx, e))?;
-                let out = Object::new(ctx.clone())?;
-                out.set("status", resp.status as u32)?;
-                let hdrs = Array::new(ctx.clone())?;
-                for (i, (k, v)) in resp.headers.iter().enumerate() {
-                    let pair = Array::new(ctx.clone())?;
-                    pair.set(0, k.as_str())?;
-                    pair.set(1, v.as_str())?;
-                    hdrs.set(i, pair)?;
-                }
-                out.set("headers", hdrs)?;
-                out.set("body", TypedArray::<u8>::new_copy(ctx.clone(), &resp.body)?)?;
-                Ok(out)
-            },
-        )?,
     )?;
 
     // websocket
@@ -2026,7 +2240,7 @@ fn top_frame(stack: &str) -> Option<String> {
     let first = frames.next()?;
     let is_marin = |loc: &str| {
         loc.starts_with("__marin_")
-            || loc.starts_with("marin-plugin-sdk:")
+            || loc.starts_with("marin:")
             || loc.starts_with("eval_script")
             || loc.starts_with("<eval>")
     };

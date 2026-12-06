@@ -1,16 +1,16 @@
-//! `plugin.toml`: parsed once at discovery into typed values. Unknown keys anywhere are errors,
-//! so a misspelled or invented permission never loads silently.
+//! `manifest.json`: a plugin's metadata, permissions and settings schema, parsed once at
+//! discovery. Unknown keys anywhere are errors, so a misspelled or invented permission never
+//! loads silently.
 //!
-//! Every `[[extension]]` names its own `world`, so one plugin can, for example, enrich captures
-//! and also show a panel.
+//! What a plugin does (its commands, panels, processors and so on) is not declared here: the
+//! plugin registers those from its `onload()` at run time (see [`Extension`]).
 
-use std::collections::HashSet;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::HookEventKind;
+use crate::types::PixelFormat;
 
 /// A plugin id such as `dev.marin.frame-filters`: 1-64 of `[a-z0-9._-]`, starting with a
 /// letter or digit. It names the plugin's data folder, so it must be a safe file name.
@@ -65,37 +65,34 @@ macro_rules! id_type {
 id_type!(PluginId);
 id_type!(ExtensionId);
 
-/// What kind of work an extension does. One plugin may declare extensions of several worlds.
+/// What kind of work a registered extension does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum World {
-    /// Edits captured frames (`processors[id]`: `accepts`, `process`).
+    /// Edits captured frames (`addProcessor`).
     Processor,
-    /// Fills capture metadata (`enrichers[id]`: `enrich`).
+    /// Fills capture metadata (`addEnricher`).
     Enricher,
-    /// Receives saved captures (`sinks[id]`: `send`).
+    /// Receives saved captures (`addSink`).
     Sink,
-    /// Draws corner badges over the video (`overlays[id]`: `render`).
+    /// Draws corner badges over the video (`addOverlay`).
     Overlay,
-    /// Shows a side panel (`panels[id]`: `render`, `onAction`).
+    /// Shows a side panel (`addPanel`).
     Panel,
-    /// Runs when the user invokes it (`commands[id]`: `run`).
+    /// Runs when the user invokes it (`addCommand`).
     Command,
-    /// Reacts to player events (`hooks[id]`: `onEvent`).
-    Hook,
-    /// Supplies chapters for a source (`chapters[id]`: `provide`).
+    /// Supplies chapters for a source (`addChapterProvider`).
     Chapter,
 }
 
 impl World {
-    pub const ALL: [World; 8] = [
+    pub const ALL: [World; 7] = [
         World::Processor,
         World::Enricher,
         World::Sink,
         World::Overlay,
         World::Panel,
         World::Command,
-        World::Hook,
         World::Chapter,
     ];
 
@@ -107,36 +104,12 @@ impl World {
             World::Overlay => "overlay",
             World::Panel => "panel",
             World::Command => "command",
-            World::Hook => "hook",
             World::Chapter => "chapter",
         }
     }
 
-    /// The property of the plugin's default export that holds this world's extensions.
-    pub fn collection(self) -> &'static str {
-        match self {
-            World::Processor => "processors",
-            World::Enricher => "enrichers",
-            World::Sink => "sinks",
-            World::Overlay => "overlays",
-            World::Panel => "panels",
-            World::Command => "commands",
-            World::Hook => "hooks",
-            World::Chapter => "chapters",
-        }
-    }
-
-    /// The functions every extension of this world must have.
-    pub fn required_functions(self) -> &'static [&'static str] {
-        match self {
-            World::Processor => &["accepts", "process"],
-            World::Enricher => &["enrich"],
-            World::Sink => &["send"],
-            World::Overlay | World::Panel => &["render"],
-            World::Command => &["run"],
-            World::Hook => &["onEvent"],
-            World::Chapter => &["provide"],
-        }
+    pub fn parse(s: &str) -> Option<World> {
+        World::ALL.into_iter().find(|w| w.as_str() == s)
     }
 }
 
@@ -146,18 +119,19 @@ impl fmt::Display for World {
     }
 }
 
-/// One `[[extension]]`.
+/// One extension a running plugin registered (`this.addCommand({ id, name, ... })` and the
+/// like).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Extension {
     pub id: ExtensionId,
     pub world: World,
+    /// The `name` it registered with.
     pub label: String,
-    #[serde(default)]
     pub description: Option<String>,
-    /// The events a hook receives. Required for hooks, not allowed for other worlds.
-    #[serde(default)]
-    pub events: Vec<HookEventKind>,
+    /// A processor's pixel format.
+    pub format: Option<PixelFormat>,
+    /// A command's default shortcuts, such as `mod+shift+c`.
+    pub hotkeys: Vec<String>,
 }
 
 /// One `permissions.ipc` entry: `discord-ipc`, `discord-ipc-*` (prefix), or `*` (any target).
@@ -304,16 +278,16 @@ impl fmt::Display for HostPattern {
 /// `[permissions]`. Everything defaults to off.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Permissions {
-    /// Hosts `marin.http` and `marin.ws` may reach. Empty means no network.
+    /// Hosts `fetch` and `this.app.ws` may reach. Empty means no network.
     pub hosts: Vec<HostPattern>,
     /// Local sockets and pipes `marin.ipc` may open. Empty means none.
     pub ipc: Vec<IpcPattern>,
-    /// `marin.storage` works.
+    /// `this.app.storage` works.
     pub storage: bool,
-    /// The plugin receives captured images. Required for sinks.
+    /// The plugin receives captured images. Without it a sink gets none.
     pub capture: bool,
     /// The plugin learns what is being watched: program, guide, enrichment, captions and the
-    /// capture's work, episode, tags and source. Required for enrichers.
+    /// capture's work, episode, tags and source. Without it an enricher sees no program.
     pub program: bool,
     /// `marin.clipboard.writeText` works.
     pub clipboard: bool,
@@ -337,51 +311,24 @@ impl Permissions {
 
 #[derive(Clone, Debug)]
 pub struct Manifest {
-    /// The plugin API the plugin is written against. Only `1` exists.
-    pub api_version: u32,
     pub id: PluginId,
     pub name: String,
     pub version: semver::Version,
+    /// `minAppVersion`.
     pub app_min_version: semver::Version,
     pub description: Option<String>,
     pub author: Option<String>,
+    pub author_url: Option<String>,
     pub license: Option<String>,
     pub homepage: Option<String>,
     pub repository: Option<String>,
-    /// Absolute path of the plugin JavaScript entry file.
+    /// The plugin folder.
+    pub dir: PathBuf,
+    /// Absolute path of the entry module (`main`).
     pub entry: PathBuf,
-    /// At least one, ids unique.
-    pub extensions: Vec<Extension>,
     pub permissions: Permissions,
     /// JSON Schema for the settings object, when the plugin has settings.
     pub settings_schema: Option<serde_json::Value>,
-}
-
-impl Manifest {
-    pub fn extension(&self, id: &ExtensionId) -> Option<&Extension> {
-        self.extensions.iter().find(|e| &e.id == id)
-    }
-
-    /// The worlds the plugin's extensions cover, each once, in [`World::ALL`] order.
-    pub fn worlds(&self) -> Vec<World> {
-        World::ALL
-            .into_iter()
-            .filter(|w| self.has_world(*w))
-            .collect()
-    }
-
-    pub fn has_world(&self, world: World) -> bool {
-        self.extensions.iter().any(|e| e.world == world)
-    }
-
-    pub fn extensions_for(&self, world: World) -> impl Iterator<Item = &Extension> {
-        self.extensions.iter().filter(move |e| e.world == world)
-    }
-
-    /// Every extension is a processor, so the plugin only ever runs inside `process`.
-    pub fn is_processor_only(&self) -> bool {
-        self.extensions.iter().all(|e| e.world == World::Processor)
-    }
 }
 
 #[derive(Debug)]
@@ -396,34 +343,27 @@ impl fmt::Display for ManifestError {
 impl std::error::Error for ManifestError {}
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct RawManifest {
-    #[serde(default = "default_api_version")]
-    api_version: u32,
     id: PluginId,
     name: String,
     version: semver::Version,
-    app_min_version: semver::Version,
+    min_app_version: semver::Version,
     description: Option<String>,
     author: Option<String>,
+    author_url: Option<String>,
     license: Option<String>,
     homepage: Option<String>,
     repository: Option<String>,
-    #[serde(default = "default_entry")]
-    entry: PathBuf,
+    #[serde(default = "default_main")]
+    main: PathBuf,
     #[serde(default)]
     permissions: RawPermissions,
-    #[serde(default, rename = "extension")]
-    extensions: Vec<Extension>,
-    /// A path to a JSON file inside the plugin folder, or an inline table.
-    settings_schema: Option<toml::Value>,
+    /// A path to a JSON file inside the plugin folder, or an inline object.
+    settings_schema: Option<serde_json::Value>,
 }
 
-fn default_api_version() -> u32 {
-    1
-}
-
-fn default_entry() -> PathBuf {
+fn default_main() -> PathBuf {
     PathBuf::from("main.js")
 }
 
@@ -464,50 +404,24 @@ fn inside(dir: &Path, rel: &Path, key: &str) -> Result<PathBuf, ManifestError> {
     Ok(dir.join(rel))
 }
 
-/// Parses `plugin.toml` text from the plugin folder `dir` against the running app version.
+/// The file name of a plugin's manifest.
+pub const MANIFEST_FILE: &str = "manifest.json";
+
+/// Parses `manifest.json` text from the plugin folder `dir` against the running app version.
 pub fn parse(
     text: &str,
     dir: &Path,
     app_version: &semver::Version,
 ) -> Result<Manifest, ManifestError> {
-    let raw: RawManifest = toml::from_str(text).map_err(|e| ManifestError(e.to_string()))?;
+    let raw: RawManifest =
+        serde_json::from_str(text).map_err(|e| ManifestError(format!("{MANIFEST_FILE}: {e}")))?;
     let err = |m: String| Err(ManifestError(format!("{}: {m}", raw.id)));
 
-    if raw.api_version != 1 {
-        return err(format!(
-            "api_version {} is not supported; this marin supports api_version 1",
-            raw.api_version
-        ));
-    }
-    if &raw.app_min_version > app_version {
+    if &raw.min_app_version > app_version {
         return err(format!(
             "needs marin {} or later, this is {app_version}",
-            raw.app_min_version
+            raw.min_app_version
         ));
-    }
-    if raw.extensions.is_empty() {
-        return err("declares no [[extension]]".into());
-    }
-    let mut seen = HashSet::new();
-    if let Some(dup) = raw.extensions.iter().find(|e| !seen.insert(&e.id)) {
-        return err(format!("extension id {} appears twice", dup.id));
-    }
-    for e in &raw.extensions {
-        match (e.world == World::Hook, e.events.is_empty()) {
-            (true, true) => {
-                return err(format!(
-                    "hook extension {} must list the events it receives in `events`",
-                    e.id
-                ));
-            }
-            (false, false) => {
-                return err(format!(
-                    "extension {} is a {}, only hooks take `events`",
-                    e.id, e.world
-                ));
-            }
-            _ => {}
-        }
     }
     let p = raw.permissions;
     let permissions = Permissions {
@@ -531,304 +445,91 @@ pub fn parse(
         export: p.export,
         control: p.control,
     };
-    let mut manifest = Manifest {
-        api_version: raw.api_version,
-        id: raw.id.clone(),
-        name: raw.name,
-        version: raw.version,
-        app_min_version: raw.app_min_version,
-        description: raw.description,
-        author: raw.author,
-        license: raw.license,
-        homepage: raw.homepage,
-        repository: raw.repository,
-        entry: inside(dir, &raw.entry, "entry")?,
-        extensions: raw.extensions,
-        permissions,
-        settings_schema: None,
-    };
-    check_permissions(&manifest).map_err(|m| ManifestError(format!("{}: {m}", raw.id)))?;
-    manifest.settings_schema = match raw.settings_schema {
+    let settings_schema = match raw.settings_schema {
         None => None,
-        Some(toml::Value::String(rel)) => {
-            let path = inside(dir, Path::new(&rel), "settings_schema")?;
+        Some(serde_json::Value::String(rel)) => {
+            let path = inside(dir, Path::new(&rel), "settingsSchema")?;
             let text = std::fs::read_to_string(&path)
                 .map_err(|e| ManifestError(format!("{}: {e}", path.display())))?;
             let schema: serde_json::Value = serde_json::from_str(&text)
                 .map_err(|e| ManifestError(format!("{}: {e}", path.display())))?;
             Some(schema)
         }
-        Some(table @ toml::Value::Table(_)) => Some(
-            serde_json::to_value(table)
-                .map_err(|e| ManifestError(format!("{}: settings_schema: {e}", raw.id)))?,
-        ),
+        Some(obj @ serde_json::Value::Object(_)) => Some(obj),
         Some(_) => {
             return err(
-                "settings_schema must be a path to a JSON file or a [settings_schema] table".into(),
+                "settingsSchema must be a path to a JSON file or a JSON Schema object".into(),
             );
         }
     };
-    if manifest
-        .settings_schema
-        .as_ref()
-        .is_some_and(|s| !s.is_object())
-    {
-        return err("settings_schema must be a JSON object".into());
+    if settings_schema.as_ref().is_some_and(|s| !s.is_object()) {
+        return err("settingsSchema must be a JSON object".into());
     }
-    Ok(manifest)
-}
-
-/// Permissions that every world needs, and ones a processor-only plugin can never use.
-fn check_permissions(m: &Manifest) -> Result<(), String> {
-    let p = &m.permissions;
-    if m.has_world(World::Sink) && !p.capture {
-        return Err("a sink receives captures, so it must set permissions.capture = true".into());
-    }
-    if m.has_world(World::Enricher) && !p.program {
-        return Err(
-            "an enricher reads program info, so it must set permissions.program = true".into(),
-        );
-    }
-    if m.is_processor_only() {
-        let unusable = [
-            (!p.hosts.is_empty(), "hosts"),
-            (!p.ipc.is_empty(), "ipc"),
-            (p.storage, "storage"),
-            (p.clipboard, "clipboard"),
-            (p.notify, "notify"),
-            (p.export, "export"),
-            (p.control, "control"),
-        ];
-        if let Some((_, name)) = unusable.iter().find(|(set, _)| *set) {
-            return Err(format!(
-                "a processor-only plugin cannot use side effects while it runs, so \
-                 permissions.{name} cannot apply"
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Extracts and parses a `/* @marin-plugin ... */` TOML manifest block from a standalone `.js`
-/// file so users can drop a single `.js` file directly into the plugins directory.
-pub fn parse_single_file(
-    source: &str,
-    file_path: &Path,
-    app_version: &semver::Version,
-) -> Result<Manifest, ManifestError> {
-    let toml_text = extract_manifest_block(source).ok_or_else(|| {
-        ManifestError(
-            "single-file plugin must start with a /* @marin-plugin ... */ TOML block".into(),
-        )
-    })?;
-    let dir = file_path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = file_path
-        .file_name()
-        .ok_or_else(|| ManifestError("plugin path has no file name".into()))?;
-    let mut manifest = parse(toml_text, dir, app_version)?;
-    manifest.entry = dir.join(file_name);
-    Ok(manifest)
-}
-
-pub(crate) fn extract_manifest_block(source: &str) -> Option<&str> {
-    let trimmed = source.trim_start_matches('\u{feff}').trim_start();
-    let rest = trimmed
-        .strip_prefix("/*")?
-        .trim_start_matches('*')
-        .trim_start();
-    let rest = rest.strip_prefix("@marin-plugin")?;
-    if !rest.starts_with(['\n', '\r', ' ', '\t']) {
-        return None;
-    }
-    let end = rest.find("*/")?;
-    Some(rest[..end].trim())
+    Ok(Manifest {
+        id: raw.id.clone(),
+        name: raw.name,
+        version: raw.version,
+        app_min_version: raw.min_app_version,
+        description: raw.description,
+        author: raw.author,
+        author_url: raw.author_url,
+        license: raw.license,
+        homepage: raw.homepage,
+        repository: raw.repository,
+        dir: dir.to_path_buf(),
+        entry: inside(dir, &raw.main, "main")?,
+        permissions,
+        settings_schema,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const BASE: &str = r#"
-        id = "dev.example.sink"
-        name = "Example"
-        version = "0.1.0"
-        app_min_version = "0.1.0"
-        entry = "sink.js"
-        [[extension]]
-        id = "send"
-        world = "sink"
-        label = "Send"
-    "#;
-
     fn v010() -> semver::Version {
         semver::Version::new(0, 1, 0)
     }
 
     fn parse_with(permissions: &str) -> Result<Manifest, ManifestError> {
-        let text = format!("{BASE}\n[permissions]\n{permissions}");
-        parse(&text, Path::new("/p"), &v010())
-    }
-
-    fn manifest(extensions: &str, permissions: &str) -> Result<Manifest, ManifestError> {
         let text = format!(
-            r#"id = "dev.example.m"
-            name = "M"
-            version = "0.1.0"
-            app_min_version = "0.1.0"
-            {extensions}
-            [permissions]
-            {permissions}"#
+            r#"{{"id": "dev.example.m", "name": "M", "version": "0.1.0", "minAppVersion": "0.1.0",
+               "main": "main.ts", "permissions": {{{permissions}}}}}"#
         );
         parse(&text, Path::new("/p"), &v010())
     }
 
     #[test]
-    fn an_unknown_permission_is_rejected() {
-        let e = parse_with("capture = true\nnetwork = true").unwrap_err();
+    fn a_manifest_parses_with_defaults() {
+        let m = parse(
+            r#"{"id": "dev.example.m", "name": "M", "version": "0.2.0", "minAppVersion": "0.1.0",
+                "authorUrl": "https://example.com"}"#,
+            Path::new("/p"),
+            &v010(),
+        )
+        .unwrap();
+        assert_eq!(m.entry, PathBuf::from("/p/main.js"));
+        assert_eq!(m.dir, PathBuf::from("/p"));
+        assert_eq!(m.author_url.as_deref(), Some("https://example.com"));
+        assert_eq!(m.permissions, Permissions::default());
+    }
+
+    #[test]
+    fn an_unknown_key_or_permission_is_rejected() {
+        let e = parse_with(r#""network": true"#).unwrap_err();
         assert!(e.0.contains("unknown field `network`"), "{e}");
-    }
-
-    #[test]
-    fn a_sink_needs_the_capture_permission() {
-        let e = parse_with("").unwrap_err();
-        assert!(e.0.contains("permissions.capture"), "{e}");
-    }
-
-    #[test]
-    fn a_top_level_world_is_rejected_and_every_extension_needs_one() {
-        let text = BASE.replace(
-            "entry = \"sink.js\"",
-            "entry = \"sink.js\"\nworld = \"sink\"",
-        );
         let e = parse(
-            &format!("{text}\n[permissions]\ncapture = true"),
+            r#"{"id": "a", "name": "M", "version": "0.1.0", "minAppVersion": "0.1.0", "extension": []}"#,
             Path::new("/p"),
             &v010(),
         )
         .unwrap_err();
-        assert!(e.0.contains("unknown field `world`"), "{e}");
-        let e = manifest("[[extension]]\nid = \"a\"\nlabel = \"A\"", "").unwrap_err();
-        assert!(e.0.contains("missing field `world`"), "{e}");
-    }
-
-    #[test]
-    fn only_api_version_1_loads() {
-        let ok = parse_with("capture = true").unwrap();
-        assert_eq!(ok.api_version, 1);
-        let text = format!("api_version = 2\n{BASE}\n[permissions]\ncapture = true");
-        let e = parse(&text, Path::new("/p"), &v010()).unwrap_err();
-        assert!(e.0.contains("api_version 2 is not supported"), "{e}");
-    }
-
-    #[test]
-    fn one_plugin_can_declare_several_worlds() {
-        let m = manifest(
-            r#"description = "All in one"
-            author = "marin"
-            license = "MIT"
-            homepage = "https://example.com"
-            repository = "https://github.com/example/m"
-            [[extension]]
-            id = "panel"
-            world = "panel"
-            label = "Panel"
-            [[extension]]
-            id = "enrich"
-            world = "enricher"
-            label = "Enrich"
-            description = "Fills the work"
-            [[extension]]
-            id = "on-program"
-            world = "hook"
-            label = "Hook"
-            events = ["program-changed", "tick"]
-            [[extension]]
-            id = "panel2"
-            world = "panel"
-            label = "Panel 2""#,
-            "program = true\nnotify = true",
-        )
-        .unwrap();
-        assert_eq!(m.worlds(), [World::Enricher, World::Panel, World::Hook]);
-        assert!(m.has_world(World::Panel));
-        assert!(!m.has_world(World::Sink));
-        assert_eq!(m.extensions_for(World::Panel).count(), 2);
-        assert!(!m.is_processor_only());
-        assert_eq!(m.description.as_deref(), Some("All in one"));
-        assert_eq!(m.license.as_deref(), Some("MIT"));
-        let hook = m
-            .extension(&"on-program".to_string().try_into().unwrap())
-            .unwrap();
-        assert_eq!(
-            hook.events,
-            [HookEventKind::ProgramChanged, HookEventKind::Tick]
-        );
-    }
-
-    #[test]
-    fn hooks_need_events_and_other_worlds_take_none() {
-        let e = manifest(
-            "[[extension]]\nid = \"h\"\nworld = \"hook\"\nlabel = \"H\"",
-            "",
-        )
-        .unwrap_err();
-        assert!(e.0.contains("must list the events"), "{e}");
-        let e = manifest(
-            "[[extension]]\nid = \"c\"\nworld = \"command\"\nlabel = \"C\"\nevents = [\"tick\"]",
-            "",
-        )
-        .unwrap_err();
-        assert!(e.0.contains("only hooks take `events`"), "{e}");
-        let e = manifest(
-            "[[extension]]\nid = \"h\"\nworld = \"hook\"\nlabel = \"H\"\nevents = [\"bogus\"]",
-            "",
-        )
-        .unwrap_err();
-        assert!(e.0.contains("bogus"), "{e}");
-    }
-
-    #[test]
-    fn processor_only_plugins_may_read_the_program_but_have_no_side_effects() {
-        let proc = "[[extension]]\nid = \"p\"\nworld = \"processor\"\nlabel = \"P\"";
-        assert!(
-            manifest(proc, "program = true")
-                .unwrap()
-                .is_processor_only()
-        );
-        for perm in [
-            "storage = true",
-            "hosts = [\"a.test\"]",
-            "ipc = [\"discord-ipc\"]",
-            "clipboard = true",
-            "notify = true",
-            "export = true",
-            "control = true",
-        ] {
-            let e = manifest(proc, perm).unwrap_err();
-            assert!(e.0.contains("processor-only"), "{perm}: {e}");
-        }
-        // A processor next to a panel may use them, outside `process`.
-        let mixed = format!("{proc}\n[[extension]]\nid = \"x\"\nworld = \"panel\"\nlabel = \"X\"");
-        assert!(manifest(&mixed, "storage = true").is_ok());
-    }
-
-    #[test]
-    fn an_enricher_needs_the_program_permission() {
-        let e = manifest(
-            "[[extension]]\nid = \"e\"\nworld = \"enricher\"\nlabel = \"E\"",
-            "",
-        )
-        .unwrap_err();
-        assert!(e.0.contains("permissions.program"), "{e}");
+        assert!(e.0.contains("unknown field `extension`"), "{e}");
     }
 
     #[test]
     fn ipc_patterns_match_exact_prefix_and_any() {
-        let m = manifest(
-            "[[extension]]\nid = \"c\"\nworld = \"command\"\nlabel = \"C\"",
-            r#"ipc = ["discord-ipc", "obs-*"]"#,
-        )
-        .unwrap();
+        let m = parse_with(r#""ipc": ["discord-ipc", "obs-*"]"#).unwrap();
         let p = &m.permissions;
         assert!(p.allows_ipc("discord-ipc"));
         assert!(!p.allows_ipc("discord-ipc-0"));
@@ -844,11 +545,7 @@ mod tests {
 
     #[test]
     fn host_patterns_match_hosts_and_ports() {
-        let m = parse_with(
-            r#"capture = true
-            hosts = ["localhost:41595", "*.example.com", "API.test"]"#,
-        )
-        .unwrap();
+        let m = parse_with(r#""hosts": ["localhost:41595", "*.example.com", "API.test"]"#).unwrap();
         let p = &m.permissions;
         assert!(p.allows_host("localhost", Some(41595)));
         assert!(!p.allows_host("localhost", Some(8080)));
@@ -856,85 +553,56 @@ mod tests {
         assert!(!p.allows_host("example.com", Some(443)));
         assert!(!p.allows_host("evilexample.com", Some(443)));
         assert!(p.allows_host("api.test", Some(80)));
-        let v6 = parse_with(
-            r#"capture = true
-            hosts = ["[::1]:8080"]"#,
-        )
-        .unwrap();
+        let v6 = parse_with(r#""hosts": ["[::1]:8080"]"#).unwrap();
         assert!(v6.permissions.allows_host("[::1]", Some(8080)));
+        assert!(!v6.permissions.allows_host("[::1]", Some(80)));
         let shown: Vec<String> = p.hosts.iter().map(|h| h.to_string()).collect();
         assert_eq!(shown, ["localhost:41595", "*.example.com", "api.test"]);
-        assert!(!v6.permissions.allows_host("[::1]", Some(80)));
-        assert!(
-            parse_with(
-                r#"capture = true
-            hosts = ["http://x"]"#
-            )
-            .is_err()
-        );
+        assert!(parse_with(r#""hosts": ["http://x"]"#).is_err());
     }
 
     #[test]
     fn paths_must_stay_in_the_plugin_folder() {
-        let text = BASE.replace("sink.js", "../evil.js");
-        let text = format!("{text}\n[permissions]\ncapture = true");
-        let e = parse(&text, Path::new("/p"), &v010()).unwrap_err();
+        let e = parse(
+            r#"{"id": "a", "name": "M", "version": "0.1.0", "minAppVersion": "0.1.0", "main": "../evil.js"}"#,
+            Path::new("/p"),
+            &v010(),
+        )
+        .unwrap_err();
         assert!(e.0.contains("inside the plugin folder"), "{e}");
     }
 
     #[test]
-    fn an_inline_settings_schema_table_becomes_json() {
-        let text = format!(
-            r#"{BASE}
-            [permissions]
-            capture = true
-            [settings_schema]
-            type = "object"
-            required = ["url"]
-            [settings_schema.properties.url]
-            type = "string"
-            "#
-        );
-        let m = parse(&text, Path::new("/p"), &v010()).unwrap();
+    fn an_inline_settings_schema_is_kept() {
+        let m = parse(
+            r#"{"id": "a", "name": "M", "version": "0.1.0", "minAppVersion": "0.1.0",
+                "settingsSchema": {"type": "object", "properties": {"n": {"type": "number"}}}}"#,
+            Path::new("/p"),
+            &v010(),
+        )
+        .unwrap();
         assert_eq!(
-            m.settings_schema.unwrap(),
-            serde_json::json!({
-                "type": "object",
-                "required": ["url"],
-                "properties": { "url": { "type": "string" } }
-            })
+            m.settings_schema.unwrap()["properties"]["n"]["type"],
+            "number"
         );
     }
 
     #[test]
-    fn single_file_js_plugin_parses_frontmatter() {
-        let src = r#"/* @marin-plugin
-id = "dev.user.quick"
-name = "Quick Enricher"
-version = "0.1.0"
-app_min_version = "0.1.0"
-
-[permissions]
-program = true
-
-[[extension]]
-id = "quick"
-world = "enricher"
-label = "Quick"
-*/
-export default { enrichers: { quick: { enrich() { return {}; } } } };
-"#;
-        let m = parse_single_file(src, Path::new("/plugins/quick.js"), &v010()).unwrap();
-        assert_eq!(m.id.as_str(), "dev.user.quick");
-        assert_eq!(m.entry, PathBuf::from("/plugins/quick.js"));
-        assert_eq!(m.worlds(), [World::Enricher]);
+    fn a_newer_min_app_version_is_rejected() {
+        let e = parse(
+            r#"{"id": "a", "name": "M", "version": "0.1.0", "minAppVersion": "9.0.0"}"#,
+            Path::new("/p"),
+            &v010(),
+        )
+        .unwrap_err();
+        assert!(e.0.contains("needs marin 9.0.0"), "{e}");
     }
 
     #[test]
-    fn a_newer_app_min_version_is_rejected() {
-        let text = BASE.replace("app_min_version = \"0.1.0\"", "app_min_version = \"9.0.0\"");
-        let text = format!("{text}\n[permissions]\ncapture = true");
-        let e = parse(&text, Path::new("/p"), &v010()).unwrap_err();
-        assert!(e.0.contains("needs marin 9.0.0"), "{e}");
+    fn worlds_round_trip_through_their_names() {
+        for w in World::ALL {
+            assert_eq!(World::parse(w.as_str()), Some(w));
+        }
+        assert_eq!(World::parse("hook"), None);
     }
 }

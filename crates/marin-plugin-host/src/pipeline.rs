@@ -54,9 +54,9 @@ impl fmt::Display for StepRef {
     }
 }
 
-/// What the user configured, in run order per stage.
+/// The extensions the user turned on, in run order per stage. Commands are always available
+/// while their plugin runs, so they have no list.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PipelineConfig {
     #[serde(default)]
     pub processors: Vec<StepRef>,
@@ -69,10 +69,6 @@ pub struct PipelineConfig {
     #[serde(default)]
     pub panels: Vec<StepRef>,
     #[serde(default)]
-    pub commands: Vec<StepRef>,
-    #[serde(default)]
-    pub hooks: Vec<StepRef>,
-    #[serde(default)]
     pub chapters: Vec<StepRef>,
 }
 
@@ -80,22 +76,24 @@ pub struct PipelineConfig {
 #[derive(Debug)]
 pub enum ResolveError {
     UnknownPlugin(StepRef),
-    UnknownExtension(StepRef),
+    /// The plugin is not running, or did not register this extension.
+    NotRegistered(StepRef),
     WrongWorld {
         step: StepRef,
         listed_as: World,
         is: World,
     },
-    /// A processor whose `accepts` names neither yuv420p nor rgb8.
+    /// A processor registered without a pixel format.
     NoFormat(StepRef),
-    Call(StepRef, CallError),
 }
 
 impl fmt::Display for ResolveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ResolveError::UnknownPlugin(s) => write!(f, "{s}: no such plugin"),
-            ResolveError::UnknownExtension(s) => write!(f, "{s}: the plugin has no such extension"),
+            ResolveError::NotRegistered(s) => {
+                write!(f, "{s}: the plugin is not running or has not registered it")
+            }
             ResolveError::WrongWorld {
                 step,
                 listed_as,
@@ -106,8 +104,7 @@ impl fmt::Display for ResolveError {
                     "{step}: listed as a {listed_as} but the extension is a {is}"
                 )
             }
-            ResolveError::NoFormat(s) => write!(f, "{s}: accepts no pixel format marin has"),
-            ResolveError::Call(s, e) => write!(f, "{s}: {e}"),
+            ResolveError::NoFormat(s) => write!(f, "{s}: registered without a pixel format"),
         }
     }
 }

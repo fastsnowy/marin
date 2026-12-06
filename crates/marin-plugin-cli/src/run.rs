@@ -1,9 +1,10 @@
-//! `marin-plugin run`: calls one extension in the real sandbox and shows what came back, the
-//! effects it queued and what it logged.
+//! `marin-plugin run`: starts a plugin in the real sandbox, calls one extension it registered
+//! (or delivers player events to it) and shows what came back, the effects it queued and what
+//! it logged.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use marin_core::{ColorInfo, Plane, Pts90k, VideoFrame};
 use marin_image::RgbImage;
@@ -12,13 +13,14 @@ use marin_plugin_host::types::{
     PluginEvent, ProgramInfo,
 };
 use marin_plugin_host::{
-    ExtensionId, Failure as StepFailure, Host, PipelineConfig, StepRef, World,
+    Extension, ExtensionId, Failure as StepFailure, Host, PipelineConfig, PluginId, StepRef, World,
 };
 use serde_json::{Value, json};
 
 use crate::args::{Args, Spec};
 use crate::load::{Loaded, Options};
 use crate::util::{fnv1a, json_arg, now_ms, rfc3339_jst, typed_arg};
+use crate::validate::extension_line;
 use crate::{Failure, Outcome, print_json};
 
 pub const SPEC: Spec = Spec {
@@ -35,25 +37,29 @@ pub const SPEC: Spec = Spec {
         "capture",
         "ipc-override",
         "data-dir",
+        "wait",
     ],
-    flags: &["dispose", "json"],
+    flags: &["list", "dispose", "json"],
 };
 
 pub const HELP: &str = "\
-marin-plugin run <path> [--ext <ext-id>] [options]
+marin-plugin run <path> [--ext <ext-id> | --event <json>... | --list] [options]
 
-Runs one extension of a plugin (folder, .js/.ts file or .zip) in the real QuickJS sandbox,
-the way its world is called inside marin, then prints the result, the effects it queued
-(notifications, clipboard, saved files, player commands), its logs and the time taken.
+Starts a plugin (folder or .zip) in the real QuickJS sandbox the way enabling it in marin
+does, then runs one extension it registered, the way marin calls it, or delivers player events
+to its registerEvent callbacks. Prints the result, the effects it queued (notifications,
+clipboard, saved files, player commands), its logs and the time taken.
 
 Options:
-  --ext <ext-id>            The extension to run (optional when the plugin has one)
-  --settings <file|json>    Settings for configure(), checked against settings_schema
-  --input <file|json>       The world's input: ProgramInfo (processor, enricher),
-                            CaptureMeta (sink), PlayerContext (overlay, panel, command,
-                            hook) or MediaInfo (chapter)
+  --list                    Print what the plugin registered and stop
+  --ext <ext-id>            The extension to run (optional when the plugin registered one)
+  --settings <file|json>    Settings to start with, checked against settingsSchema
+  --input <file|json>       The input: ProgramInfo (processor, enricher), CaptureMeta
+                            (sink), PlayerContext (overlay, panel, command, events) or
+                            MediaInfo (chapter)
   --guide <file|json>       A GuideSnapshot that marin.guide answers from
-  --event <file|json>       The PluginEvent for a hook (default {\"type\":\"tick\",\"nowMs\":<now>});
+  --event <file|json>       A PluginEvent for the plugin's registerEvent callbacks, such as
+                            {\"type\":\"program-changed\",\"program\":{\"name\":\"A\"}};
                             repeat it to deliver several events, in order, to one live
                             instance (output {\"events\": [...]}; stops at the first failure)
   --action <action-id>      Panel: call onAction(action-id, payload) before rendering
@@ -63,8 +69,10 @@ Options:
   --capture <image-file>    Sink: the captured image (default: a tiny generated PNG)
   --ipc-override <t>=<path> Open <path> when the plugin connects to ipc target <t>
                             (repeatable), e.g. discord-ipc-0=/tmp/mock.sock
-  --data-dir <dir>          Keep plugin data (settings, storage) here across runs
-  --dispose                 Call dispose() before collecting effects and logs
+  --data-dir <dir>          Keep plugin data (settings, storage, data.json) here across runs
+  --wait <ms>               Keep the plugin's timers and requests running this long after
+                            the call before collecting effects and logs
+  --dispose                 Unload the plugin (onunload) before collecting effects and logs
   --json                    Print {ok, world, extension, durationMs, output, effects, logs}
 
 <file|json> takes JSON text, @path or the path of an existing file.
@@ -89,24 +97,6 @@ pub fn main(argv: &[String]) -> Outcome {
         },
     )?;
     let id = loaded.single()?;
-    let manifest = loaded.manifest(&id);
-    let ext = match args.value("ext") {
-        Some(e) => {
-            let ext = ExtensionId::try_from(e.to_string()).map_err(|e| format!("--ext: {e}"))?;
-            manifest.extension(&ext).cloned().ok_or_else(|| {
-                format!("{id} has no extension {ext}; it has: {}", ext_list(&loaded))
-            })?
-        }
-        None => match manifest.extensions.as_slice() {
-            [one] => one.clone(),
-            _ => {
-                return Err(crate::usage(format!(
-                    "{id} has several extensions; pick one with --ext: {}",
-                    ext_list(&loaded)
-                )));
-            }
-        },
-    };
     let host = &loaded.host;
     if let Some(s) = args.value("settings") {
         host.set_settings(&id, json_arg(s, "settings")?)
@@ -115,6 +105,62 @@ pub fn main(argv: &[String]) -> Outcome {
     if let Some(g) = args.value("guide") {
         host.update_guide_snapshot(typed_arg::<GuideSnapshot>(g, "guide", "GuideSnapshot")?);
     }
+    loaded.start(&id)?;
+    let registered = host.extensions(&id);
+    if args.flag("list") {
+        return list(&id, &registered, args.flag("json"));
+    }
+    let wait = match args.value("wait") {
+        Some(ms) => Duration::from_millis(
+            ms.parse()
+                .map_err(|_| crate::usage(format!("--wait {ms:?}: give milliseconds")))?,
+        ),
+        None => Duration::ZERO,
+    };
+    if !args.all("event").is_empty() {
+        if args.value("ext").is_some() {
+            return Err(crate::usage(
+                "--event goes to the plugin's registerEvent callbacks; leave out --ext".into(),
+            ));
+        }
+        let start = Instant::now();
+        let result = events(host, &id, &args);
+        return report(
+            &loaded,
+            &id,
+            "events",
+            &id.to_string(),
+            result,
+            start,
+            wait,
+            &args,
+        );
+    }
+    let ext = match args.value("ext") {
+        Some(e) => {
+            let ext = ExtensionId::try_from(e.to_string()).map_err(|e| format!("--ext: {e}"))?;
+            registered
+                .iter()
+                .find(|r| r.id == ext)
+                .cloned()
+                .ok_or_else(|| {
+                    format!(
+                        "{id} registered no extension {ext}; it registered: {}",
+                        ext_list(&registered)
+                    )
+                })?
+        }
+        None => match registered.as_slice() {
+            [one] => one.clone(),
+            [] => return Err(format!("{id} registered nothing in onload()").into()),
+            _ => {
+                return Err(crate::usage(format!(
+                    "{id} registered several extensions; pick one with --ext: {}",
+                    ext_list(&registered)
+                )));
+            }
+        },
+    };
     let step = StepRef {
         plugin: id.clone(),
         extension: ext.id.clone(),
@@ -127,13 +173,69 @@ pub fn main(argv: &[String]) -> Outcome {
     };
     let start = Instant::now();
     let result = ctx.dispatch(ext.world);
+    report(
+        &loaded,
+        &id,
+        ext.world.as_str(),
+        &step.to_string(),
+        result,
+        start,
+        wait,
+        &args,
+    )
+}
+
+fn list(id: &PluginId, registered: &[Extension], json: bool) -> Outcome {
+    let rows: Vec<Value> = registered
+        .iter()
+        .map(|e| {
+            json!({
+                "id": e.id,
+                "world": e.world.as_str(),
+                "label": e.label,
+                "description": e.description,
+                "format": e.format.map(|f| f.as_str()),
+                "hotkeys": e.hotkeys,
+            })
+        })
+        .collect();
+    if json {
+        print_json(&json!({ "ok": true, "plugin": id, "extensions": rows }));
+    } else {
+        println!("{id} registered:");
+        if rows.is_empty() {
+            println!("  (nothing)");
+        }
+        for r in &rows {
+            println!("  - {}", extension_line(r));
+        }
+    }
+    Ok(())
+}
+
+/// Prints (or emits as JSON) one call's result with the effects and logs it left.
+#[allow(clippy::too_many_arguments)]
+fn report(
+    loaded: &Loaded,
+    id: &PluginId,
+    world: &str,
+    target: &str,
+    result: Result<Value, String>,
+    start: Instant,
+    wait: Duration,
+    args: &Args,
+) -> Outcome {
+    let host = &loaded.host;
     let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+    if !wait.is_zero() {
+        std::thread::sleep(wait);
+    }
     if args.flag("dispose") {
         host.dispose_all();
     }
     let effects = host.drain_effects();
     let logs: Vec<_> = host
-        .logs(&id)
+        .logs(id)
         .into_iter()
         .map(|mut l| {
             l.message = loaded.shown(&l.message);
@@ -144,8 +246,8 @@ pub fn main(argv: &[String]) -> Outcome {
     if args.flag("json") {
         let mut out = json!({
             "ok": result.is_ok(),
-            "world": ext.world.as_str(),
-            "extension": step.to_string(),
+            "world": world,
+            "extension": target,
             "durationMs": duration_ms,
             "effects": effects,
             "logs": logs,
@@ -161,11 +263,8 @@ pub fn main(argv: &[String]) -> Outcome {
         return result.map(|_| ()).map_err(|_| Failure::Reported);
     }
     match &result {
-        Ok(_) => println!("✓ {step} ({}) in {duration_ms:.1} ms", ext.world),
-        Err(e) => println!(
-            "✗ {step} ({}) failed after {duration_ms:.1} ms: {e}",
-            ext.world
-        ),
+        Ok(_) => println!("✓ {target} ({world}) in {duration_ms:.1} ms"),
+        Err(e) => println!("✗ {target} ({world}) failed after {duration_ms:.1} ms: {e}"),
     }
     if let Ok(v) = &result
         && !v.is_null()
@@ -190,11 +289,8 @@ pub fn main(argv: &[String]) -> Outcome {
     result.map(|_| ()).map_err(|_| Failure::Reported)
 }
 
-fn ext_list(loaded: &Loaded) -> String {
-    let id = &loaded.ids[0];
-    loaded
-        .manifest(id)
-        .extensions
+fn ext_list(registered: &[Extension]) -> String {
+    registered
         .iter()
         .map(|e| format!("{} ({})", e.id, e.world))
         .collect::<Vec<_>>()
@@ -282,57 +378,12 @@ impl Call<'_> {
                     .map_err(|e| e.to_string())?;
                 Ok(Value::Null)
             }
-            World::Hook => self.hook(),
             World::Chapter => {
                 let media: MediaInfo = self.input("MediaInfo")?;
                 let (chapters, failures) = host.provide_chapters(steps, &media);
                 first_failure(failures)?;
                 Ok(json!(chapters))
             }
-        }
-    }
-
-    /// Delivers each `--event` in order to the same instance, so state carries from one to the
-    /// next. Every event is checked against the subscriptions before any runs.
-    fn hook(&self) -> Result<Value, String> {
-        let ctx: PlayerContext = self.input("PlayerContext")?;
-        let events: Vec<PluginEvent> = match self.args.all("event") {
-            [] => vec![PluginEvent::Tick { now_ms: now_ms() }],
-            given => given
-                .iter()
-                .map(|e| typed_arg(e, "event", "PluginEvent"))
-                .collect::<Result<_, _>>()?,
-        };
-        let ext = self
-            .host
-            .manifest(&self.step.plugin)
-            .and_then(|m| m.extension(&self.step.extension))
-            .expect("resolved above");
-        for event in &events {
-            if !ext.events.contains(&event.kind()) {
-                let kind = serde_json::to_value(event.kind()).unwrap_or_default();
-                let subscribed = serde_json::to_string(&ext.events).unwrap_or_default();
-                return Err(format!(
-                    "{} does not subscribe to {kind}; its events are {subscribed}",
-                    self.step
-                ));
-            }
-        }
-        let steps = std::slice::from_ref(self.step);
-        let count = events.len();
-        for (i, event) in events.iter().enumerate() {
-            let failed = first_failure(self.host.dispatch_event(steps, event, &ctx));
-            match failed {
-                Err(e) if count > 1 => {
-                    let kind = serde_json::to_value(event.kind()).unwrap_or_default();
-                    return Err(format!("event {} of {count} ({kind}): {e}", i + 1));
-                }
-                other => other?,
-            }
-        }
-        match <[PluginEvent; 1]>::try_from(events) {
-            Ok([event]) => Ok(json!({ "event": event })),
-            Err(events) => Ok(json!({ "events": events })),
         }
     }
 
@@ -375,8 +426,7 @@ impl Call<'_> {
             && w != stage
         {
             return Err(format!(
-                "{} runs on {} frames (the first format its accepts() lists that the host \
-                 supports), not {}",
+                "{} runs on {} frames (the format it registered with), not {}",
                 self.step,
                 stage.as_str(),
                 w.as_str()
@@ -449,6 +499,42 @@ impl Call<'_> {
             "bytes": capture.data.len(),
             "meta": capture.meta,
         }))
+    }
+}
+
+/// Delivers each `--event` in order to the same instance, so state carries from one to the
+/// next. Every event must be one the plugin registered a callback for.
+fn events(host: &Host, id: &PluginId, args: &Args) -> Result<Value, String> {
+    let ctx: PlayerContext = match args.value("input") {
+        Some(v) => typed_arg(v, "input", "PlayerContext")?,
+        None => PlayerContext::default(),
+    };
+    let events: Vec<PluginEvent> = args
+        .all("event")
+        .iter()
+        .map(|e| typed_arg(e, "event", "PluginEvent"))
+        .collect::<Result<_, _>>()?;
+    let count = events.len();
+    for (i, event) in events.iter().enumerate() {
+        let kind = serde_json::to_value(event.kind()).unwrap_or_default();
+        if !host.has_event_callback(id, event.kind()) {
+            return Err(format!("{id} registered no callback for {kind} events"));
+        }
+        if let Some((_, e)) = host
+            .dispatch_event(event, &ctx)
+            .into_iter()
+            .find(|(p, _)| p == id)
+        {
+            return Err(if count > 1 {
+                format!("event {} of {count} ({kind}): {e}", i + 1)
+            } else {
+                e.to_string()
+            });
+        }
+    }
+    match <[PluginEvent; 1]>::try_from(events) {
+        Ok([event]) => Ok(json!({ "event": event })),
+        Err(events) => Ok(json!({ "events": events })),
     }
 }
 

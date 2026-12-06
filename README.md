@@ -32,7 +32,7 @@
 | 番組表 | 地デジ / BS / CS を別ウィンドウで表示。プリセット・ジャンル絞り込み・検索。EPGStation / KonomiTV への録画予約 |
 | ライブラリ | 録画（ローカル / EPGStation / KonomiTV）とキャプチャをシリーズごとに一覧 |
 | チャプター | KonomiTV の CM 区間、またはローカル `.ts` と同名のチャプターファイル（OGM / `.edl` など）から作成。CM スキップ |
-| プラグイン | `.js` / `.ts` ファイル 1 つで機能を追加。URL・zip・ドラッグ＆ドロップでインストール |
+| プラグイン | TypeScript / JavaScript で機能を追加。npm パッケージも使える。URL・zip・ドラッグ＆ドロップでインストール |
 
 | 番組表 | キャプチャ |
 |---|---|
@@ -101,7 +101,7 @@ marin path/to/recording.ts                    # ローカルの MPEG-TS を再�
 
 ## プラグイン
 
-設定の **プラグイン** から、GitHub のリンク（`owner/repo`、`tree` / `blob`、`/releases`）、`.zip` / `.js` / `.ts` への直接リンク、ファイル選択、ドラッグ＆ドロップのいずれかで追加します。
+設定の **プラグイン** から、GitHub のリンク（`owner/repo`、`tree`、`/releases`）、`.zip` への直接リンク、ファイル選択、ドラッグ＆ドロップのいずれかで追加し、スイッチで有効にします。
 
 > [!NOTE]
 > インストール前に、見つかったプラグインと要求する権限が一覧に出ます。同じ ID のプラグインは上書き更新され、設定は引き継がれます。
@@ -112,7 +112,7 @@ marin path/to/recording.ts                    # ローカルの MPEG-TS を再�
 | `lgd-delogo` | 画像処理 | AviUtl の `.lgd` / `.lgd2` で半透明の局ロゴを除去 |
 | `eagle-sink` | 送信 | キャプチャを Eagle に登録 |
 
-自作する場合はファイルを 1 つ書くだけで、ツールチェーンは不要です。[docs/plugins.md](docs/plugins.md)（英語）を参照してください。
+自作するときは `marin-plugin init <id>` でプロジェクトを作ります（npm パッケージを esbuild でまとめる構成。ビルドなしの `--template minimal` もあります）。[docs/plugins.md](docs/plugins.md)（英語）を参照してください。
 
 ## ソースからのビルド
 

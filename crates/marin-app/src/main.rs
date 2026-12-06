@@ -564,11 +564,11 @@ impl Marin {
 
     pub fn handle_toggle_plugin_step(&mut self, step: &marin_plugin_host::StepRef, cx: &mut Context<Self>) {
         use marin_plugin_host::World;
-        let Some(manifest) = plugins::host(cx).and_then(|h| h.manifest(&step.plugin).cloned()) else {
+        let Some(manifest) = plugins::host(cx).and_then(|h| plugins::view(&h, &step.plugin)) else {
             return;
         };
         let Some(world) = manifest.extension(&step.extension).map(|e| e.world) else { return };
-        if !matches!(world, World::Overlay | World::Panel | World::Hook | World::Chapter) {
+        if !matches!(world, World::Overlay | World::Panel | World::Chapter) {
             return;
         }
         let enabled_after = plugins::toggle_saved(cx, &manifest, step);
@@ -1553,7 +1553,7 @@ fn main() {
             eprintln!("marin: {e}");
             std::process::exit(1);
         });
-    let plugins = Plugins::load();
+    let plugins = Plugins::load(settings.enabled_plugins.clone());
     gpui_platform::application().with_assets(icons::Assets).run(move |cx: &mut App| {
         prefs::init(settings, out_override, cx);
         cx.set_global(plugins);

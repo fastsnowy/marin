@@ -72,20 +72,35 @@ fn host_with(test: &str, plugins: &[&str], edit: impl Fn(String) -> String) -> (
             fixture.write_with(&installed, &edit);
             continue;
         }
-        std::fs::create_dir_all(installed.join(name)).unwrap();
-        for entry in std::fs::read_dir(built.join(name)).unwrap() {
-            let from = entry.unwrap().path();
-            let to = installed.join(name).join(from.file_name().unwrap());
-            if from.file_name().unwrap() == "plugin.toml" {
-                std::fs::write(to, edit(std::fs::read_to_string(&from).unwrap())).unwrap();
-            } else {
-                std::fs::copy(&from, to).unwrap();
-            }
+        copy_tree(&built.join(name), &installed.join(name));
+        let manifest = installed.join(name).join("manifest.json");
+        std::fs::write(&manifest, edit(std::fs::read_to_string(&manifest).unwrap())).unwrap();
+    }
+    (load_enabled(&installed, &root.join("data")), root)
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let path = entry.unwrap().path();
+        let target = to.join(path.file_name().unwrap());
+        if path.is_dir() {
+            copy_tree(&path, &target);
+        } else {
+            std::fs::copy(&path, target).unwrap();
         }
     }
-    let (host, errors) = Host::load(HostConfig::new(installed, root.join("data"))).unwrap();
+}
+
+/// Loads the plugins folder and starts every plugin in it.
+fn load_enabled(plugins: &Path, data: &Path) -> Host {
+    let (host, errors) = Host::load(HostConfig::new(plugins.to_path_buf(), data.to_path_buf())).unwrap();
     assert!(errors.is_empty(), "{errors:?}");
-    (host, root)
+    let ids: Vec<_> = host.manifests().map(|m| m.id.clone()).collect();
+    for id in &ids {
+        host.enable(id).unwrap();
+    }
+    host
 }
 
 fn read_png(path: &Path) -> (Vec<u8>, serde_json::Value) {
@@ -476,50 +491,40 @@ fn send_with_caption_both_sends_the_clean_and_the_captioned_image_as_distinct_it
 
 /// One plugin with an enricher, a processor and a sink: the enricher's subtitle and extra
 /// reach the PNG metadata and the sink, and the processor sees the program as `ctx.program`.
-const META_PROBE: &str = r#"/* @marin-plugin
-id = "dev.marin.test.meta-probe"
-name = "Meta probe (test)"
-version = "0.1.0"
-app_min_version = "0.1.0"
+const META_PROBE_MANIFEST: &str = r#"{
+  "id": "dev.marin.test.meta-probe",
+  "name": "Meta probe (test)",
+  "version": "0.1.0",
+  "minAppVersion": "0.1.0",
+  "permissions": { "capture": true, "program": true, "storage": true }
+}"#;
 
-[permissions]
-capture = true
-program = true
-storage = true
+const META_PROBE: &str = r#"import { Plugin } from "marin";
 
-[[extension]]
-id = "subtitle"
-world = "enricher"
-label = "Subtitle"
-
-[[extension]]
-id = "stamp"
-world = "processor"
-label = "Stamp when the program is known"
-
-[[extension]]
-id = "record"
-world = "sink"
-label = "Record the meta"
-*/
-export default {
-  enrichers: {
-    subtitle: { enrich: () => ({ subtitle: "霧の夜に", extra: { source: "probe" } }) },
-  },
-  processors: {
-    stamp: {
-      accepts: () => ["rgb8"],
+export default class MetaProbe extends Plugin {
+  onload() {
+    this.addEnricher({
+      id: "subtitle",
+      name: "Subtitle",
+      enrich: () => ({ subtitle: "霧の夜に", extra: { source: "probe" } }),
+    });
+    this.addProcessor({
+      id: "stamp",
+      name: "Stamp when the program is known",
+      format: "rgb8",
       process(frame, ctx) {
         if (ctx.program && ctx.program.name && ctx.program.name.includes("マリン")) {
           frame.planes[0].data.set([1, 2, 3], 0);
         }
       },
-    },
-  },
-  sinks: {
-    record: { send: (capture) => marin.storage.setJson("last", capture.meta) },
-  },
-};
+    });
+    this.addSink({
+      id: "record",
+      name: "Record the meta",
+      send: (capture) => marin.storage.setJson("last", capture.meta),
+    });
+  }
+}
 "#;
 
 #[test]
@@ -527,11 +532,10 @@ fn subtitle_and_extra_reach_the_png_and_sinks_and_processors_see_the_program() {
     let frame = fixture_session_frame();
     let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("capture-meta-probe");
     let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(root.join("plugins")).unwrap();
-    std::fs::write(root.join("plugins/meta-probe.js"), META_PROBE).unwrap();
-    let (host, errors) =
-        Host::load(HostConfig::new(root.join("plugins"), root.join("data"))).unwrap();
-    assert!(errors.is_empty(), "{errors:?}");
+    std::fs::create_dir_all(root.join("plugins/meta-probe")).unwrap();
+    std::fs::write(root.join("plugins/meta-probe/manifest.json"), META_PROBE_MANIFEST).unwrap();
+    std::fs::write(root.join("plugins/meta-probe/main.js"), META_PROBE).unwrap();
+    let host = load_enabled(&root.join("plugins"), &root.join("data"));
     let config: PipelineConfig = toml::from_str(
         r#"enrichers = ["dev.marin.test.meta-probe/subtitle"]
            processors = ["dev.marin.test.meta-probe/stamp"]
