@@ -1,6 +1,8 @@
 // AviUtl `.lgd` (ver 0.1) / `.lgd2` (ver 0.2) transparent logo removal processor.
 // Operates on `yuv420p` frames using inverse alpha-blending in AviUtl's YC48 color space.
 
+import { Plugin } from "marin";
+
 const MAGIC_V1 = "<Logo Data File ver 0.1>";
 const MAGIC_V2 = "<Logo Data File ver 0.2>";
 const FILE_HEADER_LEN = 36;
@@ -37,10 +39,6 @@ function configure(raw) {
     logo = parseLgd(bytes, logoIndex);
   }
   config = { logo, strength, offsetX, offsetY };
-}
-
-function accepts() {
-  return ["yuv420p"];
 }
 
 function process(frame) {
@@ -254,9 +252,13 @@ function parseLgd(data, logoIndex) {
   throw new Error("lgd: failed to read logo");
 }
 
-export default {
-  configure,
-  processors: {
-    delogo: { accepts, process },
-  },
-};
+export default class LgdDelogo extends Plugin {
+  onload() {
+    configure(this.settings);
+    this.addProcessor({ id: "delogo", name: "AviUtl .lgd 透過ロゴ除去", format: "yuv420p", process });
+  }
+
+  onSettingsChange(raw) {
+    configure(raw);
+  }
+}

@@ -1,7 +1,7 @@
 // Test fixture for the host's isolation: `panic` throws, `spin` loops forever, `hog` grows
 // memory until refused, `noop` returns the frame as is. All take rgb8.
 
-const accepts = () => ["rgb8"];
+import { Plugin } from "marin";
 
 function panic() {
   throw new Error("misbehave: asked to panic");
@@ -23,11 +23,12 @@ function hog() {
   }
 }
 
-export default {
-  processors: {
-    panic: { accepts, process: panic },
-    spin: { accepts, process: spin },
-    hog: { accepts, process: hog },
-    noop: { accepts, process: (frame) => frame },
-  },
-};
+export default class Misbehave extends Plugin {
+  onload() {
+    const add = (id, name, process) => this.addProcessor({ id, name, format: "rgb8", process });
+    add("panic", "Panic", panic);
+    add("spin", "Loop forever", spin);
+    add("hog", "Eat memory", hog);
+    add("noop", "Return the frame unchanged", (frame) => frame);
+  }
+}

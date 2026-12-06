@@ -1,0 +1,10 @@
+{
+  "id": "dev.marin.lgd-delogo",
+  "name": "透過ロゴ除去 (.lgd)",
+  "version": "0.3.0",
+  "minAppVersion": "0.1.0",
+  "description": "AviUtl の .lgd / .lgd2 ロゴデータで、キャプチャから透過ロゴを取り除きます。",
+  "author": "marin",
+  "license": "MIT",
+  "settingsSchema": "settings.schema.json"
+}

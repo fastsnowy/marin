@@ -1,5 +1,7 @@
 // Sends each capture to Eagle (https://eagle.cool) via `/api/item/addFromPath`.
 
+import { Plugin } from "marin";
+
 const DEFAULT_URL = "http://localhost:41595/api/item/addFromPath";
 
 let settings = {
@@ -22,11 +24,15 @@ function configure(raw) {
   };
 }
 
-function send(capture) {
+async function send(capture) {
   const body = buildItem(capture, settings.folder_id);
   const url = buildUrl(settings.url, settings.token);
-  const response = marin.http.post(url, { json: body });
-  const text = response.text();
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json; charset=utf-8" },
+    body: JSON.stringify(body),
+  });
+  const text = await response.text();
   if (!response.ok) {
     throw new Error(`Eagle answered ${response.status}: ${text}`);
   }
@@ -98,9 +104,18 @@ function buildItem(capture, folderId) {
   return payload;
 }
 
-export default {
-  configure,
-  sinks: {
-    "add-from-path": { send },
-  },
-};
+export default class EagleSink extends Plugin {
+  onload() {
+    configure(this.settings);
+    this.addSink({
+      id: "add-from-path",
+      name: "Eagleに送信",
+      description: "保存したキャプチャをEagleに追加します",
+      send,
+    });
+  }
+
+  onSettingsChange(raw) {
+    configure(raw);
+  }
+}

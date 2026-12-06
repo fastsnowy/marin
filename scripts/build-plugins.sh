@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Packages the bundled JavaScript plugins in plugins/ into installable folders:
-#   <out>/<name>/{plugin.toml, main.js (entry), settings schema if any}.
-# Copy a folder (or a standalone .js plugin) into the plugins directory to install it.
+# Lays out the bundled plugins in plugins/ as installable folders: <out>/<name>/ holding
+# manifest.json and every other file of the plugin (its modules, settings schema), without
+# hidden files and node_modules. Copy a folder into the plugins directory to install it.
 #
 #   scripts/build-plugins.sh [--fixtures] [out]    (default out: plugins/dist)
 #
@@ -17,21 +17,18 @@ out="${1:-$root/plugins/dist}"
 
 mkdir -p "$out"
 
-for manifest in "$root"/plugins/*/plugin.toml; do
+for manifest in "$root"/plugins/*/manifest.json; do
   dir="$(dirname "$manifest")"
   name="$(basename "$dir")"
   if [[ "$name" == "misbehave" && $fixtures == 0 ]]; then
     continue
   fi
-  entry="$(sed -n 's/^entry *= *"\(.*\)"/\1/p' "$manifest")"
-  entry="${entry:-main.js}"
   rm -rf "${out:?}/$name"
   mkdir -p "$out/$name"
-  cp "$manifest" "$out/$name/"
-  cp "$dir/$entry" "$out/$name/$entry"
-  schema="$(sed -n 's/^settings_schema *= *"\(.*\)"/\1/p' "$manifest")"
-  if [[ -n "$schema" ]]; then
-    cp "$dir/$schema" "$out/$name/"
-  fi
+  (cd "$dir" && find . -type f -not -path '*/.*' -not -path '*/node_modules/*' -print0 |
+    while IFS= read -r -d '' f; do
+      mkdir -p "$out/$name/$(dirname "$f")"
+      cp "$f" "$out/$name/$f"
+    done)
   echo "$out/$name"
 done
