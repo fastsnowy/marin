@@ -1,43 +1,74 @@
-# marin
+<p align="center">
+  <img src="docs/assets/banner.png" alt="marin" width="100%">
+</p>
 
-[日本語](README.md) | English
+<p align="center">
+  <a href="https://github.com/howamun-day/marin/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/howamun-day/marin/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
+  <a href="https://github.com/howamun-day/marin/releases"><img src="https://img.shields.io/github/v/release/howamun-day/marin?style=flat-square" alt="Release"></a>
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows-555555?style=flat-square" alt="macOS | Windows">
+  <img src="https://img.shields.io/badge/Rust-1.100-000000?style=flat-square&logo=rust&logoColor=white" alt="Rust 1.100">
+  <img src="https://img.shields.io/badge/UI-GPUI-084CCF?style=flat-square" alt="GPUI">
+  <img src="https://img.shields.io/badge/FFmpeg-9.1-007808?style=flat-square&logo=ffmpeg&logoColor=white" alt="FFmpeg 9.1">
+  <img src="https://img.shields.io/badge/Plugins-JS%20%2F%20TS-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="Plugins: JS / TS">
+</p>
 
-![Rust 1.100](https://img.shields.io/badge/Rust-1.100-000000?style=flat-square&logo=rust&logoColor=white)
-![GPUI](https://img.shields.io/badge/UI-GPUI-084CCF?style=flat-square)
-![FFmpeg 9.1](https://img.shields.io/badge/FFmpeg-9.1-007808?style=flat-square&logo=ffmpeg&logoColor=white)
-![Plugins: JS / TS](https://img.shields.io/badge/Plugins-JS%20%2F%20TS-3178C6?style=flat-square&logo=typescript&logoColor=white)
-![macOS | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-555555?style=flat-square)
-[![CI](https://img.shields.io/github/actions/workflow/status/howamun-day/marin/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/howamun-day/marin/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/howamun-day/marin?style=flat-square)](https://github.com/howamun-day/marin/releases)
+<p align="center">
+  <a href="README.md">日本語</a> | English
+</p>
 
-A desktop DTV app for watching terrestrial, BS and CS broadcasts from a Mirakurun server.
+A desktop DTV app for watching terrestrial, BS and CS broadcasts from a [Mirakurun](https://github.com/Chinachu/Mirakurun) server.
+
+![Player](docs/assets/screenshots/player.png)
+
+## Features
 
 | Feature | What it does |
 |---|---|
-| Watch | Live TV. Also plays local `.ts` files |
+| Watch | Live TV, local `.ts` files, and recordings on EPGStation / KonomiTV |
 | Timeshift | Pause and rewind while live |
-| Recording | The record button (or `R`) saves the channel you are watching to a `.ts` file, starting from the frame on screen. Uses no extra tuner. Can stop automatically when the program ends. Files go to `~/Movies/marin` (macOS) or `~/Videos/marin` (Windows) |
-| Capture | Pick a frame from the rewound video one frame at a time, without stopping playback, and save it as PNG / JPEG and copy it to the clipboard |
-| Guide | GR / BS / CS. Presets (on air, anime, new series), genre filter, search |
-| Controls | Video-only window; controls appear when you hover. Everything works with the mouse, with keyboard shortcuts too |
-| Plugins | Add features with a single `.js` or `.ts` file (capture filters, program metadata, sending to other apps, video overlays, and more). Install from a URL, zip or drag and drop |
+| Captions | ARIB captions. Audio and caption track switching |
+| Recording | Saves the channel you are watching to `.ts`, starting from the frame on screen. Uses no extra tuner. Can stop when the program ends |
+| Capture | Pick a frame one field at a time without stopping playback; save as PNG / JPEG and copy. Captions can be burned in |
+| Guide | GR / BS / CS in its own window. Presets, genre filter, search. Recording reservations on EPGStation / KonomiTV |
+| Library | Recordings (local / EPGStation / KonomiTV) and captures, grouped by series |
+| Chapters | From KonomiTV's CM sections or a chapter file next to a local `.ts` (OGM, `.edl`, and others). CM skip |
+| Plugins | Add features with a single `.js` / `.ts` file. Install from a URL, zip or drag and drop |
+
+| Guide | Capture |
+|---|---|
+| ![Guide](docs/assets/screenshots/guide.png) | ![Capture](docs/assets/screenshots/capture.png) |
+| **Library** | **Settings** |
+| ![Library](docs/assets/screenshots/library.png) | ![Settings](docs/assets/screenshots/settings.png) |
+
+> [!NOTE]
+> The screenshots are taken against a real Mirakurun, with the broadcast picture pixelated. The UI is in Japanese.
 
 ## Requirements
 
 - A [Mirakurun](https://github.com/Chinachu/Mirakurun) server with a tuner on your network
 - macOS (Apple Silicon) or Windows (x86_64)
+- For recordings and reservations: [EPGStation](https://github.com/l3tnun/EPGStation) v2 or [KonomiTV](https://github.com/tsukumijima/KonomiTV)
 
-marin records only the channel you are watching; there is no scheduled recording.
+> [!IMPORTANT]
+> marin has no scheduled recording of its own; it records only the channel you are watching. Reservations go to EPGStation or KonomiTV (EDCB backend only).
 
 ## Quickstart
 
-1. Download the package for your platform from [Releases](https://github.com/howamun-day/marin/releases).
-   - **macOS:** open `marin-v<version>-macos-arm64.dmg` and drag `marin.app` into `Applications`. The build is ad-hoc signed, not notarized, so if Gatekeeper blocks it, right-click → Open, or run `xattr -dr com.apple.quarantine /Applications/marin.app`.
-   - **Windows:** unpack `marin-v<version>-windows-x86_64.zip` and run `marin.exe`.
-2. Open the settings window (gear icon in the bottom bar) → **接続** (Connection), enter your Mirakurun URL such as `http://192.168.1.10:40772`, and press 接続を適用 (Apply).
-3. Optional: **プラグイン** (Plugins) → paste `https://github.com/howamun-day/marin/releases` into the URL field and press URL から追加 (Add from URL) to get the bundled plugins.
+1. Download a package from [Releases](https://github.com/howamun-day/marin/releases).
+   - **macOS:** open `marin-v<version>-macos-arm64.dmg` and drag `marin.app` into `Applications`
+   - **Windows:** unpack `marin-v<version>-windows-x86_64.zip` and run `marin.exe`
+2. Open settings (gear icon) → **接続・録画サーバー** (Connection and recorders), enter your Mirakurun URL such as `http://192.168.1.10:40772`, and press 接続テスト＆適用 (Test and apply). EPGStation / KonomiTV are set on the same page.
+3. Optional: **プラグイン** (Plugins) → paste `https://github.com/howamun-day/marin/releases` into the URL field and press GitHub から追加 (Add from GitHub) to get the bundled plugins.
 
-Downloads can be checked against `SHA256SUMS.txt`.
+> [!WARNING]
+> The macOS build is ad-hoc signed and not notarized. If Gatekeeper blocks it, right-click → Open, or run:
+>
+> ```bash
+> xattr -dr com.apple.quarantine /Applications/marin.app
+> ```
+
+> [!TIP]
+> Downloads can be checked against `SHA256SUMS.txt`.
 
 From the command line:
 
@@ -46,23 +77,34 @@ marin --mirakurun http://192.168.1.10:40772   # connect to Mirakurun
 marin path/to/recording.ts                    # play a local MPEG-TS file
 ```
 
+| Saved to | macOS | Windows |
+|---|---|---|
+| Recordings | `~/Movies/marin` | `~/Videos/marin` |
+
 ### Keys
 
-Everything works with the mouse. Moving it over the video shows the controls.
+Everything works with the mouse; moving it over the video shows the controls. Keys can be changed in settings → **ホットキー** (Hotkeys).
 
 | Key | Action |
 |---|---|
 | `Space` | Play / pause |
 | `↑` / `↓` | Previous / next channel |
-| `C` | Open the capture window (playback continues) |
+| `G` | Guide (`/` search, `Tab` band, `Home` now) |
+| `L` | Library |
+| `C` | Capture (`←` / `→` one field, `PgUp` / `PgDn` ±1 s, `Enter` save) |
 | `R` | Start / stop recording |
-| `G` | Open / close the guide (`/` search, `Tab` band, `Home` now) |
-| `←` / `→` | Capture: one field back / forward (`PgUp` / `PgDn` ±1 s, `Enter` save and copy) |
-| `Esc` | Close panels, settings, capture window |
+| `I` | Program info |
+| `[` / `]` | Previous / next chapter |
+| `T` | Always on top |
+| `Cmd+O` / `Ctrl+O` | Open a TS file |
+| `Esc` | Close panels and windows |
 
 ## Plugins
 
-Add plugins from settings → **プラグイン**: paste a GitHub link (`owner/repo`, a `tree` or `blob` link, or `/releases`) or a direct link to a `.zip`, `.js` or `.ts`, pick a file, or drop one on the player or settings window. marin lists every plugin it found with the permissions it asks for, and installs nothing until you confirm. A plugin with an id that is already installed replaces it and keeps its settings.
+Add plugins from settings → **プラグイン**: a GitHub link (`owner/repo`, `tree` / `blob`, `/releases`), a direct link to a `.zip` / `.js` / `.ts`, a file picker, or drag and drop.
+
+> [!NOTE]
+> marin lists every plugin it found with the permissions it asks for before installing. A plugin with an id that is already installed replaces it and keeps its settings.
 
 | Plugin | Kind | What it does |
 |---|---|---|
@@ -74,15 +116,19 @@ Writing one takes a single file and no toolchain; see [docs/plugins.md](docs/plu
 
 ## Build from source
 
-Needs Rust 1.100.1 (pinned in `rust-toolchain.toml`) and FFmpeg 9.1. On macOS: `brew install ffmpeg pkg-config`. Homebrew's FFmpeg is fine for development; to build against the LGPL FFmpeg the release ships, run `scripts/build-ffmpeg.sh macos <prefix>` and set `PKG_CONFIG_PATH=<prefix>/lib/pkgconfig`.
+Needs Rust 1.100.1 (pinned in `rust-toolchain.toml`) and FFmpeg 9.1.
 
 ```bash
-cargo build --release -p marin-app   # the app
-scripts/build-plugins.sh             # bundled plugins into plugins/dist/
+brew install ffmpeg pkg-config        # macOS
+cargo build --release -p marin-app    # the app
+scripts/build-plugins.sh              # bundled plugins into plugins/dist/
 scripts/make-fixture.sh fixtures/sample.ts
 scripts/make-tot-fixture.sh fixtures/sample.ts fixtures/sample_tot.ts
-cargo test --workspace               # tests read the fixtures above
+cargo test --workspace                # tests read the fixtures above
 ```
+
+> [!TIP]
+> Homebrew's FFmpeg is fine for development. To build against the LGPL FFmpeg the release ships, run `scripts/build-ffmpeg.sh macos <prefix>` and set `PKG_CONFIG_PATH=<prefix>/lib/pkgconfig`.
 
 ## Documentation
 
@@ -93,8 +139,31 @@ cargo test --workspace               # tests read the fixtures above
 | [Decisions](docs/decisions.tsv) | Dated log of design decisions with their evidence |
 | [Evidence](docs/evidence/) | Measurements and screenshots behind the decisions |
 
-## License
+## Acknowledgements
 
-marin's source code is licensed under the [MIT License](LICENSE).
+marin builds on these projects and services.
 
-The Lucide icons in `crates/marin-app/assets/icons` are under the [ISC License](crates/marin-app/assets/icons/LICENSE), and the vendored sucrase bundle is described in [`crates/marin-plugin-host/vendor/README.md`](crates/marin-plugin-host/vendor/README.md).
+**Servers and services**
+
+| Project | Used for |
+|---|---|
+| [Mirakurun](https://github.com/Chinachu/Mirakurun) | Tuner server: broadcasts and program data |
+| [EPGStation](https://github.com/l3tnun/EPGStation) | Recording playback, reservations |
+| [KonomiTV](https://github.com/tsukumijima/KonomiTV) | Recording playback, CM-section chapters, reservations |
+| [EDCB](https://github.com/xtne6f/EDCB) | Backend for reservations through KonomiTV |
+| [しょぼいカレンダー](https://cal.syoboi.jp/) | Program data for `syobocal-enricher` |
+| [Eagle](https://eagle.cool/) | Destination for `eagle-sink` |
+
+**Libraries and assets**
+
+| Project | Used for |
+|---|---|
+| [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) | UI framework |
+| [FFmpeg](https://ffmpeg.org/) / [ffmpeg-next](https://github.com/zmwangx/rust-ffmpeg) | Video and audio decoding (LGPL build shipped) |
+| [QuickJS](https://bellard.org/quickjs/) / [rquickjs](https://github.com/DelSkayn/rquickjs) | Plugin runtime |
+| [Sucrase](https://github.com/alangpierce/sucrase) | TypeScript plugin transform ([vendored](crates/marin-plugin-host/vendor/README.md)) |
+| [cpal](https://github.com/RustAudio/cpal) | Audio output |
+| [resvg](https://github.com/linebender/resvg) | Rendering burned-in captions |
+| [Lucide](https://lucide.dev/) | Icons ([ISC License](crates/marin-app/assets/icons/LICENSE)) |
+
+Licenses of the other dependencies are in `THIRD-PARTY-NOTICES.txt` in the release archives.
