@@ -61,6 +61,16 @@ pub enum CaptureCaptionMode {
     Both,
 }
 
+impl From<CaptureCaptionMode> for marin_capture::CaptionBurnMode {
+    fn from(mode: CaptureCaptionMode) -> Self {
+        match mode {
+            CaptureCaptionMode::None => marin_capture::CaptionBurnMode::None,
+            CaptureCaptionMode::Burned => marin_capture::CaptionBurnMode::Burned,
+            CaptureCaptionMode::Both => marin_capture::CaptionBurnMode::Both,
+        }
+    }
+}
+
 /// Caption burn policy for external sink plugins (e.g. Eagle).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

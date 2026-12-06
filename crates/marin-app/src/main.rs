@@ -198,6 +198,8 @@ enum OpenRequest {
 struct PendingCapture {
     meta: Meta,
     buffer: RingBuffer,
+    caption_pid: Option<marin_ts::Pid>,
+    caption_language: u8,
     rx: mpsc::Receiver<Result<Session, marin_capture::Error>>,
 }
 
@@ -922,12 +924,24 @@ impl Marin {
         let Some((meta, buffer, target)) = self.current_capture_snapshot() else { return };
         println!("capture: shown pts={} read_before={}", target.pts.ticks(), target.read_before);
         let capture_window = Duration::from_millis(u64::from(prefs::get(cx).clamped_capture_window_ms()));
+        let (caption_pid, caption_language) = self.capture_caption_track();
         let bg_buffer = buffer.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(marin_capture::open_preview_session(&bg_buffer, target, capture_window));
+            let _ = tx.send(marin_capture::open_preview_session_with_caption(&bg_buffer, target, capture_window, caption_pid, caption_language));
         });
-        self.opening_capture = Some(PendingCapture { meta, buffer, rx });
+        self.opening_capture = Some(PendingCapture { meta, buffer, caption_pid, caption_language, rx });
+    }
+
+    /// The caption stream and language a capture reads: the track the viewer picked, or `None`
+    /// to let `marin-capture` take the first caption stream, in the language shown on screen.
+    pub fn capture_caption_track(&self) -> (Option<marin_ts::Pid>, u8) {
+        let language = self.selection.caption_language;
+        let Some(tuned) = &self.tuned else { return (None, language) };
+        let tracks = tuned.head.player.tracks();
+        let picked = self.selection.caption.and_then(|pid| tracks.captions.iter().find(|t| t.pid == pid));
+        let language = tracks.caption_for(self.selection.caption).map_or(language, |t| t.language_for(language));
+        (picked.map(|t| t.pid), language)
     }
 
     fn poll_capture(&mut self, cx: &mut Context<Self>) {
@@ -940,7 +954,7 @@ impl Marin {
                 return;
             }
         };
-        let PendingCapture { meta, buffer, .. } = self.opening_capture.take().expect("checked above");
+        let PendingCapture { meta, buffer, caption_pid, caption_language, .. } = self.opening_capture.take().expect("checked above");
         match result {
             Ok(session) => {
                 let f = &session.frames;
@@ -956,6 +970,8 @@ impl Marin {
                     meta,
                     buffer: Some(buffer),
                     read_before: session.read_before(),
+                    caption_pid,
+                    caption_language,
                     marin: cx.weak_entity(),
                 };
                 cx.defer(move |cx| {
