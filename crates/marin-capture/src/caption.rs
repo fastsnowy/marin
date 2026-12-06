@@ -1,0 +1,802 @@
+//! ARIB captions for captures: the caption timeline read straight from the ring buffer's TS
+//! packets (no FFmpeg), and a headless renderer that burns a caption screen onto a capture with
+//! the system fonts, laid out like the player's overlay.
+
+use std::fmt::Write as _;
+use std::io::{ErrorKind, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use marin_buffer::{AtEnd, RingBuffer};
+use marin_caption::{Decoder, Drcs, Glyph, Rgba, Screen};
+use marin_core::Pts90k;
+use marin_image::RgbImage;
+use marin_ts::{
+    PACKET_LEN, Packet, Pid, Pmt, SYNC_BYTE, StreamIndex, StreamKind, TsEvent, TsParser,
+};
+
+use crate::{MAX_FRAME_TICKS, MAX_STEP_TICKS, Target};
+
+/// A caption stays on screen until the next statement replaces or clears it. Broadcasters clear
+/// well within this, so an older statement is stale (and likely from before a gap in the buffer).
+const MAX_HOLD_TICKS: i64 = 60 * Pts90k::HZ as i64;
+/// The least the extractor reads back before the target, so a caption that went up a while
+/// before the frame is still found.
+const MIN_LOOKBACK: Duration = Duration::from_secs(20);
+/// Read past the window's end: caption PES are multiplexed by the system clock, which trails the
+/// video PTS, so a caption timed inside the window arrives after the window's last picture.
+const LOOKAHEAD: Duration = Duration::from_secs(1);
+
+/// The screens one caption language showed over a stretch of stream, in stream order.
+#[derive(Clone, Debug, Default)]
+pub struct CaptionTimeline {
+    entries: Vec<(Pts90k, Arc<Screen>)>,
+}
+
+impl CaptionTimeline {
+    /// The screen shown at `pts`: the latest statement at or before it, at most a minute old.
+    /// `None` when nothing is shown, including after a clear (a screen with no runs).
+    pub fn at(&self, pts: Pts90k) -> Option<&Screen> {
+        self.shared_at(pts).map(Arc::as_ref)
+    }
+
+    /// Like [`at`](Self::at), as the shared screen.
+    pub fn shared_at(&self, pts: Pts90k) -> Option<&Arc<Screen>> {
+        let (at, screen) = self
+            .entries
+            .iter()
+            .rev()
+            .find(|(at, _)| pts.since(*at) >= 0)?;
+        (pts.since(*at) <= MAX_HOLD_TICKS && !screen.runs.is_empty()).then_some(screen)
+    }
+
+    /// Every statement as `(PTS, screen)`, in stream order. Clears are screens with no runs.
+    pub fn entries(&self) -> &[(Pts90k, Arc<Screen>)] {
+        &self.entries
+    }
+
+    /// Whether any statement in the timeline shows text.
+    pub fn has_any_captions(&self) -> bool {
+        self.entries.iter().any(|(_, s)| !s.runs.is_empty())
+    }
+}
+
+/// Reads the caption statements from `max(window, 20 s)` before `target.pts` to `window + 1 s`
+/// after it, within the stretch of `buffer` around the target that has no timestamp jump.
+///
+/// `pid` picks the caption stream; `None` takes the PMT's first ARIB caption stream (stream type
+/// 0x06, component tag 0x30..=0x37), else the first private PES stream whose data starts with
+/// an ARIB data identifier. `language` is the caption `language_tag`; when the stream never
+/// lists or sends it, the first listed language is used. An unreadable buffer yields an empty
+/// timeline.
+pub fn extract_caption_timeline(
+    buffer: &RingBuffer,
+    target: Target,
+    window: Duration,
+    pid: Option<Pid>,
+    language: u8,
+) -> CaptionTimeline {
+    extract(
+        buffer,
+        target,
+        window,
+        pid,
+        language,
+        &AtomicBool::new(false),
+    )
+}
+
+/// The caption shown at `target.pts`, from [`extract_caption_timeline`] with no window.
+pub fn extract_caption_at(
+    buffer: &RingBuffer,
+    target: Target,
+    pid: Option<Pid>,
+    language: u8,
+) -> Option<Arc<Screen>> {
+    extract_caption_timeline(buffer, target, Duration::ZERO, pid, language)
+        .shared_at(target.pts)
+        .cloned()
+}
+
+pub(crate) fn extract(
+    buffer: &RingBuffer,
+    target: Target,
+    window: Duration,
+    pid: Option<Pid>,
+    language: u8,
+    stop: &AtomicBool,
+) -> CaptionTimeline {
+    let back = ticks(window.max(MIN_LOOKBACK));
+    let ahead = ticks(window + LOOKAHEAD);
+    let Some(span) = buffer.with_index(|index| span(index, &target, back, ahead)) else {
+        return CaptionTimeline::default();
+    };
+    let start = span.start.max(buffer.retained().start);
+    let Ok(mut stream) = buffer.stream(start, AtEnd::Stop) else {
+        return CaptionTimeline::default();
+    };
+    let position = stream.position();
+    let mut scan = Scan::new(pid, span.frames, target.pts, back, ahead);
+    let mut chunk = vec![0u8; PACKET_LEN * 512];
+    let mut pending: Vec<u8> = Vec::new();
+    'read: while !stop.load(Ordering::Acquire) {
+        let n = match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        pending.extend_from_slice(&chunk[..n]);
+        // Prefix bytes (the PAT and PMT a stream opened mid-buffer starts with) do not move the
+        // position, so they come out before `start`, which no bound looks at.
+        let read_to = position.load(Ordering::Acquire);
+        let mut i = 0;
+        while pending.len() - i >= PACKET_LEN {
+            if pending[i] != SYNC_BYTE {
+                i += 1;
+                continue;
+            }
+            let offset = read_to.saturating_sub((pending.len() - i) as u64);
+            if span.end.is_some_and(|end| offset >= end) {
+                break 'read;
+            }
+            let packet: &[u8; PACKET_LEN] = pending[i..i + PACKET_LEN].try_into().unwrap();
+            scan.packet(packet, offset);
+            i += PACKET_LEN;
+        }
+        pending.drain(..i);
+    }
+    scan.finish(language)
+}
+
+fn ticks(d: Duration) -> i64 {
+    (d.as_secs_f64() * Pts90k::HZ as f64) as i64
+}
+
+/// The bytes to read, from the index.
+struct Span {
+    start: u64,
+    /// The first picture past the window or across a jump; `None` reads to the buffer's end.
+    end: Option<u64>,
+    /// `(offset, PTS)` of each picture in between, in offset order, to time a caption PES
+    /// without a PTS.
+    frames: Vec<(u64, Pts90k)>,
+}
+
+/// Finds the picture that shows the target the way [`crate::open_session`] does, then walks back
+/// up to `back` ticks and forward past `ahead` ticks without crossing a timestamp jump.
+fn span(index: &StreamIndex, target: &Target, back: i64, ahead: i64) -> Option<Span> {
+    let pos = index.frames().rposition(|f| {
+        f.offset < target.read_before && (0..MAX_FRAME_TICKS).contains(&target.pts.since(f.pts))
+    })?;
+    let found = *index.frames().nth(pos)?;
+    let mut frames = vec![(found.offset, found.pts)];
+    let mut newer = found.pts;
+    for f in index.frames().take(pos).rev() {
+        if f.pts.since(newer).abs() > MAX_STEP_TICKS || target.pts.since(f.pts) > back {
+            break;
+        }
+        newer = f.pts;
+        frames.push((f.offset, f.pts));
+    }
+    frames.reverse();
+    let mut end = None;
+    let mut prev = found.pts;
+    for f in index.frames().skip(pos + 1) {
+        if f.pts.since(prev).abs() > MAX_STEP_TICKS || f.pts.since(target.pts) > ahead {
+            end = Some(f.offset);
+            break;
+        }
+        prev = f.pts;
+        frames.push((f.offset, f.pts));
+    }
+    Some(Span {
+        start: frames[0].0,
+        end,
+        frames,
+    })
+}
+
+/// One PES being put back together from its transport packets.
+#[derive(Default)]
+struct PesAssembler {
+    bytes: Vec<u8>,
+    /// Byte offset of the packet that started it.
+    offset: u64,
+}
+
+impl PesAssembler {
+    /// Total PES size from `PES_packet_length`, once the first six bytes are in; `None` when
+    /// unbounded (length 0).
+    fn expected(&self) -> Option<usize> {
+        let len = u16::from_be_bytes([*self.bytes.get(4)?, *self.bytes.get(5)?]);
+        (len != 0).then(|| 6 + usize::from(len))
+    }
+}
+
+/// A complete PES: its PTS and its payload from `data_identifier` on.
+fn split_pes(b: &[u8]) -> Option<(Option<Pts90k>, &[u8])> {
+    if b.len() < 6 || b[..3] != [0, 0, 1] {
+        return None;
+    }
+    if matches!(b[3], 0xBC | 0xBE | 0xBF | 0xF0 | 0xF1 | 0xF2 | 0xF8 | 0xFF) {
+        return Some((None, &b[6..]));
+    }
+    if b.len() < 9 || b[6] & 0xC0 != 0x80 {
+        return None;
+    }
+    let start = 9 + usize::from(b[8]);
+    let payload = b.get(start..)?;
+    let pts = (b[7] & 0x80 != 0 && b[8] >= 5).then(|| {
+        Pts90k::new(
+            u64::from(b[9] >> 1 & 0x07) << 30
+                | u64::from(b[10]) << 22
+                | u64::from(b[11] >> 1) << 15
+                | u64::from(b[12]) << 7
+                | u64::from(b[13] >> 1),
+        )
+    });
+    Some((pts, payload))
+}
+
+/// Caption data identifiers: 0x80 closed captions, 0x81 superimposed text (ARIB STD-B24).
+fn is_arib_caption_data(payload: &[u8]) -> bool {
+    matches!(payload.first(), Some(0x80 | 0x81))
+}
+
+struct Scan {
+    psi: TsParser,
+    events: Vec<TsEvent>,
+    pmt_pid: Option<Pid>,
+    /// The caller's PID, which wins over the PMT.
+    requested: Option<Pid>,
+    /// Streams that may carry captions. Settled once it is a single PID known to be captions.
+    candidates: Vec<(Pid, PesAssembler)>,
+    settled: bool,
+    decoder: Decoder,
+    frames: Vec<(u64, Pts90k)>,
+    frame_cursor: usize,
+    target: Pts90k,
+    back: i64,
+    ahead: i64,
+    by_language: [Vec<(Pts90k, Arc<Screen>)>; 8],
+}
+
+impl Scan {
+    fn new(
+        requested: Option<Pid>,
+        frames: Vec<(u64, Pts90k)>,
+        target: Pts90k,
+        back: i64,
+        ahead: i64,
+    ) -> Self {
+        Self {
+            psi: TsParser::new(),
+            events: Vec::new(),
+            pmt_pid: None,
+            requested,
+            candidates: requested
+                .map(|p| (p, PesAssembler::default()))
+                .into_iter()
+                .collect(),
+            settled: requested.is_some(),
+            decoder: Decoder::new(),
+            frames,
+            frame_cursor: 0,
+            target,
+            back,
+            ahead,
+            by_language: Default::default(),
+        }
+    }
+
+    fn packet(&mut self, raw: &[u8; PACKET_LEN], offset: u64) {
+        let pid = Pid::new(u16::from_be_bytes([raw[1], raw[2]]));
+        if pid == Pid::PAT || Some(pid) == self.pmt_pid {
+            self.psi(raw);
+            return;
+        }
+        let Some(i) = self.candidates.iter().position(|(p, _)| *p == pid) else {
+            return;
+        };
+        let Some(p) = Packet::parse(raw) else { return };
+        let asm = &mut self.candidates[i].1;
+        if p.payload_unit_start {
+            let previous = std::mem::take(asm);
+            asm.offset = offset;
+            asm.bytes.extend_from_slice(p.payload);
+            if !previous.bytes.is_empty() {
+                self.complete(pid, previous);
+            }
+        } else if !asm.bytes.is_empty() {
+            asm.bytes.extend_from_slice(p.payload);
+        }
+        // Find the assembler again: completing the previous PES may have settled the candidates.
+        let Some(asm) = self
+            .candidates
+            .iter_mut()
+            .find(|(p, _)| *p == pid)
+            .map(|(_, a)| a)
+        else {
+            return;
+        };
+        if let Some(expected) = asm.expected()
+            && asm.bytes.len() >= expected
+        {
+            let mut done = std::mem::take(asm);
+            done.bytes.truncate(expected);
+            self.complete(pid, done);
+        }
+    }
+
+    fn psi(&mut self, raw: &[u8; PACKET_LEN]) {
+        let mut events = std::mem::take(&mut self.events);
+        self.psi.feed(raw, &mut events);
+        for event in events.drain(..) {
+            match event {
+                TsEvent::Pat(pat) => self.pmt_pid = pat.programs.first().map(|p| p.pmt_pid),
+                TsEvent::Pmt(pmt) => self.on_pmt(&pmt),
+                _ => {}
+            }
+        }
+        self.events = events;
+    }
+
+    fn on_pmt(&mut self, pmt: &Pmt) {
+        if self.requested.is_some() {
+            return;
+        }
+        let current: Vec<Pid> = self.candidates.iter().map(|(p, _)| *p).collect();
+        if self.settled
+            && current
+                .iter()
+                .all(|p| pmt.streams.iter().any(|s| s.pid == *p))
+        {
+            return;
+        }
+        let (pids, settled) = match pmt.streams.iter().find(|s| s.kind == StreamKind::Caption) {
+            Some(s) => (vec![s.pid], true),
+            None => (
+                pmt.streams
+                    .iter()
+                    .filter(|s| s.stream_type == 0x06 && s.kind == StreamKind::Other)
+                    .map(|s| s.pid)
+                    .collect(),
+                false,
+            ),
+        };
+        if pids != current {
+            self.candidates = pids
+                .into_iter()
+                .map(|p| (p, PesAssembler::default()))
+                .collect();
+            self.decoder = Decoder::new();
+        }
+        self.settled = settled;
+    }
+
+    fn complete(&mut self, pid: Pid, pes: PesAssembler) {
+        let Some((pts, payload)) = split_pes(&pes.bytes) else {
+            return;
+        };
+        if !self.settled {
+            if !is_arib_caption_data(payload) {
+                return;
+            }
+            self.candidates.retain(|(p, _)| *p == pid);
+            self.settled = true;
+        }
+        let captions = self.decoder.decode(payload);
+        if captions.is_empty() {
+            return;
+        }
+        let Some(pts) = pts.or_else(|| self.video_pts_at(pes.offset)) else {
+            return;
+        };
+        let d = pts.since(self.target);
+        if d < -(self.back + MAX_HOLD_TICKS) || d > self.ahead + MAX_HOLD_TICKS {
+            return;
+        }
+        for caption in captions {
+            if let Some(lane) = self.by_language.get_mut(usize::from(caption.language)) {
+                lane.push((pts, Arc::new(caption.screen)));
+            }
+        }
+    }
+
+    /// The PTS of the latest picture at or before `offset`.
+    fn video_pts_at(&mut self, offset: u64) -> Option<Pts90k> {
+        while self
+            .frames
+            .get(self.frame_cursor + 1)
+            .is_some_and(|(o, _)| *o <= offset)
+        {
+            self.frame_cursor += 1;
+        }
+        self.frames
+            .get(self.frame_cursor)
+            .filter(|(o, _)| *o <= offset)
+            .map(|(_, pts)| *pts)
+    }
+
+    fn finish(mut self, language: u8) -> CaptionTimeline {
+        let pending: Vec<(Pid, PesAssembler)> = self
+            .candidates
+            .iter_mut()
+            .map(|(p, a)| (*p, std::mem::take(a)))
+            .collect();
+        for (pid, asm) in pending {
+            // An unbounded PES ends at the next start; at the end of the read, take what is there.
+            if !asm.bytes.is_empty() && asm.expected().is_none() {
+                self.complete(pid, asm);
+            }
+        }
+        let listed = self.decoder.languages();
+        let sent = |tag: u8| {
+            self.by_language
+                .get(usize::from(tag))
+                .is_some_and(|l| !l.is_empty())
+        };
+        let tag = if sent(language) || listed.iter().any(|l| l.tag == language) {
+            language
+        } else {
+            listed.first().map_or(0, |l| l.tag)
+        };
+        let entries = self
+            .by_language
+            .get_mut(usize::from(tag))
+            .map(std::mem::take)
+            .unwrap_or_default();
+        CaptionTimeline { entries }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------------------------
+
+/// Broadcast-style families tried after the requested one, before the generic `sans-serif`.
+#[cfg(target_os = "windows")]
+const OS_FAMILIES: &[&str] = &[
+    "Windows TV 丸ゴシック",
+    "BIZ UDPGothic",
+    "Yu Gothic UI",
+    "Meiryo",
+];
+#[cfg(target_os = "macos")]
+const OS_FAMILIES: &[&str] = &["Hiragino Maru Gothic ProN", "Hiragino Sans"];
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+const OS_FAMILIES: &[&str] = &["Noto Sans CJK JP", "Noto Sans JP"];
+
+/// The system fonts, loaded once per process (loading takes a noticeable fraction of a second).
+fn font_db() -> Arc<fontdb::Database> {
+    static DB: OnceLock<Arc<fontdb::Database>> = OnceLock::new();
+    DB.get_or_init(|| {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        // The generic family defaults to Arial, which has no kana or kanji.
+        let installed = OS_FAMILIES.iter().find(|f| {
+            db.faces()
+                .any(|face| face.families.iter().any(|(n, _)| n == *f))
+        });
+        if let Some(family) = installed {
+            db.set_sans_serif_family(*family);
+        }
+        Arc::new(db)
+    })
+    .clone()
+}
+
+/// The CSS `font-family` list: the requested family, the OS defaults, then `sans-serif`.
+fn family_list(font_family: Option<&str>) -> String {
+    let requested = font_family
+        .map(|f| f.replace(['\'', '"', ',', ';', '\\'], ""))
+        .map(|f| f.trim().to_owned())
+        .filter(|f| !f.is_empty());
+    let mut list = String::new();
+    for family in requested
+        .iter()
+        .map(String::as_str)
+        .chain(OS_FAMILIES.iter().copied())
+    {
+        let _ = write!(list, "'{family}', ");
+    }
+    list.push_str("sans-serif");
+    list
+}
+
+/// Escapes text for an XML attribute or element.
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn svg_fill(c: Rgba) -> String {
+    format!(
+        "fill=\"rgb({},{},{})\" fill-opacity=\"{:.4}\"",
+        c.r,
+        c.g,
+        c.b,
+        f32::from(c.a) / 255.0
+    )
+}
+
+/// A DRCS pattern to composite after the SVG, in image pixels.
+struct DrcsPlacement<'a> {
+    drcs: &'a Drcs,
+    fg: Rgba,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+/// Burns an ARIB `Screen` onto `image` (in place) using the requested system font family.
+/// Falls back to OS broadcast-style defaults (`Windows TV 丸ゴシック` on Windows,
+/// `Hiragino Maru Gothic ProN` on macOS) and then any installed sans-serif font.
+///
+/// The caption plane is stretched over the whole image, with the player overlay's layout:
+/// glyphs centred in their cells at the run's character size (scaled by the smaller axis),
+/// background boxes where the run has one, a drop shadow where it has none, and DRCS patterns
+/// tinted with the run's colour. An empty screen leaves the image untouched.
+pub fn burn_caption(image: &mut RgbImage, screen: &Screen, font_family: Option<&str>) {
+    if screen.runs.is_empty()
+        || screen.plane.width == 0
+        || screen.plane.height == 0
+        || image.width == 0
+        || image.height == 0
+        || image.data.len() < image.width as usize * image.height as usize * 3
+    {
+        return;
+    }
+    let (w, h) = (image.width, image.height);
+    let sx = w as f32 / f32::from(screen.plane.width);
+    let sy = h as f32 / f32::from(screen.plane.height);
+
+    let families = xml_escape(&family_list(font_family));
+    let mut svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">"
+    );
+    let mut has_vector = false;
+    let mut drcs_list = Vec::new();
+    for run in &screen.runs {
+        if run.glyphs.is_empty() {
+            continue;
+        }
+        let cell_w = f32::from(run.cell.width) * sx;
+        let cell_h = f32::from(run.cell.height) * sy;
+        let glyph_w = f32::from(run.glyph.width) * sx;
+        let glyph_h = f32::from(run.glyph.height) * sy;
+        let run_x = f32::from(run.x) * sx;
+        let run_y = f32::from(run.y) * sy;
+        if run.bg.a > 0 {
+            let _ = write!(
+                svg,
+                "<rect x=\"{run_x:.2}\" y=\"{run_y:.2}\" width=\"{:.2}\" height=\"{cell_h:.2}\" {}/>",
+                cell_w * run.glyphs.len() as f32,
+                svg_fill(run.bg)
+            );
+            has_vector = true;
+        }
+        let font_size = (f32::from(run.glyph.height) * sx.min(sy)).max(1.0);
+        let shadow = (run.bg.a == 0).then(|| (font_size * 0.06).clamp(1.0, 2.5));
+        for (i, glyph) in run.glyphs.iter().enumerate() {
+            let cx = run_x + i as f32 * cell_w;
+            match glyph {
+                Glyph::Char(' ' | '\u{3000}') => {}
+                Glyph::Char(ch) => {
+                    let text = xml_escape(ch.encode_utf8(&mut [0; 4]));
+                    let (mid_x, mid_y) = (cx + cell_w * 0.5, run_y + cell_h * 0.5);
+                    let mut glyph_svg = |x: f32, y: f32, fill: &str| {
+                        let _ = write!(
+                            svg,
+                            "<text x=\"{x:.2}\" y=\"{y:.2}\" font-family=\"{families}\" font-size=\"{font_size:.2}\" font-weight=\"600\" text-anchor=\"middle\" dominant-baseline=\"central\" {fill}>{text}</text>"
+                        );
+                    };
+                    if let Some(offset) = shadow {
+                        glyph_svg(
+                            mid_x + offset,
+                            mid_y + offset,
+                            "fill=\"rgb(0,0,0)\" fill-opacity=\"0.8\"",
+                        );
+                    }
+                    glyph_svg(mid_x, mid_y, &svg_fill(run.fg));
+                    has_vector = true;
+                }
+                Glyph::Drcs(drcs) => drcs_list.push(DrcsPlacement {
+                    drcs,
+                    fg: run.fg,
+                    x: cx + (cell_w - glyph_w) * 0.5,
+                    y: run_y + (cell_h - glyph_h) * 0.5,
+                    w: glyph_w,
+                    h: glyph_h,
+                }),
+            }
+        }
+    }
+    svg.push_str("</svg>");
+    if !has_vector && drcs_list.is_empty() {
+        return;
+    }
+    let Some(mut pixmap) = tiny_skia::Pixmap::new(w, h) else {
+        return;
+    };
+    if has_vector {
+        let options = usvg::Options {
+            fontdb: font_db(),
+            font_family: OS_FAMILIES
+                .first()
+                .copied()
+                .unwrap_or("sans-serif")
+                .to_owned(),
+            ..usvg::Options::default()
+        };
+        if let Ok(tree) = usvg::Tree::from_str(&svg, &options) {
+            resvg::render(
+                &tree,
+                tiny_skia::Transform::identity(),
+                &mut pixmap.as_mut(),
+            );
+        }
+    }
+    for placement in &drcs_list {
+        draw_drcs(&mut pixmap, placement);
+    }
+    blend_onto(image, &pixmap);
+}
+
+/// Composites a DRCS alpha pattern, scaled bilinearly to its box and tinted, over the pixmap.
+fn draw_drcs(pixmap: &mut tiny_skia::Pixmap, p: &DrcsPlacement<'_>) {
+    let (dw, dh) = (usize::from(p.drcs.width), usize::from(p.drcs.height));
+    if dw == 0 || dh == 0 || p.drcs.alpha.len() < dw * dh || p.w <= 0.0 || p.h <= 0.0 {
+        return;
+    }
+    let (pw, ph) = (pixmap.width() as i64, pixmap.height() as i64);
+    let x0 = (p.x.floor() as i64).max(0);
+    let y0 = (p.y.floor() as i64).max(0);
+    let x1 = ((p.x + p.w).ceil() as i64).min(pw);
+    let y1 = ((p.y + p.h).ceil() as i64).min(ph);
+    let sample = |u: f32, v: f32| -> f32 {
+        // Pixel-centre mapping into the pattern, clamped at its edges.
+        let fx = (u * dw as f32 - 0.5).clamp(0.0, (dw - 1) as f32);
+        let fy = (v * dh as f32 - 0.5).clamp(0.0, (dh - 1) as f32);
+        let (ix, iy) = (fx as usize, fy as usize);
+        let (nx, ny) = ((ix + 1).min(dw - 1), (iy + 1).min(dh - 1));
+        let (tx, ty) = (fx - ix as f32, fy - iy as f32);
+        let a = |x: usize, y: usize| f32::from(p.drcs.alpha[y * dw + x]);
+        let top = a(ix, iy) * (1.0 - tx) + a(nx, iy) * tx;
+        let bottom = a(ix, ny) * (1.0 - tx) + a(nx, ny) * tx;
+        top * (1.0 - ty) + bottom * ty
+    };
+    let fg_a = f32::from(p.fg.a) / 255.0;
+    let pixels = pixmap.data_mut();
+    for y in y0..y1 {
+        let v = (y as f32 + 0.5 - p.y) / p.h;
+        if !(0.0..1.0).contains(&v) {
+            continue;
+        }
+        for x in x0..x1 {
+            let u = (x as f32 + 0.5 - p.x) / p.w;
+            if !(0.0..1.0).contains(&u) {
+                continue;
+            }
+            let a = sample(u, v) / 255.0 * fg_a;
+            if a <= 0.0 {
+                continue;
+            }
+            let i = (y as usize * pw as usize + x as usize) * 4;
+            let px = &mut pixels[i..i + 4];
+            let keep = 1.0 - a;
+            for (c, src) in px[..3].iter_mut().zip([p.fg.r, p.fg.g, p.fg.b]) {
+                *c = (f32::from(src) * a + f32::from(*c) * keep)
+                    .round()
+                    .min(255.0) as u8;
+            }
+            px[3] = (255.0 * a + f32::from(px[3]) * keep).round().min(255.0) as u8;
+        }
+    }
+}
+
+/// Source-over of the premultiplied RGBA pixmap onto the RGB image.
+fn blend_onto(image: &mut RgbImage, pixmap: &tiny_skia::Pixmap) {
+    let pixels = image.data.as_chunks_mut::<3>().0;
+    for (dst, src) in pixels.iter_mut().zip(pixmap.data().as_chunks::<4>().0) {
+        let a = u16::from(src[3]);
+        if a == 0 {
+            continue;
+        }
+        let keep = 255 - a;
+        for c in 0..3 {
+            let v = u16::from(src[c]) + (u16::from(dst[c]) * keep + 127) / 255;
+            dst[c] = v.min(255) as u8;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xml_escape_handles_markup_characters() {
+        assert_eq!(
+            xml_escape(r#"<a & 'b' "c">"#),
+            "&lt;a &amp; &apos;b&apos; &quot;c&quot;&gt;"
+        );
+        assert_eq!(xml_escape("字幕"), "字幕");
+    }
+
+    #[test]
+    fn family_list_puts_the_request_first_and_strips_quotes() {
+        let list = family_list(Some(" My 'Font' "));
+        assert!(list.starts_with("'My Font', "), "{list}");
+        assert!(list.ends_with("sans-serif"));
+        assert_eq!(family_list(Some("  ")), family_list(None));
+    }
+
+    #[test]
+    fn split_pes_reads_the_pts_and_the_payload() {
+        let pes = marin_ts::fixture::private_pes(Pts90k::new(123_456), &[0x80, 0xFF, 0x01]);
+        let (pts, payload) = split_pes(&pes).unwrap();
+        assert_eq!(pts, Some(Pts90k::new(123_456)));
+        assert_eq!(payload, [0x80, 0xFF, 0x01]);
+    }
+
+    #[test]
+    fn timeline_holds_the_latest_statement_until_a_clear_or_a_minute() {
+        use marin_caption::{Run, Size};
+        let size = Size {
+            width: 36,
+            height: 36,
+        };
+        let white = Rgba {
+            r: 255,
+            g: 255,
+            b: 255,
+            a: 255,
+        };
+        let screen = |text: &str| {
+            Arc::new(Screen {
+                plane: Size {
+                    width: 960,
+                    height: 540,
+                },
+                runs: vec![Run {
+                    x: 0,
+                    y: 0,
+                    cell: size,
+                    glyph: size,
+                    fg: white,
+                    bg: white,
+                    glyphs: text.chars().map(Glyph::Char).collect(),
+                }],
+            })
+        };
+        let t = CaptionTimeline {
+            entries: vec![
+                (Pts90k::new(1000), screen("a")),
+                (Pts90k::new(5000), screen("b")),
+                (Pts90k::new(9000), Arc::new(Screen::default())),
+                (Pts90k::new(20_000), screen("c")),
+            ],
+        };
+        assert!(t.at(Pts90k::new(999)).is_none());
+        assert_eq!(t.at(Pts90k::new(1000)).unwrap().text(), "a");
+        assert_eq!(t.at(Pts90k::new(8999)).unwrap().text(), "b");
+        assert!(t.at(Pts90k::new(9000)).is_none());
+        assert_eq!(t.at(Pts90k::new(20_000 + 90_000)).unwrap().text(), "c");
+        assert!(t.at(Pts90k::new(20_001 + MAX_HOLD_TICKS as u64)).is_none());
+        assert!(t.has_any_captions());
+    }
+}

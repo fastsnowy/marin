@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use jiff::Timestamp;
 use jiff::tz::{Offset, TimeZone};
+use marin_caption::Screen;
 use marin_core::{Pts90k, VideoFrame};
 use marin_image::{RenderOptions, RgbImage};
 use marin_plugin_host::types::{Capture, CaptureMeta, ProgramInfo};
@@ -15,6 +16,7 @@ use marin_plugin_host::{Failure, Pipeline};
 use serde_json::json;
 
 use crate::Error;
+use crate::caption::burn_caption;
 use crate::template::NameTemplate;
 
 /// Output dimensions for a saved or copied capture.
@@ -201,85 +203,148 @@ pub fn save_with(
     pipeline: &Pipeline,
 ) -> Result<Saved, Error> {
     let mut failures = Vec::new();
-    let mut meta = meta.clone();
-    if !pipeline.is_empty() {
-        let (found, failed) = pipeline.enrich(&ProgramInfo {
-            name: meta.program.clone(),
-            service: meta.service.clone(),
-            broadcast_time: meta.broadcast_time.map(time),
-        });
-        failures.extend(failed);
-        meta.work = meta.work.or(found.work);
-        meta.episode = meta.episode.or(found.episode);
-        for tag in found.tags {
-            if !meta.tags.contains(&tag) {
-                meta.tags.push(tag);
-            }
-        }
-    }
-
+    let meta = enrich(meta, pipeline, &mut failures);
     let (image, failed) = render_with(frame, options, pipeline)?;
     failures.extend(failed);
-
     let captured = Timestamp::now();
-    let path = std::path::absolute(dir.join(file_name(
+    let rel = file_name(
         &meta,
         frame.pts,
         captured,
         options.format,
         &options.template,
-    )))
-    .map_err(Error::Io)?;
-    let json = json!({
-        "format": "marin-capture/1",
-        "work": meta.work,
-        "episode": meta.episode,
-        "tags": meta.tags,
-        "program": meta.program,
-        "service": meta.service,
-        "source": meta.source,
-        "pts90k": frame.pts.ticks(),
-        "broadcast_time": meta.broadcast_time.map(time),
-        "captured_at": time(captured),
-        "size": [image.width, image.height],
-        "source_size": [frame.width, frame.height],
-        "deinterlace": "bwdif send_field",
-    });
-    let quality = options.jpeg_quality.clamp(MIN_JPEG_QUALITY, MAX_JPEG_QUALITY);
-    let data = match options.format {
-        Format::Png => marin_image::encode_png(&image, &json.to_string()),
-        Format::Jpeg => marin_image::encode_jpeg(&image, quality),
-    }
-    .map_err(Error::Image)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(Error::Io)?;
-    }
-    std::fs::write(&path, &data).map_err(Error::Io)?;
-    let sink_path = normalize_host_path(&path);
+    );
+    let out = Output {
+        frame,
+        options,
+        pipeline,
+        captured,
+    };
+    out.save(dir, &rel, meta, image, false, failures)
+}
 
-    failures.extend(pipeline.send(&Capture {
-        path: sink_path.to_string_lossy().into_owned(),
-        mime: options.format.mime().into(),
-        data,
-        meta: CaptureMeta {
-            work: meta.work.clone(),
-            episode: meta.episode.clone(),
-            tags: meta.tags.clone(),
-            program: meta.program.clone(),
-            service: meta.service.clone(),
-            source: meta.source.clone(),
-            pts90k: frame.pts.ticks(),
-            broadcast_time: meta.broadcast_time.map(time),
-            captured_at: time(captured),
-            width: image.width,
-            height: image.height,
-        },
-    }));
-    Ok(Saved {
-        path,
-        image,
-        meta,
-        plugin_failures: failures,
+/// Tag added to the metadata of a capture with a caption burned in, so libraries such as Eagle
+/// can filter captioned captures.
+pub const CAPTION_TAG: &str = "字幕";
+/// The default [`CaptionBurnOptions::suffix`].
+pub const DEFAULT_CAPTION_SUFFIX: &str = "_sub";
+
+/// Whether a capture is written with the caption that was on screen burned in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaptionBurnMode {
+    /// The clean picture only.
+    #[default]
+    None,
+    /// The picture with the caption burned in, or the clean picture when none was shown.
+    Burned,
+    /// Both the clean picture and, when a caption was shown, a second one with it burned in.
+    Both,
+}
+
+/// How [`save_with_caption`] and [`send_with_caption`] treat the caption.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptionBurnOptions {
+    pub mode: CaptionBurnMode,
+    /// The font family for caption text; `None` uses the OS broadcast-style default.
+    pub font_family: Option<String>,
+    /// Suffix inserted before the extension for the captioned variant in `Both` mode (default: `"_sub"`).
+    pub suffix: String,
+}
+
+impl Default for CaptionBurnOptions {
+    fn default() -> Self {
+        Self {
+            mode: CaptionBurnMode::None,
+            font_family: None,
+            suffix: DEFAULT_CAPTION_SUFFIX.into(),
+        }
+    }
+}
+
+impl CaptionBurnOptions {
+    /// The suffix as a file name fragment; never empty, so the two files of `Both` never collide.
+    fn file_suffix(&self) -> String {
+        let suffix = sanitize(&self.suffix);
+        if suffix.is_empty() {
+            DEFAULT_CAPTION_SUFFIX.into()
+        } else {
+            suffix
+        }
+    }
+}
+
+/// What a caption-aware save or send writes: the clean image, plus whether and where the burned
+/// variant goes.
+enum Plan<'a> {
+    Clean,
+    Burned(&'a Screen),
+    Both(&'a Screen),
+}
+
+impl<'a> Plan<'a> {
+    fn new(caption: Option<&'a Screen>, mode: CaptionBurnMode) -> Self {
+        match (mode, caption.filter(|s| !s.runs.is_empty())) {
+            (CaptionBurnMode::None, _) | (_, None) => Plan::Clean,
+            (CaptionBurnMode::Burned, Some(s)) => Plan::Burned(s),
+            (CaptionBurnMode::Both, Some(s)) => Plan::Both(s),
+        }
+    }
+}
+
+/// [`save_with`] with the caption that was on screen (such as [`crate::Session::caption_at`]):
+/// enrichers and the render run once, then by `burn.mode`
+/// - `None`, or no caption shown: the clean image at the template's path;
+/// - `Burned`: the image with the caption burned in on top of the processed picture, as a TV
+///   draws captions over the broadcast, at the template's path;
+/// - `Both`: the clean image at the template's path and the captioned one next to it with
+///   `burn.suffix` before the extension (`foo.png` and `foo_sub.png`).
+///
+/// A captioned file records `"caption": true` in its PNG metadata and carries [`CAPTION_TAG`] in
+/// its tags, also for sinks. Failures of the shared steps (enrichers, processors) are reported
+/// on the first [`Saved`].
+pub fn save_with_caption(
+    frame: &VideoFrame,
+    meta: &Meta,
+    dir: &Path,
+    options: &SaveOptions,
+    pipeline: &Pipeline,
+    caption: Option<&Screen>,
+    burn: &CaptionBurnOptions,
+) -> Result<Vec<Saved>, Error> {
+    let mut failures = Vec::new();
+    let meta = enrich(meta, pipeline, &mut failures);
+    let (image, failed) = render_with(frame, options, pipeline)?;
+    failures.extend(failed);
+    let captured = Timestamp::now();
+    let rel = file_name(
+        &meta,
+        frame.pts,
+        captured,
+        options.format,
+        &options.template,
+    );
+    let out = Output {
+        frame,
+        options,
+        pipeline,
+        captured,
+    };
+    let font = burn.font_family.as_deref();
+    Ok(match Plan::new(caption, burn.mode) {
+        Plan::Clean => vec![out.save(dir, &rel, meta, image, false, failures)?],
+        Plan::Burned(screen) => {
+            let mut image = image;
+            burn_caption(&mut image, screen, font);
+            vec![out.save(dir, &rel, meta, image, true, failures)?]
+        }
+        Plan::Both(screen) => {
+            let mut burned = image.clone();
+            burn_caption(&mut burned, screen, font);
+            let sub_rel = with_suffix(&rel, &burn.file_suffix(), options.format.extension());
+            let clean = out.save(dir, &rel, meta.clone(), image, false, failures)?;
+            let captioned = out.save(dir, &sub_rel, meta, burned, true, Vec::new())?;
+            vec![clean, captioned]
+        }
     })
 }
 
@@ -299,89 +364,261 @@ pub fn send_with(
     pipeline: &Pipeline,
 ) -> Result<Sent, Error> {
     cleanup_stale_sink_files(DEFAULT_SINK_TEMP_TTL);
-
     let mut failures = Vec::new();
-    let mut meta = meta.clone();
-    if !pipeline.is_empty() {
-        let (found, failed) = pipeline.enrich(&ProgramInfo {
-            name: meta.program.clone(),
-            service: meta.service.clone(),
-            broadcast_time: meta.broadcast_time.map(time),
-        });
-        failures.extend(failed);
-        meta.work = meta.work.or(found.work);
-        meta.episode = meta.episode.or(found.episode);
-        for tag in found.tags {
-            if !meta.tags.contains(&tag) {
-                meta.tags.push(tag);
-            }
-        }
-    }
-
+    let meta = enrich(meta, pipeline, &mut failures);
     let (image, failed) = render_with(frame, options, pipeline)?;
     failures.extend(failed);
-
     let captured = Timestamp::now();
-    let rel = file_name(&meta, frame.pts, captured, options.format, &options.template);
+    let rel = file_name(
+        &meta,
+        frame.pts,
+        captured,
+        options.format,
+        &options.template,
+    );
     let leaf = clamp_sink_leaf(rel.file_name(), options.format.extension());
+    let out = Output {
+        frame,
+        options,
+        pipeline,
+        captured,
+    };
+    out.send(&leaf, meta, image, false, failures)
+}
 
-    let json = json!({
-        "format": "marin-capture/1",
-        "work": meta.work,
-        "episode": meta.episode,
-        "tags": meta.tags,
-        "program": meta.program,
-        "service": meta.service,
-        "source": meta.source,
-        "pts90k": frame.pts.ticks(),
-        "broadcast_time": meta.broadcast_time.map(time),
-        "captured_at": time(captured),
-        "size": [image.width, image.height],
-        "source_size": [frame.width, frame.height],
-        "deinterlace": "bwdif send_field",
-    });
-    let quality = options.jpeg_quality.clamp(MIN_JPEG_QUALITY, MAX_JPEG_QUALITY);
-    let data = match options.format {
-        Format::Png => marin_image::encode_png(&image, &json.to_string()),
-        Format::Jpeg => marin_image::encode_jpeg(&image, quality),
-    }
-    .map_err(Error::Image)?;
-
-    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-    let temp_dir = std::env::temp_dir().join(SINK_TEMP_DIR).join(format!(
-        "{}-{}",
-        std::process::id(),
-        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&temp_dir).map_err(Error::Io)?;
-    let raw_path = temp_dir.join(leaf);
-    std::fs::write(&raw_path, &data).map_err(Error::Io)?;
-    let path = normalize_host_path(&raw_path);
-
-    failures.extend(pipeline.send(&Capture {
-        path: path.to_string_lossy().into_owned(),
-        mime: options.format.mime().into(),
-        data,
-        meta: CaptureMeta {
-            work: meta.work.clone(),
-            episode: meta.episode.clone(),
-            tags: meta.tags.clone(),
-            program: meta.program.clone(),
-            service: meta.service.clone(),
-            source: meta.source.clone(),
-            pts90k: frame.pts.ticks(),
-            broadcast_time: meta.broadcast_time.map(time),
-            captured_at: time(captured),
-            width: image.width,
-            height: image.height,
-        },
-    }));
-
-    Ok(Sent {
-        image,
-        meta,
-        plugin_failures: failures,
+/// [`send_with`] with the caption that was on screen, in the modes of [`save_with_caption`].
+/// Enrichers and the render run once. A captioned image carries [`CAPTION_TAG`] in its tags;
+/// in `Both` mode its temporary file name has `burn.suffix` before the extension, so a library
+/// sink imports the two as distinct items (`foo` and `foo_sub`).
+pub fn send_with_caption(
+    frame: &VideoFrame,
+    meta: &Meta,
+    options: &SaveOptions,
+    pipeline: &Pipeline,
+    caption: Option<&Screen>,
+    burn: &CaptionBurnOptions,
+) -> Result<Vec<Sent>, Error> {
+    cleanup_stale_sink_files(DEFAULT_SINK_TEMP_TTL);
+    let mut failures = Vec::new();
+    let meta = enrich(meta, pipeline, &mut failures);
+    let (image, failed) = render_with(frame, options, pipeline)?;
+    failures.extend(failed);
+    let captured = Timestamp::now();
+    let rel = file_name(
+        &meta,
+        frame.pts,
+        captured,
+        options.format,
+        &options.template,
+    );
+    let ext = options.format.extension();
+    let leaf = clamp_sink_leaf(rel.file_name(), ext);
+    let out = Output {
+        frame,
+        options,
+        pipeline,
+        captured,
+    };
+    let font = burn.font_family.as_deref();
+    Ok(match Plan::new(caption, burn.mode) {
+        Plan::Clean => vec![out.send(&leaf, meta, image, false, failures)?],
+        Plan::Burned(screen) => {
+            let mut image = image;
+            burn_caption(&mut image, screen, font);
+            vec![out.send(&leaf, meta, image, true, failures)?]
+        }
+        Plan::Both(screen) => {
+            let mut burned = image.clone();
+            burn_caption(&mut burned, screen, font);
+            let sub_leaf = with_suffix(&leaf, &burn.file_suffix(), ext);
+            let clean = out.send(&leaf, meta.clone(), image, false, failures)?;
+            let captioned = out.send(&sub_leaf, meta, burned, true, Vec::new())?;
+            vec![clean, captioned]
+        }
     })
+}
+
+/// [`render_with`], then `caption` burned on top in `font_family`, the way a TV draws captions
+/// over the broadcast picture: processors such as delogo see the clean frame.
+pub fn render_with_caption(
+    frame: &VideoFrame,
+    options: &SaveOptions,
+    pipeline: &Pipeline,
+    caption: Option<&Screen>,
+    font_family: Option<&str>,
+) -> Result<(RgbImage, Vec<Failure>), Error> {
+    let (mut image, failures) = render_with(frame, options, pipeline)?;
+    if let Some(screen) = caption {
+        burn_caption(&mut image, screen, font_family);
+    }
+    Ok((image, failures))
+}
+
+/// Step 1 of [`save_with`]: `meta` with the enrichers' answers where it leaves fields empty.
+fn enrich(meta: &Meta, pipeline: &Pipeline, failures: &mut Vec<Failure>) -> Meta {
+    let mut meta = meta.clone();
+    if pipeline.is_empty() {
+        return meta;
+    }
+    let (found, failed) = pipeline.enrich(&ProgramInfo {
+        name: meta.program.clone(),
+        service: meta.service.clone(),
+        broadcast_time: meta.broadcast_time.map(time),
+    });
+    failures.extend(failed);
+    meta.work = meta.work.or(found.work);
+    meta.episode = meta.episode.or(found.episode);
+    for tag in found.tags {
+        if !meta.tags.contains(&tag) {
+            meta.tags.push(tag);
+        }
+    }
+    meta
+}
+
+/// `path` with `suffix` inserted before `.ext`.
+fn with_suffix(path: &Path, suffix: &str, ext: &str) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("capture");
+    let stem = name.strip_suffix(&format!(".{ext}")).unwrap_or(name);
+    path.with_file_name(format!("{stem}{suffix}.{ext}"))
+}
+
+/// What every file of one capture shares: the frame, the options, the plugins and the time.
+struct Output<'a> {
+    frame: &'a VideoFrame,
+    options: &'a SaveOptions,
+    pipeline: &'a Pipeline,
+    captured: Timestamp,
+}
+
+impl Output<'_> {
+    /// Steps 5 and 6 of [`save_with`] for one image.
+    fn save(
+        &self,
+        dir: &Path,
+        rel: &Path,
+        mut meta: Meta,
+        image: RgbImage,
+        captioned: bool,
+        mut failures: Vec<Failure>,
+    ) -> Result<Saved, Error> {
+        if captioned {
+            tag_captioned(&mut meta);
+        }
+        let path = std::path::absolute(dir.join(rel)).map_err(Error::Io)?;
+        let data = self.encode(&meta, &image, captioned)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(Error::Io)?;
+        }
+        std::fs::write(&path, &data).map_err(Error::Io)?;
+        let sink_path = normalize_host_path(&path);
+        failures.extend(
+            self.pipeline
+                .send(&self.capture(&sink_path, data, &meta, &image)),
+        );
+        Ok(Saved {
+            path,
+            image,
+            meta,
+            plugin_failures: failures,
+        })
+    }
+
+    /// Writes one image to its own temporary folder as `leaf` and hands it to the sinks.
+    fn send(
+        &self,
+        leaf: &Path,
+        mut meta: Meta,
+        image: RgbImage,
+        captioned: bool,
+        mut failures: Vec<Failure>,
+    ) -> Result<Sent, Error> {
+        if captioned {
+            tag_captioned(&mut meta);
+        }
+        let data = self.encode(&meta, &image, captioned)?;
+        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+        let temp_dir = std::env::temp_dir().join(SINK_TEMP_DIR).join(format!(
+            "{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&temp_dir).map_err(Error::Io)?;
+        let raw_path = temp_dir.join(leaf);
+        std::fs::write(&raw_path, &data).map_err(Error::Io)?;
+        let path = normalize_host_path(&raw_path);
+        failures.extend(
+            self.pipeline
+                .send(&self.capture(&path, data, &meta, &image)),
+        );
+        Ok(Sent {
+            image,
+            meta,
+            plugin_failures: failures,
+        })
+    }
+
+    /// The file bytes in `options.format`; a PNG carries the metadata as iTXt JSON.
+    fn encode(&self, meta: &Meta, image: &RgbImage, captioned: bool) -> Result<Vec<u8>, Error> {
+        let frame = self.frame;
+        let mut json = json!({
+            "format": "marin-capture/1",
+            "work": meta.work,
+            "episode": meta.episode,
+            "tags": meta.tags,
+            "program": meta.program,
+            "service": meta.service,
+            "source": meta.source,
+            "pts90k": frame.pts.ticks(),
+            "broadcast_time": meta.broadcast_time.map(time),
+            "captured_at": time(self.captured),
+            "size": [image.width, image.height],
+            "source_size": [frame.width, frame.height],
+            "deinterlace": "bwdif send_field",
+        });
+        if captioned {
+            json["caption"] = json!(true);
+        }
+        let quality = self
+            .options
+            .jpeg_quality
+            .clamp(MIN_JPEG_QUALITY, MAX_JPEG_QUALITY);
+        match self.options.format {
+            Format::Png => marin_image::encode_png(image, &json.to_string()),
+            Format::Jpeg => marin_image::encode_jpeg(image, quality),
+        }
+        .map_err(Error::Image)
+    }
+
+    fn capture(&self, path: &Path, data: Vec<u8>, meta: &Meta, image: &RgbImage) -> Capture {
+        Capture {
+            path: path.to_string_lossy().into_owned(),
+            mime: self.options.format.mime().into(),
+            data,
+            meta: CaptureMeta {
+                work: meta.work.clone(),
+                episode: meta.episode.clone(),
+                tags: meta.tags.clone(),
+                program: meta.program.clone(),
+                service: meta.service.clone(),
+                source: meta.source.clone(),
+                pts90k: self.frame.pts.ticks(),
+                broadcast_time: meta.broadcast_time.map(time),
+                captured_at: time(self.captured),
+                width: image.width,
+                height: image.height,
+            },
+        }
+    }
+}
+
+fn tag_captioned(meta: &mut Meta) {
+    if !meta.tags.iter().any(|t| t == CAPTION_TAG) {
+        meta.tags.push(CAPTION_TAG.into());
+    }
 }
 
 /// Removes temporary directories created by [`send_with`] that are older than `max_age`.

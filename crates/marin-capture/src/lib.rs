@@ -1,8 +1,11 @@
 //! Frame capture from the ring buffer: decode the frames around one PTS exactly as playback
 //! showed them, then save one as a 1920x1080 PNG with metadata and copy it to the clipboard.
 //! Plugins run during the save through a resolved [`marin_plugin_host::Pipeline`].
+//! ARIB captions around the target are read from the same buffer, and can be burned into the
+//! saved image with the system fonts.
 //! No GPUI here, so all of it runs headless in tests.
 
+mod caption;
 mod save;
 mod template;
 
@@ -16,11 +19,15 @@ use marin_buffer::{AtEnd, ReadError, RingBuffer};
 use marin_core::{Plane, Pts90k, VideoFrame};
 use marin_ts::{IndexEntry, StreamIndex};
 
+pub use caption::{CaptionTimeline, burn_caption, extract_caption_at, extract_caption_timeline};
 pub use jiff::Timestamp;
+pub use marin_caption::Screen;
 pub use save::{
-    DEFAULT_JPEG_QUALITY, DEFAULT_SINK_TEMP_TTL, Format, MAX_JPEG_QUALITY, MIN_JPEG_QUALITY, Meta,
-    OutputSize, SaveOptions, Saved, Sent, cleanup_stale_sink_files, copy_to_clipboard, default_dir,
-    file_name, render_with, sanitize, save, save_with, send_with,
+    CAPTION_TAG, CaptionBurnMode, CaptionBurnOptions, DEFAULT_CAPTION_SUFFIX, DEFAULT_JPEG_QUALITY,
+    DEFAULT_SINK_TEMP_TTL, Format, MAX_JPEG_QUALITY, MIN_JPEG_QUALITY, Meta, OutputSize,
+    SaveOptions, Saved, Sent, cleanup_stale_sink_files, copy_to_clipboard, default_dir, file_name,
+    render_with, render_with_caption, sanitize, save, save_with, save_with_caption, send_with,
+    send_with_caption,
 };
 pub use template::{DEFAULT_TEMPLATE, DEFAULT_TIME_FMT, NameTemplate, TemplateError};
 
@@ -45,9 +52,26 @@ pub struct Session {
     /// Upper buffer offset bound covering every frame in `frames`, suitable as `Target::read_before`
     /// when re-decoding a selected frame at full resolution via [`decode_frame`].
     read_before: u64,
+    /// The caption language chosen when the session opened, around the whole session.
+    captions: CaptionTimeline,
 }
 
 impl Session {
+    /// The caption shown with `frames[index]`, if any.
+    pub fn caption_at(&self, index: usize) -> Option<&Screen> {
+        self.captions.at(self.frames.get(index)?.pts)
+    }
+
+    /// Whether any caption text appears around this session.
+    pub fn has_any_captions(&self) -> bool {
+        self.captions.has_any_captions()
+    }
+
+    /// The caption timeline the session read.
+    pub fn captions(&self) -> &CaptionTimeline {
+        &self.captions
+    }
+
     /// Upper buffer offset bound covering every frame in this session, for [`decode_frame`].
     pub fn read_before(&self) -> u64 {
         self.read_before
@@ -135,13 +159,22 @@ const MAX_FIELDS_PER_SEC: f64 = 60.0;
 /// Decodes from the keyframe at or before `target.pts - window` to `target.pts + window`, or as
 /// far as the buffer and the stretch without a timestamp jump allow, through
 /// [`marin_media::decode_video`]: the same decoder and bwdif as playback, so the frame that was
-/// on screen is in the session.
+/// on screen is in the session. The session's captions are the first caption stream's first
+/// language; see [`open_preview_session_with_caption`] to pick another.
 pub fn open_session(
     buffer: &RingBuffer,
     target: Target,
     window: Duration,
 ) -> Result<Session, Error> {
-    open_session_with(buffer, target, window, true, false, Arc::default(), |frame| frame)
+    open_session_with(
+        buffer,
+        target,
+        window,
+        Mode::FULL,
+        CaptionPick::default(),
+        Arc::default(),
+        |frame| frame,
+    )
 }
 
 /// Like [`open_session`], but downsamples each decoded frame to half width and half height as it
@@ -152,7 +185,31 @@ pub fn open_preview_session(
     target: Target,
     window: Duration,
 ) -> Result<Session, Error> {
-    open_session_with(buffer, target, window, true, false, Arc::default(), downsample_half)
+    open_preview_session_with_caption(buffer, target, window, None, 0)
+}
+
+/// Like [`open_preview_session`], with the captions of `caption_pid` (`None`: the first caption
+/// stream) in `caption_language` (the `language_tag`; 0 is the first language).
+pub fn open_preview_session_with_caption(
+    buffer: &RingBuffer,
+    target: Target,
+    window: Duration,
+    caption_pid: Option<marin_ts::Pid>,
+    caption_language: u8,
+) -> Result<Session, Error> {
+    let pick = CaptionPick {
+        pid: caption_pid,
+        language: caption_language,
+    };
+    open_session_with(
+        buffer,
+        target,
+        window,
+        Mode::FULL,
+        pick,
+        Arc::default(),
+        downsample_half,
+    )
 }
 
 /// Like [`open_preview_session`], but never waits for future live frames to arrive and aborts
@@ -163,7 +220,57 @@ pub fn open_preview_session_immediate(
     window: Duration,
     stop: Arc<AtomicBool>,
 ) -> Result<Session, Error> {
-    open_session_with(buffer, target, window, false, true, stop, downsample_half)
+    open_preview_session_immediate_with_caption(buffer, target, window, stop, None, 0)
+}
+
+/// Like [`open_preview_session_immediate`], with the captions of `caption_pid` in
+/// `caption_language`, as in [`open_preview_session_with_caption`].
+pub fn open_preview_session_immediate_with_caption(
+    buffer: &RingBuffer,
+    target: Target,
+    window: Duration,
+    stop: Arc<AtomicBool>,
+    caption_pid: Option<marin_ts::Pid>,
+    caption_language: u8,
+) -> Result<Session, Error> {
+    let pick = CaptionPick {
+        pid: caption_pid,
+        language: caption_language,
+    };
+    open_session_with(
+        buffer,
+        target,
+        window,
+        Mode::IMMEDIATE,
+        pick,
+        stop,
+        downsample_half,
+    )
+}
+
+/// How a session waits for live data and resolves its target.
+#[derive(Clone, Copy)]
+struct Mode {
+    wait_after: bool,
+    allow_nearest_target: bool,
+}
+
+impl Mode {
+    const FULL: Mode = Mode {
+        wait_after: true,
+        allow_nearest_target: false,
+    };
+    const IMMEDIATE: Mode = Mode {
+        wait_after: false,
+        allow_nearest_target: true,
+    };
+}
+
+/// Which caption stream and language a session reads.
+#[derive(Clone, Copy, Default)]
+struct CaptionPick {
+    pid: Option<marin_ts::Pid>,
+    language: u8,
 }
 
 /// Decodes a single half-resolution progressive preview directly from `keyframe_offset` without
@@ -214,11 +321,15 @@ fn open_session_with(
     buffer: &RingBuffer,
     target: Target,
     window: Duration,
-    wait_after: bool,
-    allow_nearest_target: bool,
+    mode: Mode,
+    caption: CaptionPick,
     stop: Arc<AtomicBool>,
     mut transform: impl FnMut(VideoFrame) -> VideoFrame,
 ) -> Result<Session, Error> {
+    let Mode {
+        wait_after,
+        allow_nearest_target,
+    } = mode;
     if stop.load(Ordering::Acquire) {
         return Err(Error::Cancelled);
     }
@@ -288,11 +399,27 @@ fn open_session_with(
         }
         end_offset
     });
+    let caption_target = Target {
+        pts: frames[selected].pts,
+        read_before,
+    };
+    let captions = caption::extract(
+        buffer,
+        caption_target,
+        window,
+        caption.pid,
+        caption.language,
+        &stop,
+    );
+    if stop.load(Ordering::Acquire) {
+        return Err(Error::Cancelled);
+    }
     Ok(Session {
         frames,
         selected,
         target_time,
         read_before,
+        captions,
     })
 }
 
