@@ -3413,6 +3413,7 @@ version = "0.1.0"
 dependencies = [
  "marin-core",
  "marin-image",
+ "ring",
  "rquickjs",
  "rustls",
  "semver",

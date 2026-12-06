@@ -274,6 +274,9 @@ pub struct PlaybackState {
     /// The [`ServiceInfo::id`] being watched live.
     pub service_item_id: Option<u64>,
     pub recording: bool,
+    /// What is playing: a file path or a Mirakurun stream URL, the same string
+    /// [`MediaInfo::source`] and [`CaptureMeta::source`] carry. `None` while idle.
+    pub source: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,7 +298,8 @@ pub struct ChapterInfo {
 }
 
 /// What overlays, panels, commands and hooks see of the player. Without the `program`
-/// permission the host blanks program, next program, enrichment and caption text.
+/// permission the host blanks program, next program, enrichment, caption text and the playback
+/// source.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PlayerContext {
@@ -314,6 +318,10 @@ impl PlayerContext {
             next_program: None,
             enrichment: None,
             caption_text: None,
+            playback: PlaybackState {
+                source: None,
+                ..self.playback.clone()
+            },
             ..self.clone()
         }
     }
@@ -422,7 +430,8 @@ pub struct PanelItemAction {
     pub payload: Option<serde_json::Value>,
 }
 
-/// One entry of a list; clicking it runs its action.
+/// One entry of a list; clicking it runs its action. A secondary action shows as a small
+/// button at the right end of the entry and runs alone.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PanelItem {
@@ -433,6 +442,8 @@ pub struct PanelItem {
     pub badge: Option<String>,
     #[serde(default)]
     pub action: Option<PanelItemAction>,
+    #[serde(default)]
+    pub secondary_action: Option<PanelAction>,
 }
 
 /// An `http(s)` link the app opens in the browser.
@@ -509,6 +520,9 @@ pub enum PluginEvent {
     },
     Caption {
         text: String,
+        /// The PTS of the audio being heard when the caption was on screen.
+        #[serde(default)]
+        pts90k: Option<u64>,
     },
     ChapterChanged {
         chapter: Option<ChapterInfo>,
@@ -545,8 +559,15 @@ impl PluginEvent {
                 path: path.clone(),
                 meta: meta.without_program(),
             },
-            PluginEvent::Caption { .. } => PluginEvent::Caption {
+            PluginEvent::Caption { pts90k, .. } => PluginEvent::Caption {
                 text: String::new(),
+                pts90k: *pts90k,
+            },
+            PluginEvent::PlaybackChanged { playback } => PluginEvent::PlaybackChanged {
+                playback: PlaybackState {
+                    source: None,
+                    ..playback.clone()
+                },
             },
             other => other.clone(),
         }
@@ -838,6 +859,47 @@ mod tests {
             serde_json::json!({ "type": "recording-finished", "path": "/r.ts", "durationMs": 5 })
         );
         assert_eq!(e.kind(), HookEventKind::RecordingFinished);
+    }
+
+    #[test]
+    fn captions_parse_without_a_pts_and_redact_only_the_text() {
+        let bare: PluginEvent =
+            serde_json::from_value(serde_json::json!({ "type": "caption", "text": "x" })).unwrap();
+        assert_eq!(
+            bare,
+            PluginEvent::Caption {
+                text: "x".into(),
+                pts90k: None
+            }
+        );
+        let timed = PluginEvent::Caption {
+            text: "x".into(),
+            pts90k: Some(90_000),
+        };
+        assert_eq!(
+            serde_json::to_value(timed.without_program()).unwrap(),
+            serde_json::json!({ "type": "caption", "text": "", "pts90k": 90_000 })
+        );
+    }
+
+    #[test]
+    fn the_playback_source_needs_the_program_permission() {
+        let playback = PlaybackState {
+            mode: PlaybackMode::File,
+            source: Some("/rec/a.ts".into()),
+            ..PlaybackState::default()
+        };
+        let ctx = PlayerContext {
+            playback: playback.clone(),
+            ..PlayerContext::default()
+        };
+        assert_eq!(ctx.without_program().playback.source, None);
+        assert_eq!(ctx.without_program().playback.mode, PlaybackMode::File);
+        let event = PluginEvent::PlaybackChanged { playback };
+        match event.without_program() {
+            PluginEvent::PlaybackChanged { playback } => assert_eq!(playback.source, None),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

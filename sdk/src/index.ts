@@ -36,6 +36,7 @@ export type {
   LogLevel,
   MarinAppInfo,
   MarinClipboardApi,
+  MarinCryptoApi,
   MarinGuideApi,
   MarinHostApi,
   MarinHttpApi,

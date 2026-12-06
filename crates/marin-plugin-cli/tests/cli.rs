@@ -286,6 +286,101 @@ fn hooks_get_the_given_event() {
 }
 
 #[test]
+fn repeated_events_reach_one_live_instance_in_order() {
+    let dir = root("hook-seq");
+    let file = dir.join("seq.js");
+    std::fs::write(
+        &file,
+        r#"/* @marin-plugin
+id = "dev.t.seq"
+name = "seq"
+version = "0.1.0"
+app_min_version = "0.1.0"
+
+[permissions]
+program = true
+
+[[extension]]
+id = "dedupe"
+world = "hook"
+label = "dedupe"
+events = ["caption", "tick"]
+*/
+let last = null;
+let delivered = 0;
+export default {
+  hooks: {
+    dedupe: {
+      onEvent(event) {
+        if (event.type !== "caption") return;
+        if (event.text === "boom") throw new Error("boom");
+        if (event.text === last) { console.log(`skip ${event.text}`); return; }
+        last = event.text;
+        delivered += 1;
+        console.log(`deliver ${delivered} ${event.text} @${event.pts90k}`);
+      },
+    },
+  },
+};
+"#,
+    )
+    .unwrap();
+    let a = r#"{"type":"caption","text":"a","pts90k":90000}"#;
+    let b = r#"{"type":"caption","text":"b"}"#;
+    let v = ok_json(&["run", s(&file), "--event", a, "--event", a, "--event", b]);
+    let types: Vec<&Value> = v["output"]["events"].as_array().unwrap().iter().collect();
+    assert_eq!(types.len(), 3, "{v}");
+    assert_eq!(types[0]["pts90k"], 90000);
+    assert!(v["output"].get("event").is_none(), "{v}");
+    let logs: Vec<&str> = v["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["message"].as_str().unwrap())
+        .collect();
+    assert_eq!(logs, ["deliver 1 a @90000", "skip a", "deliver 2 b @null"]);
+
+    let single = ok_json(&["run", s(&file), "--event", a]);
+    assert_eq!(
+        single["output"],
+        json!({ "event": { "type": "caption", "text": "a", "pts90k": 90000 } })
+    );
+
+    let boom = r#"{"type":"caption","text":"boom"}"#;
+    let (success, v) = json(&["run", s(&file), "--event", a, "--event", boom, "--event", b]);
+    assert!(!success, "{v}");
+    let error = v["error"].as_str().unwrap();
+    assert!(error.starts_with("event 2 of 3 (\"caption\"): "), "{v}");
+    assert!(error.contains("boom (at "), "{v}");
+    assert!(
+        !v["logs"].to_string().contains("deliver 2"),
+        "stopped at the failure: {v}"
+    );
+
+    let (success, v) = json(&[
+        "run",
+        s(&file),
+        "--event",
+        a,
+        "--event",
+        r#"{"type":"program-changed","program":null}"#,
+    ]);
+    assert!(!success, "{v}");
+    assert!(
+        v["error"].as_str().unwrap().contains("does not subscribe"),
+        "{v}"
+    );
+    assert!(
+        v["logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|l| !l["message"].as_str().unwrap().starts_with("deliver")),
+        "nothing ran: {v}"
+    );
+}
+
+#[test]
 fn chapters_and_processors_run() {
     let dir = root("chapter");
     let c = init(&dir, "dev.t.chap", &["--world", "chapter", "--js"]);

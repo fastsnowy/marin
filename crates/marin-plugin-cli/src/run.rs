@@ -53,7 +53,9 @@ Options:
                             CaptureMeta (sink), PlayerContext (overlay, panel, command,
                             hook) or MediaInfo (chapter)
   --guide <file|json>       A GuideSnapshot that marin.guide answers from
-  --event <file|json>       The PluginEvent for a hook (default {\"type\":\"tick\",\"nowMs\":<now>})
+  --event <file|json>       The PluginEvent for a hook (default {\"type\":\"tick\",\"nowMs\":<now>});
+                            repeat it to deliver several events, in order, to one live
+                            instance (output {\"events\": [...]}; stops at the first failure)
   --action <action-id>      Panel: call onAction(action-id, payload) before rendering
   --payload <json>          Panel: the payload for --action
   --format <yuv420p|rgb8>   Processor: frame format (default: the stage the host picks)
@@ -280,33 +282,57 @@ impl Call<'_> {
                     .map_err(|e| e.to_string())?;
                 Ok(Value::Null)
             }
-            World::Hook => {
-                let ctx: PlayerContext = self.input("PlayerContext")?;
-                let event: PluginEvent = match self.args.value("event") {
-                    Some(e) => typed_arg(e, "event", "PluginEvent")?,
-                    None => PluginEvent::Tick { now_ms: now_ms() },
-                };
-                let ext = host
-                    .manifest(&self.step.plugin)
-                    .and_then(|m| m.extension(&self.step.extension))
-                    .expect("resolved above");
-                if !ext.events.contains(&event.kind()) {
-                    let kind = serde_json::to_value(event.kind()).unwrap_or_default();
-                    let subscribed = serde_json::to_string(&ext.events).unwrap_or_default();
-                    return Err(format!(
-                        "{} does not subscribe to {kind}; its events are {subscribed}",
-                        self.step
-                    ));
-                }
-                first_failure(host.dispatch_event(steps, &event, &ctx))?;
-                Ok(json!({ "event": event }))
-            }
+            World::Hook => self.hook(),
             World::Chapter => {
                 let media: MediaInfo = self.input("MediaInfo")?;
                 let (chapters, failures) = host.provide_chapters(steps, &media);
                 first_failure(failures)?;
                 Ok(json!(chapters))
             }
+        }
+    }
+
+    /// Delivers each `--event` in order to the same instance, so state carries from one to the
+    /// next. Every event is checked against the subscriptions before any runs.
+    fn hook(&self) -> Result<Value, String> {
+        let ctx: PlayerContext = self.input("PlayerContext")?;
+        let events: Vec<PluginEvent> = match self.args.all("event") {
+            [] => vec![PluginEvent::Tick { now_ms: now_ms() }],
+            given => given
+                .iter()
+                .map(|e| typed_arg(e, "event", "PluginEvent"))
+                .collect::<Result<_, _>>()?,
+        };
+        let ext = self
+            .host
+            .manifest(&self.step.plugin)
+            .and_then(|m| m.extension(&self.step.extension))
+            .expect("resolved above");
+        for event in &events {
+            if !ext.events.contains(&event.kind()) {
+                let kind = serde_json::to_value(event.kind()).unwrap_or_default();
+                let subscribed = serde_json::to_string(&ext.events).unwrap_or_default();
+                return Err(format!(
+                    "{} does not subscribe to {kind}; its events are {subscribed}",
+                    self.step
+                ));
+            }
+        }
+        let steps = std::slice::from_ref(self.step);
+        let count = events.len();
+        for (i, event) in events.iter().enumerate() {
+            let failed = first_failure(self.host.dispatch_event(steps, event, &ctx));
+            match failed {
+                Err(e) if count > 1 => {
+                    let kind = serde_json::to_value(event.kind()).unwrap_or_default();
+                    return Err(format!("event {} of {count} ({kind}): {e}", i + 1));
+                }
+                other => other?,
+            }
+        }
+        match <[PluginEvent; 1]>::try_from(events) {
+            Ok([event]) => Ok(json!({ "event": event })),
+            Err(events) => Ok(json!({ "events": events })),
         }
     }
 

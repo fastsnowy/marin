@@ -541,6 +541,7 @@ fn render_panel_card(pi: usize, step: &StepRef, view: &PanelView, fields: &[Enti
     let items = view.items.iter().enumerate().map(|(i, item)| {
         let action = item.action.as_ref().map(|a| request(&a.id, a.payload.clone()));
         let clickable = action.is_some();
+        let secondary = item.secondary_action.as_ref().map(|a| (a, queue.clone(), request(&a.id, a.payload.clone())));
         let queue = queue.clone();
         div()
             .id(id("panel-item", i))
@@ -566,6 +567,20 @@ fn render_panel_card(pi: usize, step: &StepRef, view: &PanelView, fields: &[Enti
                     .when_some(item.subtitle.clone(), |d, sub| d.child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_2)).truncate().child(sub))),
             )
             .when_some(item.badge.clone(), |d, badge| d.child(panel_badge(badge, None)))
+            .when_some(secondary, |d, (secondary, queue, req)| {
+                // The row's own click must not fire too, so the press stops at the button.
+                d.child(
+                    theme::button(id("panel-item-secondary", i), secondary.label.clone(), None, secondary.primary)
+                        .h(px(24.))
+                        .px(px(8.))
+                        .text_size(px(CAPTION))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            push_action(&queue, req.clone());
+                        }),
+                )
+            })
     });
 
     let actions = (!view.actions.is_empty()).then(|| {

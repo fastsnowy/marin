@@ -150,6 +150,7 @@ export default {
 
 Every `PluginContext` carries `{ extensionId, plugin: { id, name, version }, app: { version, platform, pid } }`.
 `PlayerContext` extends `PluginContext` with `{ program, nextProgram, enrichment, playback, captionText, chapters }`.
+`playback` is a `PlaybackState`: `{ mode, paused, positionMs, durationMs, serviceItemId, recording, source }`. `source` is the file path or Mirakurun stream URL being played, the same string as `MediaInfo.source` and `CaptureMeta.source`, so a command or panel can find what a chapter extension stored for the current recording. It is `null` while idle and without `permissions.program`.
 
 ### 1. `processor`
 
@@ -286,6 +287,7 @@ export default {
 
 - Submitting a `PanelInput` invokes `onAction(input.actionId, { id: input.id, value }, ctx)`.
 - Clicking a `PanelAction` or `PanelItem.action` invokes `onAction(action.id, action.payload ?? null, ctx)`.
+- `PanelItem.secondaryAction` is a `PanelAction` (`{ id, label, primary?, payload? }`) drawn as a small button at the right end of the row, such as a delete button next to a seekable memo. Clicking it invokes `onAction` with its own `id` and `payload` only; the row's `action` does not run.
 
 ### 6. `command`
 
@@ -331,11 +333,11 @@ Supported `HookEventKind` values and `PluginEvent` shapes:
 | --- | --- | --- |
 | `"program-changed"` | `program: ProgramInfo \| null` | `program` becomes `null` |
 | `"enrichment-changed"` | `enrichment: Enrichment` | fields become empty |
-| `"playback-changed"` | `playback: PlaybackState` | No |
+| `"playback-changed"` | `playback: PlaybackState` | `playback.source` becomes `null` |
 | `"recording-started"` | `path: string` | No |
 | `"recording-finished"` | `path: string, durationMs: number \| null` | No |
 | `"capture-saved"` | `path: string, meta: CaptureMeta` | `meta` program fields blanked |
-| `"caption"` | `text: string` | `text` becomes `""` |
+| `"caption"` | `text: string, pts90k: number \| null` (the 90 kHz PTS of the audio heard while the caption showed) | `text` becomes `""` |
 | `"chapter-changed"` | `chapter: ChapterInfo \| null` | No |
 | `"tick"` | `nowMs: number` | No |
 
@@ -373,6 +375,22 @@ Every plugin context exposes `marin` and web-compatible globals. Side-effect met
 | `marin.app` | None | Frozen `{ version, platform, pid }` (`platform` is `"macos"`, `"windows"`, `"linux"`, etc.). |
 | `marin.plugin` | None | Frozen `{ id, name, version }` from the manifest. |
 | `marin.log(level, ...args)` | None | Appends to the plugin ring buffer (200 entries max, 4096 bytes per line) and stderr. `level` is `"debug"`, `"info"`, `"warn"`, or `"error"`. |
+
+Errors name the plugin line that called into marin. When a `marin.*` helper throws (a bad argument, a refused request), the location in the message is the first stack frame in the plugin's own file, such as `boom (at main.ts:42:7)`, not a line of marin's built-in scripts.
+
+### Hashing (`marin.crypto`)
+
+Pure functions, available in every world including `processor`, with no permission. A string input is hashed as its UTF-8 bytes; any other input than a string or `Uint8Array` throws a `TypeError`.
+
+| API | Returns |
+| --- | --- |
+| `marin.crypto.sha256(input)` | The 32-byte digest as a `Uint8Array`. |
+| `marin.crypto.sha256Hex(input)` | 64 lowercase hex digits. |
+| `marin.crypto.sha256Base64(input)` | Padded standard base64 (44 characters). |
+
+```js
+const key = `memo-${marin.crypto.sha256Hex(ctx.playback.source ?? "")}`;
+```
 
 ### Storage (`marin.storage`)
 
@@ -456,6 +474,9 @@ Available in every world, including `processor`:
 - `atob` and `btoa`
 - `URL` and `URLSearchParams` (WHATWG URL parsing and query serialization)
 - `structuredClone` (supports plain objects, arrays, `Date`, `RegExp`, `Map`, `Set`, `ArrayBuffer`, `DataView`, TypedArrays, `Error`, and cyclic references)
+- `marin.crypto` (SHA-256; see above)
+
+`plugins/marin-plugin.d.ts` and `@marin/plugin-sdk` declare these globals, so a plugin type-checks with `tsc --strict --lib es2022` and no DOM types. In projects that also load DOM or Node types, those libraries' declarations take over for the shared names.
 
 ## Manifest, permissions, and settings schema
 
@@ -585,7 +606,8 @@ Executes one extension in the QuickJS sandbox against mock or file inputs and pr
 ```sh
 marin-plugin run ./sdk/examples/program-toolkit.ts --ext inspector --input '{"playback":{"mode":"live"}}'
 marin-plugin run ./sdk/examples/program-toolkit.ts --ext inspector --action capture-now --json
-marin-plugin run ./sdk/examples/program-toolkit.ts --ext activity-tracker --event '{"type":"tick","nowMs":1000}'
+marin-plugin run ./sdk/examples/program-toolkit.ts --ext activity-tracker --event '{"type":"program-changed","program":{"name":"A"}}'
+marin-plugin run ./sdk/examples/program-toolkit.ts --ext activity-tracker --event '{"type":"program-changed","program":{"name":"A"}}' --event '{"type":"program-changed","program":{"name":"B"}}'
 marin-plugin run ./plugins/lgd-delogo --format yuv420p --size 1920x1080
 ```
 
@@ -594,7 +616,7 @@ Options:
 - `--settings <file|json>`: settings passed to `configure()`.
 - `--input <file|json>`: `ProgramInfo` (`processor`, `enricher`), `CaptureMeta` (`sink`), `PlayerContext` (`overlay`, `panel`, `command`, `hook`), or `MediaInfo` (`chapter`).
 - `--guide <file|json>`: `GuideSnapshot` served by `marin.guide`.
-- `--event <file|json>`: `PluginEvent` for `hook` extensions.
+- `--event <file|json>`: `PluginEvent` for `hook` extensions. Repeat it to deliver several events, in order, to one live instance, for testing deduplication, backoff or other state kept between events. With one `--event` the output is `{ event }`; with several it is `{ events: [...] }`. Every event must be one the hook subscribes to, and the run stops at the first event that fails, naming it (`event 2 of 3 ("caption"): ...`).
 - `--action <action-id>` and `--payload <json>`: invoke `panel.onAction` before rendering.
 - `--format <yuv420p|rgb8>` and `--size <WxH>`: synthetic frame options for `processor`.
 - `--capture <image-file>`: image file passed to `sink`.

@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use rquickjs::context::EvalOptions;
 use rquickjs::function::Args;
 use rquickjs::{
     Array, Context as JsContext, Ctx, Error as JsError, Exception, Function, Module, Object,
@@ -36,8 +37,12 @@ const DISPOSE_BUDGET: Duration = Duration::from_millis(500);
 /// Most guide entries one `marin.guide` call returns.
 const MAX_GUIDE_RESULTS: usize = 1000;
 
-/// Web-compatible helpers and `marin.{apiVersion, app, plugin, log}`, installed in every plugin
-/// context, processors included. `N` is the native function table, removed afterwards.
+/// Script names of the preludes, which error locations skip so they point at plugin code.
+const PURE_PRELUDE_NAME: &str = "__marin_pure_prelude.js";
+const HOST_PRELUDE_NAME: &str = "__marin_host_prelude.js";
+
+/// Web-compatible helpers and `marin.{apiVersion, app, plugin, log, crypto}`, installed in every
+/// plugin context, processors included. `N` is the native function table, removed afterwards.
 const PURE_PRELUDE: &str = r#"
 (function (N) {
 "use strict";
@@ -274,11 +279,28 @@ globalThis.structuredClone = function structuredClone(value) {
   return clone(value);
 };
 
+const digestInput = (input, what) => {
+  if (typeof input === "string") return N.utf8Encode(input);
+  if (input instanceof Uint8Array) return input;
+  throw new TypeError(`${what} expects a string or Uint8Array`);
+};
+const crypto = Object.freeze({
+  sha256(input) { return N.sha256(digestInput(input, "marin.crypto.sha256")); },
+  sha256Hex(input) {
+    const d = N.sha256(digestInput(input, "marin.crypto.sha256Hex"));
+    let out = "";
+    for (let i = 0; i < d.length; i++) out += d[i].toString(16).padStart(2, "0");
+    return out;
+  },
+  sha256Base64(input) { return N.base64Encode(N.sha256(digestInput(input, "marin.crypto.sha256Base64"))); },
+});
+
 globalThis.marin = {
   apiVersion: 1,
   app: Object.freeze({ ...N.app }),
   plugin: Object.freeze({ ...N.plugin }),
   log(level, ...args) { N.log(String(level), line(args)); },
+  crypto,
 };
 })(globalThis.__marin_native);
 "#;
@@ -1185,10 +1207,16 @@ fn install_api<'js>(
     install_pure_natives(ctx, &n, info, &state)?;
     install_host_natives(ctx, &n, state)?;
     ctx.globals().set("__marin_native", n)?;
-    ctx.eval::<(), _>(PURE_PRELUDE)?;
-    ctx.eval::<(), _>(HOST_PRELUDE)?;
+    eval_prelude(ctx, PURE_PRELUDE, PURE_PRELUDE_NAME)?;
+    eval_prelude(ctx, HOST_PRELUDE, HOST_PRELUDE_NAME)?;
     ctx.globals().remove("__marin_native")?;
     Ok(())
+}
+
+fn eval_prelude(ctx: &Ctx<'_>, source: &str, name: &str) -> rquickjs::Result<()> {
+    let mut options = EvalOptions::default();
+    options.filename = Some(name.to_string());
+    ctx.eval_with_options(source, options)
 }
 
 fn throw<'js>(ctx: &Ctx<'js>, e: impl std::fmt::Display) -> JsError {
@@ -1250,6 +1278,17 @@ fn install_pure_natives<'js>(
             |ctx: Ctx<'js>, input: String| match decode_base64(&input) {
                 Ok(bytes) => TypedArray::<u8>::new_copy(ctx, &bytes),
                 Err(msg) => Err(Exception::throw_message(&ctx, &msg)),
+            },
+        )?,
+    )?;
+    n.set(
+        "sha256",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, bytes: TypedArray<'js, u8>| -> rquickjs::Result<TypedArray<'js, u8>> {
+                let data = copy_typed_array_bytes(&bytes).unwrap_or_default();
+                let digest = ring::digest::digest(&ring::digest::SHA256, &data);
+                TypedArray::<u8>::new_copy(ctx, digest.as_ref())
             },
         )?,
     )?;
@@ -1917,16 +1956,28 @@ fn describe_error<'js>(ctx: &Ctx<'js>, err: JsError) -> String {
     err.to_string()
 }
 
-/// The first non-native frame of a QuickJS stack: `    at f (main.js:3:9)` → `main.js:3:9`.
+/// The first frame of a QuickJS stack in plugin code: `    at f (main.js:3:9)` → `main.js:3:9`.
+/// Native frames and marin's own scripts (the preludes, other evaluated scripts) are skipped;
+/// when only those are left, the first of marin's frames is better than nothing.
 fn top_frame(stack: &str) -> Option<String> {
-    stack.lines().find_map(|line| {
+    let mut frames = stack.lines().filter_map(|line| {
         let rest = line.trim().strip_prefix("at ")?;
         let loc = match (rest.rfind('('), rest.rfind(')')) {
             (Some(a), Some(b)) if a < b => &rest[a + 1..b],
             _ => rest,
         };
-        (!loc.is_empty() && loc != "native").then(|| loc.to_string())
-    })
+        (!loc.is_empty() && loc != "native").then_some(loc)
+    });
+    let first = frames.next()?;
+    let is_marin = |loc: &str| {
+        loc.starts_with("__marin_") || loc.starts_with("eval_script") || loc.starts_with("<eval>")
+    };
+    let pick = if is_marin(first) {
+        frames.find(|loc| !is_marin(loc)).unwrap_or(first)
+    } else {
+        first
+    };
+    Some(pick.to_string())
 }
 
 fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
@@ -1998,5 +2049,15 @@ mod tests {
             "    at parse (native)\n    at process (main.js:12:11)\n    at <eval> (main.js:30)\n";
         assert_eq!(top_frame(stack).as_deref(), Some("main.js:12:11"));
         assert_eq!(top_frame("no frames"), None);
+    }
+
+    #[test]
+    fn the_top_frame_skips_marin_scripts() {
+        let stack = "    at setJson (__marin_host_prelude.js:31:13)\n    at <anonymous> (eval_script:4)\n    at run (main.ts:42:7)\n";
+        assert_eq!(top_frame(stack).as_deref(), Some("main.ts:42:7"));
+        assert_eq!(
+            top_frame("    at f (__marin_pure_prelude.js:2:1)\n").as_deref(),
+            Some("__marin_pure_prelude.js:2:1")
+        );
     }
 }

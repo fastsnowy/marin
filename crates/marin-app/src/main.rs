@@ -636,11 +636,17 @@ impl Marin {
                 None => (None, None, None),
             },
         };
-        let source = match (&self.playback, self.live()) {
-            (PlaybackOrigin::Live, Some(live)) => Source::Mirakurun { client: live.client.clone(), service: live.service.clone() }.describe(),
-            (playback, _) => playback.describe().unwrap_or_default(),
-        };
+        let source = self.media_source().unwrap_or_default();
         Meta { service, program, broadcast_time, source, ..Meta::default() }
+    }
+
+    /// What is playing as capture metadata and plugins name it: a file path or a Mirakurun stream
+    /// URL.
+    pub fn media_source(&self) -> Option<String> {
+        match (&self.playback, self.live()) {
+            (PlaybackOrigin::Live, Some(live)) => Some(Source::Mirakurun { client: live.client.clone(), service: live.service.clone() }.describe()),
+            (playback, _) => playback.describe(),
+        }
     }
 
     /// Title shown by the OS window switcher / taskbar for the main player window.

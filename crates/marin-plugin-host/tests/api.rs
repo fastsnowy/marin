@@ -1291,3 +1291,187 @@ export default {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn crypto_hashes_strings_and_bytes_inside_a_processor_without_permissions() {
+    let js = r##"
+function check() {
+  const empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+  eq(marin.crypto.sha256Hex(""), empty, "empty string");
+  eq(marin.crypto.sha256Hex(new Uint8Array(0)), empty, "empty bytes");
+  const abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+  eq(marin.crypto.sha256Hex("abc"), abc, "abc");
+  eq(marin.crypto.sha256Hex(new TextEncoder().encode("abc")), abc, "abc bytes");
+  const d = marin.crypto.sha256("abc");
+  eq([d instanceof Uint8Array, d.length, d[0], d[31]], [true, 32, 0xba, 0xad], "raw digest");
+  eq(marin.crypto.sha256Base64("abc"), "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=", "base64");
+  eq(marin.crypto.sha256Hex("マリン"), marin.crypto.sha256Hex(new TextEncoder().encode("マリン")), "utf-8");
+  let bad = "";
+  try { marin.crypto.sha256(42); } catch (e) { bad = e instanceof TypeError ? e.message : String(e); }
+  eq(bad, "marin.crypto.sha256 expects a string or Uint8Array", "wrong input");
+  console.info("crypto ok");
+}
+export default {
+  processors: { hash: { accepts: () => ["rgb8"], process() { check(); } } },
+};
+"##;
+    let (host, _) = load(
+        "crypto",
+        &[(
+            "c.js",
+            single("dev.test.crypto", "", &[ext("hash", "processor")], js),
+        )],
+    );
+    let config: PipelineConfig =
+        toml::from_str(r#"processors = ["dev.test.crypto/hash"]"#).unwrap();
+    let (p, errors) = host.pipeline(&config);
+    assert!(errors.is_empty(), "{errors:?}");
+    let mut img = RgbImage {
+        width: 1,
+        height: 1,
+        data: vec![0; 3],
+    };
+    let failures = p.process_rgb(&mut img, None);
+    assert!(failures.is_empty(), "{failures:?}");
+    let logs = host.logs(&id("dev.test.crypto"));
+    assert!(logs.iter().any(|l| l.message == "crypto ok"), "{logs:?}");
+}
+
+#[test]
+fn errors_thrown_inside_marin_helpers_name_the_plugin_line() {
+    let ts = r#"
+type Note = { at: number };
+export default {
+  commands: {
+    json: {
+      run(): void {
+        const note: Note | undefined = undefined;
+        marin.storage.setJson("note", note);
+      },
+    },
+    hash: { run(): void { marin.crypto.sha256(7 as unknown as string); } },
+  },
+};
+"#;
+    let source = single(
+        "dev.test.preludeerr",
+        "storage = true",
+        &[ext("json", "command"), ext("hash", "command")],
+        ts,
+    );
+    let line_of = |needle: &str| source.lines().position(|l| l.contains(needle)).unwrap() + 1;
+    let (json_line, hash_line) = (
+        line_of("marin.storage.setJson(\"note\""),
+        line_of("marin.crypto.sha256(7"),
+    );
+    let (host, _) = load("preludeerr", &[("prelude-err.ts", source.clone())]);
+    for (s, line, message) in [
+        ("dev.test.preludeerr/json", json_line, "no JSON form"),
+        ("dev.test.preludeerr/hash", hash_line, "expects a string"),
+    ] {
+        match host.run_command(&step(s), &ctx()) {
+            Err(CallError::Trap(m)) => {
+                assert!(m.contains(message), "{m}");
+                assert!(
+                    m.contains(&format!("(at prelude-err.ts:{line}:")),
+                    "line {line}: {m}"
+                );
+                assert!(!m.contains("__marin_") && !m.contains("eval_script"), "{m}");
+            }
+            other => panic!("{s}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn captions_carry_their_pts_and_the_playback_source_needs_the_program_permission() {
+    let js = r#"
+export default {
+  hooks: { h: { onEvent: (e, ctx) => marin.storage.setJson("seen", [e, ctx.playback.source]) } },
+};
+"#;
+    let hooks =
+        |pid: &str, permissions: &str| single(pid, permissions, &[hook("h", "[\"caption\"]")], js);
+    let (host, root) = load(
+        "captionpts",
+        &[
+            (
+                "a.js",
+                hooks("dev.test.capsees", "storage = true\nprogram = true"),
+            ),
+            ("b.js", hooks("dev.test.capblind", "storage = true")),
+        ],
+    );
+    let pc = PlayerContext {
+        playback: marin_plugin_host::types::PlaybackState {
+            source: Some("/rec/a.ts".into()),
+            ..Default::default()
+        },
+        ..ctx()
+    };
+    let event = PluginEvent::Caption {
+        text: "こんにちは".into(),
+        pts90k: Some(123_456),
+    };
+    let steps = [step("dev.test.capsees/h"), step("dev.test.capblind/h")];
+    let failures = host.dispatch_event(&steps, &event, &pc);
+    assert!(failures.is_empty(), "{failures:?}");
+    assert_eq!(
+        stored(&root, "dev.test.capsees", "seen"),
+        Some(serde_json::json!([
+            { "type": "caption", "text": "こんにちは", "pts90k": 123_456 },
+            "/rec/a.ts"
+        ]))
+    );
+    assert_eq!(
+        stored(&root, "dev.test.capblind", "seen"),
+        Some(serde_json::json!([
+            { "type": "caption", "text": "", "pts90k": 123_456 },
+            null
+        ]))
+    );
+}
+
+#[test]
+fn panel_items_take_a_secondary_action() {
+    let js = r#"
+export default {
+  panels: {
+    p: {
+      render: () => ({
+        title: "Memos",
+        items: [
+          {
+            title: "memo 1",
+            action: { id: "seek", payload: { ms: 1000 } },
+            secondaryAction: { id: "delete", label: "削除", payload: { n: 1 } },
+          },
+          { title: "memo 2" },
+        ],
+      }),
+    },
+  },
+};
+"#;
+    let (host, _) = load(
+        "panelsecondary",
+        &[(
+            "p.js",
+            single("dev.test.panel2", "", &[ext("p", "panel")], js),
+        )],
+    );
+    let (views, failures) = host.render_panels(&[step("dev.test.panel2/p")], &ctx());
+    assert!(failures.is_empty(), "{failures:?}");
+    let items = &views[0].1.items;
+    let secondary = items[0].secondary_action.as_ref().unwrap();
+    assert_eq!(
+        (
+            secondary.id.as_str(),
+            secondary.label.as_str(),
+            secondary.payload.clone()
+        ),
+        ("delete", "削除", Some(serde_json::json!({ "n": 1 })))
+    );
+    assert_eq!(items[0].action.as_ref().unwrap().id, "seek");
+    assert!(items[1].secondary_action.is_none());
+}

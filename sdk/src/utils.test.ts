@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { describe, it } from "node:test";
 import toolkitPlugin from "../examples/program-toolkit.ts";
 import {
@@ -40,6 +41,11 @@ function installMockMarin(platform = "macos"): Map<string, Uint8Array> {
     app: { version: "0.1.0", platform, pid: 1234 },
     plugin: { id: "dev.test.sdk", name: "SDK Test", version: "0.1.0" },
     log() {},
+    crypto: {
+      sha256: (input) => new Uint8Array(createHash("sha256").update(input).digest()),
+      sha256Hex: (input) => createHash("sha256").update(input).digest("hex"),
+      sha256Base64: (input) => createHash("sha256").update(input).digest("base64"),
+    },
     storage: {
       get(key) {
         const v = store.get(key);
@@ -489,6 +495,7 @@ describe("program-toolkit reference example", () => {
         durationMs: 1_800_000,
         serviceItemId: 3273601024,
         recording: true,
+        source: "http://mirakurun:40772/api/services/3273601024/stream",
       },
       captionText: "字幕テスト",
       chapters: [{ startMs: 0, endMs: 90_000, kind: "main", title: "OP" }],

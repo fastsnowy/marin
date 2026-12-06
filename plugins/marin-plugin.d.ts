@@ -137,6 +137,12 @@ export interface PlaybackState {
   /** `ServiceInfo.id` when watching a live service. */
   serviceItemId: number | null;
   recording: boolean;
+  /**
+   * What is playing: a local file path or a Mirakurun stream URL, the same string as
+   * `MediaInfo.source` and `CaptureMeta.source`. `null` while idle; blanked to `null` without
+   * `permissions.program`.
+   */
+  source: string | null;
 }
 
 export type ChapterKind = "main" | "commercial" | "marker";
@@ -251,7 +257,10 @@ export interface PanelItem {
   title: string;
   subtitle?: string | null;
   badge?: string | null;
+  /** Runs when the row is clicked. */
   action?: PanelItemAction | null;
+  /** A small button at the right end of the row; clicking it does not run `action`. */
+  secondaryAction?: PanelAction | null;
 }
 
 export interface PanelLink {
@@ -290,7 +299,13 @@ export type PluginEvent =
   | { type: "recording-started"; path: string }
   | { type: "recording-finished"; path: string; durationMs: number | null }
   | { type: "capture-saved"; path: string; meta: CaptureMeta }
-  | { type: "caption"; text: string }
+  | {
+      type: "caption";
+      /** Blanked to `""` without `permissions.program`. */
+      text: string;
+      /** PTS (90 kHz) of the audio being heard while the caption showed, when known. */
+      pts90k: number | null;
+    }
   | { type: "chapter-changed"; chapter: ChapterInfo | null }
   | { type: "tick"; nowMs: number };
 
@@ -449,11 +464,22 @@ export interface MarinPlayerApi {
   openUrl(url: string): void;
 }
 
+/** Pure hashing, available in every world (processors included) without permissions. */
+export interface MarinCryptoApi {
+  /** SHA-256 of `input` (strings are hashed as UTF-8) as 32 raw bytes. */
+  sha256(input: string | Uint8Array): Uint8Array;
+  /** SHA-256 of `input` as 64 lowercase hex digits. */
+  sha256Hex(input: string | Uint8Array): string;
+  /** SHA-256 of `input` as padded standard base64. */
+  sha256Base64(input: string | Uint8Array): string;
+}
+
 export interface MarinHostApi {
   readonly apiVersion: 1;
   readonly app: Readonly<MarinAppInfo>;
   readonly plugin: Readonly<MarinPluginInfo>;
   log(level: LogLevel, ...args: unknown[]): void;
+  readonly crypto: MarinCryptoApi;
   readonly storage: MarinStorageApi;
   readonly http: MarinHttpApi;
   readonly ws: MarinWsApi;
@@ -556,7 +582,127 @@ export interface SettingsSchema {
   properties?: Record<string, SettingsProperty>;
 }
 
+/** The `TextEncoder` constructor marin provides: UTF-8 only. */
+interface MarinTextEncoderConstructor {
+  readonly prototype: TextEncoder;
+  new (): TextEncoder;
+}
+
+/** The `TextDecoder` constructor marin provides: UTF-8 only; invalid bytes become U+FFFD. */
+interface MarinTextDecoderConstructor {
+  readonly prototype: TextDecoder;
+  new (): TextDecoder;
+}
+
+interface MarinURLConstructor {
+  readonly prototype: URL;
+  /** Throws a `TypeError` for an invalid URL. */
+  new (url: string | URL, base?: string | URL): URL;
+  canParse(url: string | URL, base?: string | URL): boolean;
+  parse(url: string | URL, base?: string | URL): URL | null;
+}
+
+interface MarinURLSearchParamsConstructor {
+  readonly prototype: URLSearchParams;
+  new (
+    init?: string | URLSearchParams | Record<string, string> | Iterable<readonly [string, string]>,
+  ): URLSearchParams;
+}
+
+// The globals below are declared so a plugin type-checks with `--lib es2022` alone. Projects
+// that also load DOM or Node types get those libraries' own declarations instead: a global
+// declared twice must have one type, so each constructor picks the library's type when present.
+type NodeUtilModule =
+  // biome-ignore lint/suspicious/noTsIgnore: @ts-expect-error would fail where @types/node is present
+  // @ts-ignore: resolves only with @types/node, the only setup that reads this alias
+  typeof import("node:util");
+type NodeUrlModule =
+  // biome-ignore lint/suspicious/noTsIgnore: @ts-expect-error would fail where @types/node is present
+  // @ts-ignore: resolves only with @types/node, the only setup that reads this alias
+  typeof import("node:url");
+type NodeOrMarin<Node, Marin> = typeof globalThis extends { process: unknown } ? Node : Marin;
+
 declare global {
   /** Host API exposed to marin plugins. Side-effect methods are unavailable while a processor runs. */
   const marin: MarinHostApi;
+
+  /** Lines go to the plugin's log in marin: `debug` at debug, `log` and `info` at info. */
+  interface Console {
+    debug(...data: unknown[]): void;
+    log(...data: unknown[]): void;
+    info(...data: unknown[]): void;
+    warn(...data: unknown[]): void;
+    error(...data: unknown[]): void;
+  }
+  var console: Console;
+
+  interface TextEncoder {
+    readonly encoding: string;
+    encode(input?: string): Uint8Array;
+  }
+  var TextEncoder: typeof globalThis extends { onmessage: unknown; TextEncoder: infer T }
+    ? T
+    : NodeOrMarin<NodeUtilModule["TextEncoder"], MarinTextEncoderConstructor>;
+
+  interface TextDecoder {
+    readonly encoding: string;
+    decode(input?: ArrayBuffer | ArrayBufferView | null): string;
+  }
+  var TextDecoder: typeof globalThis extends { onmessage: unknown; TextDecoder: infer T }
+    ? T
+    : NodeOrMarin<NodeUtilModule["TextDecoder"], MarinTextDecoderConstructor>;
+
+  /** Decodes base64 to a binary string; throws on invalid input. */
+  function atob(data: string): string;
+  /** Encodes a binary string (code points up to U+00FF) as base64. */
+  function btoa(data: string): string;
+
+  interface URL {
+    href: string;
+    readonly origin: string;
+    protocol: string;
+    username: string;
+    password: string;
+    host: string;
+    hostname: string;
+    port: string;
+    pathname: string;
+    search: string;
+    hash: string;
+    readonly searchParams: URLSearchParams;
+    toString(): string;
+    toJSON(): string;
+  }
+  var URL: typeof globalThis extends { onmessage: unknown; URL: infer T }
+    ? T
+    : NodeOrMarin<NodeUrlModule["URL"], MarinURLConstructor>;
+
+  interface URLSearchParams {
+    readonly size: number;
+    append(name: string, value: string): void;
+    delete(name: string, value?: string): void;
+    get(name: string): string | null;
+    getAll(name: string): string[];
+    has(name: string, value?: string): boolean;
+    set(name: string, value: string): void;
+    sort(): void;
+    forEach(
+      callback: (value: string, key: string, parent: URLSearchParams) => void,
+      thisArg?: unknown,
+    ): void;
+    keys(): IterableIterator<string>;
+    values(): IterableIterator<string>;
+    entries(): IterableIterator<[string, string]>;
+    [Symbol.iterator](): IterableIterator<[string, string]>;
+    toString(): string;
+  }
+  var URLSearchParams: typeof globalThis extends { onmessage: unknown; URLSearchParams: infer T }
+    ? T
+    : NodeOrMarin<NodeUrlModule["URLSearchParams"], MarinURLSearchParamsConstructor>;
+
+  /**
+   * Deep-copies plain data, arrays, `Date`, `RegExp`, `Map`, `Set`, `ArrayBuffer`, typed arrays
+   * and errors, keeping cycles. Functions and symbols throw a `DataCloneError`.
+   */
+  function structuredClone<T>(value: T): T;
 }
