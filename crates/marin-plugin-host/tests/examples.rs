@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use marin_core::{ColorInfo, Plane, Pts90k, VideoFrame};
 use marin_image::RgbImage;
-use marin_plugin_host::types::{Capture, CaptureMeta, Corner, ProgramInfo};
+use marin_plugin_host::types::{
+    Capture, CaptureMeta, Corner, PlaybackState, PlayerContext, ProgramInfo,
+};
 use marin_plugin_host::{CallError, Host, HostConfig, Limits, Pipeline, PipelineConfig, StepRef};
 
 #[path = "support/fixtures.rs"]
@@ -92,7 +94,7 @@ fn invert_turns_every_rgb_byte_into_255_minus_it() {
     assert!(!p.has_yuv_processors(), "invert accepts rgb8 only");
     let before = gradient(33, 7);
     let mut image = before.clone();
-    let failures = p.process_rgb(&mut image);
+    let failures = p.process_rgb(&mut image, None);
     assert!(failures.is_empty(), "{failures:?}");
     assert_eq!((image.width, image.height), (33, 7));
     let expected: Vec<u8> = before.data.iter().map(|b| 255 - b).collect();
@@ -131,7 +133,7 @@ fn blank_rect_paints_its_rectangle_black_in_yuv_and_leaves_the_rest() {
     );
     assert!(p.has_yuv_processors());
     let mut frame = grey_frame();
-    let failures = p.process_yuv(&mut frame);
+    let failures = p.process_yuv(&mut frame, None);
     assert!(failures.is_empty(), "{failures:?}");
     let original = grey_frame();
     for (i, (plane, before)) in frame.planes.iter().zip(&original.planes).enumerate() {
@@ -218,6 +220,7 @@ fn capture() -> Capture {
             captured_at: "2026-12-05T21:03:00.000+09:00".into(),
             width: 1920,
             height: 1080,
+            ..CaptureMeta::default()
         },
     }
 }
@@ -311,7 +314,7 @@ fn trapping_spinning_and_hogging_plugins_are_stopped_and_the_next_plugin_still_r
     let before = gradient(16, 16);
     let mut image = before.clone();
     let start = Instant::now();
-    let failures = p.process_rgb(&mut image);
+    let failures = p.process_rgb(&mut image, None);
     let elapsed = start.elapsed();
     eprintln!("three misbehaving calls plus invert took {elapsed:?}");
 
@@ -343,7 +346,7 @@ fn trapping_spinning_and_hogging_plugins_are_stopped_and_the_next_plugin_still_r
     // The trapped instance was replaced: the same plugin traps again the same way, rather
     // than refusing to be entered.
     let again = pipeline(&host, r#"processors = ["dev.marin.test.misbehave/panic"]"#);
-    let failures = again.process_rgb(&mut image);
+    let failures = again.process_rgb(&mut image, None);
     assert!(matches!(&failures[0].error, CallError::Trap(m) if m.contains("asked to panic")));
 }
 
@@ -379,8 +382,7 @@ fn the_enricher_fills_work_episode_and_tags_from_the_program_name() {
     let ask = |name: &str| {
         let (e, failures) = p.enrich(&ProgramInfo {
             name: Some(name.into()),
-            service: None,
-            broadcast_time: None,
+            ..ProgramInfo::default()
         });
         assert!(failures.is_empty(), "{failures:?}");
         (e.work, e.episode, e.tags)
@@ -414,22 +416,28 @@ id = "dev.user.quick-tag"
 name = "Quick Tag"
 version = "0.1.0"
 app_min_version = "0.1.0"
-world = "enricher"
 
 [permissions]
 program = true
 
 [[extension]]
 id = "tag"
+world = "enricher"
 label = "Add Quick Tag"
 */
 
-export function enrich(_id, program) {
-  return {
-    work: program.name ? program.name.trim() : null,
-    tags: ["quick-js"],
-  };
-}
+export default {
+  enrichers: {
+    tag: {
+      enrich(program) {
+        return {
+          work: program.name ? program.name.trim() : null,
+          tags: ["quick-js"],
+        };
+      },
+    },
+  },
+};
 "#,
     )
     .unwrap();
@@ -438,8 +446,7 @@ export function enrich(_id, program) {
     let p = pipeline(&host, r#"enrichers = ["dev.user.quick-tag/tag"]"#);
     let (e, failures) = p.enrich(&ProgramInfo {
         name: Some("  テスト作品  ".into()),
-        service: None,
-        broadcast_time: None,
+        ..ProgramInfo::default()
     });
     assert!(failures.is_empty(), "{failures:?}");
     assert_eq!(e.work.as_deref(), Some("テスト作品"));
@@ -461,21 +468,24 @@ id = "dev.example.invert"
 name = "Invert"
 version = "0.1.0"
 app_min_version = "0.1.0"
-world = "processor"
 
 [[extension]]
 id = "invert"
+world = "processor"
 label = "Invert colours"
 */
 
-export function accepts() {
-  return ["rgb8"];
-}
-
-export function process(_id, frame) {
-  const data = frame.planes[0].data;
-  for (let i = 0; i < data.length; i++) data[i] = 255 - data[i];
-}
+export default {
+  processors: {
+    invert: {
+      accepts: () => ["rgb8"],
+      process(frame) {
+        const data = frame.planes[0].data;
+        for (let i = 0; i < data.length; i++) data[i] = 255 - data[i];
+      },
+    },
+  },
+};
 "#,
     )
     .unwrap();
@@ -484,7 +494,7 @@ export function process(_id, frame) {
     let p = pipeline(&host, r#"processors = ["dev.example.invert/invert"]"#);
     let before = gradient(17, 5);
     let mut image = before.clone();
-    let failures = p.process_rgb(&mut image);
+    let failures = p.process_rgb(&mut image, None);
     assert!(failures.is_empty(), "{failures:?}");
     let expected: Vec<u8> = before.data.iter().map(|b| 255 - b).collect();
     assert_eq!(image.data, expected);
@@ -554,7 +564,7 @@ fn lgd_delogo_restores_blended_logo_in_yuv420p() {
         }
     }
 
-    let failures = p.process_yuv(&mut frame);
+    let failures = p.process_yuv(&mut frame, None);
     assert!(failures.is_empty(), "{failures:?}");
     let stride = frame.planes[0].stride;
     for y in 4..8 {
@@ -575,13 +585,16 @@ fn syobocal_enricher_matches_api_and_uses_storage_cache() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let hits = Arc::new(Mutex::new(0usize));
+    let requests = Arc::new(Mutex::new(Vec::<String>::new()));
     let hits_ref = hits.clone();
+    let requests_ref = requests.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut line = String::new();
             let _ = reader.read_line(&mut line);
+            requests_ref.lock().unwrap().push(line);
             loop {
                 let mut hdr = String::new();
                 let _ = reader.read_line(&mut hdr);
@@ -625,6 +638,7 @@ fn syobocal_enricher_matches_api_and_uses_storage_cache() {
         name: Some("[字]灯台守のマリン「霧の夜に」".into()),
         service: Some("TOKYO MX1".into()),
         broadcast_time: Some("2026-12-05T21:00:05+09:00".into()),
+        ..ProgramInfo::default()
     };
 
     let (e1, f1) = p.enrich(&program);
@@ -632,7 +646,15 @@ fn syobocal_enricher_matches_api_and_uses_storage_cache() {
     assert_eq!(e1.work.as_deref(), Some("灯台守のマリン"));
     assert_eq!(e1.episode.as_deref(), Some("7"));
     assert_eq!(e1.tags, vec!["アニメ"]);
+    assert_eq!(e1.subtitle.as_deref(), Some("霧の夜に"));
+    assert_eq!(e1.extra.get("syobocalChName").map(String::as_str), Some("TOKYO MX"));
+    assert_eq!(e1.extra.get("syobocalCat").map(String::as_str), Some("1"));
     assert_eq!(*hits.lock().unwrap(), 1);
+    let line = requests.lock().unwrap()[0].clone();
+    assert!(
+        line.starts_with("GET /json.php?Req=ProgramByDate&Start=2026-12-05&Days=2 "),
+        "{line}"
+    );
 
     // Second call should hit storage cache without making another HTTP request.
     let (e2, f2) = p.enrich(&program);
@@ -663,6 +685,17 @@ fn host_settings_reads_and_persists_plugin_settings() {
     assert_eq!(host2.settings(&id).unwrap(), val);
 }
 
+fn playing(program: ProgramInfo, position_ms: u64) -> PlayerContext {
+    PlayerContext {
+        program: Some(program),
+        playback: PlaybackState {
+            position_ms: Some(position_ms),
+            ..PlaybackState::default()
+        },
+        ..PlayerContext::default()
+    }
+}
+
 #[test]
 fn hud_overlay_renders_program_and_elapsed_with_settings() {
     let config = install("overlay-hud", &["hud"], |_, t| t);
@@ -678,8 +711,9 @@ fn hud_overlay_renders_program_and_elapsed_with_settings() {
         name: Some("灯台守のマリン #7".into()),
         service: Some("マリンテレビ".into()),
         broadcast_time: Some("2026-12-05T21:00:05.000+09:00".into()),
+        ..ProgramInfo::default()
     };
-    let (items, failures) = host.render_overlays(&steps, &program, 125_000);
+    let (items, failures) = host.render_overlays(&steps, &playing(program, 125_000));
     assert!(failures.is_empty(), "{failures:?}");
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].corner, Corner::BottomLeft);
@@ -699,8 +733,9 @@ fn overlay_without_program_permission_receives_blanked_program_info() {
         name: Some("秘密の番組".into()),
         service: Some("マリンテレビ".into()),
         broadcast_time: Some("2026-12-05T21:00:05.000+09:00".into()),
+        ..ProgramInfo::default()
     };
-    let (items, failures) = host.render_overlays(&steps, &program, 65_000);
+    let (items, failures) = host.render_overlays(&steps, &playing(program, 65_000));
     assert!(failures.is_empty(), "{failures:?}");
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].corner, Corner::TopRight);

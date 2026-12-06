@@ -17,7 +17,7 @@ let config = {
   offsetY: 0,
 };
 
-export function configure(raw) {
+function configure(raw) {
   const allowed = new Set(["lgd_base64", "logo_index", "strength", "offset_x", "offset_y"]);
   for (const key of Object.keys(raw)) {
     if (!allowed.has(key)) {
@@ -39,14 +39,11 @@ export function configure(raw) {
   config = { logo, strength, offsetX, offsetY };
 }
 
-export function accepts(id) {
-  return id === "delogo" ? ["yuv420p"] : [];
+function accepts() {
+  return ["yuv420p"];
 }
 
-export function process(id, frame) {
-  if (id !== "delogo") {
-    throw new Error(`unknown extension ${JSON.stringify(id)}`);
-  }
+function process(frame) {
   if (frame.format !== "yuv420p") {
     throw new Error(`lgd-delogo requires yuv420p, got ${frame.format}`);
   }
@@ -256,3 +253,10 @@ function parseLgd(data, logoIndex) {
 
   throw new Error("lgd: failed to read logo");
 }
+
+export default {
+  configure,
+  processors: {
+    delogo: { accepts, process },
+  },
+};

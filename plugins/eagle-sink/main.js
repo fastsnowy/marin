@@ -8,7 +8,7 @@ let settings = {
   folder_id: null,
 };
 
-export function configure(raw) {
+function configure(raw) {
   const allowed = new Set(["url", "token", "folder_id"]);
   for (const key of Object.keys(raw)) {
     if (!allowed.has(key)) {
@@ -22,17 +22,12 @@ export function configure(raw) {
   };
 }
 
-export function send(_id, capture) {
+function send(capture) {
   const body = buildItem(capture, settings.folder_id);
   const url = buildUrl(settings.url, settings.token);
-  const response = marin.http.request({
-    method: "POST",
-    url,
-    headers: { "content-type": "application/json; charset=utf-8" },
-    body: JSON.stringify(body),
-  });
+  const response = marin.http.post(url, { json: body });
   const text = response.text();
-  if (response.status !== 200) {
+  if (!response.ok) {
     throw new Error(`Eagle answered ${response.status}: ${text}`);
   }
   if (text.trim().length > 0) {
@@ -52,8 +47,9 @@ export function send(_id, capture) {
 
 function buildUrl(baseUrl, token) {
   if (!token) return baseUrl;
-  const sep = baseUrl.includes("?") ? "&" : "?";
-  return `${baseUrl}${sep}token=${encodeURIComponent(token)}`;
+  const url = new URL(baseUrl);
+  url.searchParams.set("token", token);
+  return url.href;
 }
 
 function normalizePath(rawPath) {
@@ -65,7 +61,7 @@ function normalizePath(rawPath) {
   }
   // Eagle's HTTP API on Windows works cleanly with forward slashes on drive paths (`C:/...`),
   // avoiding backslash interpretation issues while keeping UNC (`\\server\share`) intact.
-  if (/^[A-Za-z]:\\/.test(p)) {
+  if (marin.app.platform === "windows" && /^[A-Za-z]:\\/.test(p)) {
     p = p.replace(/\\/g, "/");
   }
   return p;
@@ -101,3 +97,10 @@ function buildItem(capture, folderId) {
   }
   return payload;
 }
+
+export default {
+  configure,
+  sinks: {
+    "add-from-path": { send },
+  },
+};

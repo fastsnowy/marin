@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::CallError;
 use crate::manifest::{ExtensionId, PluginId, World};
 use crate::runtime::Plugin;
-use crate::types::{Capture, CaptureMeta, Enrichment, Frame, PixelFormat, Plane, ProgramInfo};
+use crate::types::{Capture, Enrichment, Frame, PixelFormat, Plane, ProgramInfo};
 
 /// One extension of one plugin, written `plugin-id/extension-id` in config files.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -68,6 +68,12 @@ pub struct PipelineConfig {
     pub overlays: Vec<StepRef>,
     #[serde(default)]
     pub panels: Vec<StepRef>,
+    #[serde(default)]
+    pub commands: Vec<StepRef>,
+    #[serde(default)]
+    pub hooks: Vec<StepRef>,
+    #[serde(default)]
+    pub chapters: Vec<StepRef>,
 }
 
 /// A config entry that could not join the pipeline. The rest of the pipeline still runs.
@@ -97,7 +103,7 @@ impl fmt::Display for ResolveError {
             } => {
                 write!(
                     f,
-                    "{step}: listed as {listed_as:?} but the plugin is a {is:?}"
+                    "{step}: listed as a {listed_as} but the extension is a {is}"
                 )
             }
             ResolveError::NoFormat(s) => write!(f, "{s}: accepts no pixel format marin has"),
@@ -152,7 +158,12 @@ impl Pipeline {
     }
 
     /// Runs the yuv420p processors in order on the decoded frame, before RGB conversion.
-    pub fn process_yuv(&self, frame: &mut VideoFrame) -> Vec<Failure> {
+    /// `program` reaches processors with the `program` permission as `ctx.program`.
+    pub fn process_yuv(
+        &self,
+        frame: &mut VideoFrame,
+        program: Option<&ProgramInfo>,
+    ) -> Vec<Failure> {
         let mut failures = Vec::new();
         for s in &self.yuv {
             let input = Frame {
@@ -168,10 +179,13 @@ impl Pipeline {
                     })
                     .collect(),
             };
-            let output = s.plugin.process(&s.step.extension, &input).and_then(|out| {
-                check_frame(&out, frame.width, frame.height, PixelFormat::Yuv420p)?;
-                Ok(out)
-            });
+            let output = s
+                .plugin
+                .process(&s.step.extension, &input, program)
+                .and_then(|out| {
+                    check_frame(&out, frame.width, frame.height, PixelFormat::Yuv420p)?;
+                    Ok(out)
+                });
             let planes = match output {
                 Ok(out) => out.planes,
                 Err(error) => {
@@ -191,7 +205,7 @@ impl Pipeline {
     }
 
     /// Runs the rgb8 processors in order on the rendered image.
-    pub fn process_rgb(&self, image: &mut RgbImage) -> Vec<Failure> {
+    pub fn process_rgb(&self, image: &mut RgbImage, program: Option<&ProgramInfo>) -> Vec<Failure> {
         let mut failures = Vec::new();
         let (w, h) = (image.width, image.height);
         for s in &self.rgb {
@@ -204,10 +218,13 @@ impl Pipeline {
                     stride: w * 3,
                 }],
             };
-            let output = s.plugin.process(&s.step.extension, &input).and_then(|out| {
-                check_frame(&out, w, h, PixelFormat::Rgb8)?;
-                Ok(out)
-            });
+            let output = s
+                .plugin
+                .process(&s.step.extension, &input, program)
+                .and_then(|out| {
+                    check_frame(&out, w, h, PixelFormat::Rgb8)?;
+                    Ok(out)
+                });
             let plane = match output {
                 Ok(out) => out.planes.into_iter().next().expect("checked: one plane"),
                 Err(error) => {
@@ -227,14 +244,11 @@ impl Pipeline {
         failures
     }
 
-    /// Asks every enricher in order and merges: for work and episode the first non-empty
-    /// answer wins; tags are the union, first appearance first.
+    /// Asks every enricher in order and merges: for work, episode and subtitle the first
+    /// non-empty answer wins; tags are the union, first appearance first; for each `extra`
+    /// key the first non-empty value wins.
     pub fn enrich(&self, program: &ProgramInfo) -> (Enrichment, Vec<Failure>) {
-        let mut merged = Enrichment {
-            work: None,
-            episode: None,
-            tags: Vec::new(),
-        };
+        let mut merged = Enrichment::default();
         let mut failures = Vec::new();
         for s in &self.enrichers {
             match s.plugin.enrich(&s.step.extension, program) {
@@ -257,7 +271,10 @@ impl Pipeline {
             let c = if s.plugin.manifest().permissions.program {
                 capture
             } else {
-                blanked.get_or_insert_with(|| without_program(capture))
+                blanked.get_or_insert_with(|| Capture {
+                    meta: capture.meta.without_program(),
+                    ..capture.clone()
+                })
             };
             if let Err(error) = s.plugin.send(&s.step.extension, c) {
                 failures.push(Failure {
@@ -270,7 +287,7 @@ impl Pipeline {
     }
 }
 
-fn merge(into: &mut Enrichment, from: Enrichment) {
+pub(crate) fn merge(into: &mut Enrichment, from: Enrichment) {
     let clean = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     if into.work.is_none() {
         into.work = clean(from.work);
@@ -278,26 +295,20 @@ fn merge(into: &mut Enrichment, from: Enrichment) {
     if into.episode.is_none() {
         into.episode = clean(from.episode);
     }
+    if into.subtitle.is_none() {
+        into.subtitle = clean(from.subtitle);
+    }
+    for (k, v) in from.extra {
+        let v = v.trim();
+        if !v.is_empty() && !into.extra.contains_key(&k) {
+            into.extra.insert(k, v.to_string());
+        }
+    }
     for tag in from.tags {
         let tag = tag.trim();
         if !tag.is_empty() && !into.tags.iter().any(|t| t == tag) {
             into.tags.push(tag.to_string());
         }
-    }
-}
-
-fn without_program(c: &Capture) -> Capture {
-    Capture {
-        meta: CaptureMeta {
-            work: None,
-            episode: None,
-            tags: Vec::new(),
-            program: None,
-            service: None,
-            source: String::new(),
-            ..c.meta.clone()
-        },
-        ..c.clone()
     }
 }
 
@@ -354,6 +365,7 @@ mod tests {
             work: work.map(Into::into),
             episode: episode.map(Into::into),
             tags: tags.iter().map(|t| t.to_string()).collect(),
+            ..Enrichment::default()
         }
     }
 
@@ -363,6 +375,30 @@ mod tests {
         merge(&mut m, e(Some("  "), Some("9"), &["a"]));
         merge(&mut m, e(Some("マリン"), Some("10"), &["b", "a", " "]));
         assert_eq!(m, e(Some("マリン"), Some("9"), &["a", "b"]));
+    }
+
+    #[test]
+    fn merge_fills_subtitle_and_extra_keys_first_come() {
+        let mut m = Enrichment::default();
+        let mut a = e(None, None, &[]);
+        a.subtitle = Some(" ".into());
+        a.extra = [
+            ("ch".to_string(), "MX".to_string()),
+            ("x".into(), " ".into()),
+        ]
+        .into();
+        merge(&mut m, a);
+        let mut b = e(None, None, &[]);
+        b.subtitle = Some("霧の夜に".into());
+        b.extra = [
+            ("ch".to_string(), "BS11".to_string()),
+            ("x".into(), "1".into()),
+        ]
+        .into();
+        merge(&mut m, b);
+        assert_eq!(m.subtitle.as_deref(), Some("霧の夜に"));
+        assert_eq!(m.extra["ch"], "MX");
+        assert_eq!(m.extra["x"], "1");
     }
 
     #[test]

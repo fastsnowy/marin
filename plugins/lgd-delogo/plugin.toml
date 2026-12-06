@@ -1,11 +1,14 @@
 id = "dev.marin.lgd-delogo"
 name = "透過ロゴ除去 (.lgd)"
-version = "0.1.0"
+version = "0.2.0"
 app_min_version = "0.1.0"
+description = "AviUtl の .lgd / .lgd2 ロゴデータで、キャプチャから透過ロゴを取り除きます。"
+author = "marin"
+license = "MIT"
 entry = "main.js"
-world = "processor"
 settings_schema = "settings.schema.json"
 
 [[extension]]
 id = "delogo"
+world = "processor"
 label = "AviUtl .lgd 透過ロゴ除去"

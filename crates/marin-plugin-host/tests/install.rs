@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use marin_plugin_host::install::{
     GithubEndpoints, InstallSource, InstallSourceKind, Installer, UpdateStatus, looks_like_plugin,
 };
-use marin_plugin_host::types::ProgramInfo;
+use marin_plugin_host::types::{PlaybackState, PlayerContext, ProgramInfo};
 use marin_plugin_host::{Host, HostConfig, PipelineConfig, PluginId};
 
 const TS_ENRICHER: &str = r#"/* @marin-plugin
@@ -18,22 +18,24 @@ id = "dev.test.ts-tag"
 name = "TS Tag"
 version = "0.1.0"
 app_min_version = "0.1.0"
-world = "enricher"
 
 [permissions]
 program = true
 
 [[extension]]
 id = "tag"
+world = "enricher"
 label = "Tag"
 */
 
 interface Answer { work: string | null; tags: string[] }
 
-export function enrich(_id: string, program: { name: string | null }): Answer {
+function enrich(program: { name: string | null }): Answer {
   const work: string | null = program.name ? program.name.trim() : null;
   return { work, tags: ["from-ts"] };
 }
+
+export default { enrichers: { tag: { enrich } } };
 "#;
 
 fn folder_manifest(version: &str) -> String {
@@ -43,10 +45,10 @@ name = "HUD"
 version = "{version}"
 app_min_version = "0.1.0"
 entry = "main.ts"
-world = "overlay"
 
 [[extension]]
 id = "hud"
+world = "overlay"
 label = "HUD"
 "#
     )
@@ -54,9 +56,11 @@ label = "HUD"
 
 const FOLDER_MAIN: &str = r#"
 type Item = { corner: string; text: string };
-export function render(_id: string, _program: unknown, elapsedMs: number): Item[] {
-  return [{ corner: "top-left", text: `t=${elapsedMs}` }];
+type Ctx = { playback: { positionMs: number | null } };
+function render(ctx: Ctx): Item[] {
+  return [{ corner: "top-left", text: `t=${ctx.playback.positionMs}` }];
 }
+export default { overlays: { hud: { render } } };
 "#;
 
 fn fresh(test: &str) -> (PathBuf, HostConfig) {
@@ -150,13 +154,19 @@ fn a_zip_with_a_folder_and_a_ts_file_installs_and_runs() {
     assert!(errors.is_empty(), "{errors:?}");
     let (e, failures) = pipeline.enrich(&ProgramInfo {
         name: Some(" 作品 ".into()),
-        service: None,
-        broadcast_time: None,
+        ..ProgramInfo::default()
     });
     assert!(failures.is_empty(), "{failures:?}");
     assert_eq!(e.work.as_deref(), Some("作品"));
     assert_eq!(e.tags, ["from-ts"]);
-    let (items, failures) = host.render_overlays(&p.overlays, &ProgramInfo::default(), 42);
+    let ctx = PlayerContext {
+        playback: PlaybackState {
+            position_ms: Some(42),
+            ..PlaybackState::default()
+        },
+        ..PlayerContext::default()
+    };
+    let (items, failures) = host.render_overlays(&p.overlays, &ctx);
     assert!(failures.is_empty(), "{failures:?}");
     let texts: Vec<_> = items.iter().map(|i| i.text.clone()).collect();
     assert_eq!(texts, ["t=42"]);

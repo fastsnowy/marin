@@ -2,6 +2,7 @@
 //! clipboard copy.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
@@ -113,7 +114,11 @@ pub struct Meta {
     pub work: Option<String>,
     /// Episode number or name, such as "9" or "SP".
     pub episode: Option<String>,
+    /// The episode title, such as "霧の夜に".
+    pub subtitle: Option<String>,
     pub tags: Vec<String>,
+    /// Free-form facts enrichers add, keyed by a name they choose.
+    pub extra: BTreeMap<String, String>,
     pub program: Option<String>,
     pub service: Option<String>,
     /// Where the stream came from: a file path or a Mirakurun stream URL.
@@ -123,6 +128,16 @@ pub struct Meta {
 }
 
 impl Meta {
+    /// What plugins are told about the program: its name, service and broadcast time.
+    pub fn program_info(&self) -> ProgramInfo {
+        ProgramInfo {
+            name: self.program.clone(),
+            service: self.service.clone(),
+            broadcast_time: self.broadcast_time.map(time),
+            ..ProgramInfo::default()
+        }
+    }
+
     /// The folder and file name prefix: the work, else the program, else the service.
     pub(crate) fn title(&self) -> String {
         let title = [&self.work, &self.program, &self.service]
@@ -185,9 +200,10 @@ pub fn save(frame: &VideoFrame, meta: &Meta, dir: &Path) -> Result<Saved, Error>
 }
 
 /// [`save`] with options and plugins, in this order:
-/// 1. enrichers fill `work`, `episode` and `tags` where `meta` leaves them empty (fields the
-///    caller set win; among enrichers the first non-empty answer wins, tags are the union);
-/// 2. yuv420p processors run on the decoded frame;
+/// 1. enrichers fill `work`, `episode`, `subtitle`, `tags` and `extra` where `meta` leaves them
+///    empty (fields the caller set win; among enrichers the first non-empty answer wins, tags
+///    are the union);
+/// 2. yuv420p processors run on the decoded frame, seeing the program as `ctx.program`;
 /// 3. the frame is converted to RGB and resized according to `options.size`;
 /// 4. rgb8 processors run on that image;
 /// 5. the file is written in `options.format` at the path from `options.template`;
@@ -204,7 +220,7 @@ pub fn save_with(
 ) -> Result<Saved, Error> {
     let mut failures = Vec::new();
     let meta = enrich(meta, pipeline, &mut failures);
-    let (image, failed) = render_with(frame, options, pipeline)?;
+    let (image, failed) = render_program(frame, options, pipeline, Some(&meta.program_info()))?;
     failures.extend(failed);
     let captured = Timestamp::now();
     let rel = file_name(
@@ -313,7 +329,7 @@ pub fn save_with_caption(
 ) -> Result<Vec<Saved>, Error> {
     let mut failures = Vec::new();
     let meta = enrich(meta, pipeline, &mut failures);
-    let (image, failed) = render_with(frame, options, pipeline)?;
+    let (image, failed) = render_program(frame, options, pipeline, Some(&meta.program_info()))?;
     failures.extend(failed);
     let captured = Timestamp::now();
     let rel = file_name(
@@ -366,7 +382,7 @@ pub fn send_with(
     cleanup_stale_sink_files(DEFAULT_SINK_TEMP_TTL);
     let mut failures = Vec::new();
     let meta = enrich(meta, pipeline, &mut failures);
-    let (image, failed) = render_with(frame, options, pipeline)?;
+    let (image, failed) = render_program(frame, options, pipeline, Some(&meta.program_info()))?;
     failures.extend(failed);
     let captured = Timestamp::now();
     let rel = file_name(
@@ -401,7 +417,7 @@ pub fn send_with_caption(
     cleanup_stale_sink_files(DEFAULT_SINK_TEMP_TTL);
     let mut failures = Vec::new();
     let meta = enrich(meta, pipeline, &mut failures);
-    let (image, failed) = render_with(frame, options, pipeline)?;
+    let (image, failed) = render_program(frame, options, pipeline, Some(&meta.program_info()))?;
     failures.extend(failed);
     let captured = Timestamp::now();
     let rel = file_name(
@@ -460,14 +476,14 @@ fn enrich(meta: &Meta, pipeline: &Pipeline, failures: &mut Vec<Failure>) -> Meta
     if pipeline.is_empty() {
         return meta;
     }
-    let (found, failed) = pipeline.enrich(&ProgramInfo {
-        name: meta.program.clone(),
-        service: meta.service.clone(),
-        broadcast_time: meta.broadcast_time.map(time),
-    });
+    let (found, failed) = pipeline.enrich(&meta.program_info());
     failures.extend(failed);
     meta.work = meta.work.or(found.work);
     meta.episode = meta.episode.or(found.episode);
+    meta.subtitle = meta.subtitle.or(found.subtitle);
+    for (key, value) in found.extra {
+        meta.extra.entry(key).or_insert(value);
+    }
     for tag in found.tags {
         if !meta.tags.contains(&tag) {
             meta.tags.push(tag);
@@ -568,7 +584,9 @@ impl Output<'_> {
             "format": "marin-capture/1",
             "work": meta.work,
             "episode": meta.episode,
+            "subtitle": meta.subtitle,
             "tags": meta.tags,
+            "extra": meta.extra,
             "program": meta.program,
             "service": meta.service,
             "source": meta.source,
@@ -601,7 +619,9 @@ impl Output<'_> {
             meta: CaptureMeta {
                 work: meta.work.clone(),
                 episode: meta.episode.clone(),
+                subtitle: meta.subtitle.clone(),
                 tags: meta.tags.clone(),
+                extra: meta.extra.clone(),
                 program: meta.program.clone(),
                 service: meta.service.clone(),
                 source: meta.source.clone(),
@@ -716,11 +736,21 @@ pub fn render_with(
     options: &SaveOptions,
     pipeline: &Pipeline,
 ) -> Result<(RgbImage, Vec<Failure>), Error> {
+    render_program(frame, options, pipeline, None)
+}
+
+/// [`render_with`] where processors see `program` as `ctx.program`.
+fn render_program(
+    frame: &VideoFrame,
+    options: &SaveOptions,
+    pipeline: &Pipeline,
+    program: Option<&ProgramInfo>,
+) -> Result<(RgbImage, Vec<Failure>), Error> {
     let mut failures = Vec::new();
     let filtered;
     let frame = if pipeline.has_yuv_processors() {
         let mut f = frame.clone();
-        failures.extend(pipeline.process_yuv(&mut f));
+        failures.extend(pipeline.process_yuv(&mut f, program));
         filtered = f;
         &filtered
     } else {
@@ -734,7 +764,7 @@ pub fn render_with(
         },
     )
     .map_err(Error::Image)?;
-    failures.extend(pipeline.process_rgb(&mut image));
+    failures.extend(pipeline.process_rgb(&mut image, program));
     Ok((image, failures))
 }
 

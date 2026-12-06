@@ -473,3 +473,105 @@ fn send_with_caption_both_sends_the_clean_and_the_captioned_image_as_distinct_it
             std::fs::remove_dir_all(Path::new(body["path"].as_str().unwrap()).parent().unwrap());
     }
 }
+
+/// One plugin with an enricher, a processor and a sink: the enricher's subtitle and extra
+/// reach the PNG metadata and the sink, and the processor sees the program as `ctx.program`.
+const META_PROBE: &str = r#"/* @marin-plugin
+id = "dev.marin.test.meta-probe"
+name = "Meta probe (test)"
+version = "0.1.0"
+app_min_version = "0.1.0"
+
+[permissions]
+capture = true
+program = true
+storage = true
+
+[[extension]]
+id = "subtitle"
+world = "enricher"
+label = "Subtitle"
+
+[[extension]]
+id = "stamp"
+world = "processor"
+label = "Stamp when the program is known"
+
+[[extension]]
+id = "record"
+world = "sink"
+label = "Record the meta"
+*/
+export default {
+  enrichers: {
+    subtitle: { enrich: () => ({ subtitle: "霧の夜に", extra: { source: "probe" } }) },
+  },
+  processors: {
+    stamp: {
+      accepts: () => ["rgb8"],
+      process(frame, ctx) {
+        if (ctx.program && ctx.program.name && ctx.program.name.includes("マリン")) {
+          frame.planes[0].data.set([1, 2, 3], 0);
+        }
+      },
+    },
+  },
+  sinks: {
+    record: { send: (capture) => marin.storage.setJson("last", capture.meta) },
+  },
+};
+"#;
+
+#[test]
+fn subtitle_and_extra_reach_the_png_and_sinks_and_processors_see_the_program() {
+    let frame = fixture_session_frame();
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("capture-meta-probe");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("plugins")).unwrap();
+    std::fs::write(root.join("plugins/meta-probe.js"), META_PROBE).unwrap();
+    let (host, errors) =
+        Host::load(HostConfig::new(root.join("plugins"), root.join("data"))).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    let config: PipelineConfig = toml::from_str(
+        r#"enrichers = ["dev.marin.test.meta-probe/subtitle"]
+           processors = ["dev.marin.test.meta-probe/stamp"]
+           sinks = ["dev.marin.test.meta-probe/record"]"#,
+    )
+    .unwrap();
+    let (pipeline, errors) = host.pipeline(&config);
+    assert!(errors.is_empty(), "{errors:?}");
+    let meta = Meta {
+        program: Some("灯台守のマリン #7".into()),
+        work: Some("灯台守のマリン".into()),
+        ..Meta::default()
+    };
+    let saved = save_with(
+        &frame,
+        &meta,
+        &root.join("out"),
+        &SaveOptions::default(),
+        &pipeline,
+    )
+    .unwrap();
+    assert!(saved.plugin_failures.is_empty(), "{:?}", saved.plugin_failures);
+    assert_eq!(saved.meta.subtitle.as_deref(), Some("霧の夜に"));
+    let (rgb, json) = read_png(&saved.path);
+    assert_eq!(&rgb[..3], &[1, 2, 3], "the processor saw ctx.program");
+    assert_eq!(json["subtitle"], "霧の夜に");
+    assert_eq!(json["extra"], serde_json::json!({ "source": "probe" }));
+
+    let recorded = std::fs::read_to_string(
+        root.join("data/dev.marin.test.meta-probe/storage/last"),
+    )
+    .unwrap();
+    let recorded: serde_json::Value = serde_json::from_str(&recorded).unwrap();
+    assert_eq!(recorded["subtitle"], "霧の夜に");
+    assert_eq!(recorded["extra"], serde_json::json!({ "source": "probe" }));
+    assert_eq!(recorded["program"], "灯台守のマリン #7");
+
+    // Copying renders without the save's metadata, so the processor gets no program.
+    let (image, failures) =
+        marin_capture::render_with(&frame, &SaveOptions::default(), &pipeline).unwrap();
+    assert!(failures.is_empty(), "{failures:?}");
+    assert_ne!(&image.data[..3], &[1, 2, 3]);
+}
