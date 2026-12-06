@@ -83,6 +83,18 @@ impl PlaybackOrigin {
         Some(Source::Seekable { source, describe: self.describe()?, start_offset, start_psi, start_ms })
     }
 
+    /// The same recording with `chapters` in place of the ones it opened with, such as chapters
+    /// a plugin supplied. Live TV has none and stays as it is.
+    pub fn with_chapters(&self, chapters: Vec<Chapter>) -> PlaybackOrigin {
+        match self {
+            PlaybackOrigin::Live => PlaybackOrigin::Live,
+            PlaybackOrigin::File(f) => PlaybackOrigin::File(Arc::new(FilePlayback { path: f.path.clone(), source: f.source.clone(), probe: f.probe.clone(), chapters })),
+            PlaybackOrigin::Recorded(r) => {
+                PlaybackOrigin::Recorded(Arc::new(RecordedPlayback { program: r.program.clone(), source: r.source.clone(), probe: r.probe.clone(), chapters }))
+            }
+        }
+    }
+
     pub fn has_commercials(&self) -> bool {
         self.chapters().iter().any(|c| c.kind == ChapterKind::Commercial)
     }

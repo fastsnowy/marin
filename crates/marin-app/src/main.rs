@@ -26,6 +26,7 @@ mod meter;
 mod model;
 mod picker;
 mod playback;
+mod plugin_bridge;
 mod plugin_install;
 mod plugin_ui;
 mod plugins;
@@ -119,8 +120,16 @@ pub struct SendToSink {
     pub step: marin_plugin_host::StepRef,
 }
 
+/// Dispatched by a user-assigned shortcut, or a button in the player's plugin popover, to run a
+/// command extension.
+#[derive(Clone, Debug, PartialEq, Eq, gpui::Action)]
+#[action(namespace = marin, no_json)]
+pub struct RunPluginCommand {
+    pub step: marin_plugin_host::StepRef,
+}
+
 /// Dispatched by a user-assigned shortcut to toggle a plugin extension (processor, enricher,
-/// overlay, or panel) on or off in the active pipeline.
+/// overlay, panel, hook or chapter provider) on or off in the active pipeline.
 #[derive(Clone, Debug, PartialEq, Eq, gpui::Action)]
 #[action(namespace = marin, no_json)]
 pub struct TogglePluginStep {
@@ -129,6 +138,13 @@ pub struct TogglePluginStep {
 
 /// How long a notice stays over the video.
 const NOTICE_FOR: Duration = Duration::from_secs(6);
+
+/// A message over the video: its text, when it appeared, and how loud it is.
+pub struct Notice {
+    pub text: String,
+    pub at: Instant,
+    pub level: marin_plugin_host::types::NotifyLevel,
+}
 
 /// What the player window opens on.
 pub enum Origin {
@@ -143,6 +159,8 @@ pub struct Live {
     pub guide: Guide,
     pub guide_state: GuideState,
     feed: mpsc::Receiver<Feed>,
+    /// Changes whenever `guide` does, so the plugin host's copy is replaced only then.
+    pub guide_generation: u64,
     /// The service tuned. Kept by value, so a reloaded guide cannot leave it dangling.
     pub service: Service,
 }
@@ -162,6 +180,7 @@ impl Live {
                 Feed::Loaded(guide) => {
                     self.guide = guide;
                     self.guide_state = GuideState::Ready;
+                    self.guide_generation = plugin_bridge::next_guide_generation();
                     events.clear();
                 }
                 Feed::Event(event) => events.push(event),
@@ -170,6 +189,7 @@ impl Live {
         }
         if self.guide.apply(&events) {
             println!("guide: applied {} events", events.len());
+            self.guide_generation = plugin_bridge::next_guide_generation();
         }
     }
 
@@ -238,7 +258,9 @@ pub struct Marin {
     pub recording: Option<Recording>,
     pub status: Option<String>,
     /// A short message shown over the video for `NOTICE_FOR`, such as a saved recording.
-    notice: Option<(String, Instant)>,
+    notice: Option<Notice>,
+    /// Hooks, chapter providers, the guide sent to plugins and command results.
+    plugin_bridge: plugin_bridge::PluginBridge,
     current: Option<Picture>,
     pub focus: FocusHandle,
     meter: Meter,
@@ -541,25 +563,30 @@ impl Marin {
     }
 
     pub fn handle_toggle_plugin_step(&mut self, step: &marin_plugin_host::StepRef, cx: &mut Context<Self>) {
+        use marin_plugin_host::World;
         let Some(manifest) = plugins::host(cx).and_then(|h| h.manifest(&step.plugin).cloned()) else {
             return;
         };
-        if !matches!(manifest.world, marin_plugin_host::World::Overlay | marin_plugin_host::World::Panel) {
+        let Some(world) = manifest.extension(&step.extension).map(|e| e.world) else { return };
+        if !matches!(world, World::Overlay | World::Panel | World::Hook | World::Chapter) {
             return;
         }
-        let mut enabled_after = false;
-        prefs::edit(cx, |s| {
-            plugins::toggle(&mut s.pipeline, &manifest, step.clone());
-            enabled_after = plugins::steps(&s.pipeline, manifest.world).contains(step);
-        });
-        if manifest.world == marin_plugin_host::World::Panel {
-            self.plugin_panel_open = enabled_after;
-            if self.plugin_panel_open {
-                self.tracks_open = false;
-                self.channels_open = false;
-                self.overlay_menu_open = false;
-                self.program_info_open = false;
+        let enabled_after = plugins::toggle_saved(cx, &manifest, step);
+        match world {
+            World::Panel => {
+                self.plugin_panel_open = enabled_after;
+                if self.plugin_panel_open {
+                    self.tracks_open = false;
+                    self.channels_open = false;
+                    self.overlay_menu_open = false;
+                    self.program_info_open = false;
+                }
             }
+            World::Chapter if enabled_after => self.refresh_plugin_chapters(cx),
+            _ => {}
+        }
+        if let Some(ext) = manifest.extension(&step.extension) {
+            self.set_notice(format!("{}: {}", ext.label, if enabled_after { "ON" } else { "OFF" }));
         }
     }
 
@@ -636,13 +663,13 @@ impl Marin {
         }
     }
 
-    pub fn current_program_info(&self) -> marin_plugin_host::types::ProgramInfo {
-        let meta = self.capture_meta();
-        marin_plugin_host::types::ProgramInfo {
-            name: meta.program,
-            service: meta.service,
-            broadcast_time: meta.broadcast_time.map(|t| jst::rfc3339(t.as_millisecond())),
-        }
+    /// Shows `text` over the video for `NOTICE_FOR`.
+    pub fn set_notice(&mut self, text: String) {
+        self.show_notice(text, marin_plugin_host::types::NotifyLevel::Info);
+    }
+
+    pub fn show_notice(&mut self, text: String, level: marin_plugin_host::types::NotifyLevel) {
+        self.notice = Some(Notice { text, at: Instant::now(), level });
     }
 
     /// The PTS on screen and a buffer offset its frame was read before.
@@ -688,6 +715,7 @@ impl Marin {
         match Recording::start(&tuned.buffer, start.offset, path) {
             Ok(mut recording) => {
                 recording.program = program;
+                plugin_bridge::emit(marin_plugin_host::types::PluginEvent::RecordingStarted { path: recording.path.display().to_string() });
                 self.recording = Some(recording);
             }
             Err(e) => {
@@ -717,14 +745,17 @@ impl Marin {
         if !self.recording.as_ref().is_some_and(Recording::is_finished) {
             return;
         }
-        match self.recording.take().expect("checked above").finish() {
+        let recording = self.recording.take().expect("checked above");
+        let duration_ms = u64::try_from(recording.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match recording.finish() {
             Ok(summary) => {
                 let name = summary.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let mut size = record::format_size(summary.bytes);
                 if summary.skipped > 0 {
                     size = format!("{size}、欠落 {}", record::format_size(summary.skipped));
                 }
-                self.notice = Some((format!("録画を保存しました: {name} ({size})"), Instant::now()));
+                plugin_bridge::emit(marin_plugin_host::types::PluginEvent::RecordingFinished { path: summary.path.display().to_string(), duration_ms: Some(duration_ms) });
+                self.set_notice(format!("録画を保存しました: {name} ({size})"));
             }
             Err(e) => self.status = Some(format!("録画エラー: {e}")),
         }
@@ -822,7 +853,7 @@ impl Marin {
     pub fn seek_to_chapter(&mut self, chapter: &marin_core::chapter::Chapter, cx: &App) {
         self.last_auto_skipped_cm_ms = None;
         self.seek_playback_ms(chapter.start_ms, cx);
-        self.notice = Some((format!("チャプター: {}", chapter.title), Instant::now()));
+        self.set_notice(format!("チャプター: {}", chapter.title));
     }
 
     /// Jumps over the CM playing when automatic CM skip is on.
@@ -840,7 +871,7 @@ impl Marin {
         if let Some(end) = target {
             println!("seek: auto CM skip {pos} -> {end} ms");
             self.seek_playback_ms(end, cx);
-            self.notice = Some(("CMをスキップしました".into(), Instant::now()));
+            self.set_notice("CMをスキップしました".into());
         }
     }
 
@@ -994,11 +1025,15 @@ impl Marin {
                     // belong to that.
                     self.stop_playback(window);
                 }
+                let opened_recording = !origin.is_live();
                 self.playback = origin;
                 self.tuned = Some(tuned);
                 self.apply_volume(cx);
                 self.apply_selection();
                 self.status = None;
+                if opened_recording {
+                    self.refresh_plugin_chapters(cx);
+                }
             }
             Ok(Err(e)) => {
                 eprintln!("marin: {e}");
@@ -1122,15 +1157,18 @@ impl Render for Marin {
             cursor::hide_until_mouse_moves();
         }
 
-        let program_info = self.current_program_info();
-        let elapsed_ms = self.launched.elapsed().as_millis() as u64;
         let host = plugins::host(cx);
         let settings_gen = plugins::settings_generation();
-        let pipeline_cfg = &prefs::get(cx).pipeline;
-        self.ui_plugins
-            .poll(host.as_ref(), pipeline_cfg, &program_info, elapsed_ms, settings_gen);
-        self.enrich
-            .poll(host.as_ref(), &pipeline_cfg.enrichers, &program_info, settings_gen);
+        let pipeline_cfg = prefs::get(cx).pipeline.clone();
+        if !pipeline_cfg.enrichers.is_empty() {
+            let program_info = self.current_program_info();
+            self.enrich.poll(host.as_ref(), &pipeline_cfg.enrichers, &program_info, settings_gen);
+        } else {
+            self.enrich.poll(host.as_ref(), &[], &marin_plugin_host::types::ProgramInfo::default(), settings_gen);
+        }
+        let ctx = if self.ui_plugins.wants_context(&pipeline_cfg, settings_gen) { self.current_player_context() } else { marin_plugin_host::types::PlayerContext::default() };
+        self.ui_plugins.poll(host.as_ref(), &pipeline_cfg, &ctx, settings_gen);
+        self.poll_plugins(host.as_ref(), window, cx);
 
         let picture = self.current.as_ref().map(|p| (p.image.clone(), p.aspect));
         let upload = self.meter.upload.clone();
@@ -1153,16 +1191,14 @@ impl Render for Marin {
         let overlay_menu = self.render_overlay_menu(cx);
         let drawer = self.render_channel_drawer(cx);
         let info_panel = self.program_info_open.then(|| self.render_program_info_panel(cx));
-        let plugin_drawer = self
-            .plugin_panel_open
-            .then(|| {
-                self.ui_plugins.render_plugin_panel(
-                    cx.listener(|this, _, _, _| this.plugin_panel_open = false),
-                    cx.listener(|this, hovered, _, _| this.hover.plugin_panel = *hovered),
-                )
-            })
-            .flatten();
-        if self.notice.as_ref().is_some_and(|(_, at)| at.elapsed() > NOTICE_FOR) {
+        let plugin_drawer = if self.plugin_panel_open {
+            let on_close = cx.listener(|this, _, _, _| this.plugin_panel_open = false);
+            let on_hover = cx.listener(|this, hovered, _, _| this.hover.plugin_panel = *hovered);
+            self.ui_plugins.render_plugin_panel(on_close, on_hover, cx)
+        } else {
+            None
+        };
+        if self.notice.as_ref().is_some_and(|n| n.at.elapsed() > NOTICE_FOR) {
             self.notice = None;
         }
         let empty_status = self.current.is_none().then(|| self.render_empty_status(cx)).flatten();
@@ -1208,6 +1244,7 @@ impl Render for Marin {
             .on_action(cx.listener(|this, _: &ToggleRecording, _, cx| this.toggle_recording(cx)))
             .on_action(cx.listener(|this, _: &ToggleAlwaysOnTop, _, cx| this.toggle_always_on_top(cx)))
             .on_action(cx.listener(|this, ev: &TogglePluginStep, _, cx| this.handle_toggle_plugin_step(&ev.step, cx)))
+            .on_action(cx.listener(|this, ev: &RunPluginCommand, _, cx| this.run_plugin_command(&ev.step, cx)))
             .on_action(cx.listener(|this, _: &ClosePanel, _, _| {
                 this.close_top_panel();
             }))
@@ -1222,7 +1259,10 @@ impl Render for Marin {
                     .id("video-surface")
                     .relative()
                     .size_full()
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &gpui::MouseDownEvent, window, _| {
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                        // A click on the video takes focus back from a plugin panel's text field,
+                        // so the player's shortcuts work again.
+                        window.focus(&this.focus, cx);
                         if ev.click_count >= 2 {
                             window.toggle_fullscreen();
                         } else {
@@ -1343,7 +1383,7 @@ pub fn connect_mirakurun(url: &str, want_service: Option<&str>, launched: Instan
     }
     .clone();
     let feed = feed::spawn(client.clone(), launched);
-    Ok((Live { client, guide, guide_state: GuideState::Loading, feed, service }, logos))
+    Ok((Live { client, guide, guide_state: GuideState::Loading, feed, guide_generation: plugin_bridge::next_guide_generation(), service }, logos))
 }
 
 /// Asks a Mirakurun for its services, to test a connection. Returns how many TV services it lists.
@@ -1442,6 +1482,7 @@ pub fn open_player(origin: Origin, logos: Logos, launched: Instant, cx: &mut App
                 recording: None,
                 status: None,
                 notice: None,
+                plugin_bridge: plugin_bridge::PluginBridge::default(),
                 current: None,
                 focus,
                 meter: Meter::new(),
@@ -1511,10 +1552,16 @@ fn main() {
         prefs::init(settings, out_override, cx);
         cx.set_global(plugins);
         keymap::install(cx);
+        cx.on_app_quit(|cx| {
+            plugins::dispose_all(cx);
+            async {}
+        })
+        .detach();
         // The run ends with the player, or with the setup window when it closes without one.
         cx.on_window_closed(|cx, _| {
             let running = cx.windows().iter().any(|w| w.downcast::<Marin>().is_some() || w.downcast::<SetupWindow>().is_some());
             if !running {
+                plugins::dispose_all(cx);
                 cx.quit();
             }
         })

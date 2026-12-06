@@ -323,8 +323,57 @@ pub struct SearchField {
     leading: Option<SharedString>,
     width: Option<f32>,
     is_selecting: bool,
+    /// Shows a mask character per character instead of the text, and refuses copy and cut.
+    masked: bool,
+    /// Pasted line breaks become `\n` escapes (see [`escape_newlines`]) instead of spaces.
+    escape_newlines: bool,
     scroll_x: Rc<RefCell<Pixels>>,
     last_layout: Rc<RefCell<Option<LastLayout>>>,
+}
+
+/// One mask character per character of `text`, each as many UTF-8 bytes as the character it
+/// hides, so byte offsets into the text are offsets into the mask too.
+pub fn mask_text(text: &str) -> String {
+    text.chars()
+        .map(|c| match c.len_utf8() {
+            2 => "\u{b7}".to_owned(),
+            3 => "\u{2022}".to_owned(),
+            n => "*".repeat(n),
+        })
+        .collect()
+}
+
+/// Writes line breaks as `\n` and backslashes as `\\`, so multi-line text fits a one-line field.
+pub fn escape_newlines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.replace("\r\n", "\n").chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The inverse of [`escape_newlines`]. A backslash before anything else stays as it is.
+pub fn unescape_newlines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('\\', Some('n')) => {
+                chars.next();
+                out.push('\n');
+            }
+            ('\\', Some('\\')) => {
+                chars.next();
+                out.push('\\');
+            }
+            (c, _) => out.push(c),
+        }
+    }
+    out
 }
 
 impl SearchField {
@@ -336,6 +385,8 @@ impl SearchField {
             leading: None,
             width: Some(220.),
             is_selecting: false,
+            masked: false,
+            escape_newlines: false,
             scroll_x: Rc::new(RefCell::new(px(0.))),
             last_layout: Rc::new(RefCell::new(None)),
         }
@@ -349,9 +400,26 @@ impl SearchField {
             leading: None,
             width: None,
             is_selecting: false,
+            masked: false,
+            escape_newlines: false,
             scroll_x: Rc::new(RefCell::new(px(0.))),
             last_layout: Rc::new(RefCell::new(None)),
         }
+    }
+
+    pub fn set_masked(&mut self, masked: bool, cx: &mut Context<Self>) {
+        self.masked = masked;
+        cx.notify();
+    }
+
+    pub fn is_masked(&self) -> bool {
+        self.masked
+    }
+
+    /// Keeps pasted line breaks as `\n` escapes, for a field that stands in for a text area.
+    pub fn with_escaped_newlines(mut self) -> Self {
+        self.escape_newlines = true;
+        self
     }
 
     pub fn focus_handle(&self) -> FocusHandle {
@@ -377,19 +445,24 @@ impl SearchField {
     /// Inserts the clipboard's text on one line, replacing any current selection.
     pub fn paste(&mut self, cx: &mut Context<Self>) {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else { return };
+        if self.escape_newlines {
+            self.buf.insert_at_selection(&escape_newlines(&text));
+            cx.notify();
+            return;
+        }
         let line: String = text.lines().map(str::trim).collect::<Vec<_>>().join(" ");
         self.buf.insert_at_selection(line.trim());
         cx.notify();
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.buf.selected.is_empty() {
+        if !self.buf.selected.is_empty() && !self.masked {
             cx.write_to_clipboard(ClipboardItem::new_string(self.buf.selected_text().to_owned()));
         }
     }
 
     fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.buf.selected.is_empty() {
+        if !self.buf.selected.is_empty() && !self.masked {
             cx.write_to_clipboard(ClipboardItem::new_string(self.buf.selected_text().to_owned()));
             self.buf.insert_at_selection("");
             cx.notify();
@@ -596,7 +669,7 @@ impl Render for SearchField {
         let focused = self.focus.is_focused(window);
         let entity: Entity<Self> = cx.entity();
         let focus = self.focus.clone();
-        let text = self.buf.text.clone();
+        let text = if self.masked { mask_text(&self.buf.text) } else { self.buf.text.clone() };
         let placeholder = self.placeholder.clone();
         let selected = self.buf.selected.clone();
         let cursor = self.buf.cursor();
@@ -760,6 +833,21 @@ fn build_text_runs(text: &str, font: gpui::Font, marked: Option<&Range<usize>>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn masks_keep_byte_offsets_and_newline_escapes_round_trip() {
+        for text in ["", "hunter2", "パスワード", "a·b", "x😀y"] {
+            assert_eq!(mask_text(text).len(), text.len(), "{text}");
+            assert!(!mask_text(text).contains(|c: char| c.is_alphanumeric()));
+        }
+        assert_eq!(mask_text("ab"), "**");
+        for text in ["", "one", "a\nb", "back\\slash\n\\n", "日本\n語"] {
+            assert_eq!(unescape_newlines(&escape_newlines(text)), text, "{text:?}");
+            assert!(!escape_newlines(text).contains('\n'));
+        }
+        assert_eq!(escape_newlines("a\r\nb"), "a\\nb");
+        assert_eq!(unescape_newlines("C:\\tmp"), "C:\\tmp");
+    }
 
     #[test]
     fn selection_navigation_and_replacement_handle_multibyte_japanese() {
