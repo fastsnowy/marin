@@ -33,30 +33,31 @@ export default class MyPlugin extends Plugin {
 
 ## Getting started
 
-The `marin-plugin` CLI (crate `crates/marin-plugin-cli`) creates, checks, runs and packages plugins with the same runtime as the app.
+`marin-plugin-sdk` on npm ships both the TypeScript SDK and the `marin-plugin` CLI (prebuilt for macOS `arm64`, Windows `x64` and Linux `x64`), so you can create, check and link plugins against a prebuilt marin app with Node.js (>= 22) alone — no marin source checkout or Rust toolchain needed.
 
 ```sh
-marin-plugin init dev.example.my-plugin                    # esbuild project (npm packages allowed)
-marin-plugin init dev.example.quick --template minimal     # no build step
+npx marin-plugin-sdk init dev.example.my-plugin                # esbuild project (npm packages allowed)
+npx marin-plugin-sdk init dev.example.quick --template minimal # no build step
 ```
 
 **esbuild template** (default, like obsidian-sample-plugin): `manifest.json` (with `"main": "main.js"`), `package.json`, `esbuild.config.mjs`, `tsconfig.json`, `src/main.ts`, `src/format.ts`.
-`npm install`, then `npm run dev` rebuilds `main.js` on every change; `npm run build` type-checks and builds once.
-The SDK is installed as `marin` (`"marin": "npm:marin-plugin-sdk@^0.2.0"`), so types come from the same specifier the runtime provides.
+The SDK is installed as `marin` (`"marin": "npm:marin-plugin-sdk@^0.2.0"`), providing `"marin"` types and placing `marin-plugin` in `node_modules/.bin`.
 
 **minimal template**: `manifest.json` (with `"main": "main.ts"`), `main.ts` and `src/format.ts`, loaded by marin as they are.
 
 Both templates include `AGENTS.md` and `.claude/skills/marin-plugin/SKILL.md`, which describe the plugin API to coding agents (source: [`sdk/agent/plugin-guide.md`](../sdk/agent/plugin-guide.md)).
 
-The development loop:
+The local development loop (esbuild template):
 
 ```sh
-marin-plugin validate .            # resolves imports, runs onload(), lists what it registered
-marin-plugin install-dev . --link  # links the folder into marin's plugins folder
+cd dev.example.my-plugin
+npm install
+npm run install-dev   # typechecks, builds main.js, validates and links the folder into marin
+npm run dev           # rebuilds main.js on every change
 ```
 
-Reload plugins in marin (設定 → プラグイン → 再読み込み) and turn the plugin on with its switch.
-marin watches linked plugins: when a module the plugin loaded changes on disk (such as `main.js` after `npm run dev` rebuilds it), marin restarts that plugin; when its `manifest.json` changes, marin reloads all plugins.
+marin watches its `plugins` folder: a newly linked or copied plugin shows up automatically without a manual reload; turn it on with its switch in **設定 → プラグイン**.
+For linked plugins, marin restarts that plugin whenever a loaded module changes on disk (such as `main.js` after `npm run dev` rebuilds it), and reloads all plugins when `manifest.json` changes.
 
 ## Modules and npm packages
 
@@ -420,10 +421,12 @@ When they are saved (in marin, or with `marin-plugin validate --settings` / `run
 
 ## `marin-plugin` CLI
 
+Included in `marin-plugin-sdk`: run `npx marin-plugin <command>` inside a project with `"marin"` installed, `npx marin-plugin-sdk <command>` anywhere, or `cargo run -p marin-plugin-cli -- <command>` when working in the marin repository. Set `MARIN_PLUGIN_BINARY` to override the binary path on platforms without a prebuilt package.
+
 ### `init`
 
 ```sh
-marin-plugin init dev.example.my-plugin [--template esbuild|minimal] [--out <dir>]
+npx marin-plugin-sdk init dev.example.my-plugin [--template esbuild|minimal] [--out <dir>]
 ```
 
 See [Getting started](#getting-started).

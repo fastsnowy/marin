@@ -112,7 +112,7 @@ Add plugins from settings → **プラグイン**: a GitHub link (`owner/repo`, 
 | `lgd-delogo` | Processor | Removes a translucent station logo with an AviUtl `.lgd` / `.lgd2` file |
 | `eagle-sink` | Sink | Sends each capture to Eagle |
 
-To write one, start with `marin-plugin init <id>` (an esbuild project that can bundle npm packages, or `--template minimal` with no build step); see [docs/plugins.md](docs/plugins.md).
+To write one against a prebuilt marin install (no marin source checkout or Rust toolchain needed), run `npx marin-plugin-sdk init <id>`, then `npm install && npm run install-dev` (or `--template minimal` with no build step); see [docs/plugins.md](docs/plugins.md).
 
 ## Build from source
 

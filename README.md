@@ -112,7 +112,7 @@ marin path/to/recording.ts                    # ローカルの MPEG-TS を再�
 | `lgd-delogo` | 画像処理 | AviUtl の `.lgd` / `.lgd2` で半透明の局ロゴを除去 |
 | `eagle-sink` | 送信 | キャプチャを Eagle に登録 |
 
-自作するときは `marin-plugin init <id>` でプロジェクトを作ります（npm パッケージを esbuild でまとめる構成。ビルドなしの `--template minimal` もあります）。[docs/plugins.md](docs/plugins.md)（英語）を参照してください。
+自作するときは `npx marin-plugin-sdk init <id>` でプロジェクトを作成し、`npm install && npm run install-dev` でビルド済みの marin にリンクして検証できます（marin のソースコードや Rust 環境は不要です。ビルドなしの `--template minimal` もあります）。[docs/plugins.md](docs/plugins.md)（英語）を参照してください。
 
 ## ソースからのビルド
 
