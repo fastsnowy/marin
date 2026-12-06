@@ -3,7 +3,6 @@
 //! single-file `.js` plugins written into a fresh plugins folder per test; their JavaScript
 //! asserts with `eq`, so a failed check comes back as the call's error.
 
-use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -549,6 +548,7 @@ export default {
 #[cfg(unix)]
 #[test]
 fn ipc_talks_to_a_local_socket_is_permission_checked_and_closes_on_dispose() {
+    use std::collections::BTreeMap;
     use std::os::unix::net::UnixListener;
     let dir = root("ipc-sock");
     let sock = dir.join("echo.sock");
