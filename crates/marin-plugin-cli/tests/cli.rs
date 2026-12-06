@@ -1,5 +1,5 @@
-//! Drives the built `marin-plugin` binary end to end: scaffold → validate → run for every
-//! world, the bundled example plugins, pack → installer round trips and dev installs.
+//! Drives the built `marin-plugin` binary end to end: both init templates → validate → run, the
+//! bundled example plugins, events, timers, pack → installer round trips and dev installs.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -7,17 +7,6 @@ use std::process::{Command, Output};
 use marin_plugin_host::HostConfig;
 use marin_plugin_host::install::Installer;
 use serde_json::{Value, json};
-
-const WORLDS: [&str; 8] = [
-    "processor",
-    "enricher",
-    "sink",
-    "overlay",
-    "panel",
-    "command",
-    "hook",
-    "chapter",
-];
 
 fn bin() -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_marin-plugin"));
@@ -81,23 +70,34 @@ fn s(p: &Path) -> &str {
     p.to_str().unwrap()
 }
 
-/// `marin-plugin init` and returns the created path.
-fn init(out: &Path, id: &str, extra: &[&str]) -> PathBuf {
-    let mut args = vec!["init", id, "--out", s(out)];
-    args.extend_from_slice(extra);
-    ok(&args);
-    let folder = out.join(id);
-    if folder.is_dir() {
-        return folder;
-    }
-    let ext = if extra.contains(&"--js") { "js" } else { "ts" };
-    out.join(format!("{id}.{ext}"))
+/// Writes a plugin folder `<dir>/<name>` with a manifest for `id` (plus `permissions`) and
+/// `main.js`.
+fn plugin(dir: &Path, name: &str, id: &str, permissions: Value, main: &str) -> PathBuf {
+    let folder = dir.join(name);
+    std::fs::create_dir_all(&folder).unwrap();
+    let manifest = json!({
+        "id": id, "name": id, "version": "0.1.0", "minAppVersion": "0.1.0",
+        "permissions": permissions,
+    });
+    std::fs::write(folder.join("manifest.json"), manifest.to_string()).unwrap();
+    std::fs::write(folder.join("main.js"), main).unwrap();
+    folder
+}
+
+fn logs(v: &Value) -> Vec<String> {
+    v["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["message"].as_str().unwrap().to_string())
+        .collect()
 }
 
 #[test]
 fn help_and_version() {
     assert!(ok(&["--help"]).contains("install-dev"));
-    assert!(ok(&["run", "--help"]).contains("--ipc-override"));
+    let run = ok(&["run", "--help"]);
+    assert!(run.contains("--ipc-override") && run.contains("--list") && run.contains("--wait"));
     for sub in ["init", "validate", "pack", "install-dev"] {
         assert!(ok(&[sub, "-h"]).contains(&format!("marin-plugin {sub}")));
     }
@@ -106,64 +106,173 @@ fn help_and_version() {
     assert_eq!(cli(&["validate"]).status.code(), Some(2));
     assert_eq!(cli(&["run", "x", "--bogus"]).status.code(), Some(2));
     assert_eq!(cli(&["init", "Bad Id"]).status.code(), Some(2));
+    assert_eq!(
+        cli(&["init", "dev.t.x", "--template", "nope"])
+            .status
+            .code(),
+        Some(2)
+    );
 }
 
 #[test]
-fn every_world_scaffolds_validates_and_runs_as_folder_and_single_file() {
-    let dir = root("scaffold");
-    let layouts: [&[&str]; 4] = [
-        &[],
-        &["--js"],
-        &["--single-file"],
-        &["--single-file", "--js"],
-    ];
-    for (i, world) in WORLDS.iter().enumerate() {
-        // Every world in two layouts, and every layout across the worlds.
-        for layout in [layouts[i % 4], layouts[(i + 1) % 4]] {
-            let tag = layout.join("").replace("--", "-");
-            let id = format!("dev.t.{world}{tag}");
-            let mut extra = vec!["--world", world];
-            extra.extend_from_slice(layout);
-            let path = init(&dir, &id, &extra);
-            assert!(path.exists(), "{}", path.display());
-            if layout.contains(&"--single-file") {
-                let src = std::fs::read_to_string(&path).unwrap();
-                assert!(src.starts_with("/* @marin-plugin"), "{src}");
-                assert!(src.contains("[settings_schema]"), "{src}");
-                assert!(
-                    src.contains("import { definePlugin } from \"marin-plugin-sdk\";"),
-                    "{src}"
-                );
-            } else {
-                for f in ["plugin.toml", "settings.schema.json"] {
-                    assert!(path.join(f).is_file(), "{f}");
-                }
-                let entry = if layout.contains(&"--js") {
-                    "main.js"
-                } else {
-                    "main.ts"
-                };
-                assert!(path.join(entry).is_file(), "{entry}");
-                let src = std::fs::read_to_string(path.join(entry)).unwrap();
-                assert!(
-                    src.contains("import { definePlugin } from \"marin-plugin-sdk\";"),
-                    "{src}"
-                );
-            }
-            let v = ok_json(&["validate", s(&path)]);
-            let p = &v["plugins"][0];
-            assert_eq!(p["id"], id.as_str());
-            assert_eq!(p["extensions"][0]["world"], *world);
-            assert_eq!(p["typescript"], !layout.contains(&"--js"));
-            assert_eq!(p["settings"]["defaults"], json!({ "greeting": "Hello" }));
-            let r = ok_json(&["run", s(&path)]);
-            assert_eq!(r["world"], *world);
-            assert_eq!(r["extension"], format!("{id}/main"));
-            assert!(r["durationMs"].as_f64().unwrap() >= 0.0);
-        }
+fn the_minimal_template_validates_and_runs_without_a_build() {
+    let dir = root("minimal");
+    ok(&[
+        "init",
+        "dev.t.min",
+        "--template",
+        "minimal",
+        "--out",
+        s(&dir),
+    ]);
+    let p = dir.join("dev.t.min");
+    for f in [
+        "manifest.json",
+        "main.ts",
+        "src/format.ts",
+        "AGENTS.md",
+        ".claude/skills/marin-plugin/SKILL.md",
+    ] {
+        assert!(p.join(f).is_file(), "{f}");
     }
-    let again = cli(&["init", "dev.t.panel", "--out", s(&dir)]);
+    let v = ok_json(&["validate", s(&p)]);
+    let r = &v["plugins"][0];
+    assert_eq!(r["id"], "dev.t.min");
+    assert_eq!(r["typescript"], true);
+    assert_eq!(
+        r["settings"]["defaults"],
+        json!({ "greeting": "Now playing" })
+    );
+    let registered: Vec<(&str, &str)> = r["extensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["id"].as_str().unwrap(), e["world"].as_str().unwrap()))
+        .collect();
+    assert_eq!(registered, [("copy-title", "command"), ("now", "panel")]);
+    assert_eq!(r["extensions"][0]["hotkeys"], json!(["mod+shift+c"]));
+    let human = ok(&["validate", s(&p)]);
+    assert!(
+        human.contains("copy-title [command] Copy the program title (mod+shift+c)"),
+        "{human}"
+    );
+
+    let list = ok_json(&["run", s(&p), "--list"]);
+    assert_eq!(list["extensions"].as_array().unwrap().len(), 2);
+
+    let v = ok_json(&[
+        "run",
+        s(&p),
+        "--ext",
+        "copy-title",
+        "--input",
+        r#"{"program":{"name":"番組"}}"#,
+    ]);
+    assert_eq!(
+        v["effects"],
+        json!([
+            { "type": "copy-text", "plugin": "dev.t.min", "text": "番組" },
+            { "type": "notify", "plugin": "dev.t.min", "level": "info", "message": "Copied" }
+        ])
+    );
+    let v = ok_json(&[
+        "run",
+        s(&p),
+        "--ext",
+        "now",
+        "--settings",
+        r#"{"greeting":"Hi"}"#,
+        "--input",
+        r#"{"program":{"name":"X"}}"#,
+    ]);
+    assert_eq!(v["output"]["view"]["title"], "Hi: X");
+    // Several extensions: --ext is required, and an unknown one names the others.
+    let o = cli(&["run", s(&p)]);
+    assert_eq!(o.status.code(), Some(2), "{}", text(&o));
+    let o = cli(&["run", s(&p), "--ext", "nope"]);
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("copy-title (command)"),
+        "{}",
+        text(&o)
+    );
+    // Settings that break the schema are refused before the plugin runs.
+    let o = cli(&[
+        "run",
+        s(&p),
+        "--ext",
+        "now",
+        "--settings",
+        r#"{"greeting":3}"#,
+    ]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+
+    // Events reach registerEvent callbacks; data.json persists with --data-dir.
+    let data = dir.join("data");
+    let event = r#"{"type":"program-changed","program":{"name":"A"}}"#;
+    ok_json(&[
+        "run",
+        s(&p),
+        "--event",
+        event,
+        "--event",
+        event,
+        "--data-dir",
+        s(&data),
+    ]);
+    let saved = std::fs::read_to_string(data.join("dev.t.min/data.json")).unwrap();
+    assert_eq!(saved, r#"{"seen":2}"#);
+    let v = ok_json(&["run", s(&p), "--ext", "now", "--data-dir", s(&data)]);
+    assert_eq!(v["output"]["view"]["rows"][0]["value"], "2");
+
+    let again = cli(&[
+        "init",
+        "dev.t.min",
+        "--template",
+        "minimal",
+        "--out",
+        s(&dir),
+    ]);
     assert_eq!(again.status.code(), Some(1), "refuses to overwrite");
+}
+
+#[test]
+fn the_esbuild_template_is_an_npm_project_that_loads_its_built_entry() {
+    let dir = root("esbuild");
+    ok(&["init", "dev.t.esb", "--out", s(&dir)]);
+    let p = dir.join("dev.t.esb");
+    for f in [
+        "manifest.json",
+        "package.json",
+        "esbuild.config.mjs",
+        "tsconfig.json",
+        "src/main.ts",
+        "src/format.ts",
+        ".gitignore",
+    ] {
+        assert!(p.join(f).is_file(), "{f}");
+    }
+    let pkg: Value =
+        serde_json::from_str(&std::fs::read_to_string(p.join("package.json")).unwrap()).unwrap();
+    assert_eq!(
+        pkg["devDependencies"]["marin"],
+        "npm:marin-plugin-sdk@^0.2.0"
+    );
+    let config = std::fs::read_to_string(p.join("esbuild.config.mjs")).unwrap();
+    assert!(config.contains(r#"external: ["marin"]"#), "{config}");
+    // Before `npm run build` there is no main.js.
+    let (success, v) = json(&["validate", s(&p)]);
+    assert!(
+        !success && v["error"].as_str().unwrap().contains("main.js"),
+        "{v}"
+    );
+    // What esbuild would write: one module importing only "marin".
+    std::fs::write(
+        p.join("main.js"),
+        "import { Plugin } from \"marin\";\nconst pad = (s) => s.padStart(3, \"*\");\nexport default class extends Plugin { onload() { this.addCommand({ id: \"c\", name: \"C\", callback: () => this.app.ui.notify(pad(\"x\")) }); } }\n",
+    )
+    .unwrap();
+    let v = ok_json(&["run", s(&p)]);
+    assert_eq!(v["effects"][0]["message"], "**x");
 }
 
 #[test]
@@ -184,6 +293,14 @@ fn bundled_plugins_validate() {
         assert!(p["entry"].as_str().unwrap().ends_with("main.js"), "{p}");
         assert!(p["permissions"]["hosts"].is_array());
     }
+    let toolkit = ok_json(&["validate", &repo("sdk/examples/program-toolkit")]);
+    let worlds: Vec<&str> = toolkit["plugins"][0]["extensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["world"].as_str().unwrap())
+        .collect();
+    assert_eq!(worlds, ["overlay", "panel", "command"]);
     let human = ok(&["validate", &repo("plugins/eagle-sink")]);
     assert!(human.contains("hosts: localhost:41595"), "{human}");
     assert!(human.contains("granted: capture, program"), "{human}");
@@ -199,164 +316,76 @@ fn bundled_plugins_validate() {
 }
 
 #[test]
-fn validate_reports_load_failures() {
+fn validate_reports_start_failures_with_the_log() {
     let dir = root("broken");
-    let file = dir.join("broken.js");
-    std::fs::write(
-        &file,
-        "/* @marin-plugin\nid = \"dev.t.broken\"\nname = \"b\"\nversion = \"0.1.0\"\napp_min_version = \"0.1.0\"\n\n[[extension]]\nid = \"gone\"\nworld = \"command\"\nlabel = \"g\"\n*/\nexport default { configure() { console.log(\"configuring\"); }, commands: {} };\n",
-    )
-    .unwrap();
-    let (success, v) = json(&["validate", s(&file)]);
+    let p = plugin(
+        &dir,
+        "broken",
+        "dev.t.broken",
+        json!({}),
+        "import { Plugin } from \"marin\";\nexport default class extends Plugin { onload() { console.log(\"starting\"); throw new Error(\"no config\"); } }\n",
+    );
+    let (success, v) = json(&["validate", s(&p)]);
     assert!(!success, "{v}");
     let e = v["error"].as_str().unwrap();
-    assert!(e.contains("gone"), "{e}");
-    assert!(e.contains(s(&file)) || e.contains("dev.t.broken"), "{e}");
+    assert!(e.contains("no config") && e.contains("main.js:2"), "{e}");
+    assert!(e.contains("[info] starting"), "{e}");
+    let bare = plugin(
+        &dir,
+        "bare",
+        "dev.t.bare",
+        json!({}),
+        "import x from \"left-pad\";\nexport default x;\n",
+    );
+    let (success, v) = json(&["validate", s(&bare)]);
+    assert!(
+        !success && v["error"].as_str().unwrap().contains("esbuild"),
+        "{v}"
+    );
     let o = cli(&["validate", s(&dir.join("missing"))]);
     assert_eq!(o.status.code(), Some(1));
 }
 
 #[test]
-fn command_effects_come_back_as_json() {
-    let dir = root("command");
-    let p = init(&dir, "dev.t.cmd", &["--world", "command"]);
-    let v = ok_json(&[
-        "run",
-        s(&p),
-        "--ext",
-        "main",
-        "--settings",
-        r#"{"greeting":"Hi"}"#,
-        "--input",
-        r#"{"playback":{"mode":"live"}}"#,
-    ]);
-    assert_eq!(
-        v["effects"],
-        json!([{ "type": "notify", "plugin": "dev.t.cmd", "level": "info", "message": "Hi (live)" }])
-    );
-    assert_eq!(v["output"], Value::Null);
-    // Settings that break the schema are refused before the plugin runs.
-    let o = cli(&["run", s(&p), "--settings", r#"{"greeting":3}"#]);
-    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
-    // An unknown extension names the ones that exist.
-    let o = cli(&["run", s(&p), "--ext", "nope"]);
-    assert!(
-        String::from_utf8_lossy(&o.stderr).contains("main (command)"),
-        "{}",
-        text(&o)
-    );
-}
-
-#[test]
-fn panels_render_after_an_action() {
-    let dir = root("panel");
-    let p = init(&dir, "dev.t.panel", &[]);
-    let plain = ok_json(&["run", s(&p)]);
-    assert_eq!(plain["output"]["action"], Value::Null);
-    assert_eq!(plain["output"]["view"]["title"], "Hello");
-    let v = ok_json(&["run", s(&p), "--action", "press", "--payload", r#"{"n":1}"#]);
-    let view = &v["output"]["view"];
-    assert_eq!(
-        v["output"]["action"],
-        json!({ "id": "press", "payload": { "n": 1 } })
-    );
-    assert_eq!(view["rows"][1], json!({ "label": "Pressed", "value": "1" }));
-    assert_eq!(view["actions"][0]["id"], "press");
-    let logs = v["logs"].to_string();
-    assert!(logs.contains(r#"action press {\"n\":1}"#), "{logs}");
-}
-
-#[test]
-fn hooks_get_the_given_event() {
-    let dir = root("hook");
-    let p = init(&dir, "dev.t.hook", &["--world", "hook", "--single-file"]);
-    let event = dir.join("event.json");
-    std::fs::write(
-        &event,
-        r#"{"type":"program-changed","program":{"name":"X"}}"#,
-    )
-    .unwrap();
-    for arg in [format!("@{}", event.display()), event.display().to_string()] {
-        let v = ok_json(&["run", s(&p), "--event", &arg]);
-        assert_eq!(v["output"]["event"]["type"], "program-changed");
-        assert!(
-            v["logs"].to_string().contains("Hello: program-changed"),
-            "{v}"
-        );
-    }
-    let tick = ok_json(&["run", s(&p)]);
-    assert_eq!(tick["output"]["event"]["type"], "tick");
-    let (success, v) = json(&["run", s(&p), "--event", r#"{"type":"caption","text":"x"}"#]);
-    assert!(!success, "{v}");
-    assert!(
-        v["error"].as_str().unwrap().contains("does not subscribe"),
-        "{v}"
-    );
-}
-
-#[test]
 fn repeated_events_reach_one_live_instance_in_order() {
-    let dir = root("hook-seq");
-    let file = dir.join("seq.js");
-    std::fs::write(
-        &file,
-        r#"/* @marin-plugin
-id = "dev.t.seq"
-name = "seq"
-version = "0.1.0"
-app_min_version = "0.1.0"
-
-[permissions]
-program = true
-
-[[extension]]
-id = "dedupe"
-world = "hook"
-label = "dedupe"
-events = ["caption", "tick"]
-*/
+    let dir = root("events");
+    let p = plugin(
+        &dir,
+        "seq",
+        "dev.t.seq",
+        json!({ "program": true }),
+        r#"import { Plugin } from "marin";
 let last = null;
 let delivered = 0;
-export default {
-  hooks: {
-    dedupe: {
-      onEvent(event) {
-        if (event.type !== "caption") return;
-        if (event.text === "boom") throw new Error("boom");
-        if (event.text === last) { console.log(`skip ${event.text}`); return; }
-        last = event.text;
-        delivered += 1;
-        console.log(`deliver ${delivered} ${event.text} @${event.pts90k}`);
-      },
-    },
-  },
-};
+export default class extends Plugin {
+  onload() {
+    this.registerEvent("caption", (event) => {
+      if (event.text === "boom") throw new Error("boom");
+      if (event.text === last) { console.log(`skip ${event.text}`); return; }
+      last = event.text;
+      delivered += 1;
+      console.log(`deliver ${delivered} ${event.text} @${event.pts90k}`);
+    });
+  }
+}
 "#,
-    )
-    .unwrap();
+    );
     let a = r#"{"type":"caption","text":"a","pts90k":90000}"#;
     let b = r#"{"type":"caption","text":"b"}"#;
-    let v = ok_json(&["run", s(&file), "--event", a, "--event", a, "--event", b]);
-    let types: Vec<&Value> = v["output"]["events"].as_array().unwrap().iter().collect();
-    assert_eq!(types.len(), 3, "{v}");
-    assert_eq!(types[0]["pts90k"], 90000);
-    assert!(v["output"].get("event").is_none(), "{v}");
-    let logs: Vec<&str> = v["logs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|l| l["message"].as_str().unwrap())
-        .collect();
-    assert_eq!(logs, ["deliver 1 a @90000", "skip a", "deliver 2 b @null"]);
-
-    let single = ok_json(&["run", s(&file), "--event", a]);
+    let v = ok_json(&["run", s(&p), "--event", a, "--event", a, "--event", b]);
+    assert_eq!(v["output"]["events"].as_array().unwrap().len(), 3, "{v}");
+    assert_eq!(
+        logs(&v),
+        ["deliver 1 a @90000", "skip a", "deliver 2 b @null"]
+    );
+    let single = ok_json(&["run", s(&p), "--event", a]);
     assert_eq!(
         single["output"],
         json!({ "event": { "type": "caption", "text": "a", "pts90k": 90000 } })
     );
 
     let boom = r#"{"type":"caption","text":"boom"}"#;
-    let (success, v) = json(&["run", s(&file), "--event", a, "--event", boom, "--event", b]);
+    let (success, v) = json(&["run", s(&p), "--event", a, "--event", boom, "--event", b]);
     assert!(!success, "{v}");
     let error = v["error"].as_str().unwrap();
     assert!(error.starts_with("event 2 of 3 (\"caption\"): "), "{v}");
@@ -368,34 +397,44 @@ export default {
 
     let (success, v) = json(&[
         "run",
-        s(&file),
-        "--event",
-        a,
+        s(&p),
         "--event",
         r#"{"type":"program-changed","program":null}"#,
     ]);
-    assert!(!success, "{v}");
     assert!(
-        v["error"].as_str().unwrap().contains("does not subscribe"),
+        !success && v["error"].as_str().unwrap().contains("no callback"),
         "{v}"
     );
-    assert!(
-        v["logs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|l| !l["message"].as_str().unwrap().starts_with("deliver")),
-        "nothing ran: {v}"
-    );
+    let o = cli(&["run", s(&p), "--event", a, "--ext", "x"]);
+    assert_eq!(o.status.code(), Some(2), "{}", text(&o));
 }
 
 #[test]
 fn chapters_and_processors_run() {
     let dir = root("chapter");
-    let c = init(&dir, "dev.t.chap", &["--world", "chapter", "--js"]);
+    let p = plugin(
+        &dir,
+        "both",
+        "dev.t.both",
+        json!({}),
+        r#"import { Plugin } from "marin";
+export default class extends Plugin {
+  onload() {
+    this.addChapterProvider({ id: "chap", name: "Chapters",
+      provide: async (media) => [{ startMs: 0, kind: "main", title: media.title }] });
+    this.addProcessor({ id: "invert", name: "Invert", format: "rgb8", process(frame) {
+      const d = frame.planes[0].data;
+      for (let i = 0; i < d.length; i++) d[i] = 255 - d[i];
+    } });
+  }
+}
+"#,
+    );
     let v = ok_json(&[
         "run",
-        s(&c),
+        s(&p),
+        "--ext",
+        "chap",
         "--input",
         r#"{"source":"/rec.ts","title":"Ep 1"}"#,
     ]);
@@ -403,18 +442,23 @@ fn chapters_and_processors_run() {
         v["output"],
         json!([{ "startMs": 0, "endMs": null, "kind": "main", "title": "Ep 1" }])
     );
-
-    let p = init(&dir, "dev.t.proc", &["--world", "processor"]);
-    let v = ok_json(&["run", s(&p), "--format", "rgb8", "--size", "16x8"]);
+    let v = ok_json(&[
+        "run",
+        s(&p),
+        "--ext",
+        "invert",
+        "--format",
+        "rgb8",
+        "--size",
+        "16x8",
+    ]);
     let out = &v["output"];
     assert_eq!(
         (out["width"].as_u64(), out["height"].as_u64()),
         (Some(16), Some(8))
     );
-    assert_eq!(out["format"], "rgb8");
-    assert_eq!(out["changed"], true, "the template inverts colors");
-    assert_ne!(out["checksum"], out["inputChecksum"]);
-    let (success, v) = json(&["run", s(&p), "--format", "yuv420p"]);
+    assert_eq!(out["changed"], true);
+    let (success, v) = json(&["run", s(&p), "--ext", "invert", "--format", "yuv420p"]);
     assert!(
         !success && v["error"].as_str().unwrap().contains("rgb8"),
         "{v}"
@@ -426,45 +470,30 @@ fn chapters_and_processors_run() {
 }
 
 #[test]
-fn guide_snapshots_and_dispose_reach_the_plugin() {
-    let dir = root("guide");
-    let file = dir.join("g.js");
-    std::fs::write(
-        &file,
-        r#"/* @marin-plugin
-id = "dev.t.guide"
-name = "g"
-version = "0.1.0"
-app_min_version = "0.1.0"
-
-[permissions]
-program = true
-
-[[extension]]
-id = "names"
-world = "command"
-label = "names"
-*/
-export default {
-  dispose() { console.log("disposed"); },
-  commands: {
-    names: { run() { console.log(marin.guide.services().map((s) => s.name).join(",")); } },
-  },
-};
+fn timers_run_while_waiting_and_unload_runs_on_dispose() {
+    let dir = root("timers");
+    let p = plugin(
+        &dir,
+        "later",
+        "dev.t.later",
+        json!({ "notify": true, "program": true }),
+        r#"import { Plugin } from "marin";
+export default class extends Plugin {
+  onload() {
+    this.addCommand({ id: "later", name: "Later", callback: () => {
+      setTimeout(() => this.app.ui.notify(marin.guide.services().map((s) => s.name).join(",")), 50);
+    } });
+  }
+  onunload() { console.log("unloaded"); }
+}
 "#,
-    )
-    .unwrap();
+    );
     let guide = r#"{"services":[{"id":1,"serviceId":1,"networkId":1,"name":"A"},{"id":2,"serviceId":2,"networkId":1,"name":"B"}]}"#;
-    let v = ok_json(&["run", s(&file), "--guide", guide, "--dispose"]);
-    let logs: Vec<&str> = v["logs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|l| l["message"].as_str().unwrap())
-        .collect();
-    assert_eq!(logs, ["A,B", "disposed"]);
-    let v = ok_json(&["run", s(&file)]);
-    assert!(!v["logs"].to_string().contains("disposed"), "{v}");
+    let v = ok_json(&["run", s(&p), "--guide", guide]);
+    assert_eq!(v["effects"], json!([]), "the timer has not fired yet");
+    let v = ok_json(&["run", s(&p), "--guide", guide, "--wait", "300", "--dispose"]);
+    assert_eq!(v["effects"][0]["message"], "A,B", "{v}");
+    assert_eq!(logs(&v), ["unloaded"]);
 }
 
 #[cfg(unix)]
@@ -485,62 +514,48 @@ fn ipc_overrides_point_targets_at_a_local_socket() {
         s.write_all(&reply).unwrap();
         String::from_utf8_lossy(&buf[..n]).into_owned()
     });
-    let file = dir.join("ipc.js");
-    std::fs::write(
-        &file,
-        r#"/* @marin-plugin
-id = "dev.t.ipc"
-name = "ipc"
-version = "0.1.0"
-app_min_version = "0.1.0"
-
-[permissions]
-ipc = ["discord-ipc-*"]
-notify = true
-
-[[extension]]
-id = "ping"
-world = "command"
-label = "ping"
-*/
-export default {
-  commands: {
-    ping: {
-      run() {
-        const h = marin.ipc.connect("discord-ipc-0", { timeoutMs: 1000 });
-        marin.ipc.write(h, "hello");
-        let got = null;
-        for (let i = 0; i < 50 && got === null; i++) got = marin.ipc.read(h, 64, 100);
-        marin.ui.notify(new TextDecoder().decode(got));
-      },
-    },
-  },
-};
+    let p = plugin(
+        &dir,
+        "ipc",
+        "dev.t.ipc",
+        json!({ "ipc": ["discord-ipc-*"], "notify": true }),
+        r#"import { Plugin } from "marin";
+export default class extends Plugin {
+  onload() {
+    this.addCommand({ id: "ping", name: "ping", callback: () => {
+      const h = marin.ipc.connect("discord-ipc-0", { timeoutMs: 1000 });
+      marin.ipc.write(h, "hello");
+      let got = null;
+      for (let i = 0; i < 50 && got === null; i++) got = marin.ipc.read(h, 64, 100);
+      marin.ui.notify(new TextDecoder().decode(got));
+    } });
+  }
+}
 "#,
-    )
-    .unwrap();
+    );
     let o = format!("discord-ipc-0={}", sock.display());
-    let v = ok_json(&["run", s(&file), "--ipc-override", &o]);
+    let v = ok_json(&["run", s(&p), "--ipc-override", &o]);
     assert_eq!(v["effects"][0]["message"], "pong:hello", "{v}");
     assert_eq!(server.join().unwrap(), "hello");
-    let bad = cli(&["run", s(&file), "--ipc-override", "no-equals"]);
+    let bad = cli(&["run", s(&p), "--ipc-override", "no-equals"]);
     assert_eq!(bad.status.code(), Some(2));
 }
 
 #[test]
 fn packed_plugins_stage_in_the_installer() {
     let dir = root("pack");
-    let folder = init(&dir, "dev.t.packed", &["--world", "command"]);
+    ok(&[
+        "init",
+        "dev.t.packed",
+        "--template",
+        "minimal",
+        "--out",
+        s(&dir),
+    ]);
+    let folder = dir.join("dev.t.packed");
     std::fs::create_dir_all(folder.join("node_modules/x")).unwrap();
     std::fs::write(folder.join("node_modules/x/i.js"), "").unwrap();
     std::fs::write(folder.join(".secret"), "").unwrap();
-    std::fs::create_dir_all(folder.join("assets")).unwrap();
-    std::fs::write(folder.join("assets/note.txt"), "hi").unwrap();
-    let single = init(
-        &dir,
-        "dev.t.single",
-        &["--world", "chapter", "--single-file"],
-    );
 
     let installs = dir.join("installs");
     let config = HostConfig::new(installs.join("plugins"), installs.join("plugin-data"));
@@ -548,39 +563,55 @@ fn packed_plugins_stage_in_the_installer() {
 
     let zip = dir.join("out/folder.zip");
     ok(&["pack", s(&folder), "--out", s(&zip)]);
-    let names = zip_names(&zip);
     assert_eq!(
-        names,
+        zip_names(&zip),
         [
-            "dev.t.packed/assets/note.txt",
+            "dev.t.packed/AGENTS.md",
+            "dev.t.packed/README.md",
             "dev.t.packed/main.ts",
-            "dev.t.packed/plugin.toml",
+            "dev.t.packed/manifest.json",
             "dev.t.packed/settings.schema.json",
+            "dev.t.packed/src/format.ts",
         ]
     );
     let staged = installer.stage_path(&zip).unwrap();
     assert!(staged.problems.is_empty(), "{:?}", staged.problems);
-    assert_eq!(staged.plugins.len(), 1);
-    assert_eq!(staged.plugins[0].manifest.id.as_str(), "dev.t.packed");
     let id = staged.plugins[0].manifest.id.clone();
     installer.commit(staged, &[id]).unwrap();
-    assert!(installs.join("plugins/dev.t.packed/main.ts").is_file());
+    assert!(
+        installs
+            .join("plugins/dev.t.packed/src/format.ts")
+            .is_file()
+    );
     // The archive validates and runs as is.
     ok_json(&["validate", s(&zip)]);
-    ok_json(&["run", s(&zip)]);
+    ok_json(&["run", s(&zip), "--list"]);
 
-    // Default output name, in the working directory.
+    // An npm project packs like a release: manifest, built entry, schema, README, LICENSE.
+    ok(&["init", "dev.t.npm", "--out", s(&dir)]);
+    let npm = dir.join("dev.t.npm");
+    std::fs::write(npm.join("LICENSE"), "MIT").unwrap();
+    std::fs::write(
+        npm.join("main.js"),
+        "import { Plugin } from \"marin\";\nexport default class extends Plugin {}\n",
+    )
+    .unwrap();
     let o = bin()
-        .args(["pack", s(&single)])
+        .args(["pack", s(&npm)])
         .current_dir(&dir)
         .output()
         .unwrap();
     assert!(o.status.success(), "{}", text(&o));
-    let zip = dir.join("dev.t.single-0.1.0.zip");
-    assert_eq!(zip_names(&zip), ["dev.t.single.ts"]);
-    let staged = installer.stage_path(&zip).unwrap();
-    assert!(staged.problems.is_empty(), "{:?}", staged.problems);
-    assert_eq!(staged.plugins[0].manifest.id.as_str(), "dev.t.single");
+    assert_eq!(
+        zip_names(&dir.join("dev.t.npm-0.1.0.zip")),
+        [
+            "dev.t.npm/LICENSE",
+            "dev.t.npm/README.md",
+            "dev.t.npm/main.js",
+            "dev.t.npm/manifest.json",
+            "dev.t.npm/settings.schema.json",
+        ]
+    );
 
     // An invalid plugin is not packed.
     std::fs::write(folder.join("main.ts"), "export default {};").unwrap();
@@ -603,16 +634,28 @@ fn zip_names(path: &Path) -> Vec<String> {
 }
 
 #[test]
-fn install_dev_replaces_by_id_and_keeps_plugin_data() {
+fn install_dev_replaces_by_id_keeps_plugin_data_and_can_link() {
     let dir = root("install");
     let plugins = dir.join("state/plugins");
     let data = dir.join("state/plugin-data/dev.t.inst");
+    ok(&[
+        "init",
+        "dev.t.inst",
+        "--template",
+        "minimal",
+        "--out",
+        s(&dir.join("src")),
+    ]);
+    let src = dir.join("src/dev.t.inst");
     // An older install under another folder name, with saved settings.
     let old = plugins.join("old-name");
-    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
-    let src = init(&dir.join("src"), "dev.t.inst", &["--world", "command"]);
-    std::fs::create_dir_all(&old).unwrap();
-    for f in ["plugin.toml", "main.ts", "settings.schema.json"] {
+    std::fs::create_dir_all(old.join("src")).unwrap();
+    for f in [
+        "manifest.json",
+        "main.ts",
+        "settings.schema.json",
+        "src/format.ts",
+    ] {
         std::fs::copy(src.join(f), old.join(f)).unwrap();
     }
     std::fs::create_dir_all(&data).unwrap();
@@ -621,41 +664,41 @@ fn install_dev_replaces_by_id_and_keeps_plugin_data() {
     let out = ok(&["install-dev", s(&src), "--dir", s(&plugins)]);
     assert!(out.contains("replaced"), "{out}");
     assert!(!old.exists(), "the old copy is gone");
-    assert!(plugins.join("dev.t.inst/main.ts").is_file());
+    assert!(plugins.join("dev.t.inst/src/format.ts").is_file());
     assert_eq!(
         std::fs::read_to_string(data.join("settings.json")).unwrap(),
         r#"{"greeting":"kept"}"#
     );
 
-    // MARIN_STATE_DIR picks the default folder; single files land as <id>.<ext>.
-    let single = init(
-        &dir.join("src"),
-        "dev.t.one",
-        &["--world", "hook", "--single-file", "--js"],
-    );
+    // --link replaces the copy with a link (MARIN_STATE_DIR picks the default folder).
     let o = bin()
-        .args(["install-dev", s(&single)])
+        .args(["install-dev", s(&src), "--link"])
         .env("MARIN_STATE_DIR", dir.join("state"))
         .output()
         .unwrap();
     assert!(o.status.success(), "{}", text(&o));
-    assert!(plugins.join("dev.t.one.js").is_file());
+    let target = plugins.join("dev.t.inst");
+    assert!(target.symlink_metadata().unwrap().file_type().is_symlink());
+    assert_eq!(
+        std::fs::canonicalize(&target).unwrap(),
+        std::fs::canonicalize(&src).unwrap()
+    );
 
-    // The app's host loads both.
+    // The app's host loads and starts it through the link.
     let config = HostConfig::new(plugins.clone(), dir.join("state/plugin-data"));
     let (host, errors) = marin_plugin_host::Host::load(config).unwrap();
     assert!(errors.is_empty(), "{errors:?}");
-    let mut ids: Vec<&str> = host.manifests().map(|m| m.id.as_str()).collect();
-    ids.sort();
-    assert_eq!(ids, ["dev.t.inst", "dev.t.one"]);
+    let id = "dev.t.inst".to_string().try_into().unwrap();
+    host.enable(&id).unwrap();
+    assert_eq!(host.extensions(&id).len(), 2);
+    drop(host);
 
-    // A broken plugin is not installed.
+    // A broken plugin is not installed, and the link stays.
     std::fs::write(src.join("main.ts"), "export default {};").unwrap();
     let o = cli(&["install-dev", s(&src), "--dir", s(&plugins)]);
     assert_eq!(o.status.code(), Some(1));
-    assert!(plugins.join("dev.t.inst/main.ts").is_file(), "left alone");
-    assert_ne!(
-        std::fs::read_to_string(plugins.join("dev.t.inst/main.ts")).unwrap(),
-        "export default {};"
+    assert!(
+        target.symlink_metadata().unwrap().file_type().is_symlink(),
+        "left alone"
     );
 }
