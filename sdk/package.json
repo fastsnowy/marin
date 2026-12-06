@@ -1,7 +1,7 @@
 {
   "name": "marin-plugin-sdk",
-  "version": "0.1.0",
-  "description": "TypeScript SDK, type definitions, and runtime helpers for marin plugins.",
+  "version": "0.2.0",
+  "description": "Types, the Plugin class and runtime helpers for marin plugins.",
   "license": "MIT",
   "type": "module",
   "sideEffects": false,
@@ -14,10 +14,14 @@
     },
     "./types": {
       "types": "./dist/types.d.ts"
+    },
+    "./globals": {
+      "types": "./globals.d.ts"
     }
   },
   "files": [
     "dist",
+    "globals.d.ts",
     "README.md",
     "LICENSE"
   ],

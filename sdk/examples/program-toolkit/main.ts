@@ -1,84 +1,22 @@
-/* @marin-plugin
-api_version = 1
-id = "dev.marin.program-toolkit"
-name = "Program Toolkit"
-version = "0.1.0"
-app_min_version = "0.1.0"
-description = "Displays live program status, guide search, per-program notes, and capture history."
-author = "marin"
-license = "MIT"
+// A folder plugin (manifest.json beside this file) combining an overlay, a panel, a command and
+// player event callbacks. Check it with `marin-plugin validate sdk/examples/program-toolkit`.
 
-[permissions]
-program = true
-storage = true
-clipboard = true
-notify = true
-export = true
-control = true
-
-[settings_schema]
-type = "object"
-additionalProperties = false
-
-[settings_schema.properties.overlay_corner]
-type = "string"
-title = "Overlay corner"
-enum = ["top-left", "top-right", "bottom-left", "bottom-right"]
-default = "top-right"
-
-[settings_schema.properties.max_recent_captures]
-type = "integer"
-title = "Maximum recent captures"
-minimum = 1
-maximum = 50
-default = 10
-
-[settings_schema.properties.notify_on_program_change]
-type = "boolean"
-title = "Notify when program changes"
-default = false
-
-[[extension]]
-id = "status-badge"
-world = "overlay"
-label = "Program status badge"
-description = "Shows the active program title and playback progress in a video corner."
-
-[[extension]]
-id = "inspector"
-world = "panel"
-label = "Program inspector"
-description = "Displays program metadata, guide search, notes, and recent captures."
-
-[[extension]]
-id = "copy-summary"
-world = "command"
-label = "Copy program summary"
-description = "Copies the current program title, service, and playback position to the clipboard."
-
-[[extension]]
-id = "activity-tracker"
-world = "hook"
-label = "Activity tracker"
-events = ["program-changed", "capture-saved"]
-*/
-
-import type {
-  Corner,
-  GuideEntry,
-  OverlayItem,
-  PanelAction,
-  PanelBadge,
-  PanelInputPayload,
-  PanelItem,
-  PanelLink,
-  PanelProgress,
-  PanelRow,
-  PanelView,
-  PlayerContext,
-  PluginDefinition,
-  PluginEvent,
-} from "marin-plugin-sdk";
+import {
+  type Corner,
+  type GuideEntry,
+  type OverlayItem,
+  type PanelAction,
+  type PanelBadge,
+  type PanelInputPayload,
+  type PanelItem,
+  type PanelLink,
+  type PanelProgress,
+  type PanelRow,
+  type PanelView,
+  type PlayerContext,
+  Plugin,
+  type PluginEvent,
+} from "marin";
 
 interface ToolkitSettings {
   overlay_corner: Corner;
@@ -410,7 +348,7 @@ function copySummary(ctx: PlayerContext): void {
   marin.ui.notify(`Copied: ${summary}`);
 }
 
-function onHookEvent(event: PluginEvent, _ctx: PlayerContext): void {
+function onEvent(event: PluginEvent, _ctx: PlayerContext): void {
   if (event.type === "capture-saved") {
     const list = loadRecentCaptures();
     const next: RecentCaptureEntry[] = [
@@ -434,23 +372,34 @@ function onHookEvent(event: PluginEvent, _ctx: PlayerContext): void {
   }
 }
 
-const plugin: PluginDefinition<Partial<ToolkitSettings>> = {
-  configure,
-  overlays: {
-    "status-badge": { render: renderOverlay },
-  },
-  panels: {
-    inspector: {
+/** One plugin offering an overlay, a panel, a command and event callbacks. */
+export default class ProgramToolkit extends Plugin<Partial<ToolkitSettings>> {
+  onload(): void {
+    configure(this.settings);
+    this.addOverlay({
+      id: "status-badge",
+      name: "Program status badge",
+      description: "Shows the active program title and playback progress in a video corner.",
+      render: renderOverlay,
+    });
+    this.addPanel({
+      id: "inspector",
+      name: "Program inspector",
+      description: "Displays program metadata, guide search, notes, and recent captures.",
       render: renderPanel,
       onAction: onPanelAction,
-    },
-  },
-  commands: {
-    "copy-summary": { run: copySummary },
-  },
-  hooks: {
-    "activity-tracker": { onEvent: onHookEvent },
-  },
-};
+    });
+    this.addCommand({
+      id: "copy-summary",
+      name: "Copy program summary",
+      description: "Copies the current program title, service, and playback position.",
+      callback: copySummary,
+    });
+    this.registerEvent("program-changed", onEvent);
+    this.registerEvent("capture-saved", onEvent);
+  }
 
-export default plugin;
+  onSettingsChange(settings: Partial<ToolkitSettings>): void {
+    configure(settings);
+  }
+}

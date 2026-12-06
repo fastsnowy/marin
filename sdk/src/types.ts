@@ -1,16 +1,8 @@
-// Exact TypeScript definitions for marin's QuickJS plugin host API (apiVersion 1).
+// Exact TypeScript definitions for marin's QuickJS plugin host API.
 
 export type MaybePromise<T> = T | Promise<T>;
 
-export type World =
-  | "processor"
-  | "enricher"
-  | "sink"
-  | "overlay"
-  | "panel"
-  | "command"
-  | "hook"
-  | "chapter";
+export type World = "processor" | "enricher" | "sink" | "overlay" | "panel" | "command" | "chapter";
 
 export type PixelFormat = "yuv420p" | "rgb8";
 
@@ -276,8 +268,7 @@ export type HookEventKind =
   | "recording-finished"
   | "capture-saved"
   | "caption"
-  | "chapter-changed"
-  | "tick";
+  | "chapter-changed";
 
 export type PluginEvent =
   | { type: "program-changed"; program: ProgramInfo | null }
@@ -293,43 +284,13 @@ export type PluginEvent =
       /** PTS (90 kHz) of the audio being heard while the caption showed, when known. */
       pts90k: number | null;
     }
-  | { type: "chapter-changed"; chapter: ChapterInfo | null }
-  | { type: "tick"; nowMs: number };
+  | { type: "chapter-changed"; chapter: ChapterInfo | null };
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
 export type NotifyLevel = "info" | "warn" | "error";
-export type HttpMethod = "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE";
 
 export type BinaryInput = string | Uint8Array | ArrayBuffer | ArrayBufferView;
 export type HeadersInit = Record<string, string> | ReadonlyArray<readonly [string, string]>;
-export type HttpQueryValue = string | number | boolean | null | undefined;
-export type HttpQuery = Record<string, HttpQueryValue | ReadonlyArray<string | number | boolean>>;
-
-export interface HttpRequestOptions {
-  query?: HttpQuery | null;
-  headers?: HeadersInit | null;
-  body?: BinaryInput | null;
-  json?: unknown;
-  timeoutMs?: number | null;
-}
-
-export interface HttpRequest extends HttpRequestOptions {
-  method?: HttpMethod;
-  url: string;
-}
-
-export interface HttpResponse {
-  status: number;
-  /** `true` when `status` is in `200..299`. */
-  ok: boolean;
-  /** Lowercased header names; duplicate headers are joined with `", "`. */
-  headers: Record<string, string>;
-  rawHeaders: Array<[string, string]>;
-  body: Uint8Array;
-  text(): string;
-  json<T = unknown>(): T;
-}
-
 export interface WsConnectOptions {
   headers?: HeadersInit | null;
   timeoutMs?: number | null;
@@ -373,17 +334,6 @@ export interface MarinStorageApi {
   list(prefix?: string | null): string[];
   /** Requires `permissions.storage = true`. Removes all keys and returns count removed. */
   clear(): number;
-}
-
-export interface MarinHttpApi {
-  /** Requires matching host in `permissions.hosts`. Synchronous; max 16 MiB response. */
-  request(req: HttpRequest): HttpResponse;
-  get(url: string, opts?: HttpRequestOptions): HttpResponse;
-  head(url: string, opts?: HttpRequestOptions): HttpResponse;
-  post(url: string, opts?: HttpRequestOptions): HttpResponse;
-  put(url: string, opts?: HttpRequestOptions): HttpResponse;
-  patch(url: string, opts?: HttpRequestOptions): HttpResponse;
-  delete(url: string, opts?: HttpRequestOptions): HttpResponse;
 }
 
 export interface MarinWsApi {
@@ -462,76 +412,18 @@ export interface MarinCryptoApi {
 }
 
 export interface MarinHostApi {
-  readonly apiVersion: 1;
+  readonly apiVersion: 2;
   readonly app: Readonly<MarinAppInfo>;
   readonly plugin: Readonly<MarinPluginInfo>;
   log(level: LogLevel, ...args: unknown[]): void;
   readonly crypto: MarinCryptoApi;
   readonly storage: MarinStorageApi;
-  readonly http: MarinHttpApi;
   readonly ws: MarinWsApi;
   readonly ipc: MarinIpcApi;
   readonly guide: MarinGuideApi;
   readonly ui: MarinUiApi;
   readonly clipboard: MarinClipboardApi;
   readonly player: MarinPlayerApi;
-}
-
-export interface ProcessorHandler {
-  accepts(ctx: PluginContext): MaybePromise<PixelFormat[]>;
-  // biome-ignore lint/suspicious/noConfusingVoidType: processors editing in place omit a return statement
-  process(frame: Frame, ctx: ProcessorContext): MaybePromise<Frame | null | undefined | void>;
-}
-
-export interface EnricherHandler {
-  enrich(
-    program: ProgramInfo,
-    ctx: PluginContext,
-    // biome-ignore lint/suspicious/noConfusingVoidType: enrichers with no result may return nothing
-  ): MaybePromise<Enrichment | null | undefined | void>;
-}
-
-export interface SinkHandler {
-  send(capture: Capture, ctx: PluginContext): MaybePromise<void>;
-}
-
-export interface OverlayHandler {
-  // biome-ignore lint/suspicious/noConfusingVoidType: overlays with nothing to draw may return nothing
-  render(ctx: PlayerContext): MaybePromise<OverlayItem[] | null | undefined | void>;
-}
-
-export interface PanelHandler {
-  render(ctx: PlayerContext): MaybePromise<PanelView>;
-  onAction?(actionId: string, payload: unknown, ctx: PlayerContext): MaybePromise<void>;
-}
-
-export interface CommandHandler {
-  run(ctx: PlayerContext): MaybePromise<void>;
-}
-
-export interface HookHandler {
-  onEvent(event: PluginEvent, ctx: PlayerContext): MaybePromise<void>;
-}
-
-export interface ChapterHandler {
-  provide(
-    media: MediaInfo,
-    ctx: PluginContext,
-    // biome-ignore lint/suspicious/noConfusingVoidType: chapter providers with no chapters may return nothing
-  ): MaybePromise<ChapterInfo[] | null | undefined | void>;
-}
-
-export interface PluginDefinition<TSettings = Record<string, unknown>> {
-  configure?(settings: TSettings): MaybePromise<void>;
-  dispose?(): MaybePromise<void>;
-  processors?: Record<string, ProcessorHandler>;
-  enrichers?: Record<string, EnricherHandler>;
-  sinks?: Record<string, SinkHandler>;
-  overlays?: Record<string, OverlayHandler>;
-  panels?: Record<string, PanelHandler>;
-  commands?: Record<string, CommandHandler>;
-  hooks?: Record<string, HookHandler>;
-  chapters?: Record<string, ChapterHandler>;
 }
 
 export type SettingsPropertyType =

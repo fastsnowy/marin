@@ -1,0 +1,47 @@
+{
+  "id": "dev.marin.program-toolkit",
+  "name": "Program Toolkit",
+  "version": "0.2.0",
+  "minAppVersion": "0.1.0",
+  "description": "Displays live program status, guide search, per-program notes, and capture history.",
+  "author": "marin",
+  "license": "MIT",
+  "main": "main.ts",
+  "permissions": {
+    "program": true,
+    "storage": true,
+    "clipboard": true,
+    "notify": true,
+    "export": true,
+    "control": true
+  },
+  "settingsSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "overlay_corner": {
+        "type": "string",
+        "title": "Overlay corner",
+        "enum": [
+          "top-left",
+          "top-right",
+          "bottom-left",
+          "bottom-right"
+        ],
+        "default": "top-right"
+      },
+      "max_recent_captures": {
+        "type": "integer",
+        "title": "Maximum recent captures",
+        "minimum": 1,
+        "maximum": 50,
+        "default": 10
+      },
+      "notify_on_program_change": {
+        "type": "boolean",
+        "title": "Notify when program changes",
+        "default": false
+      }
+    }
+  }
+}

@@ -1,87 +1,55 @@
 # marin-plugin-sdk
 
-TypeScript types, typed definition builders, and runtime helpers for [marin](https://github.com/fastsnowy/marin) plugins.
+Types, the `Plugin` base class and runtime helpers for [marin](https://github.com/fastsnowy/marin) plugins.
 
-## Installation
-
-Install as a devDependency for editor completion and `tsc --noEmit` type checking:
+marin provides this module to plugins at run time as `"marin"`. Install the package under that name so editors and `tsc` resolve the same import:
 
 ```sh
-pnpm add -D marin-plugin-sdk
+npm install -D marin@npm:marin-plugin-sdk@^0.2.0
 ```
 
-Requires Node.js >= 22.0.0 when running build or test tooling locally.
+`marin-plugin init <id>` creates a project set up this way (esbuild, TypeScript, `"marin"` kept external when bundling).
 
 ## Usage
 
-### Direct import in marin (no build step)
-
-marin embeds `marin-plugin-sdk` as a built-in ES module in its QuickJS plugin runtime and strips TypeScript types from `.ts` / `.mts` entry files on load. Plugins can import runtime helpers and builders from `"marin-plugin-sdk"` without bundling:
-
 ```ts
-/* @marin-plugin
-id = "dev.example.enricher"
-name = "Title Enricher"
-version = "0.1.0"
-app_min_version = "0.1.0"
+import { Plugin, extractEpisode, extractSeriesTitle, type ProgramInfo } from "marin";
 
-[permissions]
-program = true
-
-[[extension]]
-id = "main"
-world = "enricher"
-label = "Parse title"
-*/
-
-import { definePlugin, extractEpisode, extractSeriesTitle } from "marin-plugin-sdk";
-
-export default definePlugin({
-  enrichers: {
-    main: {
-      enrich(program) {
+export default class TitleEnricher extends Plugin {
+  onload() {
+    this.addEnricher({
+      id: "title",
+      name: "Parse title",
+      enrich: (program: ProgramInfo) => {
         if (!program.name) return null;
         const ep = extractEpisode(program.name);
-        return {
-          work: extractSeriesTitle(program.name),
-          episode: ep.episode,
-          subtitle: ep.subtitle,
-        };
+        return { work: extractSeriesTitle(program.name), episode: ep.episode, subtitle: ep.subtitle };
       },
-    },
-  },
-});
+    });
+  }
+}
 ```
 
-### Bundling with third-party npm packages
+with a `manifest.json` beside it:
 
-marin's QuickJS module loader resolves only `"marin-plugin-sdk"`. If your plugin imports other npm packages or local modules at runtime, bundle the entry into a single ES module:
-
-```sh
-esbuild src/main.ts --bundle --format=esm --outfile=main.js
+```json
+{ "id": "dev.example.title", "name": "Title", "version": "0.1.0", "minAppVersion": "0.1.0",
+  "main": "main.ts", "permissions": { "program": true } }
 ```
 
-You can either bundle `marin-plugin-sdk` into `main.js` or mark `--external:marin-plugin-sdk` so QuickJS loads the built-in copy.
+`Plugin` only exists inside marin: constructing it under Node.js throws. Bundle npm packages your plugin uses into its entry file (esbuild with `external: ["marin"]`); marin does not resolve `node_modules`.
 
-### Type-only usage
-
-If your plugin uses no runtime helpers, import types only (erased at load time):
-
-```ts
-import type { PlayerContext, PluginDefinition } from "marin-plugin-sdk";
-// or from the types subpath:
-import type { SettingsSchema } from "marin-plugin-sdk/types";
-```
+For `fetch`, timers and `AbortController` types in a project without DOM or Node types, add `"types": ["marin/globals"]` to `compilerOptions`.
 
 ## Exports
 
-- **Builders**: `definePlugin`, `defineProcessor`, `defineEnricher`, `defineSink`, `defineOverlay`, `definePanel`, `defineCommand`, `defineHook`, `defineChapterProvider`
-- **Storage cache**: `createJsonCache` (`JsonCache`)
-- **EPG / broadcast text**: `stripAribMarkers`, `foldFullwidth`, `extractSeriesTitle`, `extractEpisode`, `normalizeChannelName`, `formatJstDate`, `parseRfc3339Unix`
-- **Binary / HTTP / IPC**: `normalizeHostPath`, `bytesToBase64`, `base64ToBytes`, `buildMultipartFormData` (`MultipartPart`), `DiscordIpcOpcode`, `encodeDiscordIpcFrame`, `decodeDiscordIpcFrame` (`DecodedDiscordIpcFrame`)
-- **Host & world types** (`.` and `./types`): `PluginDefinition`, `MarinHostApi`, `PlayerContext`, `PluginContext`, `ProcessorContext`, `ProgramInfo`, `Enrichment`, `Capture`, `Frame`, `OverlayItem`, `PanelView`, `PluginEvent`, `ChapterInfo`, `SettingsSchema`, and global `marin` declarations.
+- **`Plugin`** and its spec types: `CommandSpec`, `PanelSpec`, `OverlaySpec`, `ProcessorSpec`, `EnricherSpec`, `SinkSpec`, `ChapterProviderSpec`, `Registration`, `EventRef`, `PluginEventOf`.
+- **Storage cache**: `createJsonCache` (`JsonCache`).
+- **EPG / broadcast text**: `stripAribMarkers`, `foldFullwidth`, `extractSeriesTitle`, `extractEpisode`, `normalizeChannelName`, `formatJstDate`, `parseRfc3339Unix`.
+- **Binary / IPC**: `normalizeHostPath`, `bytesToBase64`, `base64ToBytes`, `buildMultipartFormData` (`MultipartPart`), `DiscordIpcOpcode`, `encodeDiscordIpcFrame`, `decodeDiscordIpcFrame`.
+- **Host types** (also from `marin-plugin-sdk/types`): `MarinHostApi`, `PlayerContext`, `PluginContext`, `ProcessorContext`, `ProgramInfo`, `Enrichment`, `Capture`, `Frame`, `OverlayItem`, `PanelView`, `PluginEvent`, `ChapterInfo`, `SettingsSchema`, and the global `marin`.
+- **`marin-plugin-sdk/globals`**: types for `fetch`, `Headers`, `Request`, `Response`, `AbortController`, `AbortSignal` and the timer functions.
 
 ## Documentation
 
-Full plugin authoring guide, manifest schema, permissions, and CLI reference:
-https://github.com/fastsnowy/marin/blob/main/docs/plugins.md
+The plugin guide, manifest and permissions, host API and CLI: https://github.com/fastsnowy/marin/blob/main/docs/plugins.md
