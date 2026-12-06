@@ -9,7 +9,7 @@ use crate::icons::Icon;
 use crate::jst::now_ms;
 use crate::prefs;
 use crate::theme::{self, ACCENT_SOFT, BORDER, FILL_HOVER, R_MD, SMALL, TEXT, TEXT_2};
-use crate::{Marin, Origin};
+use crate::Marin;
 
 const MENU_W: f32 = 272.;
 
@@ -100,8 +100,11 @@ pub fn caption_language_label(lang: Language) -> String {
 }
 
 impl Marin {
-    fn current_program(&self) -> Option<&Program> {
-        let Origin::Mirakurun(live) = &self.origin else { return None };
+    pub fn current_program(&self) -> Option<&Program> {
+        if !self.playback.is_live() {
+            return None;
+        }
+        let live = self.live()?;
         live.guide.now_next(live.service.id, now_ms()).now
     }
 

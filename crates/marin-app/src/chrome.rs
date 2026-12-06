@@ -7,6 +7,7 @@ use std::time::Instant;
 use gpui::{
     AnyElement, Bounds, Context, Corners, FontWeight, MouseButton, Pixels, RenderImage, SharedString, Window, canvas, div, prelude::*, px,
 };
+use marin_core::chapter::ChapterKind;
 use marin_guide::Band;
 use marin_plugin_host::{StepRef, World};
 
@@ -19,9 +20,14 @@ use crate::prefs;
 use crate::record;
 use crate::theme::{self, ACCENT, BODY, BORDER, CAPTION, FILL, FILL_ACTIVE, FILL_HOVER, LIVE, R_MD, R_SM, SMALL, SURFACE, TEXT, TEXT_2, TEXT_3, TITLE, WARN};
 use crate::timeshift::{self, Goal, Timeline};
-use crate::{GuideState, Marin, Origin};
+use crate::playback::{self, PlaybackOrigin};
+use crate::{GuideState, Marin};
 
 const DRAWER_W: f32 = 310.;
+/// CM chapters on the seek bar: `WARN` at low alpha.
+const CM_SPAN: u32 = (WARN & 0xFFFFFF00) | 0x59;
+/// Chapter boundaries on the seek bar.
+const CHAPTER_TICK: u32 = 0xFFFFFFE6;
 
 impl Marin {
     /// Hover top and bottom bars, faded by `Chrome::opacity`.
@@ -139,13 +145,23 @@ impl Marin {
 
     fn render_top_bar(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let now = now_ms();
-        let (logo, title, subtitle) = match &self.origin {
-            Origin::File(path) => (
+        let (logo, title, subtitle) = match (&self.playback, self.live()) {
+            (PlaybackOrigin::File(f), _) => (
                 None,
-                path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "ファイル再生".into()),
-                String::new(),
+                f.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "ファイル再生".into()),
+                "ローカルファイル".to_owned(),
             ),
-            Origin::Mirakurun(live) => {
+            (PlaybackOrigin::Recorded(r), _) => {
+                let p = &r.program;
+                let mut sub = vec![playback::backend_label(p.backend).to_owned()];
+                sub.extend(p.channel_name.clone());
+                if p.start_at > 0 {
+                    sub.push(format!("{} {}", jst::date(p.start_at), jst::hhmm(p.start_at)));
+                }
+                (None, p.title.clone(), sub.join("  "))
+            }
+            (PlaybackOrigin::Live, None) => (None, "marin".to_owned(), String::new()),
+            (PlaybackOrigin::Live, Some(live)) => {
                 let logo = self.logos.get(live.service.id);
                 let on = live.guide.now_next(live.service.id, now);
                 let sub = match (on.now, &live.guide_state) {
@@ -214,9 +230,24 @@ impl Marin {
         let paused = self.tuned.as_ref().is_some_and(|t| t.head.player.is_paused());
         let is_live_source = self.tuned.as_ref().is_some_and(|t| t.live);
         let at_live = self.tuned.as_ref().is_none_or(|t| t.head.mode == Playback::Live);
-        let has_mirakurun = matches!(self.origin, Origin::Mirakurun(_));
+        let has_mirakurun = self.mirakurun.is_some();
+        let position = self.playback_position_ms();
+        let has_chapters = !self.playback.chapters().is_empty();
+        let has_commercials = self.playback.has_commercials();
 
-        let seek_bar = self.render_seek_bar(timeline, cx);
+        let seek_bar = match position {
+            Some((pos, duration)) => Some(self.render_recording_seek_bar(pos, duration, cx)),
+            None => self.render_seek_bar(timeline, cx),
+        };
+        let time_label = position.map(|(pos, duration)| {
+            let shown = self.scrub_fraction.map_or(pos, |f| (f64::from(f) * duration as f64) as u64);
+            div()
+                .flex_none()
+                .px(px(6.))
+                .text_size(px(CAPTION))
+                .text_color(theme::c(TEXT_2))
+                .child(format!("{} / {}", playback::clock_label(shown), playback::clock_label(duration)))
+        });
 
         let live_pill = if is_live_source {
             let label: SharedString = if at_live {
@@ -297,7 +328,31 @@ impl Marin {
                     ),
             );
 
-        let seek_step = i64::from(settings.clamped_seek_step_secs()) * timeshift::SECOND;
+        let seek_step = i64::from(settings.clamped_seek_step_secs());
+        let auto_skip_cm = settings.auto_skip_cm;
+        let cm_pill = has_commercials.then(|| {
+            div()
+                .id("cm-skip-pill")
+                .flex_none()
+                .h(px(26.))
+                .px(px(10.))
+                .rounded_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .cursor_pointer()
+                .text_size(px(CAPTION))
+                .font_weight(FontWeight::SEMIBOLD)
+                .when(auto_skip_cm, |d| d.bg(theme::c(theme::ACCENT_SOFT)).text_color(theme::c(ACCENT)))
+                .when(!auto_skip_cm, |d| d.bg(theme::c(FILL)).text_color(theme::c(TEXT_2)).hover(|d| d.bg(theme::c(FILL_HOVER)).text_color(theme::c(TEXT))))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.last_auto_skipped_cm_ms = None;
+                    prefs::edit(cx, |s| s.auto_skip_cm = !s.auto_skip_cm);
+                }))
+                .child(div().size(px(7.)).rounded_full().bg(theme::c(if auto_skip_cm { ACCENT } else { TEXT_3 })))
+                .child("CMスキップ")
+        });
         let left_controls = div()
             .flex()
             .flex_row()
@@ -306,13 +361,25 @@ impl Marin {
             .child(theme::icon_button("btn-play", if paused { Icon::Play } else { Icon::Pause }, 34.).on_click(cx.listener(|this, _, _, _| {
                 this.toggle_pause();
             })))
-            .child(theme::icon_button("btn-back10", Icon::Back, 30.).on_click(cx.listener(move |this, _, _, _| {
-                this.seek_relative(-seek_step);
+            .when(has_chapters, |d| {
+                d.child(theme::icon_button("btn-prev-chapter", Icon::ChevronsLeft, 30.).on_click(cx.listener(|this, _, _, cx| {
+                    this.jump_chapter(false, cx);
+                })))
+            })
+            .child(theme::icon_button("btn-back10", Icon::Back, 30.).on_click(cx.listener(move |this, _, _, cx| {
+                this.seek_relative(-seek_step, cx);
             })))
-            .child(theme::icon_button("btn-fwd10", Icon::Forward, 30.).on_click(cx.listener(move |this, _, _, _| {
-                this.seek_relative(seek_step);
+            .child(theme::icon_button("btn-fwd10", Icon::Forward, 30.).on_click(cx.listener(move |this, _, _, cx| {
+                this.seek_relative(seek_step, cx);
             })))
+            .when(has_chapters, |d| {
+                d.child(theme::icon_button("btn-next-chapter", Icon::ChevronsRight, 30.).on_click(cx.listener(|this, _, _, cx| {
+                    this.jump_chapter(true, cx);
+                })))
+            })
+            .children(time_label)
             .children(live_pill)
+            .children(cm_pill)
             .child(div().w(px(6.)))
             .child(theme::icon_button("btn-mute", vol_icon, 30.).on_click(cx.listener(|this, _, _, cx| {
                 this.toggle_mute(cx);
@@ -336,6 +403,7 @@ impl Marin {
                                 this.channels_open = false;
                                 this.overlay_menu_open = false;
                                 this.plugin_panel_open = false;
+                                this.program_info_open = false;
                             }
                         })),
                 )
@@ -350,16 +418,33 @@ impl Marin {
                                 this.tracks_open = false;
                                 this.overlay_menu_open = false;
                                 this.plugin_panel_open = false;
+                                this.program_info_open = false;
                             }
                         })),
                 )
-                .child(theme::icon_button("btn-guide", Icon::Guide, 32.).on_click(cx.listener(|this, _, window, _| {
-                    this.open_guide(window);
+                .child(theme::icon_button("btn-guide", Icon::Guide, 32.).on_click(cx.listener(|this, _, _, cx| {
+                    this.open_guide(cx);
                 })))
             })
+            .child(theme::icon_button("btn-library", Icon::Storage, 32.).on_click(cx.listener(|this, _, _, cx| {
+                this.open_library(cx);
+            })))
+            .child(theme::icon_button("btn-open-file", Icon::FolderOpen, 32.).on_click(cx.listener(|this, _, _, cx| {
+                this.prompt_open_file(cx);
+            })))
+            .child(
+                if self.program_info_open {
+                    theme::icon_button_in("btn-program-info", Icon::Info, 32., ACCENT).bg(theme::c(theme::ACCENT_SOFT))
+                } else {
+                    theme::icon_button("btn-program-info", Icon::Info, 32.)
+                }
+                .on_click(cx.listener(|this, _, _, _| {
+                    this.toggle_program_info();
+                })),
+            )
             .when(has_overlays_installed, |d| {
                 d.child(
-                    theme::icon_button("btn-overlays", Icon::Info, 32.)
+                    theme::icon_button("btn-overlays", Icon::Enricher, 32.)
                         .relative()
                         .when(self.overlay_menu_open, |b| b.bg(theme::c(FILL_ACTIVE)))
                         .when(any_overlay_active, |b| {
@@ -388,6 +473,7 @@ impl Marin {
                                 this.tracks_open = false;
                                 this.channels_open = false;
                                 this.overlay_menu_open = false;
+                                this.program_info_open = false;
                             }
                         })),
                 )
@@ -514,12 +600,73 @@ impl Marin {
         )
     }
 
+    /// The seek bar of a recording: its whole length, with CM chapters shaded and a tick at each
+    /// chapter boundary.
+    fn render_recording_seek_bar(&self, pos_ms: u64, duration_ms: u64, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let duration = duration_ms.max(1) as f32;
+        let frac = |ms: u64| (ms as f32 / duration).clamp(0.0, 1.0);
+        let at_frac = self.scrub_fraction.unwrap_or_else(|| frac(pos_ms));
+        let chapters = self.playback.chapters();
+        let commercials = chapters.iter().filter(|c| c.kind == ChapterKind::Commercial).map(|c| {
+            let (start, end) = (frac(c.start_ms), frac(c.end_ms.unwrap_or(duration_ms)));
+            div().absolute().top_0().bottom_0().left(gpui::relative(start)).w(gpui::relative((end - start).max(0.0))).bg(theme::c(CM_SPAN))
+        });
+        let ticks = chapters.iter().filter(|c| c.start_ms > 0 && c.start_ms < duration_ms).map(|c| {
+            div().absolute().top(px(-3.)).bottom(px(-3.)).left(gpui::relative(frac(c.start_ms))).w(px(2.)).ml(px(-1.)).rounded_full().bg(theme::c(CHAPTER_TICK))
+        });
+        let seek_bounds = self.seek_bounds.clone();
+        div()
+            .id("seek-bar")
+            .w_full()
+            .h(px(18.))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &gpui::MouseDownEvent, _, _| {
+                this.dragging_seek = true;
+                this.update_scrub_from_x(ev.position.x);
+            }))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(4.))
+                    .rounded_full()
+                    .bg(theme::c(0xFFFFFF38))
+                    .children(commercials)
+                    .child(div().absolute().top_0().bottom_0().left_0().w(gpui::relative(at_frac)).rounded_full().bg(theme::c(ACCENT)))
+                    .children(ticks)
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(-4.))
+                            .left(gpui::relative(at_frac))
+                            .ml(px(-6.))
+                            .size(px(12.))
+                            .rounded_full()
+                            .bg(theme::c(0xFFFFFFFF))
+                            .shadow(vec![theme::shadow(0x00000080, 1., 4.)]),
+                    )
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, (), _, _| {
+                                seek_bounds.set(Some(bounds));
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    ),
+            )
+    }
+
     /// Right-sliding channel panel with logos, current programme, and progress bar.
     pub fn render_channel_drawer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.channels_open {
             return None;
         }
-        let Origin::Mirakurun(live) = &self.origin else { return None };
+        let live = self.live()?;
+        let playing_live = self.playback.is_live();
         let now = now_ms();
         let band = self.channel_band;
 
@@ -542,7 +689,7 @@ impl Marin {
             .filter(|s| Band::of(s) == band)
             .enumerate()
             .map(|(i, service)| {
-                let selected = service.id == live.service.id;
+                let selected = playing_live && service.id == live.service.id;
                 let logo = self.logos.get(service.id);
                 let has_logo = logo.is_some();
                 let on = live.guide.now_next(service.id, now).now;
@@ -678,6 +825,7 @@ impl Marin {
             self.tracks_open = false;
             self.channels_open = false;
             self.plugin_panel_open = false;
+            self.program_info_open = false;
             for manifest in plugin_ui::manifests_for_world(World::Overlay, cx) {
                 let fields = manifest
                     .settings_schema

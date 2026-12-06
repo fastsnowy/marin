@@ -1,5 +1,6 @@
-//! Loads the example plugins from plugins/ (packaged by scripts/build-plugins.sh) and checks
-//! what users of the host can observe: pixels, HTTP requests, errors, merged metadata.
+//! Loads the example plugins from plugins/ (packaged by scripts/build-plugins.sh) and the
+//! test-only plugins in support/fixtures.rs, and checks what users of the host can observe:
+//! pixels, HTTP requests, errors, merged metadata, overlay items.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -12,6 +13,9 @@ use marin_core::{ColorInfo, Plane, Pts90k, VideoFrame};
 use marin_image::RgbImage;
 use marin_plugin_host::types::{Capture, CaptureMeta, Corner, ProgramInfo};
 use marin_plugin_host::{CallError, Host, HostConfig, Limits, Pipeline, PipelineConfig, StepRef};
+
+#[path = "support/fixtures.rs"]
+mod fixtures;
 
 /// The example plugins, built once per test run.
 fn built() -> &'static Path {
@@ -30,12 +34,17 @@ fn built() -> &'static Path {
     })
 }
 
-/// A fresh plugins and data folder holding the named example plugins, each `plugin.toml`
-/// passed through `edit` first.
+/// A fresh plugins and data folder holding the named plugins, each `plugin.toml` passed
+/// through `edit` first. A name in [`fixtures`] is written from there, any other is copied
+/// from the packaged plugins/.
 fn install(test: &str, plugins: &[&str], edit: impl Fn(&str, String) -> String) -> HostConfig {
     let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
     let _ = std::fs::remove_dir_all(&root);
     for name in plugins {
+        if let Some(fixture) = fixtures::by_name(name) {
+            fixture.write_with(&root.join("plugins"), |t| edit(name, t));
+            continue;
+        }
         let (from, to) = (built().join(name), root.join("plugins").join(name));
         std::fs::create_dir_all(&to).unwrap();
         for entry in std::fs::read_dir(&from).unwrap() {
@@ -76,7 +85,10 @@ fn gradient(width: u32, height: u32) -> RgbImage {
 #[test]
 fn invert_turns_every_rgb_byte_into_255_minus_it() {
     let host = load(install("invert", &["frame-filters"], |_, t| t));
-    let p = pipeline(&host, r#"processors = ["dev.marin.frame-filters/invert"]"#);
+    let p = pipeline(
+        &host,
+        r#"processors = ["dev.marin.test.frame-filters/invert"]"#,
+    );
     assert!(!p.has_yuv_processors(), "invert accepts rgb8 only");
     let before = gradient(33, 7);
     let mut image = before.clone();
@@ -107,12 +119,15 @@ fn grey_frame() -> VideoFrame {
 fn blank_rect_paints_its_rectangle_black_in_yuv_and_leaves_the_rest() {
     let config = install("blank", &["frame-filters"], |_, t| t);
     let host = load(config);
-    let id = "dev.marin.frame-filters".to_string().try_into().unwrap();
+    let id = "dev.marin.test.frame-filters"
+        .to_string()
+        .try_into()
+        .unwrap();
     host.set_settings(&id, serde_json::json!({ "rect": [8, 4, 16, 8] }))
         .unwrap();
     let p = pipeline(
         &host,
-        r#"processors = ["dev.marin.frame-filters/blank-rect"]"#,
+        r#"processors = ["dev.marin.test.frame-filters/blank-rect"]"#,
     );
     assert!(p.has_yuv_processors());
     let mut frame = grey_frame();
@@ -290,7 +305,7 @@ fn trapping_spinning_and_hogging_plugins_are_stopped_and_the_next_plugin_still_r
             "dev.marin.test.misbehave/panic",
             "dev.marin.test.misbehave/spin",
             "dev.marin.test.misbehave/hog",
-            "dev.marin.frame-filters/invert",
+            "dev.marin.test.frame-filters/invert",
         ]"#,
     );
     let before = gradient(16, 16);
@@ -336,7 +351,7 @@ fn trapping_spinning_and_hogging_plugins_are_stopped_and_the_next_plugin_still_r
 fn a_manifest_with_an_unknown_permission_does_not_load() {
     let config = install(
         "unknown-permission",
-        &["frame-filters", "episode-enricher"],
+        &["frame-filters", "episode"],
         |name, t| {
             if name == "frame-filters" {
                 t.replace("[permissions]", "[permissions]\nfilesystem = true")
@@ -354,16 +369,13 @@ fn a_manifest_with_an_unknown_permission_does_not_load() {
         errors[0]
     );
     let loaded: Vec<String> = host.manifests().map(|m| m.id.to_string()).collect();
-    assert_eq!(loaded, ["dev.marin.episode-enricher"]);
+    assert_eq!(loaded, ["dev.marin.test.episode"]);
 }
 
 #[test]
 fn the_enricher_fills_work_episode_and_tags_from_the_program_name() {
-    let host = load(install("enricher", &["episode-enricher"], |_, t| t));
-    let p = pipeline(
-        &host,
-        r#"enrichers = ["dev.marin.episode-enricher/episode"]"#,
-    );
+    let host = load(install("enricher", &["episode"], |_, t| t));
+    let p = pipeline(&host, r#"enrichers = ["dev.marin.test.episode/episode"]"#);
     let ask = |name: &str| {
         let (e, failures) = p.enrich(&ProgramInfo {
             name: Some(name.into()),
@@ -632,7 +644,10 @@ fn syobocal_enricher_matches_api_and_uses_storage_cache() {
 #[test]
 fn host_settings_reads_and_persists_plugin_settings() {
     let config = install("settings-get", &["frame-filters"], |_, t| t);
-    let id = "dev.marin.frame-filters".to_string().try_into().unwrap();
+    let id = "dev.marin.test.frame-filters"
+        .to_string()
+        .try_into()
+        .unwrap();
     let missing = "dev.marin.missing".to_string().try_into().unwrap();
 
     let host = load(config.clone());
@@ -649,16 +664,16 @@ fn host_settings_reads_and_persists_plugin_settings() {
 }
 
 #[test]
-fn program_hud_overlay_renders_program_and_elapsed_with_settings() {
-    let config = install("overlay-hud", &["program-hud"], |_, t| t);
+fn hud_overlay_renders_program_and_elapsed_with_settings() {
+    let config = install("overlay-hud", &["hud"], |_, t| t);
     let host = load(config);
-    let id = "dev.marin.program-hud".to_string().try_into().unwrap();
+    let id = "dev.marin.test.hud".to_string().try_into().unwrap();
     host.set_settings(
         &id,
         serde_json::json!({ "corner": "bottom-left", "show_elapsed": true }),
     )
     .unwrap();
-    let steps: Vec<StepRef> = vec!["dev.marin.program-hud/hud".parse().unwrap()];
+    let steps: Vec<StepRef> = vec!["dev.marin.test.hud/hud".parse().unwrap()];
     let program = ProgramInfo {
         name: Some("灯台守のマリン #7".into()),
         service: Some("マリンテレビ".into()),
@@ -675,11 +690,11 @@ fn program_hud_overlay_renders_program_and_elapsed_with_settings() {
 
 #[test]
 fn overlay_without_program_permission_receives_blanked_program_info() {
-    let config = install("overlay-no-program", &["program-hud"], |_, t| {
+    let config = install("overlay-no-program", &["hud"], |_, t| {
         t.replace("program = true", "program = false")
     });
     let host = load(config);
-    let steps: Vec<StepRef> = vec!["dev.marin.program-hud/hud".parse().unwrap()];
+    let steps: Vec<StepRef> = vec!["dev.marin.test.hud/hud".parse().unwrap()];
     let program = ProgramInfo {
         name: Some("秘密の番組".into()),
         service: Some("マリンテレビ".into()),

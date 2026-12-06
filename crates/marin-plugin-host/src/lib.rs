@@ -69,7 +69,8 @@ impl Default for Limits {
 pub struct HostConfig {
     /// Holds plugin folders (`<dir>/plugin.toml`) and standalone single-file `.js` plugins.
     pub plugins_dir: PathBuf,
-    /// `<data_dir>/<plugin id>/` holds the plugin's `settings.json` and `storage/`.
+    /// `<data_dir>/<plugin id>/` holds the plugin's `settings.json` and `storage/`, and
+    /// `source.json` when it was installed from a link (see [`install::InstallSource`]).
     pub data_dir: PathBuf,
     /// Compared with each manifest's `app_min_version`.
     pub app_version: semver::Version,

@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use gpui::{App, Div, Entity, PathPromptOptions, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, App, Div, Entity, PathPromptOptions, SharedString, div, prelude::*, px};
 
 use crate::icons::Icon;
 use crate::prefs;
@@ -41,8 +41,15 @@ impl CaptureFields {
     }
 }
 
-/// Save format, JPEG quality, output size, copy-on-save, decode range and save folder.
-pub fn capture_section(fields: &CaptureFields, cx: &App) -> Div {
+/// One capture control and the words that go with it, laid out by the hosting view.
+pub struct CaptureItem {
+    pub title: &'static str,
+    pub description: Option<&'static str>,
+    pub control: AnyElement,
+}
+
+/// Save format, JPEG quality (for JPEG), output size, copy-on-save and decode range.
+pub fn capture_items(cx: &App) -> Vec<CaptureItem> {
     let settings = prefs::get(cx);
     let format = settings.format;
     let jpeg_quality = settings.clamped_jpeg_quality();
@@ -112,32 +119,40 @@ pub fn capture_section(fields: &CaptureFields, cx: &App) -> Div {
             window_ms == ms,
         )
     }));
+    let item = |title, description, control: AnyElement| CaptureItem { title, description, control };
+    let mut items = vec![item("保存形式", None, format_control.into_any_element())];
+    if format == Format::Jpeg {
+        items.push(item("JPEG 品質", Some("50–100。数値が大きいほど高画質でファイルが大きくなります"), quality_control.into_any_element()));
+    }
+    items.push(item("出力サイズ", None, size_control.into_any_element()));
+    items.push(item("保存時にクリップボードへコピー", None, copy_control.into_any_element()));
+    items.push(item("前後デコード範囲", Some("キャプチャ画面で前後に選べるフレームの範囲"), window_control.into_any_element()));
+    items
+}
+
+/// The capture folder field with 参照 and 適用, and the folder in use under it.
+pub fn capture_dir_block(fields: &CaptureFields, cx: &App) -> Div {
     let in_use = prefs::capture_dir(cx).display().to_string();
     let in_use: SharedString = if prefs::capture_dir_overridden(cx) { format!("使用中: {in_use}（起動オプション --out）") } else { format!("使用中: {in_use}") }.into();
     let apply = fields.clone();
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(capture_dir_row(fields).child(
+            theme::button("capture-dir-apply", "適用", Some(Icon::Check), true).on_click(move |_, _, cx: &mut App| apply.apply_dir(cx)),
+        ))
+        .child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).truncate().child(in_use))
+}
 
+/// Save format, JPEG quality, output size, copy-on-save, decode range and save folder.
+pub fn capture_section(fields: &CaptureFields, cx: &App) -> Div {
     div()
         .flex()
         .flex_col()
         .gap(px(16.))
-        .child(setting_row("保存形式", format_control))
-        .when(format == Format::Jpeg, |d| d.child(setting_row("JPEG 品質 (50–100)", quality_control)))
-        .child(setting_row("出力サイズ", size_control))
-        .child(setting_row("保存時にクリップボードへコピー", copy_control))
-        .child(setting_row("前後デコード範囲", window_control))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(label("キャプチャ保存先"))
-                .child(
-                    capture_dir_row(fields).child(
-                        theme::button("capture-dir-apply", "適用", Some(Icon::Check), true).on_click(move |_, _, cx: &mut App| apply.apply_dir(cx)),
-                    ),
-                )
-                .child(div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).truncate().child(in_use)),
-        )
+        .children(capture_items(cx).into_iter().map(|i| setting_row(i.title, i.control)))
+        .child(div().flex().flex_col().gap(px(6.)).child(label("キャプチャ保存先")).child(capture_dir_block(fields, cx)))
 }
 
 /// The folder field and its 参照 button. 参照 saves the picked folder right away.

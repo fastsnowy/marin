@@ -237,6 +237,25 @@ pub fn file_name(start: Millis, service: Option<&str>, program: Option<&str>) ->
     name + ".ts"
 }
 
+/// Builds the output path for a recording. When `by_series` is true, places the file in
+/// `<dir>/<series>/`, choosing `series_hint` (e.g. enriched work), else `extract_series_title(program)`,
+/// else `service`. A series name that sanitizes to nothing leaves the file directly in `dir`.
+pub fn file_path(dir: &Path, by_series: bool, series_hint: Option<&str>, start: Millis, service: Option<&str>, program: Option<&str>) -> PathBuf {
+    let name = file_name(start, service, program);
+    let folder = by_series.then(|| series_folder(series_hint, service, program)).flatten();
+    match folder {
+        Some(folder) => dir.join(folder).join(name),
+        None => dir.join(name),
+    }
+}
+
+/// The first of `series_hint`, the programme's series title and `service` that is still a name
+/// once made safe for the file system.
+fn series_folder(series_hint: Option<&str>, service: Option<&str>, program: Option<&str>) -> Option<String> {
+    let from_program = program.map(marin_core::chapter::extract_series_title);
+    [series_hint, from_program.as_deref(), service].into_iter().flatten().map(marin_capture::sanitize).find(|s| !s.is_empty())
+}
+
 /// `~/Movies/marin` on macOS, `~/Videos/marin` elsewhere.
 pub fn default_dir() -> PathBuf {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).unwrap_or_default();
@@ -425,6 +444,42 @@ mod tests {
         let t = 1_796_474_040_000;
         assert_eq!(file_name(t, Some("NHK総合1・東京"), Some("ニュース/天気")), "2026-12-05 2134 NHK総合1・東京 ニュース_天気.ts");
         assert_eq!(file_name(t, None, Some("  ")), "2026-12-05 2134.ts");
+    }
+
+    #[test]
+    fn by_series_paths_use_the_hint_then_the_series_title_then_the_service() {
+        let t = 1_796_474_040_000;
+        let dir = Path::new("/rec");
+        let program = Some("[新]灯台守のマリン #03");
+        let service = Some("NHK総合1・東京");
+        assert_eq!(
+            file_path(dir, true, Some("灯台守のマリン（第2期）"), t, service, program),
+            dir.join("灯台守のマリン（第2期）").join("2026-12-05 2134 NHK総合1・東京 [新]灯台守のマリン #03.ts")
+        );
+        assert_eq!(file_path(dir, true, None, t, service, program), dir.join("灯台守のマリン").join("2026-12-05 2134 NHK総合1・東京 [新]灯台守のマリン #03.ts"));
+        assert_eq!(file_path(dir, true, None, t, service, None), dir.join("NHK総合1・東京").join("2026-12-05 2134 NHK総合1・東京.ts"));
+        // A blank hint is skipped rather than producing an empty folder.
+        assert_eq!(file_path(dir, true, Some("  "), t, service, None), dir.join("NHK総合1・東京").join("2026-12-05 2134 NHK総合1・東京.ts"));
+    }
+
+    #[test]
+    fn by_series_folders_are_sanitized_and_fall_back_to_the_folder_itself() {
+        let t = 1_796_474_040_000;
+        let dir = Path::new("/rec");
+        assert_eq!(file_path(dir, true, Some("作品/映画:特別編"), t, None, None), dir.join("作品_映画_特別編").join("2026-12-05 2134.ts"));
+        // Nothing usable to name a folder after: straight into `dir`.
+        assert_eq!(file_path(dir, true, Some("..."), t, None, None), dir.join("2026-12-05 2134.ts"));
+        assert_eq!(file_path(dir, true, None, t, None, None), dir.join("2026-12-05 2134.ts"));
+    }
+
+    #[test]
+    fn without_by_series_the_file_goes_straight_into_the_folder() {
+        let t = 1_796_474_040_000;
+        let dir = Path::new("/rec");
+        assert_eq!(
+            file_path(dir, false, Some("灯台守のマリン"), t, Some("局"), Some("[新]灯台守のマリン #03")),
+            dir.join(file_name(t, Some("局"), Some("[新]灯台守のマリン #03")))
+        );
     }
 
     #[test]

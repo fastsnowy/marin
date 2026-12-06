@@ -67,11 +67,8 @@ Add plugins from settings → **プラグイン**: paste a GitHub link (`owner/r
 | Plugin | Kind | What it does |
 |---|---|---|
 | `syobocal-enricher` | Enricher | Work title, episode and tags from しょぼいカレンダー |
-| `episode-enricher` | Enricher | Episode number from the program name, offline |
 | `lgd-delogo` | Processor | Removes a translucent station logo with an AviUtl `.lgd` / `.lgd2` file |
-| `frame-filters` | Processor | Sample filters: invert, black rectangle |
 | `eagle-sink` | Sink | Sends each capture to Eagle |
-| `program-hud` | Overlay | Program, station and elapsed time in a corner of the video |
 
 Writing one takes a single file and no toolchain; see [docs/plugins.md](docs/plugins.md).
 

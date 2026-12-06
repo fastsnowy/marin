@@ -1,4 +1,4 @@
-//! Non-blocking background runner and status views for enricher plugins (e.g. しょぼいカレンダー).
+//! Non-blocking background runner and status views for enricher plugins.
 //!
 //! Runs active enrichers off the UI thread whenever the current programme, active enricher list,
 //! loaded plugin host, or plugin settings generation changes, and exposes compact and detailed
@@ -202,6 +202,18 @@ impl EnrichTracker {
         }
     }
 
+    /// `render_card`, or nothing when no enricher plugin is installed: a 無効 card would only
+    /// point at a switch that does not exist.
+    pub fn render_card_if_installed(
+        &self,
+        installed: bool,
+        id_prefix: &'static str,
+        program: &ProgramInfo,
+        on_refresh: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Option<Div> {
+        installed.then(|| self.render_card(id_prefix, program, on_refresh))
+    }
+
     /// Detailed status card for the capture settings drawer and filename settings page.
     pub fn render_card(
         &self,
@@ -285,7 +297,7 @@ impl EnrichTracker {
                     div()
                         .text_size(px(CAPTION))
                         .text_color(theme::c(TEXT_3))
-                        .child("下のスイッチで番組情報プラグイン（しょぼいカレンダー等）を有効にすると、作品名・話数を自動で取得します。"),
+                        .child("番組情報プラグインを有効にすると、作品名・話数を自動で取得します。"),
                 );
             }
             EnrichStatus::Loading => {

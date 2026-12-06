@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use marin_plugin_host::{PipelineConfig, StepRef};
-use marin_source::{BaseUrl, ServiceItemId};
+use marin_source::{BaseUrl, RecorderKind, ServiceItemId};
 use serde::{Deserialize, Serialize};
 
 use crate::keymap::Command;
@@ -96,6 +96,18 @@ pub const MAX_CONTROLS_HIDE_MS: u32 = 15_000;
 pub struct Settings {
     /// The Mirakurun to watch when no source is given on the command line.
     pub mirakurun: Option<String>,
+    /// External recording server kind (EPGStation / KonomiTV / None).
+    pub recorder_kind: RecorderKind,
+    /// Base URL for the external recording server.
+    pub recorder_url: Option<String>,
+    /// Custom UI font family; `None` uses the OS default.
+    pub ui_font: Option<String>,
+    /// Custom ARIB caption font family; `None` falls back to `ui_font` or the OS default.
+    pub caption_font: Option<String>,
+    /// Automatically skip `Commercial` chapters during recorded / file playback.
+    pub auto_skip_cm: bool,
+    /// Save local recordings inside `<record_dir>/<series>/` subfolders.
+    pub record_by_series: bool,
     /// Where captures go; `None` is `~/Pictures/marin` unless `--out` says otherwise.
     pub capture_dir: Option<PathBuf>,
     /// Where recordings go; `None` is `~/Movies/marin` (macOS) or `~/Videos/marin`.
@@ -181,6 +193,12 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             mirakurun: None,
+            recorder_kind: RecorderKind::None,
+            recorder_url: None,
+            ui_font: None,
+            caption_font: None,
+            auto_skip_cm: false,
+            record_by_series: true,
             capture_dir: None,
             record_dir: None,
             record_stop_at_program_end: false,
@@ -281,6 +299,12 @@ mod tests {
         assert!(!partial.record_stop_at_program_end);
         assert_eq!(partial.seek_step_secs, DEFAULT_SEEK_STEP_SECS);
         assert_eq!(partial.controls_hide_ms, DEFAULT_CONTROLS_HIDE_MS);
+        assert_eq!(partial.recorder_kind, RecorderKind::None);
+        assert_eq!(partial.recorder_url, None);
+        assert_eq!(partial.ui_font, None);
+        assert_eq!(partial.caption_font, None);
+        assert!(!partial.auto_skip_cm);
+        assert!(partial.record_by_series);
     }
 
     #[test]

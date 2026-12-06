@@ -10,6 +10,7 @@ mod index;
 mod packet;
 mod parser;
 mod psi;
+pub mod seek;
 
 pub use index::{IndexEntry, StreamIndex, TimeAnchor};
 pub use packet::{PACKET_LEN, Packet, SYNC_BYTE};

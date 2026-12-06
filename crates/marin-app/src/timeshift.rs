@@ -89,6 +89,12 @@ pub fn resolve(buffer: &RingBuffer, goal: Goal) -> Option<(u64, i64, Playback)> 
     })
 }
 
+/// The offset of the keyframe at or before `elapsed` (else the oldest keyframe), with no snapping
+/// to the newest data: where a seek inside a recording's buffer opens.
+pub fn keyframe_at_or_before(buffer: &RingBuffer, elapsed: i64) -> Option<u64> {
+    buffer.with_index(|index| index.keyframe_at_or_before_elapsed(elapsed).map(|k| k.offset))
+}
+
 /// Resolves an `elapsed` tick inside `buffer` to a decodable capture [`Target`], clamped to frames
 /// at or after the earliest retained keyframe so decoding always has a starting keyframe.
 pub fn resolve_capture_target(buffer: &RingBuffer, target_elapsed: i64) -> Option<Target> {

@@ -22,11 +22,12 @@ pub struct HoverZones {
     pub tracks: bool,
     pub overlay_menu: bool,
     pub plugin_panel: bool,
+    pub program_info: bool,
 }
 
 impl HoverZones {
     pub fn any(&self) -> bool {
-        self.top || self.bottom || self.channels || self.tracks || self.overlay_menu || self.plugin_panel
+        self.top || self.bottom || self.channels || self.tracks || self.overlay_menu || self.plugin_panel || self.program_info
     }
 
     pub fn clear(&mut self) {

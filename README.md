@@ -67,11 +67,8 @@ marin path/to/recording.ts                    # ローカルの MPEG-TS を再�
 | プラグイン | 種別 | 内容 |
 |---|---|---|
 | `syobocal-enricher` | 番組情報 | しょぼいカレンダーから作品名・話数・タグを補完 |
-| `episode-enricher` | 番組情報 | 番組名から話数を抽出（オフライン） |
 | `lgd-delogo` | 画像処理 | AviUtl の `.lgd` / `.lgd2` で半透明の局ロゴを除去 |
-| `frame-filters` | 画像処理 | サンプルのフィルタ（反転・黒い矩形） |
 | `eagle-sink` | 送信 | キャプチャを Eagle に登録 |
-| `program-hud` | オーバーレイ | 番組名・放送局・経過時間を映像の隅に表示 |
 
 自作するならファイルを 1 つ書くだけで、ツールチェーンは要りません。[docs/plugins.md](docs/plugins.md)（英語）を参照してください。
 
