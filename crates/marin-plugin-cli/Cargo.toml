@@ -1,0 +1,20 @@
+[package]
+name = "marin-plugin-cli"
+description = "Developer CLI for marin plugins: scaffold, validate, run, pack and dev-install without the app."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "marin-plugin"
+path = "src/main.rs"
+
+[dependencies]
+marin-plugin-host = { path = "../marin-plugin-host" }
+marin-core = { path = "../marin-core" }
+marin-image = { path = "../marin-image" }
+semver = "1.0.28"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }

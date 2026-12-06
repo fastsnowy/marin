@@ -3395,6 +3395,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "marin-plugin-cli"
+version = "0.1.0"
+dependencies = [
+ "marin-core",
+ "marin-image",
+ "marin-plugin-host",
+ "semver",
+ "serde",
+ "serde_json",
+ "zip",
+]
+
+[[package]]
 name = "marin-plugin-host"
 version = "0.1.0"
 dependencies = [
