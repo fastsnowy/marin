@@ -227,6 +227,7 @@ impl SettingsWindow {
         };
         cx.notify();
         cx.spawn(async move |this, cx| {
+            let _guard = plugins::install_guard();
             let result = cx.background_executor().spawn(async move { installer.commit(*staged, &selected) }).await;
             let _ = this.update(cx, |this, cx| {
                 let state = match result {
@@ -349,6 +350,7 @@ impl SettingsWindow {
         }
         cx.notify();
         cx.spawn(async move |this, cx| {
+            let _guard = plugins::install_guard();
             let id_bg = id.clone();
             let result = cx
                 .background_executor()

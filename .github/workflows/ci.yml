@@ -262,6 +262,9 @@ jobs:
           scripts/vendor-sdk.sh
           git diff --exit-code crates/marin-plugin-host/vendor/marin.js
 
+      - name: Check CLI platform package metadata
+        run: node sdk/scripts/stage-cli.mjs --check
+
       - name: Verify npm pack
         working-directory: sdk
         run: npm pack --dry-run

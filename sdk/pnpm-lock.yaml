@@ -17,6 +17,22 @@ importers:
       typescript:
         specifier: ^5.8.0
         version: 5.9.3
+    optionalDependencies:
+      '@fastsnowy/marin-plugin-darwin-arm64':
+        specifier: 0.2.0
+        version: link:npm/darwin-arm64
+      '@fastsnowy/marin-plugin-linux-x64':
+        specifier: 0.2.0
+        version: link:npm/linux-x64
+      '@fastsnowy/marin-plugin-win32-x64':
+        specifier: 0.2.0
+        version: link:npm/win32-x64
+
+  npm/darwin-arm64: {}
+
+  npm/linux-x64: {}
+
+  npm/win32-x64: {}
 
 packages:
 
