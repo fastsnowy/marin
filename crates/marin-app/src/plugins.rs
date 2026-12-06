@@ -2,10 +2,11 @@
 //! then starts the plugins the user enabled; each registers its commands, panels, processors
 //! and so on from its `onload()`. The UI lists what running plugins registered.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
+use std::ffi::OsString;
 use std::ops::Deref;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -29,9 +30,15 @@ pub fn bump_settings_generation() {
 
 /// An app global, shared by the player and the settings window. `generation` follows
 /// [`Host::generation`], so observers of this global hear about every registration change.
+pub struct LoadedHost {
+    host: Host,
+    errors: Vec<String>,
+    snapshot: Vec<DirEntry>,
+}
+
 pub enum Plugins {
-    Loading { dir: PathBuf, rx: mpsc::Receiver<Result<(Host, Vec<String>), String>> },
-    Ready { dir: PathBuf, host: Arc<Host>, errors: Vec<String>, generation: u64 },
+    Loading { dir: PathBuf, rx: mpsc::Receiver<Result<LoadedHost, String>> },
+    Ready { dir: PathBuf, host: Arc<Host>, errors: Vec<String>, generation: u64, watch: Mutex<DevWatch> },
     Failed { dir: PathBuf, error: String },
 }
 
@@ -120,6 +127,7 @@ impl Plugins {
         let dir = config.plugins_dir.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
+            let snapshot = snapshot_plugins_dir(&config.plugins_dir);
             let loaded = Host::load(config)
                 .map(|(host, errors)| {
                     let mut errors: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
@@ -128,7 +136,7 @@ impl Plugins {
                             errors.push(format!("{id}: {e}"));
                         }
                     }
-                    (host, errors)
+                    LoadedHost { host, errors, snapshot }
                 })
                 .map_err(|e| e.to_string());
             let _ = tx.send(loaded);
@@ -153,16 +161,17 @@ impl Plugins {
 /// Takes in a finished load, and notices registration changes. Runs every frame, so it borrows
 /// the global mutably, which notifies its observers, only on a frame where something changed.
 pub fn poll(cx: &mut App) {
-    if let Plugins::Ready { host, generation, .. } = cx.global::<Plugins>() {
+    if let Plugins::Ready { dir, host, generation, watch, .. } = cx.global::<Plugins>() {
         let host = host.clone();
         let now = host.generation();
+        let should_reload = dev_watch(dir, &host, watch);
         if now != *generation {
             if let Plugins::Ready { generation, .. } = cx.global_mut::<Plugins>() {
                 *generation = now;
             }
             cx.refresh_windows();
         }
-        if dev_watch(&host) {
+        if should_reload {
             reload(cx);
         }
         return;
@@ -171,26 +180,95 @@ pub fn poll(cx: &mut App) {
     let Ok(loaded) = rx.try_recv() else { return };
     let dir = dir.clone();
     let ready = match loaded {
-        Ok((host, errors)) => {
+        Ok(LoadedHost { host, errors, snapshot }) => {
             println!("plugins: loaded {} from {} ({} failed)", host.manifests().count(), dir.display(), errors.len());
             for e in &errors {
                 eprintln!("marin: plugin: {e}");
             }
             let generation = host.generation();
-            Plugins::Ready { dir, host: Arc::new(host), errors, generation }
+            Plugins::Ready {
+                dir,
+                host: Arc::new(host),
+                errors,
+                generation,
+                watch: Mutex::new(DevWatch::with_entries(snapshot)),
+            }
         }
         Err(error) => Plugins::Failed { dir, error },
     };
     *cx.global_mut::<Plugins>() = ready;
 }
 
-/// How often linked (`marin-plugin install-dev --link`) plugins are checked for changes.
+/// How often the plugins folder and linked (`marin-plugin install-dev --link`) plugins are checked.
 const DEV_WATCH_EVERY: Duration = Duration::from_secs(1);
 
+static INSTALL_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+pub struct InstallGuard;
+
+impl Drop for InstallGuard {
+    fn drop(&mut self) {
+        INSTALL_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Pauses [`dev_watch`] while an in-app install or uninstall mutates the plugins folder.
+pub fn install_guard() -> InstallGuard {
+    INSTALL_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+    InstallGuard
+}
+
+fn install_in_flight() -> bool {
+    INSTALL_IN_FLIGHT.load(Ordering::Acquire) > 0
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DirEntry {
+    name: OsString,
+    link_target: Option<PathBuf>,
+    manifest_modified: Option<SystemTime>,
+    /// Recorded only for copied folders; linked folders keep `None` so rebuilding `main.js` inside
+    /// a linked folder triggers a single-plugin reload instead of reloading the whole host.
+    dir_modified: Option<SystemTime>,
+}
+
+fn snapshot_plugins_dir(dir: &Path) -> Vec<DirEntry> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for entry in rd.filter_map(Result::ok) {
+        let name = entry.file_name();
+        if name.as_encoded_bytes().starts_with(b".") {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let sym_meta = path.symlink_metadata().ok();
+        let is_link = sym_meta.as_ref().is_some_and(|m| m.file_type().is_symlink());
+        let link_target = is_link.then(|| std::fs::read_link(&path).ok()).flatten();
+        let dir_modified = if is_link {
+            None
+        } else {
+            sym_meta.and_then(|m| m.modified().ok())
+        };
+        let manifest_modified = path
+            .join(marin_plugin_host::MANIFEST_FILE)
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok();
+        entries.push(DirEntry { name, link_target, manifest_modified, dir_modified });
+    }
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries
+}
+
 #[derive(Default)]
-struct DevWatch {
+pub struct DevWatch {
     last_check: Option<Instant>,
-    manifests: HashMap<PluginId, Option<SystemTime>>,
+    entries: Option<Vec<DirEntry>>,
     reloading: Arc<Mutex<HashSet<PluginId>>>,
 }
 
@@ -212,31 +290,37 @@ enum DevWatchAction {
 }
 
 impl DevWatch {
-    fn poll_at<I>(&mut self, now: Instant, linked: I) -> DevWatchAction
+    fn with_entries(entries: Vec<DirEntry>) -> Self {
+        Self { last_check: None, entries: Some(entries), reloading: Default::default() }
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        self.last_check.is_none_or(|at| now.duration_since(at) >= DEV_WATCH_EVERY)
+    }
+
+    fn poll_at<I>(&mut self, now: Instant, entries: Vec<DirEntry>, linked: I) -> DevWatchAction
     where
-        I: IntoIterator<Item = (PluginId, Option<SystemTime>, bool)>,
+        I: IntoIterator<Item = (PluginId, bool)>,
     {
-        if self.last_check.is_some_and(|at| now.duration_since(at) < DEV_WATCH_EVERY) {
+        if !self.is_due(now) {
             return DevWatchAction::None;
         }
         self.last_check = Some(now);
 
-        let mut manifest_changed = false;
-        let mut changed_sources = Vec::new();
-        for (id, modified, sources_changed) in linked {
-            if self.manifests.insert(id.clone(), modified).is_some_and(|before| before != modified) {
-                manifest_changed = true;
-            }
-            if sources_changed {
-                changed_sources.push(id);
-            }
-        }
-
-        if manifest_changed {
-            self.manifests.clear();
+        let entries_changed = match &self.entries {
+            Some(before) => before != &entries,
+            None => false,
+        };
+        if entries_changed {
+            self.entries = None;
             return DevWatchAction::ReloadHost;
         }
+        self.entries = Some(entries);
 
+        let changed_sources: Vec<PluginId> = linked
+            .into_iter()
+            .filter_map(|(id, changed)| changed.then_some(id))
+            .collect();
         if changed_sources.is_empty() {
             return DevWatchAction::None;
         }
@@ -253,26 +337,31 @@ impl DevWatch {
     }
 }
 
-static DEV_WATCH: OnceLock<Mutex<DevWatch>> = OnceLock::new();
-
-/// Reloads a linked plugin, on a background thread, when one of the modules it loaded changes.
-/// Returns true when a linked plugin's manifest changed, which needs the whole host reloaded.
-fn dev_watch(host: &Arc<Host>) -> bool {
+/// Reloads a linked plugin on a background thread when one of its loaded modules changes, and
+/// returns true when plugins were added, removed, replaced or had their manifest edited.
+fn dev_watch(dir: &Path, host: &Arc<Host>, watch: &Mutex<DevWatch>) -> bool {
+    if install_in_flight() {
+        return false;
+    }
+    let now = Instant::now();
     let action = {
-        let mut state = DEV_WATCH.get_or_init(Default::default).lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = watch.lock().unwrap_or_else(PoisonError::into_inner);
+        if !state.is_due(now) {
+            return false;
+        }
+        let entries = snapshot_plugins_dir(dir);
         let linked = host.manifests().filter_map(|m| {
             let linked = m.dir.symlink_metadata().is_ok_and(|meta| meta.file_type().is_symlink());
-            if !linked {
-                return None;
-            }
-            let modified = m.dir.join(marin_plugin_host::MANIFEST_FILE).metadata().and_then(|meta| meta.modified()).ok();
-            Some((m.id.clone(), modified, host.sources_changed(&m.id)))
+            linked.then(|| (m.id.clone(), host.sources_changed(&m.id)))
         });
-        state.poll_at(Instant::now(), linked)
+        state.poll_at(now, entries, linked)
     };
     match action {
         DevWatchAction::None => false,
-        DevWatchAction::ReloadHost => true,
+        DevWatchAction::ReloadHost => {
+            println!("plugins: plugins folder changed on disk, reloading host");
+            true
+        }
         DevWatchAction::ReloadPlugins(plugins) => {
             for (id, guard) in plugins {
                 let host = host.clone();
@@ -551,22 +640,40 @@ mod tests {
         s.to_string().try_into().unwrap()
     }
 
+    fn dir_entry(
+        name: &str,
+        linked: bool,
+        manifest_modified: Option<SystemTime>,
+        dir_modified: Option<SystemTime>,
+    ) -> DirEntry {
+        DirEntry {
+            name: OsString::from(name),
+            link_target: linked.then(|| PathBuf::from(format!("/dev/{name}"))),
+            manifest_modified,
+            dir_modified,
+        }
+    }
+
     #[test]
     fn dev_watch_throttles_within_interval() {
         let mut watch = DevWatch::default();
         let t0 = Instant::now();
         let m0 = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(10));
         let id = plugin_id("alpha");
+        let entries = vec![dir_entry("alpha", true, m0, None)];
 
-        assert!(matches!(watch.poll_at(t0, [(id.clone(), m0, false)]), DevWatchAction::None));
+        assert!(matches!(
+            watch.poll_at(t0, entries.clone(), [(id.clone(), false)]),
+            DevWatchAction::None
+        ));
         // Within DEV_WATCH_EVERY, even a source change is not polled yet.
         assert!(matches!(
-            watch.poll_at(t0 + Duration::from_millis(500), [(id.clone(), m0, true)]),
+            watch.poll_at(t0 + Duration::from_millis(500), entries.clone(), [(id.clone(), true)]),
             DevWatchAction::None
         ));
         // Once DEV_WATCH_EVERY has elapsed, the source change is picked up.
         assert!(matches!(
-            watch.poll_at(t0 + DEV_WATCH_EVERY, [(id, m0, true)]),
+            watch.poll_at(t0 + DEV_WATCH_EVERY, entries, [(id, true)]),
             DevWatchAction::ReloadPlugins(_)
         ));
     }
@@ -582,23 +689,105 @@ mod tests {
 
         // Initial snapshot records manifest mtimes without triggering a reload.
         assert!(matches!(
-            watch.poll_at(t0, [(a.clone(), m0, false), (b.clone(), m0, false)]),
+            watch.poll_at(
+                t0,
+                vec![dir_entry("alpha", true, m0, None), dir_entry("beta", true, m0, None)],
+                [(a.clone(), false), (b.clone(), false)],
+            ),
             DevWatchAction::None
         ));
 
         // alpha has changed sources AND beta's manifest changed: must request full host reload
         // without spawning individual plugin reloads or marking alpha as reloading.
         assert!(matches!(
-            watch.poll_at(t0 + DEV_WATCH_EVERY, [(a.clone(), m0, true), (b.clone(), m1, false)]),
+            watch.poll_at(
+                t0 + DEV_WATCH_EVERY,
+                vec![dir_entry("alpha", true, m0, None), dir_entry("beta", true, m1, None)],
+                [(a.clone(), true), (b.clone(), false)],
+            ),
             DevWatchAction::ReloadHost
         ));
         assert!(watch.reloading.lock().unwrap().is_empty());
 
-        // Manifest map was cleared on ReloadHost, so the next snapshot re-seeds cleanly.
+        // Entries snapshot was cleared on ReloadHost, so the next snapshot re-seeds cleanly.
         assert!(matches!(
-            watch.poll_at(t0 + DEV_WATCH_EVERY * 2, [(a, m0, false), (b, m1, false)]),
+            watch.poll_at(
+                t0 + DEV_WATCH_EVERY * 2,
+                vec![dir_entry("alpha", true, m0, None), dir_entry("beta", true, m1, None)],
+                [(a, false), (b, false)],
+            ),
             DevWatchAction::None
         ));
+    }
+
+    #[test]
+    fn dev_watch_detects_added_replaced_and_removed_plugins_in_folder() {
+        let root = std::env::temp_dir().join(format!("marin-dev-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let plugins_dir = root.join("plugins");
+        let ext_src = root.join("external-plugin");
+        std::fs::create_dir_all(&ext_src).unwrap();
+        std::fs::write(ext_src.join("manifest.json"), r#"{"id":"ext"}"#).unwrap();
+        std::fs::write(ext_src.join("main.js"), "export default 1;\n").unwrap();
+
+        let t0 = Instant::now();
+        // Starts before plugins_dir even exists.
+        let mut watch = DevWatch::with_entries(snapshot_plugins_dir(&plugins_dir));
+        assert_eq!(snapshot_plugins_dir(&plugins_dir), Vec::new());
+
+        // User runs `marin-plugin install-dev --link`: plugins_dir/ext symlink appears.
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&ext_src, plugins_dir.join("ext")).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&ext_src, plugins_dir.join("ext")).unwrap();
+
+        // Hidden staging folders (starting with '.') are ignored.
+        std::fs::create_dir_all(plugins_dir.join(".marin-install-tmp")).unwrap();
+
+        // Caught on the very first poll because initial snapshot was recorded at load time.
+        assert!(matches!(
+            watch.poll_at(t0, snapshot_plugins_dir(&plugins_dir), []),
+            DevWatchAction::ReloadHost
+        ));
+
+        // After host reloads, watch is seeded with the current directory state.
+        let mut watch = DevWatch::with_entries(snapshot_plugins_dir(&plugins_dir));
+        let ext_id = plugin_id("ext");
+
+        // Editing main.js inside the linked folder does NOT trigger ReloadHost; it triggers ReloadPlugins.
+        std::fs::write(ext_src.join("main.js"), "export default 2;\n").unwrap();
+        let action = watch.poll_at(
+            t0 + DEV_WATCH_EVERY,
+            snapshot_plugins_dir(&plugins_dir),
+            [(ext_id.clone(), true)],
+        );
+        assert!(matches!(action, DevWatchAction::ReloadPlugins(ref p) if p.len() == 1 && p[0].0 == ext_id));
+        drop(action);
+
+        // Removing the linked plugin triggers ReloadHost.
+        #[cfg(unix)]
+        std::fs::remove_file(plugins_dir.join("ext")).unwrap();
+        #[cfg(windows)]
+        std::fs::remove_dir(plugins_dir.join("ext")).unwrap();
+        assert!(matches!(
+            watch.poll_at(t0 + DEV_WATCH_EVERY * 2, snapshot_plugins_dir(&plugins_dir), []),
+            DevWatchAction::ReloadHost
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_guard_tracks_in_flight_installs() {
+        assert!(!install_in_flight());
+        let g1 = install_guard();
+        assert!(install_in_flight());
+        let g2 = install_guard();
+        drop(g1);
+        assert!(install_in_flight());
+        drop(g2);
+        assert!(!install_in_flight());
     }
 
     #[test]
@@ -608,9 +797,10 @@ mod tests {
         let m0 = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(10));
         let a = plugin_id("alpha");
         let b = plugin_id("beta");
+        let entries = vec![dir_entry("alpha", true, m0, None), dir_entry("beta", true, m0, None)];
 
         let DevWatchAction::ReloadPlugins(guards) =
-            watch.poll_at(t0, [(a.clone(), m0, true), (b.clone(), m0, false)])
+            watch.poll_at(t0, entries.clone(), [(a.clone(), true), (b.clone(), false)])
         else {
             panic!("expected ReloadPlugins for alpha");
         };
@@ -618,9 +808,11 @@ mod tests {
         assert_eq!(guards[0].0, a);
 
         // While alpha's reload guard is still alive, alpha is skipped, while beta can still reload.
-        let DevWatchAction::ReloadPlugins(beta_guards) =
-            watch.poll_at(t0 + DEV_WATCH_EVERY, [(a.clone(), m0, true), (b.clone(), m0, true)])
-        else {
+        let DevWatchAction::ReloadPlugins(beta_guards) = watch.poll_at(
+            t0 + DEV_WATCH_EVERY,
+            entries.clone(),
+            [(a.clone(), true), (b.clone(), true)],
+        ) else {
             panic!("expected ReloadPlugins for beta only");
         };
         assert_eq!(beta_guards.len(), 1);
@@ -628,14 +820,18 @@ mod tests {
 
         // With both still in-flight, another poll returns None.
         assert!(matches!(
-            watch.poll_at(t0 + DEV_WATCH_EVERY * 2, [(a.clone(), m0, true), (b.clone(), m0, true)]),
+            watch.poll_at(
+                t0 + DEV_WATCH_EVERY * 2,
+                entries.clone(),
+                [(a.clone(), true), (b.clone(), true)],
+            ),
             DevWatchAction::None
         ));
 
         // Dropping alpha's guard allows alpha to reload again on the next poll.
         drop(guards);
         let DevWatchAction::ReloadPlugins(alpha_again) =
-            watch.poll_at(t0 + DEV_WATCH_EVERY * 3, [(a.clone(), m0, true), (b, m0, true)])
+            watch.poll_at(t0 + DEV_WATCH_EVERY * 3, entries, [(a.clone(), true), (b, true)])
         else {
             panic!("expected ReloadPlugins for alpha after guard dropped");
         };
