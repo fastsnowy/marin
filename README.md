@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/howamun-day/marin/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/howamun-day/marin/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
-  <a href="https://github.com/howamun-day/marin/releases"><img src="https://img.shields.io/github/v/release/howamun-day/marin?style=flat-square" alt="Release"></a>
+  <a href="https://github.com/fastsnowy/marin/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/fastsnowy/marin/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
+  <a href="https://github.com/fastsnowy/marin/releases"><img src="https://img.shields.io/github/v/release/fastsnowy/marin?style=flat-square" alt="Release"></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows-555555?style=flat-square" alt="macOS | Windows">
   <img src="https://img.shields.io/badge/Rust-1.100-000000?style=flat-square&logo=rust&logoColor=white" alt="Rust 1.100">
   <img src="https://img.shields.io/badge/UI-GPUI-084CCF?style=flat-square" alt="GPUI">
@@ -54,11 +54,11 @@
 
 ## クイックスタート
 
-1. [Releases](https://github.com/howamun-day/marin/releases) からパッケージをダウンロードします。
+1. [Releases](https://github.com/fastsnowy/marin/releases) からパッケージをダウンロードします。
    - **macOS:** `marin-v<version>-macos-arm64.dmg` を開き、`marin.app` を `Applications` にドラッグ
    - **Windows:** `marin-v<version>-windows-x86_64.zip` を展開し、`marin.exe` を起動
 2. 歯車アイコンから設定を開き、**接続・録画サーバー** に Mirakurun の URL（例: `http://192.168.1.10:40772`）を入れ、「接続テスト＆適用」を押します。EPGStation / KonomiTV も同じページで設定します。
-3. 必要なら **プラグイン** の URL 欄に `https://github.com/howamun-day/marin/releases` を貼り、「GitHub から追加」で同梱プラグインを入れます。
+3. 必要なら **プラグイン** の URL 欄に `https://github.com/fastsnowy/marin/releases` を貼り、「GitHub から追加」で同梱プラグインを入れます。
 
 > [!WARNING]
 > macOS 版は Ad-hoc 署名のみで、公証を受けていません。Gatekeeper に止められたら、右クリック →「開く」か、次を実行します。

@@ -25,7 +25,7 @@ cp "$root/crates/marin-app/assets/icons/LICENSE" "$dest/lucide/LICENSE"
 cp "$root/crates/marin-plugin-host/vendor/licenses/"*.txt "$dest/sucrase/"
 
 cat > "$dest/README.txt" <<'EOF'
-marin is licensed under the MIT License (LICENSE). Source: https://github.com/howamun-day/marin
+marin is licensed under the MIT License (LICENSE). Source: https://github.com/fastsnowy/marin
 
 This package also contains:
 
