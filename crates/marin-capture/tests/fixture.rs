@@ -424,8 +424,10 @@ fn open_preview_session_immediate_does_not_sleep_at_live_edge_and_supports_cance
         read_before: len,
     };
 
-    // With a 3 s window, `open_preview_session` would sleep up to 6 s in `wait_for_window`.
-    // `open_preview_session_immediate` must decode what is already buffered right away.
+    // With a 3 s window, `open_preview_session` would sleep up to 6 s in `wait_for_window`
+    // before decoding even starts. `open_preview_session_immediate` must decode what is already
+    // buffered right away (debug bwdif decode under parallel CI load can take ~2-3 s, still
+    // well below the 6 s sleep floor).
     let started = Instant::now();
     let session = open_preview_session_immediate(
         &buf,
@@ -435,7 +437,7 @@ fn open_preview_session_immediate_does_not_sleep_at_live_edge_and_supports_cance
     )
     .expect("immediate session near live edge should succeed");
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < Duration::from_secs(5),
         "immediate session waited too long at live edge: {:?}",
         started.elapsed()
     );
