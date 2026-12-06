@@ -111,14 +111,13 @@ pub struct SettingsWindow {
     record_dir_field: Entity<SearchField>,
     template_field: Entity<SearchField>,
     connection: Probe,
-    /// The recorder kind picked in the segmented control; saved only once its server answers,
-    /// except なし, which is saved right away.
-    recorder_choice: RecorderKind,
-    recorder_field: Entity<SearchField>,
-    recorder_probe: Probe,
+    epgstation: ServerForm,
+    konomitv: ServerForm,
     capture: CaptureFields,
     /// Installed font families, read from the OS the first time the 外観 page is drawn.
     fonts: Option<Vec<SharedString>>,
+    /// The OS default caption font that is installed, worked out with `fonts`.
+    default_caption: Option<String>,
     font_picker: Option<FontTarget>,
     font_search: Entity<SearchField>,
     /// When set, the next key-down in the settings window becomes a binding for this target.
@@ -149,7 +148,19 @@ const TIMESHIFT_PRESETS: &[(u32, &str)] = &[
 
 const SEEK_STEP_PRESETS: &[(u32, &str)] = &[(5, "5秒"), (10, "10秒"), (15, "15秒"), (30, "30秒"), (60, "60秒")];
 const CONTROLS_HIDE_PRESETS: &[(u32, &str)] = &[(1500, "1.5秒"), (2500, "2.5秒"), (5000, "5秒"), (10000, "10秒")];
-const RECORDER_CHOICES: [RecorderKind; 3] = [RecorderKind::None, RecorderKind::EpgStation, RecorderKind::KonomiTv];
+/// The URL field of one recording server and its last connection test. A URL is saved only once
+/// its server answers.
+struct ServerForm {
+    field: Entity<SearchField>,
+    probe: Probe,
+}
+
+impl ServerForm {
+    fn new(kind: RecorderKind, saved: Option<&str>, cx: &mut App) -> Self {
+        let saved = saved.unwrap_or_default().to_owned();
+        ServerForm { field: cx.new(|cx| SearchField::with_initial(saved, recorder_placeholder(kind), cx)), probe: Probe::Idle }
+    }
+}
 
 const TEMPLATE_CHIPS: &[(&str, &str)] = &[
     ("{title}", "タイトル"),
@@ -211,13 +222,14 @@ impl SettingsWindow {
         let buffer_dir = settings.buffer_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
         let record_dir = settings.record_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
         let template_initial = settings.file_name_template.clone();
-        let recorder_choice = settings.recorder_kind;
-        let recorder_url = settings.recorder_url.clone().unwrap_or_default();
+        let epgstation_url = settings.effective_epgstation_url().map(str::to_owned);
+        let konomitv_url = settings.effective_konomitv_url().map(str::to_owned);
         let mirakurun_field = cx.new(|cx| SearchField::with_initial(mirakurun, "http://localhost:40772", cx));
         let buffer_dir_field = cx.new(|cx| SearchField::with_initial(buffer_dir, std::env::temp_dir().display().to_string(), cx));
         let record_dir_field = cx.new(|cx| SearchField::with_initial(record_dir, record::default_dir().display().to_string(), cx));
         let template_field = cx.new(|cx| SearchField::with_initial(template_initial, DEFAULT_TEMPLATE, cx));
-        let recorder_field = cx.new(|cx| SearchField::with_initial(recorder_url, recorder_placeholder(recorder_choice), cx));
+        let epgstation = ServerForm::new(RecorderKind::EpgStation, epgstation_url.as_deref(), cx);
+        let konomitv = ServerForm::new(RecorderKind::KonomiTv, konomitv_url.as_deref(), cx);
         let font_search = cx.new(|cx| SearchField::with_initial(String::new(), "フォント名で絞り込み", cx));
         let template_obs = cx.observe(&template_field, |_, field, cx| {
             let raw = field.read(cx).query().to_owned();
@@ -249,11 +261,11 @@ impl SettingsWindow {
             record_dir_field,
             template_field,
             connection: Probe::Idle,
-            recorder_choice,
-            recorder_field,
-            recorder_probe: Probe::Idle,
+            epgstation,
+            konomitv,
             capture: CaptureFields::new(cx),
             fonts: None,
+            default_caption: prefs::DEFAULT_CAPTION_FONT.map(str::to_owned),
             font_picker: None,
             font_search,
             recording: None,
@@ -376,60 +388,57 @@ impl SettingsWindow {
         .detach();
     }
 
-    /// Picks the recorder kind. なし is saved at once; a server kind waits for 接続テスト＆適用.
-    fn select_recorder_kind(&mut self, kind: RecorderKind, cx: &mut Context<Self>) {
-        if self.recorder_choice == kind {
-            return;
+    fn server_mut(&mut self, kind: RecorderKind) -> &mut ServerForm {
+        match kind {
+            RecorderKind::KonomiTv => &mut self.konomitv,
+            _ => &mut self.epgstation,
         }
-        self.recorder_choice = kind;
-        self.recorder_probe = Probe::Idle;
-        let text = self.recorder_field.read(cx).query().to_owned();
-        self.recorder_field = cx.new(|cx| SearchField::with_initial(text, recorder_placeholder(kind), cx));
-        if kind == RecorderKind::None {
-            prefs::edit(cx, |s| s.recorder_kind = RecorderKind::None);
-        }
-        cx.notify();
     }
 
-    /// Asks the recorder for its version off the UI thread and saves the kind and URL once it
-    /// answers.
-    fn apply_recorder(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.recorder_probe, Probe::Running) {
+    /// Asks the server for its version off the UI thread and saves its URL once it answers.
+    fn apply_server(&mut self, kind: RecorderKind, cx: &mut Context<Self>) {
+        let form = self.server_mut(kind);
+        if matches!(form.probe, Probe::Running) {
             return;
         }
-        let kind = self.recorder_choice;
-        let url = self.recorder_field.read(cx).query().trim().to_owned();
+        let url = form.field.read(cx).query().trim().to_owned();
+        let form = self.server_mut(kind);
         if url.is_empty() {
-            self.recorder_probe = Probe::Done(Err("URL を入力してください".into()));
+            form.probe = Probe::Done(Err("URL を入力してください".into()));
             return;
         }
         let client = match RecorderClient::new(kind, &url) {
             Ok(client) => client,
             Err(e) => {
-                self.recorder_probe = Probe::Done(Err(format!("URLが不正です: {e}")));
+                form.probe = Probe::Done(Err(format!("URLが不正です: {e}")));
                 return;
             }
         };
-        self.recorder_probe = Probe::Running;
+        form.probe = Probe::Running;
         cx.notify();
         let probe = cx.background_executor().spawn(async move { crate::tokio_runtime().block_on(client.probe()) });
         cx.spawn(async move |this, cx| {
             let result = probe.await;
             let _ = this.update(cx, |this, cx| {
-                this.recorder_probe = Probe::Done(match result {
+                let probe = match result {
                     Ok(info) => {
-                        prefs::edit(cx, |s| {
-                            s.recorder_kind = kind;
-                            s.recorder_url = Some(url);
-                        });
+                        prefs::edit(cx, |s| set_server_url(s, kind, Some(url)));
                         Ok(recorder_connected_label(&info))
                     }
                     Err(e) => Err(format!("接続エラー: {e}")),
-                });
+                };
+                this.server_mut(kind).probe = Probe::Done(probe);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Forgets the server's URL; the field keeps the text so it can be applied again.
+    fn clear_server(&mut self, kind: RecorderKind, cx: &mut Context<Self>) {
+        prefs::edit(cx, |s| set_server_url(s, kind, None));
+        self.server_mut(kind).probe = Probe::Done(Ok(format!("{} の設定を解除しました", recorder_name(kind))));
+        cx.notify();
     }
 
     fn toggle_font_picker(&mut self, target: FontTarget, window: &mut Window, cx: &mut Context<Self>) {
@@ -485,15 +494,18 @@ impl SettingsWindow {
         let settings = prefs::get(cx);
         let ui_font = settings.ui_font.clone().filter(|f| !f.trim().is_empty());
         let caption_font = settings.caption_font.clone().filter(|f| !f.trim().is_empty());
-        let effective_caption: Option<SharedString> = prefs::effective_caption_font(settings).map(|f| SharedString::from(f.to_owned()));
-        let preview_note: SharedString = match (&caption_font, &ui_font) {
-            (Some(f), _) => format!("字幕フォント: {f}"),
-            (None, Some(f)) => format!("UI フォント（{f}）を使用"),
-            (None, None) => "システム標準のフォントを使用".to_owned(),
+        let default_caption = self.default_caption.as_deref();
+        let effective_caption: Option<SharedString> =
+            caption_font.as_deref().or(default_caption).or_else(|| prefs::effective_caption_font(settings)).map(|f| SharedString::from(f.to_owned()));
+        let preview_note: SharedString = match (&caption_font, default_caption, &ui_font) {
+            (Some(f), _, _) => format!("字幕フォント: {f}"),
+            (None, Some(f), _) => format!("OS 標準の字幕フォント（{f}）を使用"),
+            (None, None, Some(f)) => format!("UI フォント（{f}）を使用"),
+            (None, None, None) => "システム標準のフォントを使用".to_owned(),
         }
         .into();
         let ui_label: SharedString = ui_font.clone().unwrap_or_else(|| "システム標準".into()).into();
-        let caption_label: SharedString = caption_font.clone().unwrap_or_else(|| "UI フォントと同じ".into()).into();
+        let caption_label: SharedString = caption_font.clone().unwrap_or_else(|| default_caption_button_label(default_caption)).into();
         div()
             .flex()
             .flex_col()
@@ -555,7 +567,7 @@ impl SettingsWindow {
             .collect();
         let reset_label = match target {
             FontTarget::Ui => "システム標準に戻す",
-            FontTarget::Caption => "UI フォントに合わせる",
+            FontTarget::Caption => "OS標準に戻す",
         };
         let count: SharedString = match total {
             0 if fonts.is_empty() => "フォントの一覧を取得できませんでした".into(),
@@ -594,17 +606,7 @@ impl SettingsWindow {
     fn render_connection(&self, cx: &mut Context<Self>) -> Div {
         let running = matches!(self.connection, Probe::Running);
         let settings = prefs::get(cx);
-        let saved_recorder: Option<SharedString> = (settings.recorder_kind != RecorderKind::None)
-            .then(|| settings.recorder_url.as_deref().map(|url| format!("保存済み: {} {url}", recorder_name(settings.recorder_kind)).into()))
-            .flatten();
-        let choice = self.recorder_choice;
-        let recorder_running = matches!(self.recorder_probe, Probe::Running);
-        let kind_control = theme::segmented(RECORDER_CHOICES.map(|kind| {
-            (
-                div().id(("recorder-kind", kind as usize)).on_click(cx.listener(move |this, _, _, cx| this.select_recorder_kind(kind, cx))).child(recorder_name(kind)),
-                choice == kind,
-            )
-        }));
+        let both = settings.effective_epgstation_url().is_some() && settings.effective_konomitv_url().is_some();
         div()
             .flex()
             .flex_col()
@@ -625,27 +627,71 @@ impl SettingsWindow {
                     )
                     .children(prefs_ui::probe_note(&self.connection)),
             ))
-            .child(theme::setting_group_heading("外部録画サーバー（EPGStation / KonomiTV）"))
-            .child(theme::setting_item("種類", Some("録画番組の一覧と予約に使うサーバー"), kind_control))
-            .when(choice != RecorderKind::None, |d| {
-                d.child(theme::setting_block(
-                    "サーバー URL",
-                    Some(format!("接続に成功すると {} の設定として保存します", recorder_name(choice))),
+            .child(theme::setting_group_heading("録画サーバー"))
+            .child(self.render_server(RecorderKind::EpgStation, "番組表からの録画予約と録画一覧の取得に使用します", cx))
+            .child(self.render_server(RecorderKind::KonomiTv, "録画一覧の再生と CM チャプター情報の取得に使用します", cx))
+            .when(both, |d| {
+                d.child(
+                    div()
+                        .mt(px(4.))
+                        .p(px(10.))
+                        .rounded(px(R_MD))
+                        .bg(theme::c(ACCENT_SOFT))
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(8.))
+                        .text_size(px(SMALL))
+                        .text_color(theme::c(TEXT))
+                        .child(theme::icon(Icon::Network, 13., ACCENT))
+                        .child(div().flex_1().min_w_0().child(BOTH_SERVERS_NOTE)),
+                )
+            })
+    }
+
+    /// One recording server: its URL, 接続テスト＆適用, and 解除 while it is set up.
+    fn render_server(&self, kind: RecorderKind, description: &'static str, cx: &mut Context<Self>) -> Div {
+        let settings = prefs::get(cx);
+        let saved = match kind {
+            RecorderKind::KonomiTv => settings.effective_konomitv_url(),
+            _ => settings.effective_epgstation_url(),
+        }
+        .map(|url| SharedString::from(format!("保存済み: {url}")));
+        let form = match kind {
+            RecorderKind::KonomiTv => &self.konomitv,
+            _ => &self.epgstation,
+        };
+        let running = matches!(form.probe, Probe::Running);
+        let configured = saved.is_some();
+        theme::setting_block(
+            recorder_name(kind),
+            Some(description),
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
                     div()
                         .flex()
-                        .flex_col()
+                        .flex_row()
+                        .items_center()
                         .gap(px(8.))
+                        .child(div().flex_1().min_w_0().child(form.field.clone()))
                         .child(
-                            div().flex().flex_row().items_center().gap(px(8.)).child(div().flex_1().min_w_0().child(self.recorder_field.clone())).child(
-                                theme::button("settings-recorder-apply", "接続テスト＆適用", Some(Icon::Check), true)
-                                    .when(recorder_running, |d| d.opacity(0.5))
-                                    .on_click(cx.listener(|this, _, _, cx| this.apply_recorder(cx))),
-                            ),
+                            theme::button(("settings-recorder-apply", kind as usize), "接続テスト＆適用", Some(Icon::Check), true)
+                                .when(running, |d| d.opacity(0.5))
+                                .on_click(cx.listener(move |this, _, _, cx| this.apply_server(kind, cx))),
                         )
-                        .children(prefs_ui::probe_note(&self.recorder_probe))
-                        .children(saved_recorder.map(|t| div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).truncate().child(t))),
-                ))
-            })
+                        .when(configured, |d| {
+                            d.child(
+                                theme::button(("settings-recorder-clear", kind as usize), "解除", Some(Icon::Close), false)
+                                    .on_click(cx.listener(move |this, _, _, cx| this.clear_server(kind, cx))),
+                            )
+                        }),
+                )
+                .children(prefs_ui::probe_note(&form.probe))
+                .children(saved.map(|t| div().text_size(px(CAPTION)).text_color(theme::c(TEXT_3)).truncate().child(t))),
+        )
     }
 
     fn apply_buffer_dir(&self, cx: &mut App) {
@@ -1210,7 +1256,9 @@ impl SettingsWindow {
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.fonts.is_none() && self.page == Page::Core(Category::Appearance) {
-            self.fonts = Some(installed_font_names(window.text_system().all_font_names()));
+            let names = window.text_system().all_font_names();
+            self.default_caption = default_caption_font(&names);
+            self.fonts = Some(installed_font_names(names));
         }
         if self.page == Page::Core(Category::FileName) {
             let program = self.current_program_info(cx);
@@ -1761,6 +1809,32 @@ fn filter_fonts<'a>(fonts: &'a [SharedString], query: &str) -> Vec<&'a SharedStr
         .collect()
 }
 
+const BOTH_SERVERS_NOTE: &str = "両方接続中: 録画予約は EPGStation、録画一覧とチャプター取得は KonomiTV を優先します（ライブラリで切替可能）。";
+
+/// Saves (or with `None`, forgets) a server's URL. The single-server setting of older versions
+/// is cleared when it named the same kind, so it cannot bring a removed server back.
+fn set_server_url(s: &mut Settings, kind: RecorderKind, url: Option<String>) {
+    match kind {
+        RecorderKind::EpgStation => s.epgstation_url = url,
+        RecorderKind::KonomiTv => s.konomitv_url = url,
+        RecorderKind::None => return,
+    }
+    if s.recorder_kind == kind {
+        s.recorder_kind = RecorderKind::None;
+        s.recorder_url = None;
+    }
+}
+
+/// The OS default caption font among `installed`, else the platform's own name for it.
+fn default_caption_font(installed: &[String]) -> Option<String> {
+    prefs::resolve_default_caption_font(installed).map(str::to_owned)
+}
+
+/// `標準 (Hiragino Maru Gothic ProN)`: the caption font button while no font is picked.
+fn default_caption_button_label(resolved: Option<&str>) -> String {
+    format!("標準 ({})", resolved.unwrap_or_else(|| prefs::default_caption_font_label()))
+}
+
 fn recorder_name(kind: RecorderKind) -> &'static str {
     match kind {
         RecorderKind::None => "なし",
@@ -1886,6 +1960,44 @@ mod tests {
         assert_eq!(update_status_text(Some(&Err("HTTP 404".into())), "0.1.0", true), "確認できませんでした: HTTP 404");
         assert_eq!(update_status_text(None, "0.1.0", true), "未確認");
         assert_eq!(update_status_text(None, "0.1.0", false), "GitHub からインストールしたプラグインのみ確認できます");
+    }
+
+    #[test]
+    fn the_caption_font_button_names_the_os_default_font() {
+        let label = default_caption_button_label(None);
+        assert_eq!(label, format!("標準 ({})", prefs::default_caption_font_label()));
+        if cfg!(windows) {
+            assert_eq!(label, "標準 (Windows TV 丸ゴシック)");
+        } else if cfg!(target_os = "macos") {
+            assert_eq!(label, "標準 (Hiragino Maru Gothic ProN)");
+        }
+        assert_eq!(default_caption_button_label(Some("Hiragino Sans")), "標準 (Hiragino Sans)");
+    }
+
+    #[test]
+    fn the_default_caption_font_is_the_first_installed_candidate() {
+        let first = prefs::DEFAULT_CAPTION_FONT_CANDIDATES[0];
+        let second = prefs::DEFAULT_CAPTION_FONT_CANDIDATES[1];
+        // Installed names are matched ignoring case and returned as installed.
+        let installed = vec!["Arial".to_owned(), second.to_lowercase(), first.to_owned()];
+        assert_eq!(default_caption_font(&installed).as_deref(), Some(first));
+        assert_eq!(default_caption_font(&installed[..2]), Some(second.to_lowercase()));
+        // With no candidate installed, the platform's name is still used.
+        assert_eq!(default_caption_font(&["Arial".to_owned()]).as_deref(), prefs::DEFAULT_CAPTION_FONT);
+    }
+
+    #[test]
+    fn a_server_url_is_saved_on_its_own_and_clears_the_old_single_setting() {
+        let legacy = Settings { recorder_kind: RecorderKind::EpgStation, recorder_url: Some("http://old:8888".into()), ..Settings::default() };
+        let mut s = legacy.clone();
+        set_server_url(&mut s, RecorderKind::KonomiTv, Some("http://konomi:7000".into()));
+        assert_eq!((s.effective_konomitv_url(), s.effective_epgstation_url()), (Some("http://konomi:7000"), Some("http://old:8888")));
+        set_server_url(&mut s, RecorderKind::EpgStation, Some("http://epg:8888".into()));
+        assert_eq!((s.recorder_kind, s.recorder_url.as_deref(), s.effective_epgstation_url()), (RecorderKind::None, None, Some("http://epg:8888")));
+
+        let mut s = legacy;
+        set_server_url(&mut s, RecorderKind::EpgStation, None);
+        assert_eq!((s.effective_epgstation_url(), s.recorder_kind), (None, RecorderKind::None));
     }
 
     #[test]

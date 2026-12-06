@@ -22,7 +22,7 @@ use gpui::{
     WindowOptions, div, point, prelude::*, px, rgb, size,
 };
 use marin_guide::{Band, Filter, Genre, Guide, Millis, Preset};
-use marin_source::{Program, ProgramId, RecorderClient, RecorderKind, Reservation, Service};
+use marin_source::{Program, ProgramId, RecorderClient, Reservation, Service};
 
 use crate::chrome::logo_box;
 use crate::icons::Icon;
@@ -260,8 +260,8 @@ struct Note {
 }
 
 struct Recorder {
-    /// The recorder settings `client` was built from, to notice when they change.
-    key: Option<(RecorderKind, Option<String>)>,
+    /// The EPGStation and KonomiTV URLs `client` was built from, to notice when they change.
+    key: Option<(Option<String>, Option<String>)>,
     /// `None` when no recorder is set up, or its URL is not valid.
     client: Option<RecorderClient>,
     reserves: ReserveIndex,
@@ -503,16 +503,17 @@ impl GuideWindow {
     }
 
     /// Follows the recorder settings: a new server clears what the old one reported and fetches
-    /// its reservations; no server clears everything.
+    /// its reservations; no server clears everything. Reservations go to EPGStation when it is
+    /// set up, else to KonomiTV.
     fn sync_recorder(&mut self, cx: &App) {
         let s = prefs::get(cx);
-        let key = (s.recorder_kind, s.recorder_url.clone());
+        let key = (s.effective_epgstation_url().map(str::to_owned), s.effective_konomitv_url().map(str::to_owned));
         if self.recorder.key.as_ref() == Some(&key) {
             return;
         }
         let r = &mut self.recorder;
         r.key = Some(key);
-        r.client = prefs::recorder_client(cx);
+        r.client = prefs::reservation_client(cx);
         r.generation += 1;
         r.reserves = ReserveIndex::default();
         r.busy = None;

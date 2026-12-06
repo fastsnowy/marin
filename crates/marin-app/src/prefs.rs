@@ -52,7 +52,6 @@ pub fn konomitv_client(cx: &App) -> Option<RecorderClient> {
 
 /// Preferred client for recording reservations: EPGStation first (native Mirakurun support),
 /// falling back to KonomiTV (EDCB backend).
-#[allow(dead_code)] // wired in Wave 1 UI workers
 pub fn reservation_client(cx: &App) -> Option<RecorderClient> {
     epgstation_client(cx).or_else(|| konomitv_client(cx))
 }
@@ -82,13 +81,11 @@ pub const DEFAULT_CAPTION_FONT: Option<&str> = if cfg!(windows) {
 };
 
 /// Human-readable label for the OS default caption font shown in Settings.
-#[allow(dead_code)] // wired in Wave 1 UI workers
 pub fn default_caption_font_label() -> &'static str {
     DEFAULT_CAPTION_FONT.unwrap_or("システム標準")
 }
 
 /// Resolves the best available default caption font from a list of installed font family names.
-#[allow(dead_code)] // wired in Wave 1 UI workers
 pub fn resolve_default_caption_font(installed: &[String]) -> Option<&str> {
     for candidate in DEFAULT_CAPTION_FONT_CANDIDATES {
         if let Some(hit) = installed.iter().find(|f| f.eq_ignore_ascii_case(candidate)) {
