@@ -1,7 +1,7 @@
 {
   "name": "marin-plugin-sdk",
   "version": "0.2.0",
-  "description": "Types, the Plugin class and runtime helpers for marin plugins.",
+  "description": "Types, the Plugin class, runtime helpers, and the marin-plugin CLI for marin plugins.",
   "license": "MIT",
   "type": "module",
   "sideEffects": false,
@@ -19,7 +19,12 @@
       "types": "./globals.d.ts"
     }
   },
+  "bin": {
+    "marin-plugin": "./bin/marin-plugin.mjs",
+    "marin-plugin-sdk": "./bin/marin-plugin.mjs"
+  },
   "files": [
+    "bin",
     "dist",
     "globals.d.ts",
     "README.md",
@@ -55,6 +60,11 @@
     "lint": "biome check .",
     "test": "node --test --experimental-strip-types src/*.test.ts",
     "prepack": "pnpm run build"
+  },
+  "optionalDependencies": {
+    "@fastsnowy/marin-plugin-darwin-arm64": "0.2.0",
+    "@fastsnowy/marin-plugin-linux-x64": "0.2.0",
+    "@fastsnowy/marin-plugin-win32-x64": "0.2.0"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.0.0",
