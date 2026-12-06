@@ -257,6 +257,29 @@ fn the_esbuild_template_is_an_npm_project_that_loads_its_built_entry() {
         pkg["devDependencies"]["marin"],
         "npm:marin-plugin-sdk@^0.2.0"
     );
+    let scripts = &pkg["scripts"];
+    assert_eq!(scripts["dev"], "node esbuild.config.mjs");
+    assert_eq!(
+        scripts["build"],
+        "tsc --noEmit && node esbuild.config.mjs production"
+    );
+    assert_eq!(
+        scripts["validate"],
+        "tsc --noEmit && node esbuild.config.mjs production && marin-plugin validate ."
+    );
+    assert_eq!(
+        scripts["install-dev"],
+        "tsc --noEmit && node esbuild.config.mjs production && marin-plugin install-dev . --link"
+    );
+    assert_eq!(
+        scripts["pack"],
+        "tsc --noEmit && node esbuild.config.mjs production && marin-plugin pack ."
+    );
+    let readme = std::fs::read_to_string(p.join("README.md")).unwrap();
+    assert!(
+        readme.contains("npm run install-dev") && readme.contains("npx marin-plugin run"),
+        "{readme}"
+    );
     let config = std::fs::read_to_string(p.join("esbuild.config.mjs")).unwrap();
     assert!(config.contains(r#"external: ["marin"]"#), "{config}");
     // Before `npm run build` there is no main.js.
@@ -665,6 +688,12 @@ fn install_dev_replaces_by_id_keeps_plugin_data_and_can_link() {
     assert!(out.contains("replaced"), "{out}");
     assert!(!old.exists(), "the old copy is gone");
     assert!(plugins.join("dev.t.inst/src/format.ts").is_file());
+    let leftovers: Vec<_> = std::fs::read_dir(&plugins)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with('.'))
+        .collect();
+    assert!(leftovers.is_empty(), "no staging leftovers: {leftovers:?}");
     assert_eq!(
         std::fs::read_to_string(data.join("settings.json")).unwrap(),
         r#"{"greeting":"kept"}"#

@@ -21,7 +21,7 @@ marin-plugin install-dev <path> [--link] [--dir <plugins-dir>]
 
 Validates a plugin folder or .zip, then copies it into marin's plugins folder. An installed
 plugin with the same id is replaced; its settings and storage in plugin-data/<id>/ are kept.
-Reload plugins in marin (設定 → プラグイン → 再読み込み) to pick it up, then turn it on.
+marin picks up the installed plugin automatically; turn it on in 設定 → プラグイン.
 
 Options:
   --link               Link the folder instead of copying it (folders only). marin watches a
@@ -84,7 +84,7 @@ pub fn install(
     ));
     let mut done = Vec::new();
     // `check` and `sources` find the plugins in the same order.
-    for (report, src) in reports.iter().zip(&found) {
+    for (i, (report, src)) in reports.iter().zip(&found).enumerate() {
         let target = dir.join(&report.id);
         let old = installer.installed().remove(&report.id).map(|i| i.path);
         let is_link = target
@@ -97,14 +97,31 @@ pub fn install(
                 report.id
             ));
         }
-        if let Some(old) = &old {
-            remove(old)?;
-        }
         if link {
+            if let Some(old) = &old {
+                remove(old)?;
+            }
             symlink_dir(src, &target)
                 .map_err(|e| format!("linking {} → {}: {e}", target.display(), src.display()))?;
         } else {
-            copy_tree(src, &target)?;
+            // Stage under a dot-folder first so a running app watching `dir` never sees a
+            // half-copied plugin folder.
+            let stage = dir.join(format!(".marin-install-{}-{i}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&stage);
+            if let Err(e) = copy_tree(src, &stage) {
+                let _ = std::fs::remove_dir_all(&stage);
+                return Err(e);
+            }
+            if let Some(old) = &old
+                && let Err(e) = remove(old)
+            {
+                let _ = std::fs::remove_dir_all(&stage);
+                return Err(e);
+            }
+            if let Err(e) = std::fs::rename(&stage, &target) {
+                let _ = std::fs::remove_dir_all(&stage);
+                return Err(format!("{}: {e}", target.display()));
+            }
         }
         done.push((report.id.clone(), target, old));
     }

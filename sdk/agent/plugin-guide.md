@@ -114,14 +114,21 @@ Globals: `fetch`, `Headers`, `Request`, `Response`, `AbortController`, `AbortSig
 
 ## Check your work
 
+`marin-plugin` comes with `marin-plugin-sdk` (`npx marin-plugin ...`, or via `npm run` scripts in
+the esbuild template).
+
 ```sh
-marin-plugin validate .                         # loads, runs onload, lists what it registered
-marin-plugin run . --list                       # same list
-marin-plugin run . --ext copy-title             # runs one registered extension
-marin-plugin run . --ext now --action refresh   # panel action, then render
-marin-plugin run . --event '{"type":"program-changed","program":{"name":"A"}}'
-marin-plugin run . --ext upload --wait 2000     # keeps timers running 2 s before reporting
-marin-plugin install-dev . --link               # the app reloads it whenever files change
+npm run validate                                # esbuild template: tsc + build + validate
+npm run install-dev                             # esbuild template: build + link into marin
+npm run dev                                     # esbuild template: rebuilds main.js on change
+npx marin-plugin validate .                     # loads, runs onload, lists what it registered
+npx marin-plugin run . --list                   # same list
+npx marin-plugin run . --ext copy-title         # runs one registered extension
+npx marin-plugin run . --ext now --action refresh
+npx marin-plugin run . --event '{"type":"program-changed","program":{"name":"A"}}'
+npx marin-plugin run . --ext upload --wait 2000 # keeps timers running 2 s before reporting
+npx marin-plugin install-dev . --link           # marin detects it and reloads when files change
+npm run pack                                    # esbuild template: build + pack into <id>-<ver>.zip
 ```
 
 Common mistakes: importing an npm package without bundling it; using Node APIs; forgetting a

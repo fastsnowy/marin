@@ -23,8 +23,8 @@ Creates a new plugin project in <out>/<id>/.
 
 Options:
   --template esbuild   (default) A TypeScript project that bundles src/ and npm packages
-                       into main.js with esbuild: run `npm install`, then `npm run dev` to
-                       rebuild on every change, or `npm run build` once.
+                       into main.js with esbuild: run `npm install`, `npm run install-dev` to
+                       build and link into marin, then `npm run dev` to rebuild on every change.
   --template minimal   manifest.json, main.ts and src/util.ts, loaded by the app as they are,
                        with no build step and no npm packages.
   --out <dir>          Where to create it (default: the current folder)
@@ -63,7 +63,7 @@ pub fn main(argv: &[String]) -> Outcome {
     println!("✓ created {}", dir.display());
     match template {
         Template::Esbuild => println!(
-            "  next: cd {0}\n        npm install\n        npm run dev            (rebuilds main.js on every change)\n        marin-plugin install-dev . --link\n        marin-plugin validate .",
+            "  next: cd {0}\n        npm install\n        npm run install-dev    (builds main.js and links the folder into marin)\n        npm run dev            (rebuilds main.js on every change)",
             dir.display()
         ),
         Template::Minimal => println!(
@@ -146,6 +146,9 @@ fn package_json(id: &PluginId) -> String {
         "scripts": {
             "dev": "node esbuild.config.mjs",
             "build": "tsc --noEmit && node esbuild.config.mjs production",
+            "validate": "tsc --noEmit && node esbuild.config.mjs production && marin-plugin validate .",
+            "install-dev": "tsc --noEmit && node esbuild.config.mjs production && marin-plugin install-dev . --link",
+            "pack": "tsc --noEmit && node esbuild.config.mjs production && marin-plugin pack .",
         },
         "devDependencies": {
             "esbuild": "^0.25.0",
@@ -284,17 +287,15 @@ export default class MyPlugin extends Plugin {{
 }
 
 fn readme(id: &PluginId, template: Template) -> String {
-    let build = match template {
+    let body = match template {
         Template::Esbuild => {
-            "```sh\nnpm install\nnpm run dev                       # rebuilds main.js on every change\nmarin-plugin install-dev . --link # the app reloads the plugin when main.js changes\n```\n\nAdd npm packages with `npm install <name>` and import them from `src/`; esbuild bundles them\ninto `main.js`. Release `manifest.json`, `main.js` and `settings.schema.json` (`marin-plugin pack .`).\n"
+            "```sh\nnpm install\nnpm run install-dev               # builds main.js and links the folder into marin\nnpm run dev                       # rebuilds main.js on every change; marin reloads it\n```\n\nAdd npm packages with `npm install <name>` and import them from `src/`; esbuild bundles them\ninto `main.js`. Release `manifest.json`, `main.js` and `settings.schema.json` (`npm run pack`).\n\n```sh\nnpm run validate\nnpx marin-plugin run . --list\nnpx marin-plugin run . --ext copy-title\nnpm run pack\n```\n"
         }
         Template::Minimal => {
-            "```sh\nmarin-plugin validate .\nmarin-plugin install-dev . --link # the app reloads the plugin when a file changes\n```\n\nThe app loads `main.ts` and the files it imports as they are. To use npm packages, start from\n`marin-plugin init <id>` (the esbuild template) instead.\n"
+            "```sh\nmarin-plugin validate .\nmarin-plugin install-dev . --link # the app reloads the plugin when a file changes\n```\n\nThe app loads `main.ts` and the files it imports as they are. To use npm packages, start from\n`marin-plugin init <id>` (the esbuild template) instead.\n\n```sh\nmarin-plugin run . --list\nmarin-plugin run . --ext copy-title\n```\n"
         }
     };
-    format!(
-        "# {id}\n\nA marin plugin. See AGENTS.md for the plugin API.\n\n{build}\n```sh\nmarin-plugin run . --list\nmarin-plugin run . --ext copy-title\n```\n"
-    )
+    format!("# {id}\n\nA marin plugin. See AGENTS.md for the plugin API.\n\n{body}")
 }
 
 #[cfg(test)]
