@@ -17,7 +17,7 @@ use gpui::{
 use marin_buffer::RingBuffer;
 use marin_capture::{CaptionBurnMode, CaptionBurnOptions, Format, Meta, Session, Target};
 use marin_core::{Plane, VideoFrame};
-use marin_plugin_host::types::ProgramInfo;
+use marin_plugin_host::types::{CaptureMeta, PluginEvent, ProgramInfo};
 use marin_plugin_host::{Host, Pipeline, PipelineConfig, StepRef, World};
 
 use crate::Marin;
@@ -159,6 +159,7 @@ impl Picker {
                 let mut failures = 0;
                 for s in &saved {
                     println!("capture: saved path={} pts={}", s.path.display(), frame.pts.ticks());
+                    crate::plugin_bridge::emit(PluginEvent::CaptureSaved { path: s.path.display().to_string(), meta: saved_capture_meta(s, frame.pts.ticks()) });
                     for f in &s.plugin_failures {
                         eprintln!("marin: plugin step {} failed: {}", f.step, f.error);
                     }
@@ -899,14 +900,10 @@ impl CaptureWindow {
         }) else {
             return;
         };
-        if !matches!(manifest.world, World::Processor | World::Enricher) {
+        if !manifest.extension(&step.extension).is_some_and(|e| matches!(e.world, World::Processor | World::Enricher)) {
             return;
         }
-        let mut enabled_after = false;
-        prefs::edit(cx, |s| {
-            plugins::toggle(&mut s.pipeline, &manifest, step.clone());
-            enabled_after = plugins::steps(&s.pipeline, manifest.world).contains(step);
-        });
+        let enabled_after = plugins::toggle_saved(cx, &manifest, step);
         if let Some(picker) = &mut self.picker {
             picker.note = Some(format!("{ext_label}: {}", if enabled_after { "ON" } else { "OFF" }));
         }
@@ -924,6 +921,7 @@ impl CaptureWindow {
             name: self.config.meta.program.clone(),
             service: self.config.meta.service.clone(),
             broadcast_time,
+            ..ProgramInfo::default()
         }
     }
     fn render_timeshift_bar(&self, timeline: Timeline, cx: &mut Context<Self>) -> gpui::Div {
@@ -1732,6 +1730,26 @@ fn burns_caption(mode: CaptionBurnMode, caption: Option<&marin_capture::Screen>)
 }
 
 /// The status line after a save of `names` (the clean file first, then the captioned one).
+/// What hooks are told about a saved capture.
+fn saved_capture_meta(s: &marin_capture::Saved, pts90k: u64) -> CaptureMeta {
+    let m = &s.meta;
+    CaptureMeta {
+        work: m.work.clone(),
+        episode: m.episode.clone(),
+        subtitle: m.subtitle.clone(),
+        tags: m.tags.clone(),
+        extra: m.extra.clone(),
+        program: m.program.clone(),
+        service: m.service.clone(),
+        source: m.source.clone(),
+        pts90k,
+        broadcast_time: m.broadcast_time.map(|t| crate::jst::rfc3339(t.as_millisecond())),
+        captured_at: crate::jst::rfc3339(crate::jst::now_ms()),
+        width: s.image.width,
+        height: s.image.height,
+    }
+}
+
 fn save_note(names: &[String], copied: bool, captioned: bool, plugin_failures: usize) -> String {
     let prefix = if copied { "保存＆コピー完了" } else { "保存完了" };
     let files = names.join(" + ");

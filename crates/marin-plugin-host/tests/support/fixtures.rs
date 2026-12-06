@@ -47,22 +47,23 @@ name = "Frame filters (test)"
 version = "0.1.0"
 app_min_version = "0.1.0"
 entry = "main.js"
-world = "processor"
 
 [permissions]
 
 [[extension]]
 id = "invert"
+world = "processor"
 label = "Invert colours (RGB)"
 
 [[extension]]
 id = "blank-rect"
+world = "processor"
 label = "Blank a rectangle (YUV)"
 "#,
     main: r#"const DEFAULT_RECT = [1200, 40, 200, 100];
 let rect = DEFAULT_RECT;
 
-export function configure(settings) {
+function configure(settings) {
   if (settings.rect === undefined) {
     rect = DEFAULT_RECT;
     return;
@@ -73,19 +74,18 @@ export function configure(settings) {
   rect = settings.rect.map((n) => Math.trunc(n));
 }
 
-export function accepts(id) {
-  if (id === "invert") return ["rgb8"];
-  if (id === "blank-rect") return ["yuv420p"];
-  return [];
-}
-
-export function process(id, frame) {
-  if (id === "invert" && frame.format === "rgb8") {
+const invert = {
+  accepts: () => ["rgb8"],
+  process(frame) {
     const data = frame.planes[0].data;
     for (let i = 0; i < data.length; i++) data[i] = 255 - data[i];
     return frame;
-  }
-  if (id === "blank-rect" && frame.format === "yuv420p") {
+  },
+};
+
+const blankRect = {
+  accepts: () => ["yuv420p"],
+  process(frame) {
     const [x, y, w, h] = rect;
     const x1 = Math.min(x + w, frame.width);
     const y1 = Math.min(y + h, frame.height);
@@ -99,9 +99,13 @@ export function process(id, frame) {
       }
     }
     return frame;
-  }
-  throw new Error(`${id} does not take ${frame.format}`);
-}
+  },
+};
+
+export default {
+  configure,
+  processors: { invert, "blank-rect": blankRect },
+};
 "#,
 };
 
@@ -113,20 +117,20 @@ name = "Episode from program name (test)"
 version = "0.1.0"
 app_min_version = "0.1.0"
 entry = "main.js"
-world = "enricher"
 
 [permissions]
 program = true
 
 [[extension]]
 id = "episode"
+world = "enricher"
 label = "Work and episode"
 "#,
     main: r#"const MARKER_RE = /[\[【]([^\]】]{1,3})[\]】]/g;
 const EPISODE_RE = /(?:#|＃)\s*([0-9]+(?:\.[0-9]+)?)|第\s*([0-9]+)\s*[話回]/;
 const MARKER_TAGS = { "新": "新番組", "終": "最終回", "再": "再放送" };
 
-export function enrich(_id, program) {
+function enrich(program) {
   if (!program.name) return { work: null, episode: null, tags: [] };
   const name = program.name.replace(/[０-９]/g, (ch) =>
     String.fromCharCode(ch.charCodeAt(0) - 0xff10 + 0x30));
@@ -140,11 +144,13 @@ export function enrich(_id, program) {
   const work = clean.slice(0, ep.index).replace(/^[\s　]+|[\s　]+$/g, "");
   return { work: work.length > 0 ? work : null, episode: ep[1] ?? ep[2] ?? null, tags };
 }
+
+export default { enrichers: { episode: { enrich } } };
 "#,
 };
 
-/// A corner badge with the program name, service and elapsed `mm:ss`. Settings: `corner`
-/// (default `top-right`) and `show_elapsed` (default true).
+/// A corner badge with the program name, service and playback position `mm:ss`. Settings:
+/// `corner` (default `top-right`) and `show_elapsed` (default true).
 pub const HUD: Fixture = Fixture {
     name: "hud",
     manifest: r#"id = "dev.marin.test.hud"
@@ -152,20 +158,20 @@ name = "HUD (test)"
 version = "0.1.0"
 app_min_version = "0.1.0"
 entry = "main.js"
-world = "overlay"
 
 [permissions]
 program = true
 
 [[extension]]
 id = "hud"
+world = "overlay"
 label = "Program badge"
 "#,
     main: r#"const CORNERS = ["top-left", "top-right", "bottom-left", "bottom-right"];
 let corner = "top-right";
 let showElapsed = true;
 
-export function configure(raw) {
+function configure(raw) {
   const c = typeof raw.corner === "string" ? raw.corner : "top-right";
   if (!CORNERS.includes(c)) throw new Error(`invalid corner ${JSON.stringify(c)}`);
   corner = c;
@@ -176,9 +182,10 @@ function nonEmpty(s) {
   return typeof s === "string" && s.trim().length > 0 ? s.trim() : null;
 }
 
-export function render(id, program, elapsedMs) {
-  if (id !== "hud") throw new Error(`unknown extension ${id}`);
-  const secs = Math.floor(elapsedMs / 1000);
+function render(ctx) {
+  if (ctx.extensionId !== "hud") throw new Error(`unknown extension ${ctx.extensionId}`);
+  const program = ctx.program ?? {};
+  const secs = Math.floor((ctx.playback.positionMs ?? 0) / 1000);
   const pad = (n) => String(n).padStart(2, "0");
   const elapsed = showElapsed ? `${pad(Math.floor(secs / 60))}:${pad(secs % 60)}` : null;
   const parts = [nonEmpty(program.name), nonEmpty(program.service), elapsed].filter((p) => p);
@@ -191,5 +198,7 @@ export function render(id, program, elapsedMs) {
     accentRgba: 0x3db2ffff,
   }];
 }
+
+export default { configure, overlays: { hud: { render } } };
 "#,
 };

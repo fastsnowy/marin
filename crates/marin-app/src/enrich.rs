@@ -167,11 +167,7 @@ impl EnrichTracker {
             self.in_flight = Some(rx);
         } else {
             self.status = EnrichStatus::Ready {
-                enrichment: Enrichment {
-                    work: None,
-                    episode: None,
-                    tags: Vec::new(),
-                },
+                enrichment: Enrichment::default(),
                 failures: vec!["取得スレッドの起動に失敗しました".into()],
             };
         }
@@ -410,8 +406,7 @@ mod tests {
         let steps = vec!["dev.marin.syobocal-enricher/syobocal".parse().unwrap()];
         let prog = ProgramInfo {
             name: Some("テスト".into()),
-            service: None,
-            broadcast_time: None,
+            ..ProgramInfo::default()
         };
         assert!(!tracker.poll(None, &steps, &prog, 0));
         assert!(!tracker.is_loading());

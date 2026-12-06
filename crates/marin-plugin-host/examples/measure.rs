@@ -125,7 +125,7 @@ fn main() {
             };
             let t = Instant::now();
             for _ in 0..calls {
-                assert!(invert.process_rgb(&mut img).is_empty());
+                assert!(invert.process_rgb(&mut img, None).is_empty());
             }
             let per_call = t.elapsed() / calls;
             assert_eq!(
@@ -141,8 +141,7 @@ fn main() {
     let enricher = pipeline(&h, r#"enrichers = ["dev.marin.test.episode/episode"]"#);
     let program = ProgramInfo {
         name: Some("灯台守のマリン #7「霧の夜に」".into()),
-        service: None,
-        broadcast_time: None,
+        ..ProgramInfo::default()
     };
     let samples = (0..RUNS)
         .map(|_| {
@@ -167,7 +166,7 @@ fn main() {
                 data: source.clone(),
             };
             let t = Instant::now();
-            assert!(invert.process_rgb(&mut img).is_empty());
+            assert!(invert.process_rgb(&mut img, None).is_empty());
             let d = t.elapsed();
             assert!(img.data == expected);
             d
@@ -185,7 +184,7 @@ fn main() {
                 data: source.clone(),
             };
             let t = Instant::now();
-            assert!(noop.process_rgb(&mut img).is_empty());
+            assert!(noop.process_rgb(&mut img, None).is_empty());
             let d = t.elapsed();
             assert!(img.data == source);
             d
@@ -253,7 +252,7 @@ fn main() {
                 data: vec![0; 3],
             };
             let t = Instant::now();
-            let failures = spin.process_rgb(&mut img);
+            let failures = spin.process_rgb(&mut img, None);
             let d = t.elapsed();
             assert!(failures.len() == 1, "{failures:?}");
             d

@@ -19,7 +19,7 @@ let settings = {
   enabled_tags: true,
 };
 
-export function configure(raw) {
+function configure(raw) {
   const apiBase =
     typeof raw.api_base === "string" && raw.api_base.trim().replace(/\/+$/, "").length > 0
       ? raw.api_base.trim().replace(/\/+$/, "")
@@ -36,19 +36,18 @@ export function configure(raw) {
   };
 }
 
-export function enrich(_id, program) {
+function enrich(program) {
   const broadcastUnix = program.broadcastTime ? parseRfc3339Unix(program.broadcastTime) : null;
-  const { url, cacheKey } = buildEndpoint(settings.api_base, broadcastUnix);
+  const endpoint = buildEndpoint(settings.api_base, broadcastUnix);
   const nowUnix = Math.floor(Date.now() / 1000) || broadcastUnix || 0;
 
-  const entries = loadSchedule(url, cacheKey, nowUnix);
+  const entries = loadSchedule(endpoint, nowUnix);
   if (entries) {
     const matched = findBestMatch(program, broadcastUnix, entries);
     if (matched) {
       return buildEnrichmentFromEntry(matched, program, settings.enabled_tags);
     }
-    marin.log(
-      "debug",
+    console.debug(
       `no Syoboi Calendar match for ${JSON.stringify(program.name)} (checked ${entries.length} entries)`,
     );
   }
@@ -59,55 +58,53 @@ function buildEndpoint(apiBase, broadcastUnix) {
   if (broadcastUnix != null) {
     const startDate = jstScheduleStartDate(broadcastUnix);
     return {
-      url: `${apiBase}/json.php?Req=ProgramByDate&Start=${startDate}&Days=2`,
+      url: `${apiBase}/json.php`,
+      query: { Req: "ProgramByDate", Start: startDate, Days: 2 },
       cacheKey: `syobocal-date-${startDate}`,
     };
   }
   return {
-    url: `${apiBase}/rss2.php?alt=json`,
+    url: `${apiBase}/rss2.php`,
+    query: { alt: "json" },
     cacheKey: "syobocal-rss2-latest",
   };
 }
 
-function loadSchedule(url, cacheKey, nowUnix) {
+function loadSchedule({ url, query, cacheKey }, nowUnix) {
   const ttlSecs = settings.cache_ttl_minutes * 60;
   if (ttlSecs > 0) {
     try {
-      const raw = marin.storage.getText(cacheKey);
-      if (raw) {
-        const cached = JSON.parse(raw);
-        if (
-          cached &&
-          typeof cached.fetched_at === "number" &&
-          Array.isArray(cached.entries) &&
-          nowUnix >= cached.fetched_at &&
-          nowUnix - cached.fetched_at < ttlSecs
-        ) {
-          return cached.entries;
-        }
+      const cached = marin.storage.getJson(cacheKey);
+      if (
+        cached &&
+        typeof cached.fetched_at === "number" &&
+        Array.isArray(cached.entries) &&
+        nowUnix >= cached.fetched_at &&
+        nowUnix - cached.fetched_at < ttlSecs
+      ) {
+        return cached.entries;
       }
     } catch (e) {
-      marin.log("warn", `storage_get(${cacheKey}) failed: ${e}`);
+      console.warn(`reading the cache ${cacheKey} failed: ${e}`);
     }
   }
 
   let resp;
   try {
-    resp = marin.http.request({
-      method: "GET",
-      url,
+    resp = marin.http.get(url, {
+      query,
       headers: {
         accept: "application/json",
-        "user-agent": "marin-syobocal-enricher/0.1.0",
+        "user-agent": "marin-syobocal-enricher/0.2.0",
       },
     });
   } catch (e) {
-    marin.log("warn", `syobocal fetch failed: ${e}`);
+    console.warn(`syobocal fetch failed: ${e}`);
     return null;
   }
 
-  if (resp.status !== 200) {
-    marin.log("warn", `syobocal returned HTTP ${resp.status} for ${url}`);
+  if (!resp.ok) {
+    console.warn(`syobocal returned HTTP ${resp.status} for ${url}`);
     return null;
   }
 
@@ -115,24 +112,21 @@ function loadSchedule(url, cacheKey, nowUnix) {
   try {
     entries = parseScheduleJson(resp.json());
   } catch (e) {
-    marin.log("warn", `syobocal JSON parse failed: ${e}`);
+    console.warn(`syobocal JSON parse failed: ${e}`);
     return null;
   }
 
   if (ttlSecs > 0) {
     try {
-      const payload = JSON.stringify({ fetched_at: nowUnix, entries });
-      const encoded = new TextEncoder().encode(payload);
-      if (encoded.length <= MAX_STORAGE_BYTES) {
-        marin.storage.set(cacheKey, encoded);
+      const payload = { fetched_at: nowUnix, entries };
+      const size = new TextEncoder().encode(JSON.stringify(payload)).length;
+      if (size <= MAX_STORAGE_BYTES) {
+        marin.storage.setJson(cacheKey, payload);
       } else {
-        marin.log(
-          "warn",
-          `cache entry for ${cacheKey} exceeds 1 MiB (${encoded.length} bytes), skipping`,
-        );
+        console.warn(`cache entry for ${cacheKey} exceeds 1 MiB (${size} bytes), skipping`);
       }
     } catch (e) {
-      marin.log("warn", `storage_set(${cacheKey}) failed: ${e}`);
+      console.warn(`writing the cache ${cacheKey} failed: ${e}`);
     }
   }
 
@@ -213,10 +207,15 @@ function buildEnrichmentFromEntry(entry, program, enabledTags) {
   if (enabledTags && isAnimeCategory(entry.cat)) {
     tags.push("アニメ");
   }
+  const extra = {};
+  if (entry.ch_name) extra.syobocalChName = entry.ch_name;
+  if (entry.cat) extra.syobocalCat = entry.cat;
   return {
     work: entry.title,
     episode,
+    subtitle: entry.sub_title || null,
     tags,
+    extra,
   };
 }
 
@@ -458,3 +457,10 @@ function jstScheduleStartDate(unixSecs) {
   const day = String(adj.getUTCDate()).padStart(2, "0");
   return `${y}-${m}-${day}`;
 }
+
+export default {
+  configure,
+  enrichers: {
+    syobocal: { enrich },
+  },
+};
