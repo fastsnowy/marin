@@ -14,6 +14,7 @@ pub mod model;
 pub mod picker;
 pub mod playback;
 pub mod plugin_bridge;
+pub mod plugin_ui;
 pub mod plugins;
 pub mod prefs;
 pub mod record;

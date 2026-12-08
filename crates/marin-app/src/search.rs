@@ -13,7 +13,7 @@ use gpui::{
 };
 
 use marin_player_core::text::TextBuffer;
-pub use marin_player_core::text::{escape_newlines, mask_text, unescape_newlines};
+use marin_player_core::text::{escape_newlines, mask_text};
 
 use crate::theme::{self, BODY, BORDER, FILL, R_SM, TEXT, TEXT_3};
 
