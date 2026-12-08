@@ -37,8 +37,8 @@ unsafe impl Sync for Screen {}
 impl Screen {
     /// Draws the current frame into the next drawable. `sync` waits for the GPU to schedule it so a
     /// resize on the main thread presents in the same transaction as the new layer size.
-    fn draw(&self, renderer: &Renderer, sync: bool) {
-        let Some(drawable) = self.layer.nextDrawable() else { return };
+    fn draw(&self, renderer: &Renderer, sync: bool) -> bool {
+        let Some(drawable) = self.layer.nextDrawable() else { return false };
         let buffer = renderer.encode(&drawable.texture());
         if sync {
             buffer.commit();
@@ -48,6 +48,7 @@ impl Screen {
             buffer.presentDrawable(ProtocolObject::from_ref(&*drawable));
             buffer.commit();
         }
+        true
     }
 
     fn resize(&self, size: CGSize, scale: f64) {
@@ -58,11 +59,13 @@ impl Screen {
         }
         self.layer.setContentsScale(scale);
         self.layer.setDrawableSize(pixels);
-        if renderer.has_frame() {
+        let drawn = renderer.has_frame() && {
             self.layer.setPresentsWithTransaction(true);
-            self.draw(&renderer, true);
+            let drawn = self.draw(&renderer, true);
             self.layer.setPresentsWithTransaction(false);
-        }
+            drawn
+        };
+        println!("resize: {}x{} pt scale={scale} drawable={}x{} drawn={drawn}", size.width, size.height, pixels.width, pixels.height);
     }
 }
 
