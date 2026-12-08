@@ -941,7 +941,7 @@ impl SettingsWindow {
     }
 
     fn render_keyboard(&self, cx: &mut Context<Self>) -> Div {
-        let os = cx.platform_info().os;
+        let os = keymap::os(cx);
         let settings = prefs::get(cx).clone();
         let host = plugins::host(cx);
         let all_conflicts = keymap::conflicts(&settings, host.as_deref(), os);
@@ -1050,7 +1050,7 @@ impl SettingsWindow {
         keys: Vec<String>,
         overridden: bool,
         row_conflicts: Option<&Vec<(String, Vec<String>)>>,
-        os: gpui::OperatingSystem,
+        os: keymap::Os,
         cx: &mut Context<Self>,
     ) -> Div {
         let recording_this = self.recording.as_ref() == Some(&target);

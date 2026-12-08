@@ -4,11 +4,14 @@
 pub mod command;
 pub mod feed;
 pub mod jst;
+pub mod keymap;
+pub mod library;
 pub mod meter;
 pub mod model;
 pub mod playback;
 pub mod record;
 pub mod state;
+pub mod text;
 pub mod timeshift;
 pub mod tune;
 

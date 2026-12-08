@@ -1434,7 +1434,7 @@ impl Render for CaptureWindow {
             );
 
         let host = plugins::host(cx);
-        let os = cx.platform_info().os;
+        let os = crate::keymap::os(cx);
         let sink_buttons: Vec<_> = settings
             .pipeline
             .sinks
