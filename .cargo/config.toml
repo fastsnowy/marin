@@ -1,0 +1,3 @@
+# 8 MiB main-thread stack for MSVC binaries, build scripts included (ffmpeg-sys-next's bindgen run needs more than 1 MiB).
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "link-arg=/STACK:8388608"]
