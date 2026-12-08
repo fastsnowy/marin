@@ -202,6 +202,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      - name: Test marin-shell
+        run: cargo test -p marin-shell -- --nocapture
+
   plugins-js:
     name: Plugins (JavaScript)
     runs-on: ubuntu-latest

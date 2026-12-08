@@ -13,10 +13,15 @@ yuvutils-rs = "0.8"
 
 # nsh's default `js` feature links a second QuickJS (quickjs-jit) whose unprefixed C symbols
 # collide with marin-plugin-host's rquickjs, so the shell stays a Rust-only nsh root.
-[target.'cfg(target_os = "macos")'.dependencies]
-nsh-platform-macos = { version = "=0.8.1", default-features = false }
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
 nsh-core = { version = "=0.8.1", default-features = false }
 nsh-base = { version = "=0.8.1", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+nsh-platform-windows = { version = "=0.8.1", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos = { version = "=0.8.1", default-features = false }
 dispatch2 = "0.3.1"
 objc2-core-foundation = "0.3.2"
 objc2-core-video = { version = "0.3.2", features = ["CVDisplayLink", "CVReturn", "CVBase"] }

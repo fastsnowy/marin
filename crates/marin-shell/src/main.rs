@@ -2,22 +2,30 @@
 //!
 //! `marin-shell <file.ts>` plays the file; `marin-shell --bars <file.ts>` checks the shader's
 //! colours against yuvutils on the file's first frame; `marin-shell --plugins <dir>` enables the
-//! plugins in `<dir>` with marin-plugin-host's QuickJS, in the same process as nsh.
+//! plugins in `<dir>` with marin-plugin-host's QuickJS, in the same process as nsh. On Windows the
+//! video is drawn with Direct2D by the same component name, and only `marin-shell <file.ts>` runs.
 
 #[cfg(target_os = "macos")]
 mod bars;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod meter;
 #[cfg(target_os = "macos")]
 mod render;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod ui;
 #[cfg(target_os = "macos")]
 mod video;
+#[cfg(windows)]
+mod win;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn main() {
-    eprintln!("marin-shell runs on macOS only");
+    eprintln!("marin-shell runs on macOS and Windows only");
+}
+
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    win::host::main()
 }
 
 #[cfg(target_os = "macos")]
