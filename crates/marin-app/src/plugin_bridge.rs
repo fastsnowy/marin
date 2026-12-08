@@ -5,11 +5,11 @@
 //! Every call into plugin JavaScript runs off the main thread. Hooks cost nothing while no hook
 //! extension is enabled: the player context is not even built for them.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
-use gpui::{App, ClipboardItem, Context, Window};
+use gpui::{App, ClipboardItem, Context};
 use marin_core::chapter::{self, Chapter, ChapterKind};
 use marin_guide::Guide;
 use marin_plugin_host::types::{
@@ -20,20 +20,12 @@ use marin_plugin_host::{Host, StepRef};
 use marin_source::{ChannelType, Program, RecordedProgram, Service, ServiceItemId};
 
 use crate::playback::PlaybackOrigin;
-use crate::timeshift::{self, Goal};
-use crate::{Marin, jst, plugins, prefs};
+use crate::{Marin, PlayerCommand as CoreCommand, jst, plugins, prefs};
 
 /// Event callbacks look for changes this often; captions and chapters last seconds, so this misses none.
 const HOOK_POLL_EVERY: Duration = Duration::from_millis(250);
 /// The guide snapshot is rebuilt at most this often while SSE events keep changing the guide.
 const GUIDE_SYNC_EVERY: Duration = Duration::from_secs(10);
-
-static GUIDE_GENERATION: AtomicU64 = AtomicU64::new(1);
-
-/// A number no other guide state had, for telling the plugin host's snapshot is stale.
-pub fn next_guide_generation() -> u64 {
-    GUIDE_GENERATION.fetch_add(1, Ordering::Relaxed)
-}
 
 /// Set while some hook extension is enabled, so events raised elsewhere are queued only then.
 static HOOKS_ON: AtomicBool = AtomicBool::new(false);
@@ -366,7 +358,7 @@ impl Marin {
     /// What plugins are told about the programme playing. Fields nothing knows stay empty.
     pub fn current_program_info(&self) -> ProgramInfo {
         let meta = self.capture_meta();
-        let base = match &self.playback {
+        let base = match self.core.playback() {
             PlaybackOrigin::Recorded(r) => recorded_program_info(&r.program),
             PlaybackOrigin::File(_) => ProgramInfo::default(),
             PlaybackOrigin::Live => match self.live() {
@@ -382,7 +374,7 @@ impl Marin {
 
     /// The programme after the one on air, for live TV.
     pub fn next_program_info(&self) -> Option<ProgramInfo> {
-        if !self.playback.is_live() {
+        if !self.core.playback().is_live() {
             return None;
         }
         let live = self.live()?;
@@ -390,7 +382,7 @@ impl Marin {
     }
 
     pub fn plugin_playback_state(&self) -> PlaybackState {
-        let mode = match (&self.tuned, &self.playback) {
+        let mode = match (self.core.tuned(), self.core.playback()) {
             (None, _) => PlaybackMode::Idle,
             (Some(_), PlaybackOrigin::Live) => PlaybackMode::Live,
             (Some(_), PlaybackOrigin::File(_)) => PlaybackMode::File,
@@ -398,39 +390,39 @@ impl Marin {
         };
         PlaybackState {
             mode,
-            paused: self.tuned.as_ref().is_some_and(|t| t.head.player.is_paused()),
+            paused: self.core.tuned().is_some_and(|t| t.head.player.is_paused()),
             position_ms: self.playback_position_ms().map(|(at, _)| at),
-            duration_ms: self.playback.duration_ms(),
-            service_item_id: self.playback.is_live().then(|| self.live().map(|l| l.service.id.0)).flatten(),
-            recording: self.recording.is_some(),
-            source: self.tuned.as_ref().and_then(|_| self.media_source()),
+            duration_ms: self.core.playback().duration_ms(),
+            service_item_id: self.core.playback().is_live().then(|| self.live().map(|l| l.service.id.0)).flatten(),
+            recording: self.core.recording().is_some(),
+            source: self.core.tuned().and_then(|_| self.media_source()),
         }
     }
 
     /// The chapter at the playback position, if the recording has chapters.
     pub fn current_chapter_info(&self) -> Option<ChapterInfo> {
         let (at, _) = self.playback_position_ms()?;
-        let chapters = self.playback.chapters();
+        let chapters = self.core.playback().chapters();
         chapter::current_chapter_index(chapters, at).map(|i| chapter_info(&chapters[i]))
     }
 
     /// Everything overlays, panels, commands and hooks are told about the player.
     pub fn current_player_context(&self) -> PlayerContext {
-        let playing = self.tuned.is_some();
+        let playing = self.core.tuned().is_some();
         PlayerContext {
             program: playing.then(|| self.current_program_info()),
             next_program: self.next_program_info(),
             enrichment: self.enrich.enrichment().cloned(),
             playback: self.plugin_playback_state(),
-            caption_text: self.tuned.as_ref().and_then(|t| t.head.player.caption()).and_then(|s| caption_text(&s)),
-            chapters: self.playback.chapters().iter().map(chapter_info).collect(),
+            caption_text: self.core.tuned().and_then(|t| t.head.player.caption()).and_then(|s| caption_text(&s)),
+            chapters: self.core.playback().chapters().iter().map(chapter_info).collect(),
         }
     }
 
     /// Sends the guide to the plugin host when either changed: a new host, a loaded guide, or
     /// applied events (at most every [`GUIDE_SYNC_EVERY`] then).
     pub(crate) fn sync_plugin_guide(&mut self, host: &Arc<Host>) {
-        let Some(live) = self.mirakurun.as_deref() else { return };
+        let Some(live) = self.core.live() else { return };
         let host_ptr = Arc::as_ptr(host) as usize;
         let due = match self.plugin_bridge.guide_synced {
             None => true,
@@ -445,7 +437,7 @@ impl Marin {
 
     /// Hooks, chapter answers, command results and plugin effects: the per-frame plugin work that
     /// is not drawing.
-    pub(crate) fn poll_plugins(&mut self, host: Option<&Arc<Host>>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn poll_plugins(&mut self, host: Option<&Arc<Host>>, cx: &mut Context<Self>) {
         self.poll_plugin_chapters();
         while let Ok((level, text)) = self.plugin_bridge.notices.1.try_recv() {
             self.show_notice(text, level);
@@ -462,15 +454,15 @@ impl Marin {
         } else if self.plugin_bridge.hooks.due() {
             let ctx = self.current_player_context();
             let chapter = self.current_chapter_info();
-            let caption_pts90k = self.tuned.as_ref().and_then(|t| t.head.player.clock()).map(|pts| pts.ticks());
+            let caption_pts90k = self.core.tuned().and_then(|t| t.head.player.clock()).map(|pts| pts.ticks());
             self.plugin_bridge.hooks.poll(host, &ctx, chapter.as_ref(), caption_pts90k);
         }
         for effect in host.drain_effects() {
-            self.apply_plugin_effect(host, effect, window, cx);
+            self.apply_plugin_effect(host, effect, cx);
         }
     }
 
-    fn apply_plugin_effect(&mut self, host: &Host, effect: HostEffect, window: &mut Window, cx: &mut Context<Self>) {
+    fn apply_plugin_effect(&mut self, host: &Host, effect: HostEffect, cx: &mut Context<Self>) {
         let name = |id: &marin_plugin_host::PluginId| host.manifest(id).map_or_else(|| id.to_string(), |m| m.name.clone());
         match effect {
             HostEffect::Notify { plugin, level, message } => self.show_notice(notice_text(&name(&plugin), &message), level),
@@ -481,7 +473,7 @@ impl Marin {
             HostEffect::SaveFile { plugin, suggested_name, content, .. } => self.save_plugin_file(name(&plugin), suggested_name, content, cx),
             HostEffect::Player { plugin, command } => {
                 println!("plugin: {plugin} asked the player to {command:?}");
-                self.apply_player_command(command, window, cx);
+                self.apply_player_command(command, cx);
             }
         }
     }
@@ -505,46 +497,26 @@ impl Marin {
         .detach();
     }
 
-    fn set_paused(&mut self, paused: bool) {
-        if self.tuned.as_ref().is_some_and(|t| t.head.player.is_paused() != paused) {
-            self.toggle_pause();
-        }
-    }
-
-    pub(crate) fn apply_player_command(&mut self, command: PlayerCommand, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn apply_player_command(&mut self, command: PlayerCommand, cx: &mut Context<Self>) {
         match command {
-            PlayerCommand::Pause => self.set_paused(true),
-            PlayerCommand::Resume => self.set_paused(false),
+            PlayerCommand::Pause => self.core.command(CoreCommand::SetPaused(true)),
+            PlayerCommand::Resume => self.core.command(CoreCommand::SetPaused(false)),
             PlayerCommand::TogglePause => self.toggle_pause(),
-            PlayerCommand::SeekMs(ms) => {
-                if self.playback.duration_ms().is_some() {
-                    self.last_auto_skipped_cm_ms = None;
-                    self.seek_playback_ms(ms, cx);
-                }
-            }
-            PlayerCommand::SeekRelativeMs(delta) => {
-                if let Some((at, duration)) = self.playback_position_ms() {
-                    self.last_auto_skipped_cm_ms = None;
-                    let target = at.saturating_add_signed(delta).min(duration);
-                    self.seek_playback_ms(target, cx);
-                } else if let Some(t) = self.current_timeline() {
-                    let target = (t.at + delta * (timeshift::SECOND / 1000)).clamp(t.oldest, t.live);
-                    self.seek_timeshift(Goal::At(target));
-                }
-            }
-            PlayerCommand::NextChapter => self.jump_chapter(true, cx),
-            PlayerCommand::PrevChapter => self.jump_chapter(false, cx),
-            PlayerCommand::NextChannel => self.step_channel(1, window, cx),
-            PlayerCommand::PrevChannel => self.step_channel(-1, window, cx),
+            PlayerCommand::SeekMs(ms) => self.core.command(CoreCommand::SeekTo(ms)),
+            PlayerCommand::SeekRelativeMs(delta) => self.core.command(CoreCommand::SeekRelativeMs(delta)),
+            PlayerCommand::NextChapter => self.jump_chapter(true),
+            PlayerCommand::PrevChapter => self.jump_chapter(false),
+            PlayerCommand::NextChannel => self.core.command(CoreCommand::StepChannel(1)),
+            PlayerCommand::PrevChannel => self.core.command(CoreCommand::StepChannel(-1)),
             PlayerCommand::TuneService(id) => {
                 let service = self.live().and_then(|live| live.guide.service(ServiceItemId(id)).cloned());
                 match service {
-                    Some(service) => self.select_service(service, window, cx),
+                    Some(service) => self.select_service(service),
                     None => self.show_notice(format!("サービス {id} が見つかりません"), NotifyLevel::Warn),
                 }
             }
-            PlayerCommand::Capture => self.capture(cx),
-            PlayerCommand::ToggleRecording => self.toggle_recording(cx),
+            PlayerCommand::Capture => self.capture(),
+            PlayerCommand::ToggleRecording => self.toggle_recording(),
             PlayerCommand::RefreshChapters => self.refresh_plugin_chapters(cx),
             PlayerCommand::RefreshEnrichment => self.enrich.invalidate(),
             PlayerCommand::OpenUrl(url) => {
@@ -583,28 +555,23 @@ impl Marin {
     /// the recording's own when they answer with any; an empty answer leaves them as they are.
     pub(crate) fn refresh_plugin_chapters(&mut self, cx: &App) {
         let steps = prefs::get(cx).pipeline.chapters.clone();
-        if steps.is_empty() || self.playback.is_live() {
+        if steps.is_empty() || self.core.playback().is_live() {
             return;
         }
-        let (Some(host), Some(source)) = (plugins::host(cx), self.playback.describe()) else { return };
-        let title = match &self.playback {
+        let (Some(host), Some(source)) = (plugins::host(cx), self.core.playback().describe()) else { return };
+        let title = match self.core.playback() {
             PlaybackOrigin::File(f) => f.path.file_stem().map(|s| s.to_string_lossy().into_owned()),
             PlaybackOrigin::Recorded(r) => Some(r.program.title.clone()),
             PlaybackOrigin::Live => None,
         };
-        let media = MediaInfo { source, title, duration_ms: self.playback.duration_ms(), program: Some(self.current_program_info()) };
+        let media = MediaInfo { source, title, duration_ms: self.core.playback().duration_ms(), program: Some(self.current_program_info()) };
         self.plugin_bridge.chapters.request(host, steps, media);
     }
 
     fn poll_plugin_chapters(&mut self) {
         let Some((source, chapters)) = self.plugin_bridge.chapters.poll() else { return };
-        if chapters.is_empty() || self.playback.describe().as_deref() != Some(source.as_str()) {
-            return;
-        }
         let chapters: Vec<Chapter> = chapters.iter().map(chapter_from_info).collect();
-        println!("plugin: {} chapters for {source}", chapters.len());
-        self.playback = self.playback.with_chapters(chapters);
-        self.last_auto_skipped_cm_ms = None;
+        self.core.command(CoreCommand::SetChapters { source, chapters });
     }
 }
 

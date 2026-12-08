@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 use gpui::{App, Global};
-use marin_source::{RecorderClient, RecorderKind};
+use marin_source::RecorderClient;
 
 use crate::state::{self, Settings};
 
@@ -35,31 +35,23 @@ pub fn capture_dir(cx: &App) -> PathBuf {
 
 /// Where recordings go: the saved folder, else `record::default_dir`.
 pub fn record_dir(cx: &App) -> PathBuf {
-    get(cx).record_dir.clone().unwrap_or_else(crate::record::default_dir)
+    get(cx).resolved_record_dir()
 }
 
 /// Builds an EPGStation `RecorderClient` when configured and valid.
 pub fn epgstation_client(cx: &App) -> Option<RecorderClient> {
-    let url = get(cx).effective_epgstation_url()?;
-    RecorderClient::new(RecorderKind::EpgStation, url).ok()
+    get(cx).epgstation_client()
 }
 
 /// Builds a KonomiTV `RecorderClient` when configured and valid.
 pub fn konomitv_client(cx: &App) -> Option<RecorderClient> {
-    let url = get(cx).effective_konomitv_url()?;
-    RecorderClient::new(RecorderKind::KonomiTv, url).ok()
+    get(cx).konomitv_client()
 }
 
 /// Preferred client for recording reservations: EPGStation first (native Mirakurun support),
 /// falling back to KonomiTV (EDCB backend).
 pub fn reservation_client(cx: &App) -> Option<RecorderClient> {
     epgstation_client(cx).or_else(|| konomitv_client(cx))
-}
-
-/// Builds the primary recording-playback `RecorderClient` (KonomiTV preferred for CM chapters,
-/// falling back to EPGStation).
-pub fn recorder_client(cx: &App) -> Option<RecorderClient> {
-    konomitv_client(cx).or_else(|| epgstation_client(cx))
 }
 
 /// OS default broadcast-style caption font candidates (in priority order).

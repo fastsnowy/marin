@@ -9,7 +9,7 @@ use crate::icons::Icon;
 use crate::jst::now_ms;
 use crate::prefs;
 use crate::theme::{self, ACCENT_SOFT, BORDER, FILL_HOVER, R_MD, SMALL, TEXT, TEXT_2};
-use crate::Marin;
+use crate::{Marin, PlayerCommand};
 
 const MENU_W: f32 = 272.;
 
@@ -101,7 +101,7 @@ pub fn caption_language_label(lang: Language) -> String {
 
 impl Marin {
     pub fn current_program(&self) -> Option<&Program> {
-        if !self.playback.is_live() {
+        if !self.core.playback().is_live() {
             return None;
         }
         let live = self.live()?;
@@ -109,42 +109,37 @@ impl Marin {
     }
 
     pub fn current_tracks(&self) -> Option<Tracks> {
-        self.tuned.as_ref().map(|t| t.head.player.tracks())
+        self.core.current_tracks()
     }
 
     pub fn has_track_choices(&self) -> bool {
-        self.current_tracks().is_some_and(|t| t.has_choices(self.selection))
+        self.current_tracks().is_some_and(|t| t.has_choices(self.core.selection()))
     }
 
-    pub fn apply_selection(&mut self) {
-        if let Some(t) = &self.tuned {
-            t.head.player.select(self.selection);
-        }
+    fn select_tracks(&mut self, f: impl FnOnce(&mut Selection)) {
+        let mut selection = self.core.selection();
+        f(&mut selection);
+        self.core.command(PlayerCommand::SelectTracks(selection));
     }
 
     pub fn select_video(&mut self, pid: Pid) {
-        self.selection.video = Some(pid);
-        self.apply_selection();
+        self.select_tracks(|s| s.video = Some(pid));
     }
 
     pub fn select_audio(&mut self, pid: Pid) {
-        self.selection.audio = Some(pid);
-        self.apply_selection();
+        self.select_tracks(|s| s.audio = Some(pid));
     }
 
     pub fn select_dual_mono(&mut self, mode: DualMono) {
-        self.selection.dual_mono = mode;
-        self.apply_selection();
+        self.select_tracks(|s| s.dual_mono = mode);
     }
 
     pub fn select_caption(&mut self, pid: Pid) {
-        self.selection.caption = Some(pid);
-        self.apply_selection();
+        self.select_tracks(|s| s.caption = Some(pid));
     }
 
     pub fn select_caption_language(&mut self, tag: u8) {
-        self.selection.caption_language = tag;
-        self.apply_selection();
+        self.select_tracks(|s| s.caption_language = tag);
     }
 
     pub fn toggle_captions(&mut self, cx: &mut App) {
@@ -157,11 +152,11 @@ impl Marin {
             return None;
         }
         let tracks = self.current_tracks()?;
-        if !tracks.has_choices(self.selection) {
+        if !tracks.has_choices(self.core.selection()) {
             return None;
         }
         let program = self.current_program();
-        let selection: Selection = self.selection;
+        let selection: Selection = self.core.selection();
 
         let mut sections: Vec<AnyElement> = Vec::new();
 

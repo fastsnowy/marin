@@ -493,7 +493,7 @@ impl GuideWindow {
         if let Some(marin) = self.marin.upgrade() {
             marin.update(cx, |m, _| {
                 m.logos.poll();
-                if let Some(live) = &mut m.mirakurun {
+                if let Some(live) = m.core.live_mut() {
                     live.poll_feed();
                 }
             });

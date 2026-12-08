@@ -734,7 +734,7 @@ impl SettingsWindow {
             let marin = marin.read(cx);
             let timeline = marin.current_timeline()?;
             let retained_secs = ((timeline.live - timeline.oldest).max(0) / timeshift::SECOND) as u64;
-            let active_mb = marin.tuned.as_ref().map(|t| (t.buffer.capacity() / (1 << 20)) as u32).unwrap_or(selected_mb);
+            let active_mb = marin.core.tuned().map(|t| (t.buffer.capacity() / (1 << 20)) as u32).unwrap_or(selected_mb);
             Some(format!("現在の遡及可能時間: {} / 最大目安 約{}分", format_duration_ja(retained_secs), (active_mb / 128).max(1)))
         });
         div()

@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use marin_plugin_host::{PipelineConfig, PluginId, StepRef};
-use marin_source::{BaseUrl, RecorderKind, ServiceItemId};
+use marin_source::{BaseUrl, RecorderClient, RecorderKind, ServiceItemId};
 use serde::{Deserialize, Serialize};
 
 use crate::command::Command;
@@ -268,6 +268,27 @@ impl Settings {
                     .flatten()
                     .filter(|s| !s.is_empty())
             })
+    }
+
+    /// Where recordings go: the saved folder, else `record::default_dir`.
+    pub fn resolved_record_dir(&self) -> PathBuf {
+        self.record_dir.clone().unwrap_or_else(crate::record::default_dir)
+    }
+
+    /// An EPGStation `RecorderClient` when configured and valid.
+    pub fn epgstation_client(&self) -> Option<RecorderClient> {
+        RecorderClient::new(RecorderKind::EpgStation, self.effective_epgstation_url()?).ok()
+    }
+
+    /// A KonomiTV `RecorderClient` when configured and valid.
+    pub fn konomitv_client(&self) -> Option<RecorderClient> {
+        RecorderClient::new(RecorderKind::KonomiTv, self.effective_konomitv_url()?).ok()
+    }
+
+    /// The recording-playback client: KonomiTV preferred for CM chapters, falling back to
+    /// EPGStation.
+    pub fn recorder_client(&self) -> Option<RecorderClient> {
+        self.konomitv_client().or_else(|| self.epgstation_client())
     }
 
     pub fn effective_sink_caption_mode(&self) -> CaptureCaptionMode {

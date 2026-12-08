@@ -20,13 +20,13 @@ const PANEL_W: f32 = 340.;
 impl Marin {
     /// The floating panel opened by the programme details button.
     pub fn render_program_info_panel(&self, cx: &mut Context<Self>) -> AnyElement {
-        let body: Vec<AnyElement> = match &self.playback {
+        let body: Vec<AnyElement> = match self.core.playback() {
             PlaybackOrigin::Live => self.live_details(),
             PlaybackOrigin::Recorded(r) => {
                 let p = &r.program;
                 let mut out = vec![heading(&p.title)];
                 let mut badges = vec![badge(playback::backend_label(p.backend), ACCENT, ACCENT_SOFT)];
-                if self.playback.has_commercials() {
+                if self.core.playback().has_commercials() {
                     badges.push(badge("CM情報あり", WARN, CM_BG));
                 }
                 out.push(div().flex().flex_row().flex_wrap().gap(px(6.)).children(badges).into_any_element());
@@ -167,7 +167,7 @@ impl Marin {
         let tracks = self.current_tracks()?;
         let program = self.current_program();
         let mut rows = Vec::new();
-        if let Some(video) = tracks.video_for(self.selection.video) {
+        if let Some(video) = tracks.video_for(self.core.selection().video) {
             let index = tracks.video.iter().position(|t| t.pid == video.pid).unwrap_or(0);
             let mut label = tracks::video_label(video.component_tag, index, tracks.video.len(), program);
             if let Some(size) = self.current.as_ref().map(|p| p.image.size(0)) {
@@ -178,7 +178,7 @@ impl Marin {
             }
             rows.push(("映像", label));
         }
-        if let Some(audio) = tracks.audio_for(self.selection.audio) {
+        if let Some(audio) = tracks.audio_for(self.core.selection().audio) {
             let index = tracks.audio.iter().position(|t| t.pid == audio.pid).unwrap_or(0);
             let mut label = tracks::audio_label(audio.component_tag, index, program);
             if tracks.audio.len() > 1 {
@@ -194,7 +194,7 @@ impl Marin {
 
     /// The recording's chapters; a click seeks to one.
     fn chapter_list(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let chapters = self.playback.chapters();
+        let chapters = self.core.playback().chapters();
         if chapters.is_empty() {
             return None;
         }
@@ -222,7 +222,7 @@ fn chapter_row(i: usize, ch: &Chapter, active: bool, cx: &mut Context<Marin>) ->
         .gap(px(8.))
         .when(active, |d| d.bg(theme::c(ACCENT_SOFT)))
         .when(!active, |d| d.hover(|d| d.bg(theme::c(FILL_HOVER))))
-        .on_click(cx.listener(move |this, _, _, cx| this.seek_to_chapter(&target, cx)))
+        .on_click(cx.listener(move |this, _, _, _| this.seek_to_chapter(&target)))
         .child(
             div()
                 .flex_none()

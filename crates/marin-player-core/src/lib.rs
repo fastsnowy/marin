@@ -7,6 +7,7 @@ pub mod jst;
 pub mod meter;
 pub mod model;
 pub mod playback;
+pub mod player;
 pub mod record;
 pub mod state;
 pub mod timeshift;
