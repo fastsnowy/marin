@@ -4,6 +4,7 @@
 pub mod app_state;
 pub mod command;
 pub mod feed;
+pub mod guide_grid;
 pub mod jst;
 pub mod keymap;
 pub mod library;
