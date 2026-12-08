@@ -18,12 +18,13 @@ use marin_plugin_host::{Permissions, PluginId, StepRef, World};
 use marin_source::{BaseUrl, RecorderClient, RecorderInfo, RecorderKind};
 
 use crate::Marin;
-use crate::enrich::EnrichTracker;
+use crate::enrich::{EnrichTracker, EnrichView};
 use crate::icons::Icon;
 use crate::keymap::{self, BindingTarget};
 use crate::plugin_install::{InstallPanel, PluginUpdates};
 use crate::plugin_ui::{self, PluginForms};
 use crate::plugins::{self, Plugins};
+use marin_player_core::plugins::Plugins as CorePlugins;
 use crate::prefs::{self, Prefs};
 use crate::prefs_ui::{self, CaptureFields, Probe};
 use crate::{jst, record};
@@ -941,7 +942,7 @@ impl SettingsWindow {
     }
 
     fn render_keyboard(&self, cx: &mut Context<Self>) -> Div {
-        let os = cx.platform_info().os;
+        let os = keymap::os(cx);
         let settings = prefs::get(cx).clone();
         let host = plugins::host(cx);
         let all_conflicts = keymap::conflicts(&settings, host.as_deref(), os);
@@ -1050,7 +1051,7 @@ impl SettingsWindow {
         keys: Vec<String>,
         overridden: bool,
         row_conflicts: Option<&Vec<(String, Vec<String>)>>,
-        os: gpui::OperatingSystem,
+        os: keymap::Os,
         cx: &mut Context<Self>,
     ) -> Div {
         let recording_this = self.recording.as_ref() == Some(&target);
@@ -1427,10 +1428,10 @@ impl SettingsWindow {
 
         let mut body = div().flex().flex_col().child(header).children(note).children(banner).child(div().mt(px(12.)).child(self.render_install_card(cx)));
 
-        let loaded = match cx.global::<Plugins>() {
-            Plugins::Loading { .. } => None,
-            Plugins::Failed { error, .. } => Some(Err(error.clone())),
-            Plugins::Ready { host, errors, .. } => Some(Ok((host.clone(), errors.clone()))),
+        let loaded = match &cx.global::<Plugins>().0 {
+            CorePlugins::Loading { .. } => None,
+            CorePlugins::Failed { error, .. } => Some(Err(error.clone())),
+            CorePlugins::Ready { host, errors, .. } => Some(Ok((host.clone(), errors.clone()))),
         };
         match loaded {
             None => {
@@ -2101,8 +2102,8 @@ mod tests {
 
     #[test]
     fn the_default_caption_font_is_the_first_installed_candidate() {
-        let first = prefs::DEFAULT_CAPTION_FONT_CANDIDATES[0];
-        let second = prefs::DEFAULT_CAPTION_FONT_CANDIDATES[1];
+        let first = marin_player_core::prefs::DEFAULT_CAPTION_FONT_CANDIDATES[0];
+        let second = marin_player_core::prefs::DEFAULT_CAPTION_FONT_CANDIDATES[1];
         // Installed names are matched ignoring case and returned as installed.
         let installed = vec!["Arial".to_owned(), second.to_lowercase(), first.to_owned()];
         assert_eq!(default_caption_font(&installed).as_deref(), Some(first));

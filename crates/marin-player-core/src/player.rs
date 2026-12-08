@@ -4,7 +4,7 @@
 //! returns, and draws from [`PlayerCore::view`].
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,7 @@ use crate::jst::now_ms;
 use crate::meter::Meter;
 use crate::model::Playback;
 use crate::playback::{self, PlaybackOrigin};
+use crate::plugin_bridge::next_guide_generation;
 use crate::record::{self, Recording};
 use crate::state::{self, Settings};
 use crate::timeshift::{self, Goal, Timeline};
@@ -29,13 +30,6 @@ use crate::tune::{Playhead, Source, Tuned};
 
 /// How long a notice stays over the video.
 pub const NOTICE_FOR: Duration = Duration::from_secs(6);
-
-static GUIDE_GENERATION: AtomicU64 = AtomicU64::new(1);
-
-/// A number no other guide state had, for telling the plugin host's snapshot is stale.
-pub fn next_guide_generation() -> u64 {
-    GUIDE_GENERATION.fetch_add(1, Ordering::Relaxed)
-}
 
 /// A message over the video: its text, when it appeared, and how loud it is.
 #[derive(Clone, Debug)]

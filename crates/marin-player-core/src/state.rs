@@ -291,6 +291,12 @@ impl Settings {
         self.konomitv_client().or_else(|| self.epgstation_client())
     }
 
+    /// The client for recording reservations: EPGStation first (native Mirakurun support),
+    /// falling back to KonomiTV (EDCB backend).
+    pub fn reservation_client(&self) -> Option<RecorderClient> {
+        self.epgstation_client().or_else(|| self.konomitv_client())
+    }
+
     pub fn effective_sink_caption_mode(&self) -> CaptureCaptionMode {
         self.sink_caption_mode.resolve(self.capture_caption_mode)
     }
