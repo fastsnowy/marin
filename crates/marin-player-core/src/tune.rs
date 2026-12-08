@@ -14,12 +14,11 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use marin_buffer::{AtEnd, RingBuffer, Writer};
-use marin_media::{Mark, Player, Selection, Startup};
+use marin_media::{Mark, Player, Selection, Startup, VideoFrame};
 use marin_source::{Client, HttpRangeReader, Service};
 use marin_ts::seek::TsSource;
 
 use crate::model::Playback;
-use crate::video::{Picture, picture_of};
 
 /// A recorder's TS file read with HTTP `Range` requests, as a [`TsSource`].
 pub struct HttpRangeTsSource(pub Arc<HttpRangeReader>);
@@ -54,28 +53,35 @@ impl Source {
     }
 }
 
-/// A player reading the buffer from some offset on.
-pub struct Playhead {
-    pub player: Player<Picture>,
+/// A player reading the buffer from some offset on, presenting each frame as an `F`.
+pub struct Playhead<F> {
+    pub player: Player<F>,
     /// The buffer offset the player has read up to. Every frame on screen was read before it.
     pub read_position: Arc<AtomicU64>,
     pub mode: Playback,
 }
 
-impl Playhead {
+impl<F: Send + 'static> Playhead<F> {
     /// Opens a player on the buffer at `at`, which should be a keyframe. Blocks until the player
     /// has read the PMT, which the buffer prepends to a stream opened past offset 0.
-    pub fn open(buffer: &RingBuffer, at: u64, mode: Playback, startup: Startup, selection: Selection) -> Result<Self, String> {
+    pub fn open(
+        buffer: &RingBuffer,
+        at: u64,
+        mode: Playback,
+        startup: Startup,
+        selection: Selection,
+        present: impl FnMut(VideoFrame) -> F + Send + 'static,
+    ) -> Result<Self, String> {
         let stream = buffer.stream(at, AtEnd::Follow).map_err(|e| format!("buffer: {e}"))?;
         let read_position = stream.position();
-        let player = Player::open(stream, startup, selection, |frame| picture_of(&frame)).map_err(|e| format!("player: {e}"))?;
+        let player = Player::open(stream, startup, selection, present).map_err(|e| format!("player: {e}"))?;
         Ok(Playhead { player, read_position, mode })
     }
 }
 
-pub struct Tuned {
+pub struct Tuned<F> {
     pub buffer: RingBuffer,
-    pub head: Playhead,
+    pub head: Playhead<F>,
     /// Whether the source has a live edge to return to. A recording is pumped in as it is read.
     pub live: bool,
     /// The recording time of the buffer's first frame, in ms: 0 for a live stream or a recording
@@ -86,10 +92,16 @@ pub struct Tuned {
     _receiver: Receiver,
 }
 
-impl Tuned {
+impl<F: Send + 'static> Tuned<F> {
     /// Creates the buffer, starts receiving into it, and opens the player on it. Blocks until the
     /// player has read the stream's PMT.
-    pub fn start(source: Source, buffer_bytes: u64, buffer_dir: PathBuf, selection: Selection) -> Result<Self, String> {
+    pub fn start(
+        source: Source,
+        buffer_bytes: u64,
+        buffer_dir: PathBuf,
+        selection: Selection,
+        present: impl FnMut(VideoFrame) -> F + Send + 'static,
+    ) -> Result<Self, String> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let started = Instant::now();
         let startup = Startup::new(started);
@@ -133,7 +145,7 @@ impl Tuned {
         // read `receive_error`, avoiding a race between `writer` drop waking the player and the
         // thread storing its error.
         let receiver = Receiver { stop, thread: Some(thread) };
-        let player = match Player::open(stream, startup, selection, |frame| picture_of(&frame)) {
+        let player = match Player::open(stream, startup, selection, present) {
             Ok(player) => player,
             Err(e) => {
                 drop(receiver);
@@ -148,7 +160,7 @@ impl Tuned {
     }
 
     /// Swaps in a playhead opened on this buffer; the old player stops as it drops.
-    pub fn replace_head(&mut self, head: Playhead) {
+    pub fn replace_head(&mut self, head: Playhead<F>) {
         *self.pace.lock().unwrap_or_else(PoisonError::into_inner) = head.read_position.clone();
         self.head = head;
     }
