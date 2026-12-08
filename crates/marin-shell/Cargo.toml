@@ -1,0 +1,24 @@
+[package]
+name = "marin-shell"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+marin-core = { path = "../marin-core" }
+marin-media = { path = "../marin-media" }
+marin-plugin-host = { path = "../marin-plugin-host" }
+yuvutils-rs = "0.8"
+
+# nsh's default `js` feature links a second QuickJS (quickjs-jit) whose unprefixed C symbols
+# collide with marin-plugin-host's rquickjs, so the shell stays a Rust-only nsh root.
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos = { version = "=0.8.1", default-features = false }
+nsh-core = { version = "=0.8.1", default-features = false }
+nsh-base = { version = "=0.8.1", default-features = false }
+dispatch2 = "0.3.1"
+objc2-core-foundation = "0.3.2"
+objc2-core-video = { version = "0.3.2", features = ["CVDisplayLink", "CVReturn", "CVBase"] }
+objc2-metal = { version = "0.3.2", features = ["MTLDevice", "MTLLibrary", "MTLRenderPipeline", "MTLTexture", "MTLCommandQueue", "MTLCommandBuffer", "MTLRenderCommandEncoder", "MTLCommandEncoder", "MTLRenderPass", "MTLPixelFormat", "MTLTypes", "MTLDrawable", "MTLResource", "MTLSampler", "MTLBlitCommandEncoder"] }
+objc2-quartz-core = { version = "0.3.2", features = ["CAMetalLayer", "CALayer", "objc2-metal"] }
