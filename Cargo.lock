@@ -3309,6 +3309,7 @@ dependencies = [
  "marin-core",
  "marin-guide",
  "marin-media",
+ "marin-player-core",
  "marin-plugin-host",
  "marin-source",
  "marin-ts",
@@ -3392,6 +3393,24 @@ dependencies = [
  "marin-caption",
  "marin-core",
  "marin-ts",
+]
+
+[[package]]
+name = "marin-player-core"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "marin-buffer",
+ "marin-capture",
+ "marin-core",
+ "marin-guide",
+ "marin-media",
+ "marin-plugin-host",
+ "marin-source",
+ "marin-ts",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

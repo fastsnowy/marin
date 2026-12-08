@@ -11,7 +11,7 @@ use marin_plugin_host::{PipelineConfig, PluginId, StepRef};
 use marin_source::{BaseUrl, RecorderKind, ServiceItemId};
 use serde::{Deserialize, Serialize};
 
-use crate::keymap::Command;
+use crate::command::Command;
 
 const LAST_SERVICE: &str = "last-service";
 const SETTINGS: &str = "settings.json";

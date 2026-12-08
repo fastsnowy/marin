@@ -15,17 +15,12 @@ mod captions;
 mod chrome;
 mod cursor;
 mod enrich;
-mod feed;
 mod guide_window;
 mod icons;
-mod jst;
 mod keymap;
 mod library;
 mod logos;
-mod meter;
-mod model;
 mod picker;
-mod playback;
 mod plugin_bridge;
 mod plugin_install;
 mod plugin_ui;
@@ -33,18 +28,17 @@ mod plugins;
 mod prefs;
 mod prefs_ui;
 mod program_info;
-mod record;
 mod search;
 mod settings;
 mod setup;
-mod state;
 mod theme;
-mod timeshift;
 mod topmost;
 mod tracks;
-mod tune;
 mod ui_plugins;
 mod video;
+
+use marin_player_core::{feed, jst, meter, model, playback, record, state, timeshift};
+pub use marin_player_core::tokio_runtime;
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -82,9 +76,12 @@ use settings::SettingsWindow;
 use setup::SetupWindow;
 use state::Settings;
 use timeshift::{Goal, Timeline};
-use tune::{Playhead, Source, Tuned};
+use marin_player_core::tune::Source;
 use ui_plugins::UiPlugins;
-use video::{Picture, fit};
+use video::{Picture, fit, picture_of};
+
+type Tuned = marin_player_core::tune::Tuned<Picture>;
+type Playhead = marin_player_core::tune::Playhead<Picture>;
 
 actions!(
     marin,
@@ -343,7 +340,7 @@ impl Marin {
         println!("tune: start {} at {} ms after launch, {} ms after the request", source.describe(), self.launched.elapsed().as_millis(), requested.elapsed().as_millis());
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(Tuned::start(source, buffer_bytes, buffer_dir, selection).map(|t| (PlaybackOrigin::Live, t)));
+            let _ = tx.send(Tuned::start(source, buffer_bytes, buffer_dir, selection, |frame| picture_of(&frame)).map(|t| (PlaybackOrigin::Live, t)));
         });
         self.tuning = Some(rx);
         self.status = Some("選局中...".into());
@@ -362,7 +359,7 @@ impl Marin {
             .spawn(move || {
                 let result = open().and_then(|origin| {
                     let source = origin.seekable_source(0, Vec::new(), 0).ok_or("not seekable")?;
-                    let tuned = Tuned::start(source, buffer_bytes, buffer_dir, selection)?;
+                    let tuned = Tuned::start(source, buffer_bytes, buffer_dir, selection, |frame| picture_of(&frame))?;
                     Ok((origin, tuned))
                 });
                 let _ = tx.send(result);
@@ -799,7 +796,7 @@ impl Marin {
             let selection = self.selection;
             let (tx, rx) = mpsc::channel();
             std::thread::spawn(move || {
-                let _ = tx.send(Playhead::open(&buffer, offset, Playback::Live, Startup::new(Instant::now()), selection));
+                let _ = tx.send(Playhead::open(&buffer, offset, Playback::Live, Startup::new(Instant::now()), selection, |frame| picture_of(&frame)));
             });
             self.relocating = None;
             self.seeking = Some(rx);
@@ -817,7 +814,7 @@ impl Marin {
                 let result = marin_ts::seek::seek_keyframe(&*source, &probe, target_ms).map_err(|e| e.to_string()).and_then(|target| {
                     println!("seek: keyframe at {} ms, offset {}", target.actual_ms, target.byte_offset);
                     let source = Source::Seekable { source, describe, start_offset: target.byte_offset, start_psi: target.psi_packets, start_ms: target.actual_ms };
-                    Tuned::start(source, buffer_bytes, buffer_dir, selection)
+                    Tuned::start(source, buffer_bytes, buffer_dir, selection, |frame| picture_of(&frame))
                 });
                 let _ = tx.send(result);
             })
@@ -888,7 +885,7 @@ impl Marin {
         let selection = self.selection;
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(Playhead::open(&buffer, offset, mode, Startup::new(Instant::now()), selection));
+            let _ = tx.send(Playhead::open(&buffer, offset, mode, Startup::new(Instant::now()), selection, |frame| picture_of(&frame)));
         });
         self.seeking = Some(rx);
         self.status = Some("シーク中...".into());
@@ -1354,23 +1351,6 @@ pub fn open_recorded_in_player(program: RecordedProgram, cx: &mut App) {
             window.activate_window();
         });
     }
-}
-
-/// Process-wide Tokio runtime shared by Mirakurun REST, logo, guide feed, and stream tasks.
-///
-/// Keeping one long-lived runtime avoids dropping a temporary `current_thread` runtime while
-/// `reqwest::Client`'s connection pool still holds idle keep-alive connections tied to that
-/// runtime's I/O reactor (which caused intermittent first-launch stream failures and hangs).
-pub fn tokio_runtime() -> &'static tokio::runtime::Runtime {
-    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
-    RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("marin-tokio")
-            .enable_all()
-            .build()
-            .expect("tokio runtime")
-    })
 }
 
 pub fn connect_mirakurun(url: &str, want_service: Option<&str>, launched: Instant) -> Result<(Live, Logos), String> {

@@ -18,6 +18,7 @@ marin-buffer = { path = "../marin-buffer" }
 marin-capture = { path = "../marin-capture" }
 marin-core = { path = "../marin-core" }
 marin-guide = { path = "../marin-guide" }
+marin-player-core = { path = "../marin-player-core" }
 marin-media = { path = "../marin-media" }
 marin-plugin-host = { path = "../marin-plugin-host" }
 marin-source = { path = "../marin-source" }

@@ -294,7 +294,7 @@ mod tests {
     }
 
     /// Waits until the buffer has indexed frames, and returns their `elapsed` span.
-    fn indexed_span(tuned: &crate::tune::Tuned) -> (i64, i64) {
+    fn indexed_span(tuned: &crate::tune::Tuned<()>) -> (i64, i64) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             if let Some(span) = tuned.buffer.with_index(|i| i.elapsed_span()) {
@@ -315,7 +315,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("marin-playback-test-{}", std::process::id()));
         let selection = marin_media::Selection::default();
 
-        let start = match crate::tune::Tuned::start(origin.seekable_source(0, Vec::new(), 0).unwrap(), 8 << 20, dir.clone(), selection) {
+        let start = match crate::tune::Tuned::start(origin.seekable_source(0, Vec::new(), 0).unwrap(), 8 << 20, dir.clone(), selection, |_| ()) {
             Ok(tuned) => tuned,
             Err(e) if e.contains("audio output:") => {
                 eprintln!("skipping playback test (no audio device: {e})");
@@ -332,7 +332,7 @@ mod tests {
         let (source, probe) = (origin.source().unwrap().clone(), origin.probe().unwrap().clone());
         let target = marin_ts::seek::seek_keyframe(&*source, &probe, 6_000).unwrap();
         assert!(target.actual_ms <= 6_000 && target.actual_ms > 3_000, "{}", target.actual_ms);
-        let seeked = match crate::tune::Tuned::start(origin.seekable_source(target.byte_offset, target.psi_packets.clone(), target.actual_ms).unwrap(), 8 << 20, dir.clone(), selection) {
+        let seeked = match crate::tune::Tuned::start(origin.seekable_source(target.byte_offset, target.psi_packets.clone(), target.actual_ms).unwrap(), 8 << 20, dir.clone(), selection, |_| ()) {
             Ok(tuned) => tuned,
             Err(e) if e.contains("audio output:") => {
                 eprintln!("skipping playback test (no audio device: {e})");

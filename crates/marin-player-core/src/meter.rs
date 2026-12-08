@@ -24,6 +24,12 @@ pub struct Meter {
     pub upload: Rc<Cell<Duration>>,
 }
 
+impl Default for Meter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Meter {
     pub fn new() -> Self {
         let now = Instant::now();

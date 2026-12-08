@@ -15,7 +15,8 @@ use std::rc::Rc;
 
 use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate, Keystroke, OperatingSystem};
 use marin_plugin_host::{Host, StepRef, World};
-use serde::{Deserialize, Serialize};
+
+pub use marin_player_core::command::Command;
 
 use crate::plugins::{self, Plugins};
 use crate::prefs::{self, Prefs};
@@ -26,42 +27,6 @@ use crate::{
     PrevChapter, PrevFrame, RunPluginCommand, SaveFrame, SearchNext, SendToSink, ToggleAlwaysOnTop, ToggleAnime, TogglePause, TogglePluginStep, ToggleProgramInfo,
     ToggleRecording, search, settings, setup,
 };
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Command {
-    TogglePause,
-    PrevChannel,
-    NextChannel,
-    Capture,
-    ToggleRecording,
-    ToggleAlwaysOnTop,
-    OpenGuide,
-    OpenLibrary,
-    OpenFile,
-    ToggleProgramInfo,
-    PrevChapter,
-    NextChapter,
-    ClosePanel,
-    CloseGuide,
-    GuideUp,
-    GuideDown,
-    GuidePageUp,
-    GuidePageDown,
-    GuideLeft,
-    GuideRight,
-    GuideNow,
-    NextBand,
-    ToggleAnime,
-    OpenSearch,
-    PrevFrame,
-    NextFrame,
-    BackSecond,
-    ForwardSecond,
-    SaveFrame,
-    CopyFrame,
-    CloseCapture,
-}
 
 /// Either a built-in command or an installed plugin extension shortcut target.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
