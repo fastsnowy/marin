@@ -153,7 +153,7 @@ pub(crate) struct Shared<T> {
 }
 
 pub struct Player<T> {
-    shared: Arc<Shared<T>>,
+    tap: FrameTap<T>,
     _stream: cpal::Stream,
     threads: Vec<JoinHandle<()>>,
 }
@@ -206,41 +206,80 @@ impl<T: Send + 'static> Player<T> {
             let thread = VideoThread { fields: FieldDecoder::new(video), present, shared: shared.clone() };
             std::thread::Builder::new().name("marin-video".into()).spawn(move || thread.run())?
         };
-        Ok(Self { shared, _stream: stream, threads: vec![demux, decode] })
+        Ok(Self { tap: FrameTap { shared }, _stream: stream, threads: vec![demux, decode] })
     }
 }
 
 impl<T> Player<T> {
     pub fn set_paused(&self, paused: bool) {
-        self.shared.paused.store(paused, Ordering::Relaxed);
+        self.tap.shared.paused.store(paused, Ordering::Relaxed);
     }
 
     pub fn is_paused(&self) -> bool {
-        self.shared.paused.load(Ordering::Relaxed)
+        self.tap.shared.paused.load(Ordering::Relaxed)
     }
 
     /// Output gain, clamped to 0..=1. Takes effect on the next audio callback.
     pub fn set_volume(&self, volume: f32) {
-        self.shared.volume.store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        self.tap.shared.volume.store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 
     /// Tracks currently listed by the stream's PMT (plus dual-mono and caption-language discoveries).
     pub fn tracks(&self) -> Tracks {
-        self.shared.tracks.lock().unwrap().clone()
+        self.tap.shared.tracks.lock().unwrap().clone()
     }
 
     pub fn selection(&self) -> Selection {
-        *self.shared.selection.lock().unwrap()
+        *self.tap.shared.selection.lock().unwrap()
     }
 
     /// Updates the active track selection. Takes effect on the demux thread without restarting
     /// playback: video switches at the next keyframe, audio switches immediately, captions switch
     /// lanes on the next display read.
     pub fn select(&self, selection: Selection) {
-        *self.shared.selection.lock().unwrap() = selection;
-        self.shared.selection_gen.fetch_add(1, Ordering::Release);
+        *self.tap.shared.selection.lock().unwrap() = selection;
+        self.tap.shared.selection_gen.fetch_add(1, Ordering::Release);
     }
 
+    /// A handle that reads frames, captions, the clock and stats from any thread.
+    pub fn tap(&self) -> FrameTap<T> {
+        self.tap.clone()
+    }
+
+    /// See [`FrameTap::caption`].
+    pub fn caption(&self) -> Option<Arc<Screen>> {
+        self.tap.caption()
+    }
+
+    /// See [`FrameTap::clock`].
+    pub fn clock(&self) -> Option<Pts90k> {
+        self.tap.clock()
+    }
+
+    /// See [`FrameTap::frame_for_display`].
+    pub fn frame_for_display(&self) -> Option<Due<T>> {
+        self.tap.frame_for_display()
+    }
+
+    pub fn stats(&self) -> Stats {
+        self.tap.stats()
+    }
+}
+
+/// Read side of a [`Player`]: `Send + Sync` and cheap to clone, so display callbacks on other
+/// threads can pull frames without owning the player. After the player drops, it yields only the
+/// frames already queued.
+pub struct FrameTap<T> {
+    shared: Arc<Shared<T>>,
+}
+
+impl<T> Clone for FrameTap<T> {
+    fn clone(&self) -> Self {
+        Self { shared: self.shared.clone() }
+    }
+}
+
+impl<T> FrameTap<T> {
     /// Caption screen due now for the selected caption track and language, or `None` when none is
     /// showing or playback has not started.
     pub fn caption(&self) -> Option<Arc<Screen>> {
@@ -448,9 +487,10 @@ impl<R: Read> Read for Counted<R> {
 
 impl<T> Drop for Player<T> {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Release);
-        self.shared.packets.wake();
-        self.shared.frames.wake();
+        let shared = &self.tap.shared;
+        shared.stop.store(true, Ordering::Release);
+        shared.packets.wake();
+        shared.frames.wake();
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
