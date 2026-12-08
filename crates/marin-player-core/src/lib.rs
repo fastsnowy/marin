@@ -1,6 +1,7 @@
 //! The UI-independent player: settings, playback state, tuning, timeshift, recording and the
 //! programme feed.
 
+pub mod app_state;
 pub mod command;
 pub mod feed;
 pub mod jst;
@@ -8,7 +9,10 @@ pub mod keymap;
 pub mod library;
 pub mod meter;
 pub mod model;
+pub mod picker;
 pub mod playback;
+pub mod plugins;
+pub mod prefs;
 pub mod record;
 pub mod state;
 pub mod text;
