@@ -18,7 +18,7 @@ use marin_plugin_host::{Permissions, PluginId, StepRef, World};
 use marin_source::{BaseUrl, RecorderClient, RecorderInfo, RecorderKind};
 
 use crate::Marin;
-use crate::enrich::EnrichTracker;
+use crate::enrich::{EnrichTracker, EnrichView};
 use crate::icons::Icon;
 use crate::keymap::{self, BindingTarget};
 use crate::plugin_install::{InstallPanel, PluginUpdates};

@@ -24,7 +24,7 @@ pub use marin_player_core::picker::*;
 
 use crate::Marin;
 use crate::captions::{self, CaptionCache};
-use crate::enrich::EnrichTracker;
+use crate::enrich::{EnrichTracker, EnrichView};
 use crate::icons::Icon;
 use crate::plugin_ui::{self, PluginForms};
 use crate::plugins::{self, Plugins};

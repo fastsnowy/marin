@@ -3,6 +3,7 @@
 
 pub mod app_state;
 pub mod command;
+pub mod enrich;
 pub mod feed;
 pub mod guide_grid;
 pub mod jst;
@@ -12,13 +13,16 @@ pub mod meter;
 pub mod model;
 pub mod picker;
 pub mod playback;
+pub mod plugin_bridge;
 pub mod plugins;
 pub mod prefs;
 pub mod record;
 pub mod state;
 pub mod text;
 pub mod timeshift;
+pub mod tracks;
 pub mod tune;
+pub mod ui_plugins;
 
 /// Process-wide Tokio runtime shared by Mirakurun REST, logo, guide feed, and stream tasks.
 ///

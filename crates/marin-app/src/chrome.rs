@@ -12,6 +12,7 @@ use marin_guide::Band;
 use marin_plugin_host::types::NotifyLevel;
 use marin_plugin_host::{StepRef, World};
 
+use crate::enrich::EnrichView;
 use crate::icons::Icon;
 use crate::jst::{self, now_ms};
 use crate::model::Playback;
