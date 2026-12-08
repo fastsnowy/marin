@@ -1,0 +1,1296 @@
+//! The player controller: what plays, and the background work around it (tuning, seeking,
+//! recording, capture sessions, the Mirakurun connection and its guide feed). A UI sends
+//! [`Command`]s, calls [`PlayerCore::tick`] once per frame, reacts to the [`CoreEvent`]s it
+//! returns, and draws from [`PlayerCore::view`].
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+use marin_buffer::RingBuffer;
+use marin_capture::{Meta, Session, Target};
+use marin_core::Pts90k;
+use marin_core::chapter::Chapter;
+use marin_guide::{Guide, Millis};
+use marin_media::{Due, FrameTap, Pid, Selection, Startup, Tracks, VideoFrame};
+use marin_plugin_host::types::NotifyLevel;
+use marin_source::{BaseUrl, Client, HttpRangeReader, Program, RecordedProgram, Service};
+
+use crate::feed::{self, Feed};
+use crate::jst::now_ms;
+use crate::meter::Meter;
+use crate::model::Playback;
+use crate::playback::{self, PlaybackOrigin};
+use crate::plugin_bridge::next_guide_generation;
+use crate::record::{self, Recording};
+use crate::state::{self, Settings};
+use crate::timeshift::{self, Goal, Timeline};
+use crate::tune::{Playhead, Source, Tuned};
+
+/// How long a notice stays over the video.
+pub const NOTICE_FOR: Duration = Duration::from_secs(6);
+
+/// A message over the video: its text, when it appeared, and how loud it is.
+#[derive(Clone, Debug)]
+pub struct Notice {
+    pub text: String,
+    pub at: Instant,
+    pub level: NotifyLevel,
+}
+
+/// A Mirakurun: the service playing and the guide, which fills in on a background thread.
+pub struct Live {
+    pub client: Client,
+    /// Starts with services only; programmes arrive from `feed`.
+    pub guide: Guide,
+    pub guide_state: GuideState,
+    feed: mpsc::Receiver<Feed>,
+    /// Changes whenever `guide` does, so the plugin host's copy is replaced only then.
+    pub guide_generation: u64,
+    /// The service tuned. Kept by value, so a reloaded guide cannot leave it dangling.
+    pub service: Service,
+}
+
+pub enum GuideState {
+    Loading,
+    Ready,
+    Failed(String),
+}
+
+impl Live {
+    /// Lists the services of the Mirakurun at `url` and starts following its guide. Plays
+    /// `want_service` (a name or an id), else the service last played there, else the first.
+    pub fn connect(url: &str, want_service: Option<&str>, launched: Instant) -> Result<Live, String> {
+        let client = Client::new(BaseUrl::parse(url).map_err(|e| e.to_string())?);
+        let services = crate::tokio_runtime().block_on(client.services()).map_err(|e| e.to_string())?;
+        let guide = Guide::new(services, Vec::new());
+        let services = guide.services();
+        let found = |want: &str| services.iter().find(|s| s.name == want || s.id.to_string() == want);
+        let service = match want_service {
+            Some(want) => found(want).ok_or(format!("no service {want}"))?,
+            None => state::last_service(client.base())
+                .and_then(|id| services.iter().find(|s| s.id == id))
+                .or(services.first())
+                .ok_or(format!("{url} lists no TV services"))?,
+        }
+        .clone();
+        let feed = feed::spawn(client.clone(), launched);
+        Ok(Live { client, guide, guide_state: GuideState::Loading, feed, guide_generation: next_guide_generation(), service })
+    }
+
+    /// Takes in what the feed thread sent since the last call.
+    pub fn poll_feed(&mut self) {
+        let mut events = Vec::new();
+        for feed in self.feed.try_iter() {
+            match feed {
+                Feed::Loaded(guide) => {
+                    self.guide = guide;
+                    self.guide_state = GuideState::Ready;
+                    self.guide_generation = next_guide_generation();
+                    events.clear();
+                }
+                Feed::Event(event) => events.push(event),
+                Feed::Failed(e) => self.guide_state = GuideState::Failed(e),
+            }
+        }
+        if self.guide.apply(&events) {
+            println!("guide: applied {} events", events.len());
+            self.guide_generation = next_guide_generation();
+        }
+    }
+
+    pub fn on_air_program(&self, service: &Service) -> Option<&Program> {
+        self.guide.now_next(service.id, now_ms()).now
+    }
+}
+
+/// Asks a Mirakurun for its services, to test a connection. Returns how many TV services it lists.
+pub fn probe_mirakurun(url: &str) -> Result<usize, String> {
+    let client = Client::new(BaseUrl::parse(url).map_err(|e| e.to_string())?);
+    let services = crate::tokio_runtime().block_on(client.services()).map_err(|e| e.to_string())?;
+    Ok(Guide::new(services, Vec::new()).services().len())
+}
+
+/// Whether switching to `wanted` opens a different server than the one playing.
+pub fn should_reconnect(wanted: &BaseUrl, playing: Option<&BaseUrl>) -> bool {
+    playing != Some(wanted)
+}
+
+/// Title shown by the OS window switcher for a file.
+pub fn file_window_title(path: &Path) -> String {
+    match path.file_name().map(|n| n.to_string_lossy()) {
+        Some(name) if !name.is_empty() => format!("{name} - marin"),
+        _ => "marin".into(),
+    }
+}
+
+/// What to open again on 再試行.
+#[derive(Clone)]
+pub enum OpenRequest {
+    Live,
+    File(PathBuf),
+    Recorded(Box<RecordedProgram>),
+}
+
+/// What the UI asks the player to do.
+pub enum Command {
+    TogglePause,
+    SetPaused(bool),
+    /// Skips seconds back (negative) or forward: in the timeshift buffer for live TV, anywhere
+    /// in a recording.
+    SeekRelative(i64),
+    /// Like [`Command::SeekRelative`], in ms.
+    SeekRelativeMs(i64),
+    /// Seeks a recording to a position in ms. Does nothing for live TV.
+    SeekTo(u64),
+    /// Seeks to a fraction of the seek bar: the recording, or the timeshift buffer.
+    SeekFraction(f32),
+    SeekTimeshift(Goal),
+    JumpChapter { forward: bool },
+    SeekChapter(Chapter),
+    /// Tunes the service `delta` places away in the guide, while live TV plays.
+    StepChannel(isize),
+    /// Tunes a service on the connected Mirakurun, returning to live TV from a recording.
+    SelectService(Service),
+    /// Tunes the connected Mirakurun's current service.
+    Tune,
+    OpenFile(PathBuf),
+    OpenRecorded(Box<RecordedProgram>),
+    /// Opens again what the last tune or open asked for.
+    Retry,
+    /// Starts recording live TV from the frame on screen, or stops the recording.
+    /// `series_hint` (an enrichment's work title) names the series folder.
+    ToggleRecording { series_hint: Option<String> },
+    /// Decodes the session around the frame on screen; [`CoreEvent::CaptureReady`] follows.
+    Capture,
+    SelectTracks(Selection),
+    /// Connects to the Mirakurun at the URL, replacing the connected one.
+    Reconnect(String),
+    /// Chapters from elsewhere (a plugin) for the media `source` names. An empty list, or one
+    /// for other media, changes nothing.
+    SetChapters { source: String, chapters: Vec<Chapter> },
+    Notify { text: String, level: NotifyLevel },
+    /// Lets automatic CM skip jump over the CM it last skipped again.
+    ResetAutoCmSkip,
+}
+
+/// A capture session decoded around the frame that was on screen.
+pub struct CaptureReady {
+    pub session: Session,
+    pub meta: Meta,
+    pub buffer: RingBuffer,
+    pub caption_pid: Option<Pid>,
+    pub caption_language: u8,
+}
+
+/// What happened since the last [`PlayerCore::tick`].
+pub enum CoreEvent {
+    StatusChanged(Option<String>),
+    NoticeChanged,
+    TitleChanged(String),
+    TuneFailed(String),
+    /// A tune or open finished. `live` is false for a recording, whose chapters a plugin may
+    /// now be asked for.
+    Opened { live: bool },
+    /// What played stopped: the picture on screen and per-playback UI state belong to it.
+    PlaybackStopped,
+    /// [`PlayerCore::frame_source`] changed: a tune, seek or timeshift swapped the player.
+    FrameSourceChanged,
+    FirstFrame,
+    /// A new Mirakurun connection replaced the old one.
+    Connected,
+    ServiceChanged(Service),
+    RecordingStarted { path: PathBuf },
+    RecordingFinished { path: PathBuf, duration_ms: u64 },
+    CaptureReady(Box<CaptureReady>),
+}
+
+/// The recording as the UI shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecordingView {
+    pub elapsed: Duration,
+    pub stopping: bool,
+    /// When the recording stops by itself at the programme's end.
+    pub stop_at: Option<Millis>,
+}
+
+/// A plain-data snapshot of what the UI draws, refreshed by every tick and command.
+#[derive(Clone, Debug, Default)]
+pub struct PlayerView {
+    pub status: Option<String>,
+    pub notice: Option<Notice>,
+    pub title: String,
+    /// A player is open.
+    pub playing: bool,
+    pub busy_tuning: bool,
+    /// Nothing plays and nothing is being opened: the last tune or open failed.
+    pub failed: bool,
+    pub paused: bool,
+    /// The source has a live edge (a Mirakurun stream).
+    pub live_source: bool,
+    pub at_live: bool,
+    pub timeline: Option<Timeline>,
+    /// Position and duration in ms of the recording playing. `None` for live TV.
+    pub position_ms: Option<(u64, u64)>,
+    pub chapters: Vec<Chapter>,
+    pub has_commercials: bool,
+    pub tracks: Option<Tracks>,
+    pub selection: Selection,
+    pub has_mirakurun: bool,
+    /// The connected Mirakurun's service.
+    pub service: Option<Service>,
+    pub recording: Option<RecordingView>,
+    pub capturing: bool,
+}
+
+struct PendingCapture {
+    meta: Meta,
+    buffer: RingBuffer,
+    caption_pid: Option<Pid>,
+    caption_language: u8,
+    rx: mpsc::Receiver<Result<Session, marin_capture::Error>>,
+}
+
+/// Background work that ends with a `T` or an error message.
+type Pending<T> = Option<mpsc::Receiver<Result<T, String>>>;
+
+/// Turns each decoded frame into what the UI paints.
+pub type Present<F> = Arc<dyn Fn(VideoFrame) -> F + Send + Sync>;
+
+pub struct PlayerCore<F> {
+    present: Present<F>,
+    settings: Settings,
+    launched: Instant,
+    /// The connected Mirakurun. It stays while a recording plays, so the guide, the channel
+    /// drawer and returning to live TV keep working.
+    mirakurun: Option<Box<Live>>,
+    /// What plays: the Mirakurun service, a local file, or a recorder's recording.
+    playback: PlaybackOrigin,
+    tuned: Option<Tuned<F>>,
+    reconnecting: Pending<Live>,
+    /// A tune of a service, or the opening of a recording, in progress on a background thread.
+    tuning: Pending<(PlaybackOrigin, Tuned<F>)>,
+    last_request: Option<OpenRequest>,
+    /// A timeshift seek opening a new playhead on the existing buffer.
+    seeking: Pending<Playhead<F>>,
+    /// A seek in a recording outside the buffer: a new buffer filled from the keyframe found.
+    relocating: Pending<Tuned<F>>,
+    /// The start of the CM chapter last skipped automatically (see `playback::auto_cm_skip`).
+    last_auto_skipped_cm_ms: Option<u64>,
+    /// The position a recording seek went to, reported until the new player shows a frame: the
+    /// picture on screen until then is from before the seek.
+    seek_hold_ms: Option<u64>,
+    opening_capture: Option<PendingCapture>,
+    /// Copies the tuned buffer to a file. It outlives a tune and ends when the buffer closes.
+    recording: Option<Recording>,
+    status: Option<String>,
+    notice: Option<Notice>,
+    selection: Selection,
+    /// The PTS of the frame on screen.
+    shown_pts: Option<Pts90k>,
+    first_shown: bool,
+    meter: Meter,
+    title: String,
+    events: Vec<CoreEvent>,
+    view: PlayerView,
+}
+
+impl<F: Send + 'static> PlayerCore<F> {
+    pub fn new(present: Present<F>, settings: Settings, mirakurun: Option<Box<Live>>, launched: Instant) -> Self {
+        let mut core = PlayerCore {
+            present,
+            settings,
+            launched,
+            mirakurun,
+            playback: PlaybackOrigin::Live,
+            tuned: None,
+            reconnecting: None,
+            tuning: None,
+            last_request: None,
+            seeking: None,
+            relocating: None,
+            last_auto_skipped_cm_ms: None,
+            seek_hold_ms: None,
+            opening_capture: None,
+            recording: None,
+            status: None,
+            notice: None,
+            selection: Selection::default(),
+            shown_pts: None,
+            first_shown: false,
+            meter: Meter::new(),
+            title: String::new(),
+            events: Vec::new(),
+            view: PlayerView::default(),
+        };
+        core.title = core.window_title();
+        core.refresh_view();
+        core
+    }
+
+    pub fn command(&mut self, command: Command) {
+        match command {
+            Command::TogglePause => self.toggle_pause(),
+            Command::SetPaused(paused) => {
+                if self.is_paused() != paused && self.tuned.is_some() {
+                    self.toggle_pause();
+                }
+            }
+            Command::SeekRelative(delta_secs) => {
+                if let Some((pos, duration)) = self.playback_position_ms() {
+                    self.last_auto_skipped_cm_ms = None;
+                    self.seek_playback_ms(playback::relative_target(pos, delta_secs, duration));
+                } else if let Some(t) = self.current_timeline() {
+                    let target = (t.at + delta_secs * timeshift::SECOND).clamp(t.oldest, t.live);
+                    self.seek_timeshift(Goal::At(target));
+                }
+            }
+            Command::SeekRelativeMs(delta) => {
+                if let Some((at, duration)) = self.playback_position_ms() {
+                    self.last_auto_skipped_cm_ms = None;
+                    self.seek_playback_ms(at.saturating_add_signed(delta).min(duration));
+                } else if let Some(t) = self.current_timeline() {
+                    let target = (t.at + delta * (timeshift::SECOND / 1000)).clamp(t.oldest, t.live);
+                    self.seek_timeshift(Goal::At(target));
+                }
+            }
+            Command::SeekTo(ms) => {
+                if self.playback.duration_ms().is_some() {
+                    self.last_auto_skipped_cm_ms = None;
+                    self.seek_playback_ms(ms);
+                }
+            }
+            Command::SeekFraction(frac) => {
+                self.last_auto_skipped_cm_ms = None;
+                match self.playback.duration_ms() {
+                    Some(duration) => self.seek_playback_ms((f64::from(frac) * duration as f64) as u64),
+                    None => {
+                        if let Some(t) = self.current_timeline() {
+                            self.seek_timeshift(Goal::At(t.at_fraction(frac)));
+                        }
+                    }
+                }
+            }
+            Command::SeekTimeshift(goal) => self.seek_timeshift(goal),
+            Command::JumpChapter { forward } => {
+                if let Some((pos, _)) = self.playback_position_ms()
+                    && let Some(chapter) = playback::chapter_jump(self.playback.chapters(), pos, forward).cloned()
+                {
+                    self.seek_to_chapter(&chapter);
+                }
+            }
+            Command::SeekChapter(chapter) => self.seek_to_chapter(&chapter),
+            Command::StepChannel(delta) => self.step_channel(delta),
+            Command::SelectService(service) => self.select_service(service),
+            Command::Tune => self.tune(),
+            Command::OpenFile(path) => self.open_file(path),
+            Command::OpenRecorded(program) => self.open_recorded(*program),
+            Command::Retry => self.retry(),
+            Command::ToggleRecording { series_hint } => self.toggle_recording(series_hint.as_deref()),
+            Command::Capture => self.capture(),
+            Command::SelectTracks(selection) => {
+                self.selection = selection;
+                self.apply_selection();
+            }
+            Command::Reconnect(url) => self.start_reconnect(url),
+            Command::SetChapters { source, chapters } => {
+                if !chapters.is_empty() && self.playback.describe().as_deref() == Some(source.as_str()) {
+                    println!("plugin: {} chapters for {source}", chapters.len());
+                    self.playback = self.playback.with_chapters(chapters);
+                    self.last_auto_skipped_cm_ms = None;
+                }
+            }
+            Command::Notify { text, level } => self.notify(text, level),
+            Command::ResetAutoCmSkip => self.last_auto_skipped_cm_ms = None,
+        }
+        self.refresh_view();
+    }
+
+    /// Takes in what the background work finished since the last call, and returns what changed.
+    pub fn tick(&mut self, now: Instant) -> Vec<CoreEvent> {
+        self.poll_reconnecting();
+        self.poll_tuning();
+        self.poll_seeking();
+        self.poll_relocating();
+        self.poll_capture();
+        let recorded = self.tick_recording();
+        self.events.extend(recorded);
+        self.poll_auto_cm_skip();
+        if let Some(live) = &mut self.mirakurun {
+            live.poll_feed();
+        }
+        if self.notice.as_ref().is_some_and(|n| now.saturating_duration_since(n.at) > NOTICE_FOR) {
+            self.notice = None;
+            self.events.push(CoreEvent::NoticeChanged);
+        }
+        let title = self.window_title();
+        if title != self.title {
+            self.title = title.clone();
+            self.events.push(CoreEvent::TitleChanged(title));
+        }
+        self.refresh_view();
+        std::mem::take(&mut self.events)
+    }
+
+    /// Stops the recording at the programme's end and reaps a finished one. [`Self::tick`] does
+    /// this too; a UI calls it on a timer while it gets no frames (a minimized window).
+    pub fn tick_recording(&mut self) -> Vec<CoreEvent> {
+        let mut events = Vec::new();
+        let (end, enabled) = (self.recording_program_end(), self.settings.record_stop_at_program_end);
+        if let Some(recording) = self.recording.as_mut().filter(|r| !r.is_stopping())
+            && record::should_stop(now_ms(), end, enabled)
+        {
+            recording.stop_at_program_end();
+        }
+        if !self.recording.as_ref().is_some_and(Recording::is_finished) {
+            return events;
+        }
+        let recording = self.recording.take().expect("checked above");
+        let duration_ms = u64::try_from(recording.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match recording.finish() {
+            Ok(summary) => {
+                let name = summary.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let mut size = record::format_size(summary.bytes);
+                if summary.skipped > 0 {
+                    size = format!("{size}、欠落 {}", record::format_size(summary.skipped));
+                }
+                events.push(CoreEvent::RecordingFinished { path: summary.path.clone(), duration_ms });
+                self.notice = Some(Notice { text: format!("録画を保存しました: {name} ({size})"), at: Instant::now(), level: NotifyLevel::Info });
+                events.push(CoreEvent::NoticeChanged);
+            }
+            Err(e) => {
+                self.status = Some(format!("録画エラー: {e}"));
+                events.push(CoreEvent::StatusChanged(self.status.clone()));
+            }
+        }
+        self.refresh_view();
+        events
+    }
+
+    /// Takes the frame due now, if a new one is, and notes it as on screen.
+    pub fn present(&mut self) -> Option<F> {
+        let due = self.tuned.as_ref()?.head.player.frame_for_display();
+        let frame = due.map(|due| {
+            self.presented(&due);
+            due.frame
+        });
+        if let Some(t) = &self.tuned {
+            self.meter.tick(&t.head.player);
+        }
+        frame
+    }
+
+    /// Notes `due`, taken from [`Self::frame_source`], as the frame on screen.
+    pub fn presented(&mut self, due: &Due<F>) {
+        if !self.first_shown {
+            self.first_shown = true;
+            println!("frame: first shown {} ms after launch", self.launched.elapsed().as_millis());
+            self.events.push(CoreEvent::FirstFrame);
+        }
+        if let Some(clock) = due.clock {
+            self.meter.frame(due.pts, clock, due.epoch, due.dropped);
+        }
+        self.shown_pts = Some(due.pts);
+        if self.seeking.is_none() && self.relocating.is_none() {
+            self.seek_hold_ms = None;
+        }
+    }
+
+    /// The current player's frames. It changes with [`CoreEvent::FrameSourceChanged`].
+    pub fn frame_source(&self) -> Option<FrameTap<F>> {
+        self.tuned.as_ref().map(|t| t.head.player.tap())
+    }
+
+    /// Follows changed settings: the volume, and the saved Mirakurun, which the player switches
+    /// to when it differs from the one connected.
+    pub fn set_settings(&mut self, settings: Settings) {
+        let mirakurun_changed = settings.mirakurun != self.settings.mirakurun;
+        self.settings = settings;
+        self.apply_volume();
+        if mirakurun_changed
+            && let Some(url) = self.settings.mirakurun.clone()
+            && let Ok(base) = BaseUrl::parse(&url)
+            && should_reconnect(&base, self.live().map(|l| l.client.base()))
+        {
+            self.start_reconnect(url);
+        }
+        self.refresh_view();
+    }
+
+    pub fn view(&self) -> &PlayerView {
+        &self.view
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    pub fn live(&self) -> Option<&Live> {
+        self.mirakurun.as_deref()
+    }
+
+    pub fn live_mut(&mut self) -> Option<&mut Live> {
+        self.mirakurun.as_deref_mut()
+    }
+
+    pub fn playback(&self) -> &PlaybackOrigin {
+        &self.playback
+    }
+
+    pub fn tuned(&self) -> Option<&Tuned<F>> {
+        self.tuned.as_ref()
+    }
+
+    pub fn recording(&self) -> Option<&Recording> {
+        self.recording.as_ref()
+    }
+
+    pub fn selection(&self) -> Selection {
+        self.selection
+    }
+
+    pub fn status(&self) -> Option<&str> {
+        self.status.as_deref()
+    }
+
+    pub fn notice(&self) -> Option<&Notice> {
+        self.notice.as_ref()
+    }
+
+    pub fn meter(&self) -> &Meter {
+        &self.meter
+    }
+
+    pub fn is_busy_tuning(&self) -> bool {
+        self.tuning.is_some() || self.reconnecting.is_some()
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.tuned.as_ref().is_some_and(|t| t.head.player.is_paused())
+    }
+
+    pub fn is_capturing(&self) -> bool {
+        self.opening_capture.is_some()
+    }
+
+    /// Whether a frame of what plays is on screen.
+    pub fn has_shown(&self) -> bool {
+        self.shown_pts.is_some()
+    }
+
+    pub fn current_tracks(&self) -> Option<Tracks> {
+        self.tuned.as_ref().map(|t| t.head.player.tracks())
+    }
+
+    /// The PTS on screen and a buffer offset its frame was read before.
+    fn shown(&self, tuned: &Tuned<F>) -> Option<(Pts90k, u64)> {
+        self.shown_pts.map(|pts| (pts, tuned.head.read_position.load(Ordering::Acquire)))
+    }
+
+    pub fn current_timeline(&self) -> Option<Timeline> {
+        let tuned = self.tuned.as_ref()?;
+        Timeline::read(&tuned.buffer, self.shown(tuned))
+    }
+
+    /// The position in the recording playing and its duration, in ms. `None` for live TV.
+    pub fn playback_position_ms(&self) -> Option<(u64, u64)> {
+        let duration = self.playback.duration_ms()?;
+        if let Some(held) = self.seek_hold_ms {
+            return Some((held.min(duration), duration));
+        }
+        let base = self.tuned.as_ref()?.base_elapsed_ms;
+        let at = self.current_timeline().map_or(0, |t| playback::ticks_to_ms(t.at));
+        Some(((base + at).min(duration), duration))
+    }
+
+    /// Service, programme and broadcast time (the fallback for a stream without TOT) for capture
+    /// metadata. A file has none of these; its name stands in for the programme.
+    pub fn capture_meta(&self) -> Meta {
+        let (service, program, broadcast_time) = match &self.playback {
+            PlaybackOrigin::File(f) => (None, f.path.file_stem().map(|s| s.to_string_lossy().into_owned()), None),
+            PlaybackOrigin::Recorded(r) => {
+                let p = &r.program;
+                (p.channel_name.clone(), Some(p.title.clone()), marin_capture::Timestamp::from_millisecond(p.start_at).ok())
+            }
+            PlaybackOrigin::Live => match self.live() {
+                Some(live) => {
+                    let on = live.on_air_program(&live.service);
+                    let prog = on.and_then(|p| p.name.clone());
+                    let time = on.and_then(|p| marin_capture::Timestamp::from_millisecond(p.start_at).ok());
+                    (Some(live.service.name.clone()), prog, time)
+                }
+                None => (None, None, None),
+            },
+        };
+        let source = self.media_source().unwrap_or_default();
+        Meta { service, program, broadcast_time, source, ..Meta::default() }
+    }
+
+    /// What is playing as capture metadata and plugins name it: a file path or a Mirakurun stream
+    /// URL.
+    pub fn media_source(&self) -> Option<String> {
+        match (&self.playback, self.live()) {
+            (PlaybackOrigin::Live, Some(live)) => Some(Source::Mirakurun { client: live.client.clone(), service: live.service.clone() }.describe()),
+            (playback, _) => playback.describe(),
+        }
+    }
+
+    /// The end of the programme being recorded, per the guide as it is now: SSE updates can move it.
+    pub fn recording_program_end(&self) -> Option<Millis> {
+        let id = self.recording.as_ref()?.program?;
+        self.live()?.guide.find(id).and_then(record::program_end)
+    }
+
+    /// The source, buffer and frame on screen, for opening or updating a capture.
+    pub fn current_capture_snapshot(&self) -> Option<(Meta, RingBuffer, Target)> {
+        let (Some(tuned), Some(pts)) = (&self.tuned, self.shown_pts) else { return None };
+        let target = Target { pts, read_before: tuned.head.read_position.load(Ordering::Acquire) };
+        Some((self.capture_meta(), tuned.buffer.clone(), target))
+    }
+
+    /// The caption stream and language a capture reads: the track the viewer picked, or `None`
+    /// to let `marin-capture` take the first caption stream, in the language shown on screen.
+    pub fn capture_caption_track(&self) -> (Option<Pid>, u8) {
+        let language = self.selection.caption_language;
+        let Some(tuned) = &self.tuned else { return (None, language) };
+        let tracks = tuned.head.player.tracks();
+        let picked = self.selection.caption.and_then(|pid| tracks.captions.iter().find(|t| t.pid == pid));
+        let language = tracks.caption_for(self.selection.caption).map_or(language, |t| t.language_for(language));
+        (picked.map(|t| t.pid), language)
+    }
+
+    /// Title shown by the OS window switcher / taskbar for the player window.
+    fn window_title(&self) -> String {
+        match &self.playback {
+            PlaybackOrigin::File(f) => file_window_title(&f.path),
+            PlaybackOrigin::Recorded(r) if !r.program.title.is_empty() => format!("{} - marin", r.program.title),
+            PlaybackOrigin::Recorded(_) => "marin".into(),
+            PlaybackOrigin::Live => match self.live() {
+                Some(live) => match live.on_air_program(&live.service).and_then(|p| p.name.as_deref()).filter(|s| !s.is_empty()) {
+                    Some(prog) => format!("{prog} · {} - marin", live.service.name),
+                    None if !live.service.name.is_empty() => format!("{} - marin", live.service.name),
+                    None => "marin".into(),
+                },
+                None => match &self.last_request {
+                    Some(OpenRequest::File(path)) => file_window_title(path),
+                    _ => "marin".into(),
+                },
+            },
+        }
+    }
+
+    fn refresh_view(&mut self) {
+        let tuned = self.tuned.as_ref();
+        let busy_tuning = self.is_busy_tuning();
+        self.view = PlayerView {
+            status: self.status.clone(),
+            notice: self.notice.clone(),
+            title: self.title.clone(),
+            playing: tuned.is_some(),
+            busy_tuning,
+            failed: !busy_tuning && tuned.is_none(),
+            paused: self.is_paused(),
+            live_source: tuned.is_some_and(|t| t.live),
+            at_live: tuned.is_none_or(|t| t.head.mode == Playback::Live),
+            timeline: self.current_timeline(),
+            position_ms: self.playback_position_ms(),
+            chapters: self.playback.chapters().to_vec(),
+            has_commercials: self.playback.has_commercials(),
+            tracks: self.current_tracks(),
+            selection: self.selection,
+            has_mirakurun: self.mirakurun.is_some(),
+            service: self.live().map(|l| l.service.clone()),
+            recording: self.recording.as_ref().map(|r| RecordingView {
+                elapsed: r.elapsed(),
+                stopping: r.is_stopping(),
+                stop_at: record::stop_at(self.settings.record_stop_at_program_end, self.recording_program_end()),
+            }),
+            capturing: self.opening_capture.is_some(),
+        };
+    }
+
+    fn set_status(&mut self, status: Option<String>) {
+        if self.status != status {
+            self.status = status.clone();
+            self.events.push(CoreEvent::StatusChanged(status));
+        }
+    }
+
+    fn notify(&mut self, text: String, level: NotifyLevel) {
+        self.notice = Some(Notice { text, at: Instant::now(), level });
+        self.events.push(CoreEvent::NoticeChanged);
+    }
+
+    fn set_tuned(&mut self, tuned: Option<Tuned<F>>) {
+        self.tuned = tuned;
+        self.events.push(CoreEvent::FrameSourceChanged);
+    }
+
+    fn presenter(&self) -> impl FnMut(VideoFrame) -> F + Send + 'static {
+        let present = self.present.clone();
+        move |frame| present(frame)
+    }
+
+    fn buffer_config(&self) -> (u64, PathBuf) {
+        (u64::from(self.settings.clamped_timeshift_buffer_mb()) * (1 << 20), self.settings.resolved_buffer_dir())
+    }
+
+    /// Stops what plays: the tune, seeks, the capture being prepared and the picture.
+    fn stop_playback(&mut self) {
+        self.opening_capture = None;
+        if self.tuned.is_some() {
+            self.set_tuned(None);
+        }
+        self.tuning = None;
+        self.seeking = None;
+        self.relocating = None;
+        self.last_auto_skipped_cm_ms = None;
+        self.seek_hold_ms = None;
+        self.selection = Selection::default();
+        self.shown_pts = None;
+        self.events.push(CoreEvent::PlaybackStopped);
+    }
+
+    fn retry(&mut self) {
+        if self.is_busy_tuning() {
+            return;
+        }
+        match self.last_request.clone() {
+            Some(OpenRequest::File(path)) => self.open_file(path),
+            Some(OpenRequest::Recorded(program)) => self.open_recorded(*program),
+            Some(OpenRequest::Live) | None => self.tune(),
+        }
+    }
+
+    /// Tunes the Mirakurun's service: live playback.
+    fn tune(&mut self) {
+        let requested = Instant::now();
+        self.stop_playback();
+        self.last_request = Some(OpenRequest::Live);
+        let Some(live) = &self.mirakurun else { return };
+        state::save_last_service(live.client.base(), live.service.id);
+        let source = Source::Mirakurun { client: live.client.clone(), service: live.service.clone() };
+        let (buffer_bytes, buffer_dir) = self.buffer_config();
+        let present = self.presenter();
+        println!("tune: start {} at {} ms after launch, {} ms after the request", source.describe(), self.launched.elapsed().as_millis(), requested.elapsed().as_millis());
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(Tuned::start(source, buffer_bytes, buffer_dir, Selection::default(), present).map(|t| (PlaybackOrigin::Live, t)));
+        });
+        self.tuning = Some(rx);
+        self.set_status(Some("選局中...".into()));
+    }
+
+    /// Opens a recording on a background thread: `open` probes it, then a buffer starts filling
+    /// from its start. What plays now goes on until it is ready.
+    fn open_seekable(&mut self, request: OpenRequest, open: impl FnOnce() -> Result<PlaybackOrigin, String> + Send + 'static) {
+        self.last_request = Some(request);
+        self.relocating = None;
+        self.seeking = None;
+        let (buffer_bytes, buffer_dir) = self.buffer_config();
+        let present = self.presenter();
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("marin-open".into())
+            .spawn(move || {
+                let result = open().and_then(|origin| {
+                    let source = origin.seekable_source(0, Vec::new(), 0).ok_or("not seekable")?;
+                    let tuned = Tuned::start(source, buffer_bytes, buffer_dir, Selection::default(), present)?;
+                    Ok((origin, tuned))
+                });
+                let _ = tx.send(result);
+            })
+            .expect("spawn open thread");
+        self.tuning = Some(rx);
+        self.set_status(Some("読み込み中...".into()));
+    }
+
+    fn open_file(&mut self, path: PathBuf) {
+        println!("open: file {}", path.display());
+        if self.shown_pts.is_none() {
+            self.stop_playback();
+        }
+        let opened = path.clone();
+        self.open_seekable(OpenRequest::File(path), move || playback::open_file(&opened).map(|f| PlaybackOrigin::File(Arc::new(f))));
+    }
+
+    fn open_recorded(&mut self, program: RecordedProgram) {
+        println!("open: recorded {} {}", program.id, program.stream_url);
+        if self.shown_pts.is_none() {
+            self.stop_playback();
+        }
+        let http = self.settings.recorder_client().map(|c| c.http_client().clone());
+        let request = OpenRequest::Recorded(Box::new(program.clone()));
+        self.open_seekable(request, move || {
+            let reader = match http {
+                Some(http) => HttpRangeReader::open(http, crate::tokio_runtime().handle().clone(), program.stream_url.clone()).map_err(|e| e.to_string()),
+                None => Err("録画サーバーが設定されていません".into()),
+            };
+            playback::open_recorded(program, reader).map(|r| PlaybackOrigin::Recorded(Arc::new(r)))
+        });
+    }
+
+    fn start_reconnect(&mut self, url: String) {
+        let playing_live = self.playback.is_live();
+        if playing_live {
+            self.stop_playback();
+        }
+        let launched = self.launched;
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("marin-reconnect".into())
+            .spawn(move || {
+                let _ = tx.send(Live::connect(&url, None, launched));
+            })
+            .expect("spawn reconnect thread");
+        self.reconnecting = Some(rx);
+        if playing_live {
+            self.set_status(Some("接続中...".into()));
+        }
+    }
+
+    fn poll_reconnecting(&mut self) {
+        let Some(rx) = &self.reconnecting else { return };
+        match rx.try_recv() {
+            Ok(Ok(live)) => {
+                self.reconnecting = None;
+                self.events.push(CoreEvent::ServiceChanged(live.service.clone()));
+                self.mirakurun = Some(Box::new(live));
+                self.events.push(CoreEvent::Connected);
+                if self.playback.is_live() {
+                    self.tune();
+                }
+            }
+            Ok(Err(e)) => {
+                self.reconnecting = None;
+                eprintln!("marin: {e}");
+                if self.playback.is_live() {
+                    self.set_status(Some(format!("接続エラー: {e}")));
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => self.reconnecting = None,
+        }
+    }
+
+    fn poll_tuning(&mut self) {
+        let Some(rx) = &self.tuning else { return };
+        match rx.try_recv() {
+            Ok(Ok((origin, tuned))) => {
+                let live = origin.is_live();
+                if !live {
+                    // A recording opened while something else played: the old picture and tracks
+                    // belong to that.
+                    self.stop_playback();
+                }
+                self.playback = origin;
+                self.set_tuned(Some(tuned));
+                self.apply_volume();
+                self.apply_selection();
+                self.set_status(None);
+                self.events.push(CoreEvent::Opened { live });
+            }
+            Ok(Err(e)) => {
+                eprintln!("marin: {e}");
+                self.set_status(Some(e.clone()));
+                self.events.push(CoreEvent::TuneFailed(e));
+            }
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {}
+        }
+        self.tuning = None;
+    }
+
+    fn apply_volume(&self) {
+        if let Some(t) = &self.tuned {
+            t.head.player.set_volume(if self.settings.muted { 0.0 } else { self.settings.volume });
+        }
+    }
+
+    fn apply_selection(&self) {
+        if let Some(t) = &self.tuned {
+            t.head.player.select(self.selection);
+        }
+    }
+
+    fn toggle_pause(&mut self) {
+        if let Some(t) = &mut self.tuned {
+            let paused = !t.head.player.is_paused();
+            t.head.player.set_paused(paused);
+            if paused && t.live {
+                t.head.mode = Playback::Shifted;
+            }
+        }
+    }
+
+    fn toggle_recording(&mut self, series_hint: Option<&str>) {
+        if let Some(recording) = &self.recording {
+            recording.stop();
+            return;
+        }
+        let Some(tuned) = self.tuned.as_ref().filter(|t| t.live) else { return };
+        let start = record::start_point(&tuned.buffer, self.shown(tuned));
+        let meta = self.capture_meta();
+        let program = self.live().and_then(|live| live.on_air_program(&live.service)).map(|p| p.id);
+        let path = record::file_path(
+            &self.settings.resolved_record_dir(),
+            self.settings.record_by_series,
+            series_hint,
+            start.broadcast_ms.unwrap_or_else(now_ms),
+            meta.service.as_deref(),
+            meta.program.as_deref(),
+        );
+        match Recording::start(&tuned.buffer, start.offset, path) {
+            Ok(mut recording) => {
+                recording.program = program;
+                self.events.push(CoreEvent::RecordingStarted { path: recording.path.clone() });
+                self.recording = Some(recording);
+            }
+            Err(e) => {
+                eprintln!("marin: record: {e}");
+                self.set_status(Some(format!("録画を開始できません: {e}")));
+            }
+        }
+    }
+
+    /// Seeks a recording to `target_ms`: on the buffer when it holds that time, else from the
+    /// keyframe found in the source with a new buffer.
+    fn seek_playback_ms(&mut self, target_ms: u64) {
+        let (Some(tuned), Some(duration)) = (&self.tuned, self.playback.duration_ms()) else { return };
+        let target_ms = target_ms.min(duration);
+        self.seek_hold_ms = Some(target_ms);
+        let base = tuned.base_elapsed_ms;
+        let span = tuned.buffer.with_index(|index| index.elapsed_span());
+        if let Some((oldest, newest)) = span
+            && target_ms >= base
+            && playback::in_buffer(target_ms, base + playback::ticks_to_ms(oldest), base + playback::ticks_to_ms(newest))
+            && let Some(offset) = timeshift::keyframe_at_or_before(&tuned.buffer, playback::ms_to_ticks(target_ms - base))
+        {
+            println!("seek: {target_ms} ms in the buffer at {offset}");
+            let buffer = tuned.buffer.clone();
+            let (selection, present) = (self.selection, self.presenter());
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(Playhead::open(&buffer, offset, Playback::Live, Startup::new(Instant::now()), selection, present));
+            });
+            self.relocating = None;
+            self.seeking = Some(rx);
+            self.set_status(Some("シーク中...".into()));
+            return;
+        }
+        let (Some(source), Some(probe), Some(describe)) = (self.playback.source().cloned(), self.playback.probe().cloned(), self.playback.describe()) else { return };
+        println!("seek: {target_ms} ms from the source");
+        let (buffer_bytes, buffer_dir) = self.buffer_config();
+        let (selection, present) = (self.selection, self.presenter());
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("marin-seek".into())
+            .spawn(move || {
+                let result = marin_ts::seek::seek_keyframe(&*source, &probe, target_ms).map_err(|e| e.to_string()).and_then(|target| {
+                    println!("seek: keyframe at {} ms, offset {}", target.actual_ms, target.byte_offset);
+                    let source = Source::Seekable { source, describe, start_offset: target.byte_offset, start_psi: target.psi_packets, start_ms: target.actual_ms };
+                    Tuned::start(source, buffer_bytes, buffer_dir, selection, present)
+                });
+                let _ = tx.send(result);
+            })
+            .expect("spawn seek thread");
+        self.seeking = None;
+        self.relocating = Some(rx);
+        self.set_status(Some("シーク中...".into()));
+    }
+
+    fn poll_relocating(&mut self) {
+        let Some(rx) = &self.relocating else { return };
+        match rx.try_recv() {
+            Ok(Ok(tuned)) => {
+                tuned.head.player.set_paused(self.is_paused());
+                self.set_tuned(Some(tuned));
+                self.apply_volume();
+                self.apply_selection();
+                self.set_status(None);
+            }
+            Ok(Err(e)) => {
+                eprintln!("marin: seek: {e}");
+                self.set_status(Some(format!("シーク失敗: {e}")));
+                self.seek_hold_ms = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => self.seek_hold_ms = None,
+        }
+        self.relocating = None;
+    }
+
+    fn seek_to_chapter(&mut self, chapter: &Chapter) {
+        self.last_auto_skipped_cm_ms = None;
+        self.seek_playback_ms(chapter.start_ms);
+        self.notify(format!("チャプター: {}", chapter.title), NotifyLevel::Info);
+    }
+
+    /// Jumps over the CM playing when automatic CM skip is on.
+    fn poll_auto_cm_skip(&mut self) {
+        if !self.settings.auto_skip_cm || self.seeking.is_some() || self.relocating.is_some() || self.seek_hold_ms.is_some() || self.tuning.is_some() || self.shown_pts.is_none() {
+            return;
+        }
+        if self.tuned.as_ref().is_none_or(|t| t.head.player.is_paused()) {
+            return;
+        }
+        let Some((pos, _)) = self.playback_position_ms() else { return };
+        let mut skipped = self.last_auto_skipped_cm_ms;
+        let target = playback::auto_cm_skip(self.playback.chapters(), pos, &mut skipped);
+        self.last_auto_skipped_cm_ms = skipped;
+        if let Some(end) = target {
+            println!("seek: auto CM skip {pos} -> {end} ms");
+            self.seek_playback_ms(end);
+            self.notify("CMをスキップしました".into(), NotifyLevel::Info);
+        }
+    }
+
+    fn seek_timeshift(&mut self, goal: Goal) {
+        let Some(tuned) = &self.tuned else { return };
+        let Some((offset, _, mode)) = timeshift::resolve(&tuned.buffer, goal) else { return };
+        let buffer = tuned.buffer.clone();
+        let (selection, present) = (self.selection, self.presenter());
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(Playhead::open(&buffer, offset, mode, Startup::new(Instant::now()), selection, present));
+        });
+        self.seeking = Some(rx);
+        self.set_status(Some("シーク中...".into()));
+    }
+
+    fn poll_seeking(&mut self) {
+        let Some(rx) = &self.seeking else { return };
+        match rx.try_recv() {
+            Ok(Ok(head)) => {
+                if let Some(tuned) = &mut self.tuned {
+                    if !tuned.live {
+                        head.player.set_paused(tuned.head.player.is_paused());
+                    }
+                    tuned.replace_head(head);
+                    self.events.push(CoreEvent::FrameSourceChanged);
+                    self.apply_volume();
+                    self.apply_selection();
+                }
+                self.set_status(None);
+            }
+            Ok(Err(e)) => {
+                eprintln!("marin: seek: {e}");
+                self.set_status(Some(format!("シーク失敗: {e}")));
+                self.seek_hold_ms = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => self.seek_hold_ms = None,
+        }
+        self.seeking = None;
+    }
+
+    fn step_channel(&mut self, delta: isize) {
+        if !self.playback.is_live() {
+            return;
+        }
+        let Some(live) = &self.mirakurun else { return };
+        let services = live.guide.services();
+        if services.is_empty() {
+            return;
+        }
+        let at = services.iter().position(|s| s.id == live.service.id).unwrap_or(0);
+        let next = services[(at as isize + delta).rem_euclid(services.len() as isize) as usize].clone();
+        self.select_service(next);
+    }
+
+    fn select_service(&mut self, service: Service) {
+        let Some(live) = &mut self.mirakurun else { return };
+        live.service = service.clone();
+        self.events.push(CoreEvent::ServiceChanged(service));
+        self.playback = PlaybackOrigin::Live;
+        self.tune();
+    }
+
+    fn capture(&mut self) {
+        if self.opening_capture.is_some() {
+            return;
+        }
+        let Some((meta, buffer, target)) = self.current_capture_snapshot() else { return };
+        println!("capture: shown pts={} read_before={}", target.pts.ticks(), target.read_before);
+        let capture_window = Duration::from_millis(u64::from(self.settings.clamped_capture_window_ms()));
+        let (caption_pid, caption_language) = self.capture_caption_track();
+        let bg_buffer = buffer.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(marin_capture::open_preview_session_with_caption(&bg_buffer, target, capture_window, caption_pid, caption_language));
+        });
+        self.opening_capture = Some(PendingCapture { meta, buffer, caption_pid, caption_language, rx });
+    }
+
+    fn poll_capture(&mut self) {
+        let Some(pending) = &self.opening_capture else { return };
+        let result = match pending.rx.try_recv() {
+            Ok(r) => r,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.opening_capture = None;
+                return;
+            }
+        };
+        let PendingCapture { meta, buffer, caption_pid, caption_language, .. } = self.opening_capture.take().expect("checked above");
+        match result {
+            Ok(session) => {
+                let f = &session.frames;
+                println!(
+                    "capture: session frames={} first={} last={} selected={} pts={}",
+                    f.len(),
+                    f[0].pts.ticks(),
+                    f[f.len() - 1].pts.ticks(),
+                    session.selected,
+                    f[session.selected].pts.ticks()
+                );
+                self.events.push(CoreEvent::CaptureReady(Box::new(CaptureReady { session, meta, buffer, caption_pid, caption_language })));
+            }
+            Err(e) => {
+                eprintln!("marin: capture: {e}");
+                self.set_status(Some(format!("capture failed: {e}")));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A scratch folder for one test's buffers and files, removed when dropped.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("marin-player-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fixture_path() -> PathBuf {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sample.ts");
+        assert!(path.exists(), "{}: missing. Run scripts/make-fixture.sh first.", path.display());
+        path
+    }
+
+    fn player(scratch: &Scratch) -> PlayerCore<()> {
+        let settings = Settings { buffer_dir: Some(scratch.0.clone()), timeshift_buffer_mb: 0, muted: true, ..Settings::default() };
+        PlayerCore::new(Arc::new(|_| ()), settings, None, Instant::now())
+    }
+
+    /// Ticks (and presents frames) until an event matches, returning every event seen.
+    fn run_until(core: &mut PlayerCore<()>, mut done: impl FnMut(&PlayerCore<()>, &CoreEvent) -> bool) -> Vec<CoreEvent> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut seen = Vec::new();
+        loop {
+            let _ = core.present();
+            for event in core.tick(Instant::now()) {
+                let hit = done(core, &event);
+                seen.push(event);
+                if hit {
+                    return seen;
+                }
+            }
+            assert!(Instant::now() < deadline, "timed out; status {:?}", core.status());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn no_audio(core: &PlayerCore<()>) -> bool {
+        let skip = core.status().is_some_and(|s| s.contains("audio output:"));
+        if skip {
+            eprintln!("skipping player test (no audio device: {:?})", core.status());
+        }
+        skip
+    }
+
+    #[test]
+    fn a_failed_open_reports_the_error_and_retry_opens_it_again() {
+        let scratch = Scratch::new("retry");
+        let mut core = player(&scratch);
+        let path = scratch.0.join("late.ts");
+
+        core.command(Command::OpenFile(path.clone()));
+        assert!(core.view().busy_tuning);
+        assert_eq!(core.view().status.as_deref(), Some("読み込み中..."));
+        let events = run_until(&mut core, |_, e| matches!(e, CoreEvent::TuneFailed(_)));
+        let Some(CoreEvent::TuneFailed(error)) = events.last() else { unreachable!() };
+        assert!(core.view().failed);
+        assert!(core.frame_source().is_none());
+        assert_eq!(core.view().status.as_deref(), Some(error.as_str()));
+
+        std::fs::copy(fixture_path(), &path).unwrap();
+        core.command(Command::Retry);
+        assert!(core.view().busy_tuning);
+        let events = run_until(&mut core, |core, e| matches!(e, CoreEvent::Opened { .. } | CoreEvent::TuneFailed(_)) && !no_audio(core));
+        if no_audio(&core) {
+            return;
+        }
+        assert!(matches!(events.last(), Some(CoreEvent::Opened { live: false })), "{:?}", core.status());
+        assert!(events.iter().any(|e| matches!(e, CoreEvent::FrameSourceChanged)));
+        let view = core.view();
+        assert!(view.playing && !view.failed && !view.busy_tuning);
+        assert_eq!(view.status, None);
+        assert_eq!(view.title, "late.ts - marin");
+        assert!(core.frame_source().is_some());
+    }
+
+    #[test]
+    fn a_seek_holds_its_target_until_the_new_player_shows_a_frame() {
+        let scratch = Scratch::new("seek");
+        let mut core = player(&scratch);
+        core.command(Command::OpenFile(fixture_path()));
+        run_until(&mut core, |core, e| matches!(e, CoreEvent::Opened { .. } | CoreEvent::TuneFailed(_)) && !no_audio(core));
+        if no_audio(&core) {
+            return;
+        }
+        run_until(&mut core, |_, e| matches!(e, CoreEvent::FirstFrame));
+        let duration = core.playback().duration_ms().unwrap();
+
+        core.command(Command::SeekTo(6_000));
+        assert_eq!(core.view().position_ms, Some((6_000, duration)));
+        assert_eq!(core.view().status.as_deref(), Some("シーク中..."));
+        let old_frame = Due { pts: Pts90k::new(0), clock: None, epoch: 0, frame: (), dropped: 0 };
+        core.presented(&old_frame);
+        assert_eq!(core.playback_position_ms(), Some((6_000, duration)), "a frame from the old player must not end the hold");
+
+        run_until(&mut core, |_, e| matches!(e, CoreEvent::FrameSourceChanged));
+        assert_eq!(core.view().status, None);
+        assert_eq!(core.view().position_ms, Some((6_000, duration)), "the hold lasts until the new player shows a frame");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while core.present().is_none() {
+            assert!(Instant::now() < deadline, "the new player showed no frame");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(core.seek_hold_ms.is_none());
+        assert_eq!(core.view().status, None);
+        let (at, _) = core.playback_position_ms().unwrap();
+        assert!((3_000..=7_000).contains(&at), "{at}");
+    }
+
+    #[test]
+    fn should_reconnect_compares_against_the_server_playing() {
+        let a = BaseUrl::parse("http://localhost:40772").unwrap();
+        let a_slash = BaseUrl::parse("http://localhost:40772/api/").unwrap();
+        let b = BaseUrl::parse("http://192.168.0.10:40772").unwrap();
+        assert!(!should_reconnect(&a, Some(&a_slash)));
+        assert!(should_reconnect(&b, Some(&a)));
+        assert!(should_reconnect(&a, None));
+    }
+
+    #[test]
+    fn file_window_title_includes_file_name_and_app_name() {
+        assert_eq!(file_window_title(Path::new("/tmp/recording.ts")), "recording.ts - marin");
+        assert_eq!(file_window_title(Path::new("")), "marin");
+    }
+}

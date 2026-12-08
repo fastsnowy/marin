@@ -13,6 +13,7 @@ pub mod meter;
 pub mod model;
 pub mod picker;
 pub mod playback;
+pub mod player;
 pub mod plugin_bridge;
 pub mod plugin_ui;
 pub mod plugins;

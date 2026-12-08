@@ -23,7 +23,7 @@ use crate::record;
 use crate::theme::{self, ACCENT, BODY, BORDER, CAPTION, FILL, FILL_ACTIVE, FILL_HOVER, LIVE, R_MD, R_SM, SMALL, SURFACE, TEXT, TEXT_2, TEXT_3, TITLE, WARN};
 use crate::timeshift::{self, Goal, Timeline};
 use crate::playback::{self, PlaybackOrigin};
-use crate::{GuideState, Marin};
+use crate::{GuideState, Marin, PlayerCommand};
 
 const DRAWER_W: f32 = 310.;
 /// CM chapters on the seek bar: `WARN` at low alpha.
@@ -57,7 +57,7 @@ impl Marin {
     /// The recording in the top bar: elapsed time and, when armed, the programme-end stop time.
     /// It hides with the controls. Clicking it stops the recording.
     fn render_record_pill(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
-        let r = self.recording.as_ref()?;
+        let r = self.core.recording()?;
         let stop_at = record::stop_at(prefs::get(cx).record_stop_at_program_end, self.recording_program_end());
         let label: SharedString = match stop_at {
             _ if r.is_stopping() => "保存中...".into(),
@@ -71,7 +71,7 @@ impl Marin {
                 .cursor_pointer()
                 .hover(|d| d.border_color(theme::c(LIVE)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_recording(cx)))
+                .on_click(cx.listener(|this, _, _, _| this.toggle_recording()))
                 .child(div().size(px(8.)).rounded_full().bg(theme::c(LIVE)))
                 .child(label),
         )
@@ -80,8 +80,8 @@ impl Marin {
     /// Centered status pill shown while no video frame is on screen yet (tuning or tune failure),
     /// so first-launch errors are visible even when the hover chrome is hidden.
     pub fn render_empty_status(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let status = self.status.as_ref()?;
-        let failed = !self.is_busy_tuning() && self.tuned.is_none();
+        let status = self.core.status()?;
+        let failed = self.core.view().failed;
         let (icon, color) = if failed { (Icon::Alert, WARN) } else { (Icon::Channels, ACCENT) };
         Some(
             div()
@@ -107,12 +107,12 @@ impl Marin {
                                 .items_center()
                                 .gap(px(8.))
                                 .child(theme::icon(icon, 16., color))
-                                .child(div().text_size(px(BODY)).text_color(theme::c(TEXT)).child(SharedString::from(status.clone()))),
+                                .child(div().text_size(px(BODY)).text_color(theme::c(TEXT)).child(SharedString::from(status.to_owned()))),
                         )
                         .when(failed, |d| {
                             d.child(
-                                theme::button("empty-status-retry", "再試行", Some(Icon::Back), true).on_click(cx.listener(|this, _, window, cx| {
-                                    this.retry_tune(window, cx);
+                                theme::button("empty-status-retry", "再試行", Some(Icon::Back), true).on_click(cx.listener(|this, _, _, _| {
+                                    this.retry_tune();
                                 })),
                             )
                         }),
@@ -123,7 +123,7 @@ impl Marin {
 
     /// Pills in the top right corner, below the top bar: a notice and a capture being prepared.
     pub fn render_corner(&self) -> Option<AnyElement> {
-        let notice = self.notice.as_ref().map(|n| {
+        let notice = self.core.notice().map(|n| {
             let (glyph, color) = match n.level {
                 NotifyLevel::Info => (Icon::Check, ACCENT),
                 NotifyLevel::Warn => (Icon::Alert, theme::WARN),
@@ -131,7 +131,7 @@ impl Marin {
             };
             corner_pill().max_w(px(520.)).child(theme::icon(glyph, 13., color)).child(div().min_w_0().truncate().child(SharedString::from(n.text.clone())))
         });
-        let capture = self.opening_capture.is_some().then(|| corner_pill().child(theme::icon(Icon::Camera, 13., ACCENT)).child("キャプチャを準備中..."));
+        let capture = self.core.is_capturing().then(|| corner_pill().child(theme::icon(Icon::Camera, 13., ACCENT)).child("キャプチャを準備中..."));
         if notice.is_none() && capture.is_none() {
             return None;
         }
@@ -152,7 +152,7 @@ impl Marin {
 
     fn render_top_bar(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let now = now_ms();
-        let (logo, title, subtitle) = match (&self.playback, self.live()) {
+        let (logo, title, subtitle) = match (self.core.playback(), self.live()) {
             (PlaybackOrigin::File(f), _) => (
                 None,
                 f.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "ファイル再生".into()),
@@ -209,7 +209,7 @@ impl Marin {
             )
             .children(self.render_record_pill(cx))
             .children(self.enrich.render_pill())
-            .when_some(self.status.clone(), |d, s| {
+            .when_some(self.core.status().map(str::to_owned), |d, s| {
                 d.child(
                     div()
                         .flex_none()
@@ -234,13 +234,13 @@ impl Marin {
     }
 
     fn render_bottom_bar(&self, timeline: Option<Timeline>, fullscreen: bool, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let paused = self.tuned.as_ref().is_some_and(|t| t.head.player.is_paused());
-        let is_live_source = self.tuned.as_ref().is_some_and(|t| t.live);
-        let at_live = self.tuned.as_ref().is_none_or(|t| t.head.mode == Playback::Live);
-        let has_mirakurun = self.mirakurun.is_some();
+        let paused = self.core.tuned().is_some_and(|t| t.head.player.is_paused());
+        let is_live_source = self.core.tuned().is_some_and(|t| t.live);
+        let at_live = self.core.tuned().is_none_or(|t| t.head.mode == Playback::Live);
+        let has_mirakurun = self.core.live().is_some();
         let position = self.playback_position_ms();
-        let has_chapters = !self.playback.chapters().is_empty();
-        let has_commercials = self.playback.has_commercials();
+        let has_chapters = !self.core.playback().chapters().is_empty();
+        let has_commercials = self.core.playback().has_commercials();
 
         let seek_bar = match position {
             Some((pos, duration)) => Some(self.render_recording_seek_bar(pos, duration, cx)),
@@ -354,7 +354,7 @@ impl Marin {
                 .when(auto_skip_cm, |d| d.bg(theme::c(theme::ACCENT_SOFT)).text_color(theme::c(ACCENT)))
                 .when(!auto_skip_cm, |d| d.bg(theme::c(FILL)).text_color(theme::c(TEXT_2)).hover(|d| d.bg(theme::c(FILL_HOVER)).text_color(theme::c(TEXT))))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.last_auto_skipped_cm_ms = None;
+                    this.core.command(PlayerCommand::ResetAutoCmSkip);
                     prefs::edit(cx, |s| s.auto_skip_cm = !s.auto_skip_cm);
                 }))
                 .child(div().size(px(7.)).rounded_full().bg(theme::c(if auto_skip_cm { ACCENT } else { TEXT_3 })))
@@ -369,19 +369,19 @@ impl Marin {
                 this.toggle_pause();
             })))
             .when(has_chapters, |d| {
-                d.child(theme::icon_button("btn-prev-chapter", Icon::ChevronsLeft, 30.).on_click(cx.listener(|this, _, _, cx| {
-                    this.jump_chapter(false, cx);
+                d.child(theme::icon_button("btn-prev-chapter", Icon::ChevronsLeft, 30.).on_click(cx.listener(|this, _, _, _| {
+                    this.jump_chapter(false);
                 })))
             })
-            .child(theme::icon_button("btn-back10", Icon::Back, 30.).on_click(cx.listener(move |this, _, _, cx| {
-                this.seek_relative(-seek_step, cx);
+            .child(theme::icon_button("btn-back10", Icon::Back, 30.).on_click(cx.listener(move |this, _, _, _| {
+                this.seek_relative(-seek_step);
             })))
-            .child(theme::icon_button("btn-fwd10", Icon::Forward, 30.).on_click(cx.listener(move |this, _, _, cx| {
-                this.seek_relative(seek_step, cx);
+            .child(theme::icon_button("btn-fwd10", Icon::Forward, 30.).on_click(cx.listener(move |this, _, _, _| {
+                this.seek_relative(seek_step);
             })))
             .when(has_chapters, |d| {
-                d.child(theme::icon_button("btn-next-chapter", Icon::ChevronsRight, 30.).on_click(cx.listener(|this, _, _, cx| {
-                    this.jump_chapter(true, cx);
+                d.child(theme::icon_button("btn-next-chapter", Icon::ChevronsRight, 30.).on_click(cx.listener(|this, _, _, _| {
+                    this.jump_chapter(true);
                 })))
             })
             .children(time_label)
@@ -486,15 +486,15 @@ impl Marin {
                 )
             })
             .when(is_live_source, |d| {
-                let button = if self.recording.is_some() {
+                let button = if self.core.recording().is_some() {
                     theme::icon_button_in("btn-record", Icon::Square, 32., LIVE).bg(theme::c(0xFF453A2E))
                 } else {
                     theme::icon_button("btn-record", Icon::Record, 32.)
                 };
-                d.child(button.on_click(cx.listener(|this, _, _, cx| this.toggle_recording(cx))))
+                d.child(button.on_click(cx.listener(|this, _, _, _| this.toggle_recording())))
             })
-            .child(theme::icon_button("btn-capture", Icon::Camera, 32.).on_click(cx.listener(|this, _, _, cx| {
-                this.capture(cx);
+            .child(theme::icon_button("btn-capture", Icon::Camera, 32.).on_click(cx.listener(|this, _, _, _| {
+                this.capture();
             })))
             .child(theme::icon_button("btn-settings", Icon::Settings, 32.).on_click(cx.listener(|this, _, _, cx| {
                 this.open_settings(cx);
@@ -613,7 +613,7 @@ impl Marin {
         let duration = duration_ms.max(1) as f32;
         let frac = |ms: u64| (ms as f32 / duration).clamp(0.0, 1.0);
         let at_frac = self.scrub_fraction.unwrap_or_else(|| frac(pos_ms));
-        let chapters = self.playback.chapters();
+        let chapters = self.core.playback().chapters();
         let commercials = chapters.iter().filter(|c| c.kind == ChapterKind::Commercial).map(|c| {
             let (start, end) = (frac(c.start_ms), frac(c.end_ms.unwrap_or(duration_ms)));
             div().absolute().top_0().bottom_0().left(gpui::relative(start)).w(gpui::relative((end - start).max(0.0))).bg(theme::c(CM_SPAN))
@@ -673,7 +673,7 @@ impl Marin {
             return None;
         }
         let live = self.live()?;
-        let playing_live = self.playback.is_live();
+        let playing_live = self.core.playback().is_live();
         let now = now_ms();
         let band = self.channel_band;
 
@@ -714,8 +714,8 @@ impl Marin {
                     .cursor_pointer()
                     .when(selected, |d| d.bg(theme::c(theme::ACCENT_SOFT)).border_1().border_color(theme::c(0x3DB2FF66)))
                     .when(!selected, |d| d.hover(|d| d.bg(theme::c(FILL_HOVER))))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_service(target.clone(), window, cx);
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        this.select_service(target.clone());
                     }))
                     .flex()
                     .flex_col()

@@ -35,23 +35,19 @@ pub fn capture_dir(cx: &App) -> PathBuf {
 }
 
 pub fn record_dir(cx: &App) -> PathBuf {
-    prefs(cx).record_dir()
+    get(cx).resolved_record_dir()
 }
 
 pub fn epgstation_client(cx: &App) -> Option<RecorderClient> {
-    prefs(cx).epgstation_client()
+    get(cx).epgstation_client()
 }
 
 pub fn konomitv_client(cx: &App) -> Option<RecorderClient> {
-    prefs(cx).konomitv_client()
+    get(cx).konomitv_client()
 }
 
 pub fn reservation_client(cx: &App) -> Option<RecorderClient> {
-    prefs(cx).reservation_client()
-}
-
-pub fn recorder_client(cx: &App) -> Option<RecorderClient> {
-    prefs(cx).recorder_client()
+    get(cx).reservation_client()
 }
 
 pub fn capture_dir_overridden(cx: &App) -> bool {
