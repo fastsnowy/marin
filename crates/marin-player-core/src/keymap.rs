@@ -183,6 +183,82 @@ pub enum BindingTarget {
     Command(Command),
     #[cfg(feature = "legacy-plugins")]
     Plugin(StepRef),
+    /// A command a TSX plugin registered (`Marin.registerCommand`). Not in builds with the legacy
+    /// host, whose UI matches every target.
+    #[cfg(not(feature = "legacy-plugins"))]
+    PluginCommand { plugin: String, command: String },
+}
+
+/// A command a TSX plugin registered, as the keymap binds it: in the player's context.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginBinding {
+    pub plugin: String,
+    pub command: String,
+    pub label: String,
+    /// The shortcuts the plugin registered it with, used until the user sets others.
+    pub defaults: Vec<String>,
+}
+
+impl PluginBinding {
+    #[cfg(not(feature = "legacy-plugins"))]
+    pub fn target(&self) -> BindingTarget {
+        BindingTarget::PluginCommand { plugin: self.plugin.clone(), command: self.command.clone() }
+    }
+
+    /// Where the user's shortcuts for it are kept in `Settings::plugin_command_keys`.
+    pub fn settings_key(&self) -> String {
+        format!("{}/{}", self.plugin, self.command)
+    }
+}
+
+/// The context plugin commands run in.
+pub const PLUGIN_COMMAND_CONTEXT: &str = "Player && !Search";
+
+/// The active key strings for a plugin command: the user's, else the ones it registered.
+pub fn effective_plugin_command_keys(settings: &Settings, binding: &PluginBinding) -> Vec<String> {
+    settings.plugin_command_keys.get(&binding.settings_key()).cloned().unwrap_or_else(|| binding.defaults.clone())
+}
+
+/// Sets a plugin command's keys, removing the entry when they match its defaults.
+pub fn set_plugin_command_keys(settings: &mut Settings, binding: &PluginBinding, keys: Vec<String>) {
+    if keys == binding.defaults {
+        settings.plugin_command_keys.remove(&binding.settings_key());
+    } else {
+        settings.plugin_command_keys.insert(binding.settings_key(), keys);
+    }
+}
+
+#[cfg(not(feature = "legacy-plugins"))]
+/// Plugin commands whose keys clash with a built-in player shortcut or another plugin command, as
+/// [`conflicts`] reports them: `(raw_key, other_target_labels)` per target.
+pub fn plugin_command_conflicts(
+    settings: &Settings,
+    bindings: &[PluginBinding],
+    os: Os,
+) -> HashMap<BindingTarget, Vec<(String, Vec<String>)>> {
+    let mut by_key: BTreeMap<String, Vec<ConflictEntry>> = BTreeMap::new();
+    for s in COMMANDS.iter().filter(|s| s.context == PLUGIN_COMMAND_CONTEXT) {
+        for raw in effective_keys(settings, s.command) {
+            if let Some(norm) = normalize_key(&raw, os) {
+                by_key.entry(norm).or_default().push((BindingTarget::Command(s.command), s.label.to_owned(), raw));
+            }
+        }
+    }
+    for b in bindings {
+        for raw in effective_plugin_command_keys(settings, b) {
+            if let Some(norm) = normalize_key(&raw, os) {
+                by_key.entry(norm).or_default().push((b.target(), b.label.clone(), raw));
+            }
+        }
+    }
+    let mut out: HashMap<BindingTarget, Vec<(String, Vec<String>)>> = HashMap::new();
+    for list in by_key.into_values().filter(|l| l.len() > 1) {
+        for (target, _, raw) in list.iter().filter(|(t, _, _)| matches!(t, BindingTarget::PluginCommand { .. })) {
+            let others = list.iter().filter(|(t, _, _)| t != target).map(|(_, label, _)| label.clone()).collect();
+            out.entry(target.clone()).or_default().push((raw.clone(), others));
+        }
+    }
+    out
 }
 
 pub struct Spec {
@@ -427,6 +503,23 @@ pub fn snapshot(settings: &Settings, #[cfg(feature = "legacy-plugins")] host: Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(feature = "legacy-plugins"))]
+    #[test]
+    fn plugin_commands_keep_their_defaults_until_the_user_rebinds_them_and_report_clashes() {
+        let mut settings = Settings::default();
+        let greet = PluginBinding { plugin: "dev.marin.hello".into(), command: "hello.greet".into(), label: "あいさつする".into(), defaults: vec!["secondary-shift-h".into()] };
+        let clash = PluginBinding { plugin: "dev.example.x".into(), command: "x".into(), label: "X".into(), defaults: vec!["space".into()] };
+        assert_eq!(effective_plugin_command_keys(&settings, &greet), vec!["secondary-shift-h"]);
+        set_plugin_command_keys(&mut settings, &greet, vec!["h".into()]);
+        assert_eq!(settings.plugin_command_keys.get("dev.marin.hello/hello.greet"), Some(&vec!["h".to_owned()]));
+        assert_eq!(effective_plugin_command_keys(&settings, &greet), vec!["h"]);
+        set_plugin_command_keys(&mut settings, &greet, vec!["secondary-shift-h".into()]);
+        assert!(settings.plugin_command_keys.is_empty());
+        let conflicts = plugin_command_conflicts(&settings, &[greet.clone(), clash.clone()], Os::Mac);
+        assert_eq!(conflicts.get(&clash.target()), Some(&vec![("space".to_owned(), vec!["再生 / 一時停止".to_owned()])]));
+        assert!(!conflicts.contains_key(&greet.target()));
+    }
 
     #[test]
     fn keystrokes_parse_normalize_and_display_per_os() {
