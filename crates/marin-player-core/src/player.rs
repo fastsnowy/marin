@@ -14,7 +14,7 @@ use marin_core::Pts90k;
 use marin_core::chapter::Chapter;
 use marin_guide::{Guide, Millis};
 use marin_media::{Due, FrameTap, Pid, Selection, Startup, Tracks, VideoFrame};
-use marin_plugin_host::types::NotifyLevel;
+pub use marin_plugin_host::types::NotifyLevel;
 use marin_source::{BaseUrl, Client, HttpRangeReader, Program, RecordedProgram, Service};
 
 use crate::feed::{self, Feed};
@@ -429,6 +429,9 @@ impl<F: Send + 'static> PlayerCore<F> {
             self.title = title.clone();
             self.events.push(CoreEvent::TitleChanged(title));
         }
+        if let Some(t) = &self.tuned {
+            self.meter.tick(&t.head.player);
+        }
         self.refresh_view();
         std::mem::take(&mut self.events)
     }
@@ -471,18 +474,15 @@ impl<F: Send + 'static> PlayerCore<F> {
     /// Takes the frame due now, if a new one is, and notes it as on screen.
     pub fn present(&mut self) -> Option<F> {
         let due = self.tuned.as_ref()?.head.player.frame_for_display();
-        let frame = due.map(|due| {
+        due.map(|due| {
             self.presented(&due);
             due.frame
-        });
-        if let Some(t) = &self.tuned {
-            self.meter.tick(&t.head.player);
-        }
-        frame
+        })
     }
 
-    /// Notes `due`, taken from [`Self::frame_source`], as the frame on screen.
-    pub fn presented(&mut self, due: &Due<F>) {
+    /// Notes `due`, taken from [`Self::frame_source`], as the frame on screen. Only its timing is
+    /// read, so a thread that drew the frame can report it without handing the frame back.
+    pub fn presented<T>(&mut self, due: &Due<T>) {
         if !self.first_shown {
             self.first_shown = true;
             println!("frame: first shown {} ms after launch", self.launched.elapsed().as_millis());

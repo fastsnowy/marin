@@ -1,19 +1,39 @@
-//! Spike: marin's player drawn by a Metal native component inside a Native Shell window.
+//! marin on Native Shell: the player and its windows drawn by nsh's AppKit backend, with the
+//! video in a Metal native component.
 //!
-//! `marin-shell <file.ts>` plays the file; `marin-shell --bars <file.ts>` checks the shader's
-//! colours against yuvutils on the file's first frame; `marin-shell --plugins <dir>` enables the
-//! plugins in `<dir>` with marin-plugin-host's QuickJS, in the same process as nsh.
+//! Usage: `marin-shell [--out DIR] [--file] FILE.ts`, or
+//! `marin-shell [--out DIR] --mirakurun http://host:40772 [--service NAME_OR_ID]`. With neither, it
+//! plays the saved Mirakurun, or opens the setup window when there is none or it does not answer.
+//! `--kit` opens the component kit; `--bars FILE.ts` checks the video shader's colours.
+
+mod start;
 
 #[cfg(target_os = "macos")]
 mod bars;
 #[cfg(target_os = "macos")]
-mod meter;
+mod core;
+#[cfg(target_os = "macos")]
+mod icons;
+#[cfg(target_os = "macos")]
+mod keys;
+#[cfg(target_os = "macos")]
+mod kit;
+#[cfg(target_os = "macos")]
+mod kit_demo;
+#[cfg(target_os = "macos")]
+mod player;
+#[cfg(target_os = "macos")]
+mod present;
 #[cfg(target_os = "macos")]
 mod render;
 #[cfg(target_os = "macos")]
-mod ui;
+mod setup;
+#[cfg(target_os = "macos")]
+mod theme;
 #[cfg(target_os = "macos")]
 mod video;
+#[cfg(target_os = "macos")]
+mod windows;
 
 #[cfg(not(target_os = "macos"))]
 fn main() {
@@ -22,80 +42,50 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 fn main() -> std::process::ExitCode {
-    use std::cell::RefCell;
-    use std::fs::File;
-    use std::io::BufReader;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
 
-    use marin_media::{Player, Selection, Startup, VideoFrame};
-    use nsh_platform_macos::objc2::MainThreadMarker;
-    use nsh_platform_macos::objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+    use marin_player_core::player::file_window_title;
+    use marin_player_core::state;
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 
-    let origin = Instant::now();
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("--bars") {
-        return bars::check(args.get(1).expect("usage: marin-shell --bars <file.ts>"));
-    }
-    if args.first().map(String::as_str) == Some("--plugins") {
-        return plugins(args.get(1).expect("usage: marin-shell --plugins <dir>"));
-    }
-    let Some(path) = args.first() else {
-        eprintln!("usage: marin-shell <file.ts>");
-        return std::process::ExitCode::FAILURE;
+    use start::{Mode, Start};
+
+    let launched = Instant::now();
+    let args = match start::parse(std::env::args().skip(1)) {
+        Ok(args) => args,
+        Err(e) => {
+            eprintln!("marin: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
     };
-
+    if let Mode::Bars(path) = &args.mode {
+        return bars::check(path);
+    }
+    marin_capture::cleanup_stale_sink_files(marin_capture::DEFAULT_SINK_TEMP_TTL);
+    let settings = state::load_settings();
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
-
-    let screen = video::screen().expect("Metal");
-    let (_window, _view) = ui::open(mtm, screen.clone(), toggle_pause);
-
-    let input = BufReader::new(File::open(path).expect("open input"));
-    let player: Player<VideoFrame> =
-        Player::open(input, Startup::new(origin), Selection::default(), |frame| frame).expect("open player");
-    let paused = Arc::new(AtomicBool::new(false));
-    let link = video::start(player.tap(), paused.clone(), screen);
-
-    thread_local! {
-        static PLAYER: RefCell<Option<(Player<VideoFrame>, Arc<AtomicBool>)>> = const { RefCell::new(None) };
-    }
-    fn toggle_pause() {
-        PLAYER.with_borrow(|p| {
-            if let Some((player, paused)) = p {
-                let now = !player.is_paused();
-                player.set_paused(now);
-                paused.store(now, Ordering::Relaxed);
-                println!("overlay: paused={now}");
+    match args.mode {
+        Mode::Kit => windows::open(mtm, kit_demo::KitScreen),
+        _ => match start::start(&args, &settings, launched) {
+            Ok(Start::Play(origin)) => {
+                let title = match &origin {
+                    core::Origin::File(path) => file_window_title(path),
+                    core::Origin::Mirakurun(live) if !live.service.name.is_empty() => format!("{} - marin", live.service.name),
+                    core::Origin::Mirakurun(_) => "marin".into(),
+                };
+                let core = core::spawn(origin, settings, launched);
+                windows::open(mtm, player::PlayerScreen::new(core, title));
             }
-        });
+            Ok(Start::Setup(error)) => windows::open(mtm, setup::SetupScreen::new(error, launched)),
+            Err(e) => {
+                eprintln!("marin: {e}");
+                return std::process::ExitCode::FAILURE;
+            }
+        },
     }
-    PLAYER.set(Some((player, paused)));
-
-    #[allow(deprecated)]
-    app.activateIgnoringOtherApps(true);
     app.run();
-    drop(link);
     std::process::ExitCode::SUCCESS
-}
-
-#[cfg(target_os = "macos")]
-fn plugins(dir: &str) -> std::process::ExitCode {
-    use marin_plugin_host::{Host, HostConfig};
-
-    let data = std::env::temp_dir().join("marin-shell-plugin-data");
-    let (host, errors) = Host::load(HostConfig::new(dir.into(), data)).expect("plugin host");
-    for e in errors {
-        println!("plugins: load error {e}");
-    }
-    let ids: Vec<_> = host.manifests().map(|m| m.id.clone()).collect();
-    let mut ok = true;
-    for id in ids {
-        let result = host.enable(&id);
-        ok &= result.is_ok();
-        println!("plugins: enable {id} running={} {result:?}", host.is_running(&id));
-    }
-    if ok { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::FAILURE }
 }

@@ -19,7 +19,7 @@ use marin_buffer::{AtEnd, ReadError, RingBuffer};
 use marin_core::{Plane, Pts90k, VideoFrame};
 use marin_ts::{IndexEntry, StreamIndex};
 
-pub use caption::{CaptionTimeline, burn_caption, extract_caption_at, extract_caption_timeline};
+pub use caption::{CaptionTimeline, burn_caption, extract_caption_at, extract_caption_timeline, render_caption};
 pub use jiff::Timestamp;
 pub use marin_caption::Screen;
 pub use save::{
