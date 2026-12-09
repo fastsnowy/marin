@@ -1,8 +1,10 @@
 //! The UI-independent player: settings, playback state, tuning, timeshift, recording and the
 //! programme feed.
 
+#[cfg(feature = "legacy-plugins")]
 pub mod app_state;
 pub mod command;
+#[cfg(feature = "legacy-plugins")]
 pub mod enrich;
 pub mod feed;
 pub mod guide_grid;
@@ -14,8 +16,11 @@ pub mod model;
 pub mod picker;
 pub mod playback;
 pub mod player;
+#[cfg(feature = "legacy-plugins")]
 pub mod plugin_bridge;
+#[cfg(feature = "legacy-plugins")]
 pub mod plugin_ui;
+#[cfg(feature = "legacy-plugins")]
 pub mod plugins;
 pub mod prefs;
 pub mod record;
@@ -24,6 +29,7 @@ pub mod text;
 pub mod timeshift;
 pub mod tracks;
 pub mod tune;
+#[cfg(feature = "legacy-plugins")]
 pub mod ui_plugins;
 
 /// Process-wide Tokio runtime shared by Mirakurun REST, logo, guide feed, and stream tasks.

@@ -2,8 +2,10 @@
 //! options and the status lines after a save, send or copy.
 
 use marin_capture::{CaptionBurnMode, CaptionBurnOptions};
+#[cfg(feature = "legacy-plugins")]
 use marin_plugin_host::types::CaptureMeta;
 
+#[cfg(feature = "legacy-plugins")]
 use crate::jst;
 use crate::state::{CaptureCaptionMode, Settings};
 
@@ -91,6 +93,7 @@ pub fn burns_caption(mode: CaptionBurnMode, caption: Option<&marin_capture::Scre
 }
 
 /// What hooks are told about a saved capture.
+#[cfg(feature = "legacy-plugins")]
 pub fn saved_capture_meta(s: &marin_capture::Saved, pts90k: u64) -> CaptureMeta {
     let m = &s.meta;
     CaptureMeta {

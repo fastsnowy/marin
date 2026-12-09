@@ -46,6 +46,7 @@ fn main() -> std::process::ExitCode {
     if args.first().map(String::as_str) == Some("--bars") {
         return bars::check(args.get(1).expect("usage: marin-shell --bars <file.ts>"));
     }
+    #[cfg(feature = "legacy-plugins")]
     if args.first().map(String::as_str) == Some("--plugins") {
         return plugins(args.get(1).expect("usage: marin-shell --plugins <dir>"));
     }
@@ -89,7 +90,7 @@ fn main() -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "legacy-plugins"))]
 fn plugins(dir: &str) -> std::process::ExitCode {
     use marin_plugin_host::{Host, HostConfig};
 

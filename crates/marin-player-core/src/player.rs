@@ -14,7 +14,8 @@ use marin_core::Pts90k;
 use marin_core::chapter::Chapter;
 use marin_guide::{Guide, Millis};
 use marin_media::{Due, FrameTap, Pid, Selection, Startup, Tracks, VideoFrame};
-use marin_plugin_host::types::NotifyLevel;
+#[cfg(feature = "legacy-plugins")]
+pub use marin_plugin_host::types::NotifyLevel;
 use marin_source::{BaseUrl, Client, HttpRangeReader, Program, RecordedProgram, Service};
 
 use crate::feed::{self, Feed};
@@ -22,11 +23,27 @@ use crate::jst::now_ms;
 use crate::meter::Meter;
 use crate::model::Playback;
 use crate::playback::{self, PlaybackOrigin};
-use crate::plugin_bridge::next_guide_generation;
 use crate::record::{self, Recording};
 use crate::state::{self, Settings};
 use crate::timeshift::{self, Goal, Timeline};
 use crate::tune::{Playhead, Source, Tuned};
+
+/// How loud a notice is.
+#[cfg(not(feature = "legacy-plugins"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NotifyLevel {
+    #[default]
+    Info,
+    Warn,
+    Error,
+}
+
+static GUIDE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A number no other guide state had, for telling a guide snapshot is stale.
+pub fn next_guide_generation() -> u64 {
+    GUIDE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 
 /// How long a notice stays over the video.
 pub const NOTICE_FOR: Duration = Duration::from_secs(6);

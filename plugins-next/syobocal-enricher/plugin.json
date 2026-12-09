@@ -1,0 +1,9 @@
+{
+  "id": "dev.marin.syobocal-enricher",
+  "name": "しょぼいカレンダー",
+  "version": "0.4.0",
+  "main": "main.ts",
+  "capabilities": {
+    "network": { "http": [{ "host": "cal.syoboi.jp", "methods": ["GET"], "schemes": ["https"] }] }
+  }
+}

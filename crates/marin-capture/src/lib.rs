@@ -6,6 +6,8 @@
 //! No GPUI here, so all of it runs headless in tests.
 
 mod caption;
+#[cfg(not(feature = "legacy-plugins"))]
+mod no_plugins;
 mod save;
 mod template;
 
@@ -21,6 +23,8 @@ use marin_ts::{IndexEntry, StreamIndex};
 
 pub use caption::{CaptionTimeline, burn_caption, extract_caption_at, extract_caption_timeline};
 pub use jiff::Timestamp;
+#[cfg(not(feature = "legacy-plugins"))]
+pub use no_plugins::{Failure, Pipeline};
 pub use marin_caption::Screen;
 pub use save::{
     CAPTION_TAG, CaptionBurnMode, CaptionBurnOptions, DEFAULT_CAPTION_SUFFIX, DEFAULT_JPEG_QUALITY,
