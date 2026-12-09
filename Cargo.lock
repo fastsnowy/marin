@@ -3753,6 +3753,7 @@ dependencies = [
  "nsh-base",
  "nsh-core",
  "nsh-platform-macos",
+ "nsh-platform-windows",
  "objc2-core-foundation",
  "objc2-core-video",
  "objc2-metal 0.3.2",
@@ -4134,6 +4135,7 @@ dependencies = [
  "cap-std",
  "crc32fast",
  "httpdate",
+ "image",
  "imagesize",
  "libc",
  "log",
@@ -4243,6 +4245,27 @@ dependencies = [
  "rustc-hash 2.1.3",
  "serde_json",
  "unicode-bidi",
+]
+
+[[package]]
+name = "nsh-platform-windows"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "76fed6ee6b77aa72449c53a35898278e17a16a913e012b045fee2fcd3c259b87"
+dependencies = [
+ "crossbeam-channel",
+ "image",
+ "log",
+ "nsh-base",
+ "nsh-core",
+ "nsh-engine",
+ "rustc-hash 2.1.3",
+ "serde_json",
+ "skrifa 0.44.0",
+ "url",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+ "windows-numerics 0.3.1",
 ]
 
 [[package]]

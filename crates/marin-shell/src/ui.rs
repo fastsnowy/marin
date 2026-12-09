@@ -1,23 +1,15 @@
-//! The nsh side: the window hosting an `AppView`, and the Rust root that lays the video out with an
-//! overlay bar above it. nsh calls stay in this module.
+//! The nsh side: the Rust root that lays the video out with an overlay bar above it, and on macOS
+//! the window hosting its `AppView`.
 
-use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use nsh_core::prelude::*;
-use nsh_platform_macos::objc2::{MainThreadMarker, MainThreadOnly};
-use nsh_platform_macos::objc2::rc::Retained;
-use nsh_platform_macos::objc2_app_kit::{NSBackingStoreType, NSWindow, NSWindowStyleMask};
-use nsh_platform_macos::objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
-use nsh_platform_macos::{AppOptions, AppView, Root};
-
-use crate::video::{Screen, VideoComponent};
 
 pub const VIDEO: &str = "marin-video";
 
 /// Runs on the main thread when the overlay button is pressed (handlers run on nsh's engine thread).
-static ON_BUTTON: OnceLock<fn()> = OnceLock::new();
+pub static ON_BUTTON: OnceLock<fn()> = OnceLock::new();
 
 #[component]
 pub fn Shell() -> impl IntoElement {
@@ -48,7 +40,10 @@ pub fn Shell() -> impl IntoElement {
                         .on_press(move |_: &PressEvent| {
                             println!("overlay: button pressed");
                             if let Some(f) = ON_BUTTON.get().copied() {
+                                #[cfg(target_os = "macos")]
                                 dispatch2::DispatchQueue::main().exec_async(f);
+                                #[cfg(windows)]
+                                crate::win::host::on_main(f);
                             }
                         })
                         .child(text("一時停止").text_color(rgb(0xffffff))),
@@ -58,7 +53,21 @@ pub fn Shell() -> impl IntoElement {
 }
 
 /// Opens the window with the nsh view and the video component. Keep both alive while it shows.
-pub fn open(mtm: MainThreadMarker, screen: std::sync::Arc<Screen>, on_button: fn()) -> (Retained<NSWindow>, Rc<AppView>) {
+#[cfg(target_os = "macos")]
+pub fn open(
+    mtm: nsh_platform_macos::objc2::MainThreadMarker,
+    screen: std::sync::Arc<crate::video::Screen>,
+    on_button: fn(),
+) -> (nsh_platform_macos::objc2::rc::Retained<nsh_platform_macos::objc2_app_kit::NSWindow>, std::rc::Rc<nsh_platform_macos::AppView>) {
+    use std::rc::Rc;
+
+    use nsh_platform_macos::objc2::MainThreadOnly;
+    use nsh_platform_macos::objc2_app_kit::{NSBackingStoreType, NSWindow, NSWindowStyleMask};
+    use nsh_platform_macos::objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+    use nsh_platform_macos::{AppOptions, AppView, Root};
+
+    use crate::video::VideoComponent;
+
     let _ = ON_BUTTON.set(on_button);
     let view = AppView::new(mtm, AppOptions::default());
     view.register_component(VIDEO, Rc::new(move |_| Box::new(VideoComponent::new(mtm, screen.clone()))));
