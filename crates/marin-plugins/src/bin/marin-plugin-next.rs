@@ -1,5 +1,6 @@
 //! `marin-plugin-next build <src> <out> [--release]` bundles a TSX plugin;
-//! `marin-plugin-next types <dir>` writes the declarations of `nsh` and `@marin/host` into `<dir>`.
+//! `marin-plugin-next types <dir>` writes the declarations of `nsh` and `@marin/host` and a
+//! `tsconfig.base.json` resolving them into `<dir>`.
 
 use std::path::Path;
 use std::process::ExitCode;

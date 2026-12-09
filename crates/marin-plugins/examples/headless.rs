@@ -7,6 +7,7 @@ use marin_plugins::{Plugin, PlayerState};
 use serde_json::json;
 
 fn main() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let dir = std::env::args().nth(1).expect("usage: headless <built plugin dir>");
     let plugin = Plugin::open(dir.as_ref()).expect("plugin");
     let _engine = plugin.start_headless().expect("engine");
