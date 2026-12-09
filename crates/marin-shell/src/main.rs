@@ -96,6 +96,7 @@ fn main() -> std::process::ExitCode {
     }
     marin_capture::cleanup_stale_sink_files(marin_capture::DEFAULT_SINK_TEMP_TTL);
     let settings = state::load_settings();
+    theme::set_ui_font(settings.ui_font.as_deref());
     capture::set_out(args.out.clone());
     windows::init();
     match args.mode {

@@ -467,7 +467,7 @@ pub fn Guide() -> impl IntoElement {
 
     let keys = computed(move || g.data.with(|d| bindings(&d.settings)));
 
-    view()
+    crate::theme::with_ui_font(view())
         .size_full()
         .bg(c(GRID_BG))
         .on_layout(move |b: &Bounds<Points>| {
@@ -537,8 +537,8 @@ fn grid_view(g: G, columns: Memo<usize>, body: Memo<(f32, f32)>) -> impl IntoEle
     });
     let headers = computed(move || {
         let span = span.get();
-        let current = g.data.with(|d| d.service);
-        g.with_columns(|_, cols| grid::headers(cols, span.cols.clone(), current)).unwrap_or_default()
+        let (current, logos) = g.data.with(|d| (d.service, d.logos.clone()));
+        g.with_columns(|_, cols| grid::headers(cols, span.cols.clone(), current, &logos)).unwrap_or_default()
     });
     let hours = computed(move || grid::hours(&span.get(), g.origin));
     let sticky = computed(move || {
@@ -598,7 +598,7 @@ fn grid_view(g: G, columns: Memo<usize>, body: Memo<(f32, f32)>) -> impl IntoEle
         .left(px(0.))
         .top(px(0.))
         .style_with(move |s| s.translate_x(px(-ox.get())))
-        .child(each(move || headers.get(), |h: &Header| (h.id, h.x.to_bits(), h.current, h.name.clone()), move |h, _| header_view(h.get_untracked())));
+        .child(each(move || headers.get(), |h: &Header| (h.id, h.x.to_bits(), h.current, h.name.clone(), h.logo.is_some()), move |h, _| header_view(h.get_untracked())));
 
     let hour_layer = view()
         .absolute()
@@ -732,7 +732,9 @@ fn header_view(h: Header) -> impl IntoElement {
         .px(px(6.))
         .flex_row()
         .items_center()
+        .gap(px(6.))
         .bg(c(if h.current { 0x1F3D66FF } else { 0x16171CFF }))
+        .child(h.logo.map(|uri| crate::kit::logo_box(uri, 24., 15.)))
         .child(
             text(h.name)
                 .truncate()

@@ -37,6 +37,7 @@ pub fn bars(ui: Ui) -> AnyElement {
 fn top_bar(ui: Ui) -> View {
     let title = ui.read(|s| s.title.clone());
     let subtitle = ui.read(|s| s.subtitle.clone());
+    let logo = ui.read(|s| s.logo.clone());
     let record = ui.read(|s| s.record_label.clone());
     let status = ui.read(|s| s.status.clone());
     let hover = ui.hover(|h| &mut h.top);
@@ -54,6 +55,7 @@ fn top_bar(ui: Ui) -> View {
         .border_color(c(0xFFFFFF0D))
         .on_mouse_enter(move |_: &MouseEvent| hover(true))
         .on_mouse_leave(move |_: &MouseEvent| leave(false))
+        .child(dynamic(move || logo.get().map(|uri| crate::kit::logo_box(uri, 36., 22.))))
         .child(
             view()
                 .flex_1()

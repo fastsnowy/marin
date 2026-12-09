@@ -211,16 +211,17 @@ pub struct Header {
     pub id: ServiceItemId,
     pub x: f32,
     pub name: String,
+    pub logo: Option<std::sync::Arc<str>>,
     pub current: bool,
 }
 
-pub fn headers(columns: &[&Service], cols: Range<usize>, current: Option<ServiceItemId>) -> Vec<Header> {
+pub fn headers(columns: &[&Service], cols: Range<usize>, current: Option<ServiceItemId>, logos: &crate::present::LogoUris) -> Vec<Header> {
     columns
         .iter()
         .enumerate()
         .take(cols.end)
         .skip(cols.start)
-        .map(|(c, s)| Header { id: s.id, x: c as f32 * COL_W, name: s.name.clone(), current: Some(s.id) == current })
+        .map(|(c, s)| Header { id: s.id, x: c as f32 * COL_W, name: s.name.clone(), logo: logos.get(&s.id).cloned(), current: Some(s.id) == current })
         .collect()
 }
 

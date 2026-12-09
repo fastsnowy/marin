@@ -189,5 +189,5 @@ fn Setup() -> impl IntoElement {
         .border_color(c(BORDER))
         .child(button("TS ファイルを開く...", Some(Icon::FolderOpen), false, open_file).opacity(dimmed))
         .child(button("接続して開始", Some(Icon::Play), true, submit).opacity(dimmed));
-    view().size_full().bg(c(CONTENT_BG)).child(title_bar).child(body).child(footer)
+    crate::theme::with_ui_font(view()).size_full().bg(c(CONTENT_BG)).child(title_bar).child(body).child(footer)
 }

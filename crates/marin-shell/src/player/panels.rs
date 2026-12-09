@@ -10,7 +10,7 @@ use nsh_core::prelude::*;
 use super::{Panel, Ui, core};
 use crate::core::Msg;
 use crate::icons::{Icon, icon};
-use crate::kit::{Action, badge, button, choice_row, drawer, panel, section_label, segmented, switch};
+use crate::kit::{Action, badge, logo_box, button, choice_row, drawer, panel, section_label, segmented, switch};
 use crate::present::{Block, Level};
 use crate::theme::{ACCENT, ACCENT_SOFT, BODY, BORDER, CAPTION, FILL, FILL_HOVER, LIVE, R_MD, SMALL, TEXT, TEXT_2, TEXT_3, TITLE, WARN, c};
 
@@ -197,7 +197,10 @@ pub fn channel_drawer(ui: Ui) -> AnyElement {
                                         .flex_row()
                                         .gap(px(10.))
                                         .items_center()
-                                        .child(view().w(px(36.)).h(px(22.)).flex_none().rounded(px(4.)).bg(c(FILL)).items_center().justify_center().child(icon(Icon::Channels, 12., TEXT_3)))
+                                        .child(match ch.logo.clone() {
+                                            Some(uri) => logo_box(uri, 36., 22.),
+                                            None => view().w(px(36.)).h(px(22.)).flex_none().rounded(px(4.)).bg(c(FILL)).items_center().justify_center().child(icon(Icon::Channels, 12., TEXT_3)),
+                                        })
                                         .child(
                                             view()
                                                 .flex_1()

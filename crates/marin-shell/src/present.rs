@@ -1,6 +1,9 @@
 //! What the player screen draws, as plain data the core thread builds from `PlayerCore` after
 //! every tick: labels already formatted, choices paired with the action that picks them.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use marin_core::chapter::{self, ChapterKind};
 use marin_guide::{Band, Genre};
 use marin_media::{DualMono, Pid, Selection, Tracks};
@@ -11,11 +14,16 @@ use marin_player_core::state::Settings;
 use marin_player_core::{record, timeshift, tracks};
 use marin_source::{Program, ServiceItemId};
 
+/// Service logos as `data:` URIs an image draws.
+pub type LogoUris = Arc<HashMap<ServiceItemId, Arc<str>>>;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
     pub window_title: String,
     pub title: String,
     pub subtitle: String,
+    /// The logo of the service playing live.
+    pub logo: Option<Arc<str>>,
     pub status: Option<String>,
     pub failed: bool,
     /// A frame of what plays is on screen.
@@ -111,6 +119,7 @@ pub struct Channel {
     pub id: ServiceItemId,
     pub band: Band,
     pub name: String,
+    pub logo: Option<Arc<str>>,
     pub program: String,
     pub progress: Option<f32>,
     pub selected: bool,
@@ -171,7 +180,7 @@ pub enum Block {
 }
 
 /// Builds the snapshot. `band` is the channel drawer's band, `None` for the service's.
-pub fn snapshot<F: Send + 'static>(core: &PlayerCore<F>, band: Option<Band>) -> Snapshot {
+pub fn snapshot<F: Send + 'static>(core: &PlayerCore<F>, band: Option<Band>, logos: &LogoUris) -> Snapshot {
     let view = core.view();
     let settings = core.settings();
     let now = now_ms();
@@ -199,6 +208,7 @@ pub fn snapshot<F: Send + 'static>(core: &PlayerCore<F>, band: Option<Band>) -> 
         window_title: view.title.clone(),
         title,
         subtitle,
+        logo: core.live().filter(|_| core.playback().is_live()).and_then(|l| logos.get(&l.service.id).cloned()),
         status: view.status.clone(),
         failed: view.failed,
         shown: core.has_shown(),
@@ -216,7 +226,7 @@ pub fn snapshot<F: Send + 'static>(core: &PlayerCore<F>, band: Option<Band>) -> 
         has_mirakurun: view.has_mirakurun,
         playing_live: core.playback().is_live(),
         band,
-        channels: channels(core, now),
+        channels: channels(core, now, logos),
         tracks: view.tracks.as_ref().map_or_else(Vec::new, |t| track_sections(t, view.selection, settings.captions, program)),
         info: program_info(core, now),
         prefs: Prefs::of(settings),
@@ -281,7 +291,7 @@ fn recording_seek(pos: u64, duration_ms: u64, chapters: &[chapter::Chapter]) -> 
     }
 }
 
-fn channels<F: Send + 'static>(core: &PlayerCore<F>, now: i64) -> Vec<Channel> {
+fn channels<F: Send + 'static>(core: &PlayerCore<F>, now: i64, logos: &LogoUris) -> Vec<Channel> {
     let Some(live) = core.live() else { return Vec::new() };
     let playing_live = core.playback().is_live();
     live.guide
@@ -293,6 +303,7 @@ fn channels<F: Send + 'static>(core: &PlayerCore<F>, now: i64) -> Vec<Channel> {
                 id: service.id,
                 band: Band::of(service),
                 name: service.name.clone(),
+                logo: logos.get(&service.id).cloned(),
                 program: on.and_then(|p| p.name.clone()).unwrap_or_default(),
                 progress: on.map(|p| ((now - p.start_at) as f32 / (p.end_at() - p.start_at).max(1) as f32).clamp(0.0, 1.0)),
                 selected: playing_live && service.id == live.service.id,

@@ -255,3 +255,15 @@ pub fn switch(on: bool, on_press: impl Fn() + 'static) -> View {
 pub fn badge(label: &str, color: u32, bg: u32) -> View {
     view().flex_none().px(px(8.)).py(px(2.)).rounded_full().bg(c(bg)).child(text(label.to_owned()).text_size(px(CAPTION)).text_color(c(color)))
 }
+
+/// A service logo, drawn from its `data:` URI, in a `w` × `h` box.
+pub fn logo_box(uri: std::sync::Arc<str>, w: f32, h: f32) -> View {
+    view()
+        .w(px(w))
+        .h(px(h))
+        .flex_none()
+        .rounded(px(3.))
+        .overflow_hidden()
+        .bg(c(0xFFFFFF10))
+        .child(image(SharedString::from(uri)).size_full().object_fit(ResizeMode::Stretch))
+}

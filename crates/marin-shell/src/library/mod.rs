@@ -405,7 +405,7 @@ fn LibraryRoot() -> impl IntoElement {
         );
     });
 
-    view()
+    crate::theme::with_ui_font(view())
         .size_full()
         .bg(c(WINDOW_BG))
         .child(title_bar(st))

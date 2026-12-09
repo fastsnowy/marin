@@ -181,7 +181,12 @@ fn SettingsRoot() -> impl IntoElement {
         font_search: signal(String::new()),
         recording: signal(None),
     };
-    on_host_event("core", move |_| state.view.set(core.settings()));
+    on_host_event("core", move |_| {
+        let next = core.settings();
+        if !state.view.with_untracked(|v| Arc::ptr_eq(v, &next)) {
+            state.view.set(next);
+        }
+    });
     on_host_event("probe", move |e| {
         let test = match e[0].as_str() {
             Some("mirakurun") => Test::Mirakurun,
@@ -236,5 +241,5 @@ fn SettingsRoot() -> impl IntoElement {
             })),
     );
 
-    view().size_full().flex_row().bg(c(CONTENT_BG)).child(sidebar).child(pane)
+    crate::theme::with_ui_font(view()).size_full().flex_row().bg(c(CONTENT_BG)).child(sidebar).child(pane)
 }
