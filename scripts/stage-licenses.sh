@@ -17,12 +17,11 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 [[ -d "$ffmpeg/share/ffmpeg-license" ]] || { echo "no FFmpeg license directory under $ffmpeg" >&2; exit 1; }
 
 rm -rf "$dest"
-mkdir -p "$dest/ffmpeg" "$dest/lucide" "$dest/sucrase"
+mkdir -p "$dest/ffmpeg" "$dest/lucide"
 cp "$root/LICENSE" "$dest/"
 cp "$notices" "$dest/THIRD-PARTY-NOTICES.txt"
 cp "$ffmpeg/share/ffmpeg-license/"* "$dest/ffmpeg/"
-cp "$root/crates/marin-app/assets/icons/LICENSE" "$dest/lucide/LICENSE"
-cp "$root/crates/marin-plugin-host/vendor/licenses/"*.txt "$dest/sucrase/"
+cp "$root/crates/marin-shell/assets/icons/LICENSE" "$dest/lucide/LICENSE"
 
 cat > "$dest/README.txt" <<'EOF'
 marin is licensed under the MIT License (LICENSE). Source: https://github.com/fastsnowy/marin
@@ -34,6 +33,5 @@ This package also contains:
 - THIRD-PARTY-NOTICES.txt
               The Rust crates compiled into marin and their licenses.
 - lucide/     Lucide icons, ISC License.
-- sucrase/    sucrase and the packages bundled with it, used to load TypeScript plugins.
 EOF
 echo "licenses staged in $dest"

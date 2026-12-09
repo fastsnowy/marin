@@ -69,7 +69,7 @@ case "$kind" in
       fail "no licenses directory"
     else
       require "$licenses" README.txt LICENSE THIRD-PARTY-NOTICES.txt \
-        ffmpeg/COPYING.LGPLv2.1 ffmpeg/LICENSE.md ffmpeg/SOURCE.txt lucide/LICENSE sucrase/sucrase.txt
+        ffmpeg/COPYING.LGPLv2.1 ffmpeg/LICENSE.md ffmpeg/SOURCE.txt lucide/LICENSE
     fi
 
     # Every bundled shared library must be one of FFmpeg's, and each FFmpeg library must have

@@ -278,7 +278,7 @@ def write_ico(path: Path, frames: list[tuple[int, bytes]]) -> None:
 
 def main() -> int:
     root = Path(__file__).resolve().parent.parent
-    assets_dir = root / "crates" / "marin-app" / "assets"
+    assets_dir = root / "crates" / "marin-shell" / "assets"
     assets_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Windows .ico (93.75% body ratio for crisp taskbar legibility at 16px-256px)
