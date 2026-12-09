@@ -129,6 +129,7 @@ fn main() -> std::process::ExitCode {
         },
     }
     windows::run();
+    state::flush();
     std::process::ExitCode::SUCCESS
 }
 

@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::{OnceLock, mpsc};
 
 use marin_source::{BaseUrl, RecorderClient, RecorderKind, ServiceItemId};
 use serde::{Deserialize, Serialize};
@@ -335,7 +336,37 @@ impl Default for Settings {
     }
 }
 
+type Job = Box<dyn FnOnce() + Send>;
+
+static WRITER: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
+
+/// Runs `job` on the one thread that writes the state files, in the order sent, so a slow disk
+/// never stalls the caller.
+fn write_later(job: impl FnOnce() + Send + 'static) {
+    let writer = WRITER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Job>();
+        std::thread::Builder::new().name("marin-state".into()).spawn(move || rx.into_iter().for_each(|job| job())).expect("spawn state thread");
+        tx
+    });
+    if let Err(mpsc::SendError(job)) = writer.send(Box::new(job)) {
+        job();
+    }
+}
+
+/// Waits for the writes sent so far.
+pub fn flush() {
+    if WRITER.get().is_none() {
+        return;
+    }
+    let (tx, rx) = mpsc::channel();
+    write_later(move || {
+        let _ = tx.send(());
+    });
+    let _ = rx.recv();
+}
+
 pub fn load_settings() -> Settings {
+    flush();
     let Some(path) = dir().map(|d| d.join(SETTINGS)) else { return Settings::default() };
     match std::fs::read_to_string(&path) {
         Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
@@ -350,9 +381,11 @@ pub fn load_settings() -> Settings {
 pub fn save_settings(settings: &Settings) {
     let Some(dir) = dir() else { return };
     let text = serde_json::to_string_pretty(settings).expect("settings serialize");
-    if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join(SETTINGS), text)) {
-        eprintln!("marin: saving settings in {}: {e}", dir.display());
-    }
+    write_later(move || {
+        if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join(SETTINGS), text)) {
+            eprintln!("marin: saving settings in {}: {e}", dir.display());
+        }
+    });
 }
 
 /// One line per server: `<base url>\t<service id>`.
@@ -362,6 +395,7 @@ fn read() -> Vec<(String, String)> {
 }
 
 pub fn last_service(base: &BaseUrl) -> Option<ServiceItemId> {
+    flush();
     let base = base.to_string();
     read().into_iter().find(|(b, _)| *b == base).and_then(|(_, id)| id.parse().ok()).map(ServiceItemId)
 }
@@ -370,13 +404,15 @@ pub fn last_service(base: &BaseUrl) -> Option<ServiceItemId> {
 pub fn save_last_service(base: &BaseUrl, id: ServiceItemId) {
     let Some(dir) = dir() else { return };
     let base = base.to_string();
-    let mut lines = read();
-    lines.retain(|(b, _)| *b != base);
-    lines.push((base, id.to_string()));
-    let text: String = lines.iter().map(|(b, id)| format!("{b}\t{id}\n")).collect();
-    if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join(LAST_SERVICE), text)) {
-        eprintln!("marin: saving the last service in {}: {e}", dir.display());
-    }
+    write_later(move || {
+        let mut lines = read();
+        lines.retain(|(b, _)| *b != base);
+        lines.push((base, id.to_string()));
+        let text: String = lines.iter().map(|(b, id)| format!("{b}\t{id}\n")).collect();
+        if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join(LAST_SERVICE), text)) {
+            eprintln!("marin: saving the last service in {}: {e}", dir.display());
+        }
+    });
 }
 
 #[cfg(test)]
