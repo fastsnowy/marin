@@ -221,17 +221,53 @@ pub struct Region {
 }
 
 /// A native filter a plugin turns on: which one, its parameters and where it applies.
-#[derive(Debug, Clone, Default, PartialEq, JsObject, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FilterSpec {
-    /// A filter marin ships (`delogo`, `crop`, ...).
+    /// A filter marin ships (`delogo`).
     pub name: String,
     /// The filter's own parameters.
-    #[prop(default)]
     #[serde(default)]
     pub params: JsonValue,
     /// Where it applies; `null`: the whole frame.
+    #[serde(default)]
     pub region: Option<Region>,
+}
+
+impl JsValue for FilterSpec {
+    fn ts_type(types: &mut TsTypes) -> String {
+        let region = Region::ts_type(types);
+        types.declare("FilterSpec", |_| {
+            format!(
+                "/** A native filter a plugin turns on: which one, its parameters and where it applies \
+                 (`null`: the whole frame). */\n\
+                 export type FilterSpec = DelogoFilter | InvertFilter;\n\
+                 /** Removes a semi-transparent logo described by an AviUtl `.lgd` / `.lgd2` file. */\n\
+                 export interface DelogoFilter {{ name: \"delogo\"; params: DelogoParams; region?: {region} | null }}\n\
+                 export interface DelogoParams {{\n\
+                 \x20 /** Path of the `.lgd` / `.lgd2` file, typically a `file` setting's value. */\n\
+                 \x20 lgd: string;\n\
+                 \x20 /** Which logo of the file (default 0). */\n\
+                 \x20 logoIndex?: number;\n\
+                 \x20 /** 0 to 100 (default 100). */\n\
+                 \x20 strength?: number;\n\
+                 \x20 /** Moves the logo from where the file puts it, in pixels. */\n\
+                 \x20 offsetX?: number;\n\
+                 \x20 offsetY?: number;\n\
+                 }}\n\
+                 /** Test filter: inverts the luma of its region. */\n\
+                 export interface InvertFilter {{ name: \"invert\"; params?: null; region?: {region} | null }}"
+            )
+        })
+    }
+
+    fn from_js(value: nsh_core::element::JsIn<'_>) -> Result<Self, PropError> {
+        serde_json::from_value(JsonValue::from_js(value)?).map_err(|e| PropError(format!("filter: {e}")))
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn nsh_core::element::JsHost) -> Result<nsh_core::element::JsOwned<'a>, PropError> {
+        serde_json::to_value(self).map_err(|e| PropError(e.to_string()))?.to_js(host)
+    }
 }
 
 /// A plugin's settings, as the user saved them over the manifest's defaults.

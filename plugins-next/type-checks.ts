@@ -23,3 +23,7 @@ Marin.setFilters([{ region: { x: 0, y: 0, width: 1, height: 1 } }]);
 
 Marin.on("recording", (recording) => recording.state === "stopped" && recording.durationMs);
 Marin.provideSink(async (file) => void file.data?.byteLength);
+// @ts-expect-error delogo needs the `.lgd` path
+Marin.setFilters([{ name: "delogo", params: { strength: 50 } }]);
+// @ts-expect-error delogo has no `opacity`
+Marin.setFilters([{ name: "delogo", params: { lgd: "a.lgd", opacity: 1 } }]);
