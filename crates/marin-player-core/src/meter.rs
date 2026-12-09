@@ -20,7 +20,7 @@ pub struct Meter {
     shown_pts: Option<Pts90k>,
     /// Epoch of the last frame shown: how many PTS jumps back playback has crossed.
     epoch: u32,
-    /// Main-thread time spent painting each new frame, which is when GPUI uploads it to the atlas.
+    /// Main-thread time spent uploading each new frame to the GPU.
     pub upload: Rc<Cell<Duration>>,
 }
 

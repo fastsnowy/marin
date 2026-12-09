@@ -114,7 +114,7 @@ fn main() {
         NSWindow::initWithContentRect_styleMask_backing_defer(NSWindow::alloc(mtm), frame(120.0, 120.0, w + panel_w, h), style, NSBackingStoreType::Buffered, false)
     };
     unsafe { window.setReleasedWhenClosed(false) };
-    window.setTitle(&NSString::from_str("marin plugins-next"));
+    window.setTitle(&NSString::from_str("marin plugins"));
     window.setContentView(Some(&content));
     window.makeKeyAndOrderFront(None);
 

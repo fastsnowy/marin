@@ -6,6 +6,10 @@ license.workspace = true
 publish.workspace = true
 build = "build.rs"
 
+[[bin]]
+name = "marin"
+path = "src/main.rs"
+
 [build-dependencies]
 embed-resource = "3.0"
 
@@ -16,7 +20,6 @@ marin-core = { path = "../marin-core" }
 marin-guide = { path = "../marin-guide" }
 marin-media = { path = "../marin-media" }
 marin-player-core = { path = "../marin-player-core" }
-marin-plugin-host = { path = "../marin-plugin-host", optional = true }
 marin-source = { path = "../marin-source" }
 marin-ts = { path = "../marin-ts" }
 base64 = "0.22"
@@ -28,9 +31,6 @@ yuvutils-rs = "0.8"
 default = ["js"]
 # nsh's QuickJS (quickjs-jit), which TSX plugins run on, and the native filters they turn on.
 js = ["nsh-platform-macos/js", "nsh-platform-windows/js", "nsh-platform-windows/net", "dep:marin-plugins", "dep:nsh-package"]
-# The rquickjs plugin host for `--plugins`. Its unprefixed `JS_*` symbols collide with nsh's
-# QuickJS, so it cannot be combined with `js` (main.rs refuses to compile the two together).
-legacy-plugins = ["dep:marin-plugin-host"]
 
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
 nsh-core = { version = "=0.8.1", default-features = false }

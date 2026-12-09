@@ -1,7 +1,1 @@
-node_modules/
-dist/
-*.tsbuildinfo
-npm/*/bin/
-npm/*/LICENSE
-npm/*/THIRD-PARTY-NOTICES.txt
-npm/*/licenses/
+generated/

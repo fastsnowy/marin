@@ -1,4 +1,4 @@
-//! The command line and what the app opens first, as marin-app decides it.
+//! The command line and what the app opens first.
 
 use std::path::PathBuf;
 
@@ -10,9 +10,6 @@ pub enum Mode {
     Kit,
     /// Checks the video shader's colours on the file's first frame.
     Bars(String),
-    /// Enables the plugins in a directory with the rquickjs host (`legacy-plugins` builds).
-    #[cfg(feature = "legacy-plugins")]
-    Plugins(String),
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -47,8 +44,6 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--filters" => out.filters = Some(value()?.into()),
             "--install-plugin" => out.install_plugin = Some(value()?.into()),
             "--bars" => out.mode = Mode::Bars(value()?),
-            #[cfg(feature = "legacy-plugins")]
-            "--plugins" => out.mode = Mode::Plugins(value()?),
             _ if arg.starts_with("--") => return Err(format!("unknown option {arg}")),
             _ => out.file = Some(arg.into()),
         }

@@ -1,5 +1,5 @@
 //! What the player plays besides live TV: a local `.ts` file or a recorder's recording, each a
-//! seekable source with its probe and chapters, and the GPUI-free rules for seeking in them
+//! seekable source with its probe and chapters, and the UI-free rules for seeking in them
 //! (playback position, chapter jumps, automatic CM skip).
 
 use std::path::{Path, PathBuf};

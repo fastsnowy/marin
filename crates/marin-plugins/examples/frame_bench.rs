@@ -25,7 +25,7 @@ fn report(name: &str, mut times: Vec<f64>) {
 
 fn main() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/bench-plugin");
-    let out = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/plugins-next/bench");
+    let out = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/plugins/bench");
     marin_plugins::build::build(&src, &out, true).unwrap();
     let plugin = Plugin::open(&out).unwrap();
     let _engine = plugin.start_headless().unwrap();

@@ -146,7 +146,7 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2.9.3
 
-      - name: Build marin-shell
+      - name: Build marin
         run: cargo build --release -p marin-shell
 
       - name: Package and ad-hoc sign marin.app
@@ -158,7 +158,7 @@ jobs:
 
           APP_DIR="dist/marin.app"
           mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$APP_DIR/Contents/Frameworks"
-          cp target/release/marin-shell "$APP_DIR/Contents/MacOS/marin"
+          cp target/release/marin "$APP_DIR/Contents/MacOS/marin"
           cp crates/marin-shell/assets/marin.icns "$APP_DIR/Contents/Resources/marin.icns"
           chmod +x "$APP_DIR/Contents/MacOS/marin"
 
@@ -275,7 +275,7 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2.9.3
 
-      - name: Build marin-shell
+      - name: Build marin
         run: cargo build --release -p marin-shell
 
       - name: Package Windows bundle
@@ -284,7 +284,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           $bundleDir = "dist\marin-windows-x86_64"
           New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
-          Copy-Item -Path "target\release\marin-shell.exe" -Destination "$bundleDir\marin.exe"
+          Copy-Item -Path "target\release\marin.exe" -Destination "$bundleDir\marin.exe"
           Copy-Item -Path "C:\ffmpeg\bin\*.dll" -Destination $bundleDir
 
       - name: Stage licenses

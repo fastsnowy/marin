@@ -1,26 +1,15 @@
 //! marin on Native Shell: the player and its windows drawn by nsh's AppKit (macOS) or Win32
 //! (Windows) backend, with the video in a native component (Metal on macOS, Direct2D on Windows).
 //!
-//! Usage: `marin-shell [--out DIR] [--file] FILE.ts`, or
-//! `marin-shell [--out DIR] --mirakurun http://host:40772 [--service NAME_OR_ID]`. With neither, it
+//! Usage: `marin [--out DIR] [--file] FILE.ts`, or
+//! `marin [--out DIR] --mirakurun http://host:40772 [--service NAME_OR_ID]`. With neither, it
 //! plays the saved Mirakurun, or opens the setup window when there is none or it does not answer.
 //! `--settings PAGE` opens a settings page over the player; `--install-plugin DIR|FILE.nshpkg`
 //! installs a built plugin folder (developer mode) or a signed package; `--kit` opens the component
 //! kit; `--bars FILE.ts` checks the video shader's colours (macOS). `--filters FILE.json` turns on
 //! native filters (`FilterSpec[]`) without a plugin.
-//! Built with `legacy-plugins` (and without `js`), `--plugins DIR` enables the plugins in `DIR`
-//! with marin-plugin-host's QuickJS.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-
-// rquickjs and nsh's QuickJS export the same unprefixed `JS_*` symbols, and the linker silently
-// keeps one of each, so the two must never be linked into one binary.
-#[cfg(feature = "js")]
-const _: () = assert!(
-    !marin_player_core::LEGACY_PLUGINS && !cfg!(feature = "legacy-plugins"),
-    "marin-shell's `js` cannot be built with `legacy-plugins` (marin-player-core's or its own): \
-     build marin-shell in its own cargo invocation, e.g. `cargo build -p marin-shell`"
-);
 
 mod start;
 
@@ -68,7 +57,7 @@ mod windows;
 
 #[cfg(not(any(target_os = "macos", windows)))]
 fn main() {
-    eprintln!("marin-shell runs on macOS and Windows only");
+    eprintln!("marin runs on macOS and Windows only");
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -96,11 +85,8 @@ fn main() -> std::process::ExitCode {
             eprintln!("marin: --bars runs on macOS only");
             return std::process::ExitCode::FAILURE;
         }
-        #[cfg(feature = "legacy-plugins")]
-        Mode::Plugins(dir) => return plugins(dir),
         _ => {}
     }
-    marin_capture::cleanup_stale_sink_files(marin_capture::DEFAULT_SINK_TEMP_TTL);
     let settings = state::load_settings();
     theme::set_ui_font(settings.ui_font.as_deref());
     capture::set_out(args.out.clone());
@@ -146,21 +132,3 @@ fn main() -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
-#[cfg(feature = "legacy-plugins")]
-fn plugins(dir: &str) -> std::process::ExitCode {
-    use marin_plugin_host::{Host, HostConfig};
-
-    let data = std::env::temp_dir().join("marin-shell-plugin-data");
-    let (host, errors) = Host::load(HostConfig::new(dir.into(), data)).expect("plugin host");
-    for e in errors {
-        println!("plugins: load error {e}");
-    }
-    let ids: Vec<_> = host.manifests().map(|m| m.id.clone()).collect();
-    let mut ok = true;
-    for id in ids {
-        let result = host.enable(&id);
-        ok &= result.is_ok();
-        println!("plugins: enable {id} running={} {result:?}", host.is_running(&id));
-    }
-    if ok { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::FAILURE }
-}

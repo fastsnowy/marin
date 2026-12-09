@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Generates fixtures/logo.ts: scripts/make-fixture.sh's stream with a synthetic broadcaster logo
-# burned in at 55 % opacity, the logo plugins-next/delogo/test-logo.lgd describes, and
-# fixtures/logo-filters.json, which turns delogo on with it (`marin-shell --filters`).
+# burned in at 55 % opacity, the logo plugins/delogo/test-logo.lgd describes, and
+# fixtures/logo-filters.json, which turns delogo on with it (`marin --filters`).
 # Usage: scripts/make-logo-fixture.sh [out.ts] [secs]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out="${1:-fixtures/logo.ts}"
 secs="${2:-10}"
-lgd=plugins-next/delogo/test-logo.lgd
+lgd=plugins/delogo/test-logo.lgd
 png="$(dirname "$out")/logo.png"
 mkdir -p "$(dirname "$out")"
 python3 scripts/tools/make-test-logo.py "$lgd" --x 820 --y 60 --width 200 --height 80 --png "$png"

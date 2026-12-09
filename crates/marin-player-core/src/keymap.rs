@@ -1,6 +1,5 @@
 //! User-configurable keyboard shortcuts: one registry table (`COMMANDS`) for every built-in
-//! command plus dynamically discovered commands for every installed plugin extension (a sink
-//! sends, a command runs, any other extension toggles), and conflict detection within each key
+//! command plus the commands TSX plugins register, and conflict detection within each key
 //! context.
 //!
 //! Player shortcuts apply in `Player && !Search`, so typing in a plugin panel's text field never
@@ -11,8 +10,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-#[cfg(feature = "legacy-plugins")]
-use marin_plugin_host::{Host, StepRef, World};
 
 pub use crate::command::Command;
 use crate::state::Settings;
@@ -46,7 +43,7 @@ pub struct Modifiers {
     pub function: bool,
 }
 
-/// A parsed keystroke string such as `secondary-shift-o`, following GPUI's keystroke syntax.
+/// A parsed keystroke string such as `secondary-shift-o`, in the `modifier-key` syntax.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Keystroke {
     pub modifiers: Modifiers,
@@ -181,11 +178,7 @@ impl Keystroke {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BindingTarget {
     Command(Command),
-    #[cfg(feature = "legacy-plugins")]
-    Plugin(StepRef),
-    /// A command a TSX plugin registered (`Marin.registerCommand`). Not in builds with the legacy
-    /// host, whose UI matches every target.
-    #[cfg(not(feature = "legacy-plugins"))]
+    /// A command a TSX plugin registered (`Marin.registerCommand`).
     PluginCommand { plugin: String, command: String },
 }
 
@@ -200,7 +193,6 @@ pub struct PluginBinding {
 }
 
 impl PluginBinding {
-    #[cfg(not(feature = "legacy-plugins"))]
     pub fn target(&self) -> BindingTarget {
         BindingTarget::PluginCommand { plugin: self.plugin.clone(), command: self.command.clone() }
     }
@@ -228,7 +220,6 @@ pub fn set_plugin_command_keys(settings: &mut Settings, binding: &PluginBinding,
     }
 }
 
-#[cfg(not(feature = "legacy-plugins"))]
 /// Plugin commands whose keys clash with a built-in player shortcut or another plugin command, as
 /// [`conflicts`] reports them: `(raw_key, other_target_labels)` per target.
 pub fn plugin_command_conflicts(
@@ -269,19 +260,6 @@ pub struct Spec {
     pub defaults: &'static [&'static str],
 }
 
-/// A rebindable shortcut derived from an installed plugin extension.
-#[cfg(feature = "legacy-plugins")]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PluginCommand {
-    pub step: StepRef,
-    pub plugin_name: String,
-    pub label: String,
-    pub world: World,
-    /// The shortcuts the plugin registered it with, used until the user sets others.
-    pub defaults: Vec<String>,
-    pub context: &'static str,
-    pub context_label: &'static str,
-}
 
 /// Ordered list of display groups shown in the settings window.
 pub const GROUPS: &[&str] = &["再生", "番組表", "キャプチャ"];
@@ -327,42 +305,7 @@ pub fn spec(command: Command) -> &'static Spec {
     COMMANDS.iter().find(|s| s.command == command).expect("every Command is in COMMANDS")
 }
 
-/// Shortcut-capable commands for every extension the running plugins registered.
-#[cfg(feature = "legacy-plugins")]
-pub fn plugin_commands(host: Option<&Host>) -> Vec<PluginCommand> {
-    let Some(host) = host else { return Vec::new() };
-    let mut out = Vec::new();
-    for manifest in host.manifests() {
-        for ext in host.extensions(&manifest.id) {
-            let (context, context_label) = plugin_context(ext.world);
-            let label = match ext.world {
-                World::Sink | World::Command => ext.label.clone(),
-                World::Processor | World::Enricher | World::Overlay | World::Panel | World::Chapter => format!("{} を切替", ext.label),
-            };
-            out.push(PluginCommand {
-                step: StepRef {
-                    plugin: manifest.id.clone(),
-                    extension: ext.id.clone(),
-                },
-                plugin_name: manifest.name.clone(),
-                label,
-                world: ext.world,
-                defaults: ext.hotkeys.clone(),
-                context,
-                context_label,
-            });
-        }
-    }
-    out
-}
 
-#[cfg(feature = "legacy-plugins")]
-fn plugin_context(world: World) -> (&'static str, &'static str) {
-    match world {
-        World::Sink | World::Processor | World::Enricher => ("Capture && !Search", "キャプチャ"),
-        World::Command | World::Overlay | World::Panel | World::Chapter => ("Player && !Search", "再生"),
-    }
-}
 
 /// The active key strings for `command`: override if present in `settings.keys`, else defaults.
 pub fn effective_keys(settings: &Settings, command: Command) -> Vec<String> {
@@ -372,17 +315,7 @@ pub fn effective_keys(settings: &Settings, command: Command) -> Vec<String> {
     }
 }
 
-/// The active key strings for a plugin extension: the user's, else the `defaults` it registered.
-#[cfg(feature = "legacy-plugins")]
-pub fn effective_plugin_keys(settings: &Settings, step: &StepRef, defaults: &[String]) -> Vec<String> {
-    settings.plugin_keys.get(step).cloned().unwrap_or_else(|| defaults.to_vec())
-}
 
-/// The shortcuts `step`'s plugin registered it with, if it runs.
-#[cfg(feature = "legacy-plugins")]
-pub fn plugin_defaults(host: Option<&Host>, step: &StepRef) -> Vec<String> {
-    host.and_then(|h| h.extension(step)).map(|e| e.hotkeys).unwrap_or_default()
-}
 
 /// Whether `command` currently differs from its default bindings.
 pub fn is_overridden(settings: &Settings, command: Command) -> bool {
@@ -403,16 +336,6 @@ pub fn set_keys(settings: &mut Settings, command: Command, keys: Vec<String>) {
     }
 }
 
-/// Sets a plugin extension's keys, removing the entry when they match its `defaults` (an
-/// empty list unbinds a command that has defaults).
-#[cfg(feature = "legacy-plugins")]
-pub fn set_plugin_keys(settings: &mut Settings, step: StepRef, keys: Vec<String>, defaults: &[String]) {
-    if keys == defaults {
-        settings.plugin_keys.remove(&step);
-    } else {
-        settings.plugin_keys.insert(step, keys);
-    }
-}
 
 /// Formats a stored keystroke string in platform notation .
 pub fn format_key(raw: &str, os: Os) -> String {
@@ -428,16 +351,12 @@ pub fn normalize_key(raw: &str, os: Os) -> Option<String> {
 }
 
 type ConflictEntry = (BindingTarget, String, String);
-#[cfg(feature = "legacy-plugins")]
-pub type KeymapSnapshot = (Vec<(Command, Vec<String>)>, Vec<(StepRef, World, Vec<String>)>);
-#[cfg(not(feature = "legacy-plugins"))]
 pub type KeymapSnapshot = Vec<(Command, Vec<String>)>;
 
-/// Returns built-in and plugin commands conflicting with each other on the same key in the same
+/// Returns built-in commands conflicting with each other on the same key in the same
 /// context. Keyed by `BindingTarget`, value is `(raw_key, other_target_labels)`.
 pub fn conflicts(
     settings: &Settings,
-    #[cfg(feature = "legacy-plugins")] host: Option<&Host>,
     os: Os,
 ) -> HashMap<BindingTarget, Vec<(String, Vec<String>)>> {
     let mut by_ctx_key: BTreeMap<(&'static str, String), Vec<ConflictEntry>> = BTreeMap::new();
@@ -448,18 +367,6 @@ pub fn conflicts(
                 let entry = by_ctx_key.entry((s.context, norm)).or_default();
                 if !entry.iter().any(|(t, _, _)| *t == target) {
                     entry.push((target.clone(), s.label.to_owned(), raw));
-                }
-            }
-        }
-    }
-    #[cfg(feature = "legacy-plugins")]
-    for pc in plugin_commands(host) {
-        let target = BindingTarget::Plugin(pc.step.clone());
-        for raw in effective_plugin_keys(settings, &pc.step, &pc.defaults) {
-            if let Some(norm) = normalize_key(&raw, os) {
-                let entry = by_ctx_key.entry((pc.context, norm)).or_default();
-                if !entry.iter().any(|(t, _, _)| *t == target) {
-                    entry.push((target.clone(), pc.label.clone(), raw));
                 }
             }
         }
@@ -483,28 +390,14 @@ pub fn conflicts(
 }
 
 /// Snapshot of the effective user keymap used to avoid rebinding on unrelated `Prefs` changes.
-pub fn snapshot(settings: &Settings, #[cfg(feature = "legacy-plugins")] host: Option<&Host>) -> KeymapSnapshot {
-    let cmds = COMMANDS.iter().map(|s| (s.command, effective_keys(settings, s.command))).collect();
-    #[cfg(feature = "legacy-plugins")]
-    {
-        let plugs = plugin_commands(host)
-            .into_iter()
-            .map(|pc| {
-                let keys = effective_plugin_keys(settings, &pc.step, &pc.defaults);
-                (pc.step, pc.world, keys)
-            })
-            .collect();
-        (cmds, plugs)
-    }
-    #[cfg(not(feature = "legacy-plugins"))]
-    cmds
+pub fn snapshot(settings: &Settings) -> KeymapSnapshot {
+    COMMANDS.iter().map(|s| (s.command, effective_keys(settings, s.command))).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[cfg(not(feature = "legacy-plugins"))]
     #[test]
     fn plugin_commands_keep_their_defaults_until_the_user_rebinds_them_and_report_clashes() {
         let mut settings = Settings::default();
@@ -537,13 +430,6 @@ mod tests {
         assert_eq!(format_key("a-b", Os::Mac), "a-b");
     }
 
-    fn builtin_conflicts(settings: &Settings, os: Os) -> HashMap<BindingTarget, Vec<(String, Vec<String>)>> {
-        #[cfg(feature = "legacy-plugins")]
-        return conflicts(settings, None, os);
-        #[cfg(not(feature = "legacy-plugins"))]
-        conflicts(settings, os)
-    }
-
     fn valid_entries(settings: &Settings, os: Os) -> Vec<(Command, &'static str, String)> {
         let mut out = Vec::new();
         for s in COMMANDS {
@@ -562,7 +448,7 @@ mod tests {
         let os = Os::Mac;
         let entries = valid_entries(&settings, os);
         assert_eq!(entries.len(), COMMANDS.iter().map(|s| s.defaults.len()).sum::<usize>());
-        assert!(builtin_conflicts(&settings, os).is_empty());
+        assert!(conflicts(&settings, os).is_empty());
         assert_eq!(effective_keys(&settings, Command::Capture), vec!["c"]);
         assert_eq!(effective_keys(&settings, Command::ToggleRecording), vec!["r"]);
         assert_eq!(effective_keys(&settings, Command::CloseGuide), vec!["g", "escape"]);
@@ -574,7 +460,7 @@ mod tests {
     fn player_defaults_for_files_library_info_and_chapters_do_not_conflict() {
         let settings = Settings::default();
         for os in [Os::Mac, Os::Windows, Os::Linux] {
-            assert!(builtin_conflicts(&settings, os).is_empty(), "{os:?}");
+            assert!(conflicts(&settings, os).is_empty(), "{os:?}");
             let player: Vec<_> = valid_entries(&settings, os).into_iter().filter(|(_, ctx, _)| *ctx == "Player && !Search").collect();
             for command in [Command::OpenFile, Command::OpenLibrary, Command::ToggleProgramInfo, Command::PrevChapter, Command::NextChapter] {
                 assert!(player.iter().any(|(c, _, _)| *c == command), "{command:?} has a valid Player binding on {os:?}");
@@ -607,37 +493,13 @@ mod tests {
         assert!(!is_overridden(&settings, Command::Capture));
     }
 
-    #[cfg(feature = "legacy-plugins")]
-    #[test]
-    fn plugin_keys_round_trip_and_clear_when_empty() {
-        let mut settings = Settings::default();
-        let step: StepRef = "dev.marin.eagle-sink/add-from-path".parse().unwrap();
-        assert!(effective_plugin_keys(&settings, &step, &[]).is_empty());
-
-        set_plugin_keys(&mut settings, step.clone(), vec!["e".into()], &[]);
-        assert_eq!(effective_plugin_keys(&settings, &step, &[]), vec!["e"]);
-
-        let json = serde_json::to_string(&settings).unwrap();
-        let loaded: Settings = serde_json::from_str(&json).unwrap();
-        assert_eq!(effective_plugin_keys(&loaded, &step, &[]), vec!["e"]);
-
-        set_plugin_keys(&mut settings, step.clone(), vec![], &[]);
-        assert!(!settings.plugin_keys.contains_key(&step));
-        // With defaults, the defaults are not stored and an empty list unbinds.
-        let defaults = vec!["mod+k".to_string()];
-        assert_eq!(effective_plugin_keys(&settings, &step, &defaults), defaults);
-        set_plugin_keys(&mut settings, step.clone(), vec![], &defaults);
-        assert!(effective_plugin_keys(&settings, &step, &defaults).is_empty());
-        set_plugin_keys(&mut settings, step.clone(), defaults.clone(), &defaults);
-        assert!(!settings.plugin_keys.contains_key(&step));
-    }
 
     #[test]
     fn detects_conflicts_only_in_same_context() {
         let mut settings = Settings::default();
         // Bind Capture to "g" in Player, which conflicts with OpenGuide in Player.
         set_keys(&mut settings, Command::Capture, vec!["g".into()]);
-        let c = builtin_conflicts(&settings, Os::Mac);
+        let c = conflicts(&settings, Os::Mac);
         assert!(c.contains_key(&BindingTarget::Command(Command::Capture)));
         assert!(c.contains_key(&BindingTarget::Command(Command::OpenGuide)));
         // CloseGuide also uses "g" but in "Guide && !Search", so it must NOT conflict.
@@ -657,71 +519,7 @@ mod tests {
     fn settings_json_without_keys_loads_with_empty_overrides() {
         let loaded: Settings = serde_json::from_str(r#"{"format":"png"}"#).unwrap();
         assert!(loaded.keys.is_empty());
-        #[cfg(feature = "legacy-plugins")]
-        assert!(loaded.plugin_keys.is_empty());
         assert_eq!(effective_keys(&loaded, Command::TogglePause), vec!["space"]);
     }
 
-    #[cfg(feature = "legacy-plugins")]
-    #[test]
-    fn plugin_shortcuts_detect_conflicts_against_builtins_in_matching_context() {
-        let root = std::env::temp_dir().join(format!("marin-keymap-plugin-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let plugins_dir = root.join("plugins");
-        let write = |dir: &str, manifest: &str, main: &str| {
-            let d = plugins_dir.join(dir);
-            std::fs::create_dir_all(&d).unwrap();
-            std::fs::write(d.join("manifest.json"), manifest).unwrap();
-            std::fs::write(d.join("main.js"), main).unwrap();
-        };
-        write(
-            "eagle",
-            r#"{"id": "dev.test.eagle", "name": "Send to Eagle", "version": "0.1.0", "minAppVersion": "0.1.0", "permissions": {"capture": true}}"#,
-            r#"import { Plugin } from "marin";
-export default class extends Plugin { onload() { this.addSink({ id: "send", name: "Eagleに送信", send() {} }); } }"#,
-        );
-        write(
-            "hud",
-            r#"{"id": "dev.test.hud", "name": "番組HUD", "version": "0.1.0", "minAppVersion": "0.1.0"}"#,
-            r#"import { Plugin } from "marin";
-export default class extends Plugin {
-  onload() {
-    this.addOverlay({ id: "hud", name: "番組HUD", render: () => [] });
-    this.addCommand({ id: "copy-title", name: "番組名をコピー", hotkeys: ["mod+shift+c"], callback() {} });
-    this.addChapterProvider({ id: "chap", name: "チャプター", provide: () => [] });
-  }
-}"#,
-        );
-
-        let (host, errs) = Host::load(marin_plugin_host::HostConfig::new(plugins_dir, root.join("data"))).unwrap();
-        assert!(errs.is_empty(), "{errs:?}");
-        for id in ["dev.test.eagle", "dev.test.hud"] {
-            host.enable(&id.to_string().try_into().unwrap()).unwrap();
-        }
-
-        let cmds = plugin_commands(Some(&host));
-        assert_eq!(cmds.len(), 4);
-        let by_step = |s: &str| cmds.iter().find(|c| c.step.to_string() == s).unwrap();
-        assert_eq!((by_step("dev.test.eagle/send").world, by_step("dev.test.eagle/send").context), (World::Sink, "Capture && !Search"));
-        assert_eq!((by_step("dev.test.hud/copy-title").world, by_step("dev.test.hud/copy-title").context), (World::Command, "Player && !Search"));
-        assert_eq!(by_step("dev.test.hud/copy-title").label, "番組名をコピー");
-        assert_eq!(by_step("dev.test.hud/chap").label, "チャプター を切替");
-        assert_eq!(by_step("dev.test.hud/copy-title").defaults, ["mod+shift+c"]);
-
-        let eagle_step: StepRef = "dev.test.eagle/send".parse().unwrap();
-        let hud_step: StepRef = "dev.test.hud/hud".parse().unwrap();
-
-        let mut settings = Settings::default();
-        // "enter" conflicts with SaveFrame in "Capture && !Search".
-        set_plugin_keys(&mut settings, eagle_step.clone(), vec!["enter".into()], &[]);
-        // "e" in Player does NOT conflict with anything in Capture.
-        set_plugin_keys(&mut settings, hud_step.clone(), vec!["e".into()], &[]);
-
-        let c = conflicts(&settings, Some(&host), Os::Mac);
-        assert!(c.contains_key(&BindingTarget::Plugin(eagle_step)));
-        assert!(c.contains_key(&BindingTarget::Command(Command::SaveFrame)));
-        assert!(!c.contains_key(&BindingTarget::Plugin(hud_step)));
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
 }

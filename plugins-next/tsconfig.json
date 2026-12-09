@@ -1,5 +1,0 @@
-{
-  "extends": "../sdk-next/generated/tsconfig.base.json",
-  "compilerOptions": { "allowJs": true },
-  "include": ["**/*.ts", "**/*.tsx"]
-}

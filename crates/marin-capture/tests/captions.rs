@@ -19,7 +19,6 @@ use marin_capture::{
 };
 use marin_core::Pts90k;
 use marin_image::RgbImage;
-use marin_plugin_host::Pipeline;
 use marin_ts::{PACKET_LEN, Pid};
 
 const WINDOW: Duration = Duration::from_secs(1);
@@ -315,7 +314,6 @@ fn save_with_caption_writes_clean_burned_or_both() {
         ..Meta::default()
     };
     let options = SaveOptions::default();
-    let pipeline = Pipeline::default();
     let save = |name: &str, caption: Option<&Screen>, mode| {
         let burn = CaptionBurnOptions {
             mode,
@@ -323,7 +321,7 @@ fn save_with_caption_writes_clean_burned_or_both() {
         };
         let dir = root.join(name);
         let saved =
-            save_with_caption(frame, &meta, &dir, &options, &pipeline, caption, &burn).unwrap();
+            save_with_caption(frame, &meta, &dir, &options, caption, &burn).unwrap();
         assert_eq!(
             files_in(&dir),
             saved.iter().map(|s| s.path.clone()).collect::<Vec<_>>()
@@ -335,7 +333,7 @@ fn save_with_caption_writes_clean_burned_or_both() {
     assert_eq!(none.len(), 1);
     let (clean_rgb, json) = read_png(&none[0].path);
     assert!(json.get("caption").is_none());
-    let (reference, _) = render_with(frame, &options, &pipeline).unwrap();
+    let reference = render_with(frame, &options).unwrap();
     assert!(clean_rgb == reference.data, "None is the plain render");
 
     let burned = save("burned", caption, CaptionBurnMode::Burned);
@@ -344,7 +342,7 @@ fn save_with_caption_writes_clean_burned_or_both() {
     assert_eq!(json["caption"], true);
     assert_eq!(json["tags"], serde_json::json!([CAPTION_TAG]));
     assert!(burned_rgb != clean_rgb);
-    let (rendered, _) = render_with_caption(frame, &options, &pipeline, caption, None).unwrap();
+    let rendered = render_with_caption(frame, &options, caption, None).unwrap();
     assert!(burned_rgb == rendered.data, "Burned is render_with_caption");
     assert_eq!(
         burned[0].path.file_name(),

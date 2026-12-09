@@ -12,7 +12,7 @@ default = ["tooling"]
 tooling = ["dep:nsh-bundler", "dep:nsh-js", "nsh-core/declarations"]
 
 [[bin]]
-name = "marin-plugin-next"
+name = "marin-plugin"
 required-features = ["tooling"]
 
 [[test]]

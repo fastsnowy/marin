@@ -2,11 +2,6 @@
 //! options and the status lines after a save, send or copy.
 
 use marin_capture::{CaptionBurnMode, CaptionBurnOptions};
-#[cfg(feature = "legacy-plugins")]
-use marin_plugin_host::types::CaptureMeta;
-
-#[cfg(feature = "legacy-plugins")]
-use crate::jst;
 use crate::state::{CaptureCaptionMode, Settings};
 
 /// One second at 59.94 fields per second, in 90 kHz ticks.
@@ -92,43 +87,12 @@ pub fn burns_caption(mode: CaptionBurnMode, caption: Option<&marin_capture::Scre
     mode != CaptionBurnMode::None && caption.is_some_and(|s| !s.runs.is_empty())
 }
 
-/// What hooks are told about a saved capture.
-#[cfg(feature = "legacy-plugins")]
-pub fn saved_capture_meta(s: &marin_capture::Saved, pts90k: u64) -> CaptureMeta {
-    let m = &s.meta;
-    CaptureMeta {
-        work: m.work.clone(),
-        episode: m.episode.clone(),
-        subtitle: m.subtitle.clone(),
-        tags: m.tags.clone(),
-        extra: m.extra.clone(),
-        program: m.program.clone(),
-        service: m.service.clone(),
-        source: m.source.clone(),
-        pts90k,
-        broadcast_time: m.broadcast_time.map(|t| jst::rfc3339(t.as_millisecond())),
-        captured_at: jst::rfc3339(jst::now_ms()),
-        width: s.image.width,
-        height: s.image.height,
-    }
-}
-
 /// The status line after a save of `names` (the clean file first, then the captioned one).
-pub fn save_note(names: &[String], copied: bool, captioned: bool, plugin_failures: usize) -> String {
+pub fn save_note(names: &[String], copied: bool, captioned: bool) -> String {
     let prefix = if copied { "保存＆コピー完了" } else { "保存完了" };
     let files = names.join(" + ");
     let tag = if captioned && names.len() == 1 { " (字幕付き)" } else { "" };
-    let warn = if plugin_failures == 0 { String::new() } else { format!(" (プラグイン失敗 {plugin_failures}件)") };
-    format!("{prefix}: {files}{tag}{warn}")
-}
-
-/// The status line after `count` images went to the sink `label` without failures.
-pub fn sink_note(label: &str, count: usize, captioned: bool) -> String {
-    match (count, captioned) {
-        (2.., _) => format!("{label} 完了 (字幕あり＋なし {count}枚)"),
-        (_, true) => format!("{label} 完了 (字幕あり)"),
-        _ => format!("{label} 完了"),
-    }
+    format!("{prefix}: {files}{tag}")
 }
 
 /// The status line after a copy.
@@ -259,18 +223,10 @@ mod tests {
     fn save_notes_name_every_file_written() {
         let one = ["a.png".to_owned()];
         let both = ["a.png".to_owned(), "a_sub.png".to_owned()];
-        assert_eq!(save_note(&one, false, false, 0), "保存完了: a.png");
-        assert_eq!(save_note(&one, true, false, 0), "保存＆コピー完了: a.png");
-        assert_eq!(save_note(&one, false, true, 0), "保存完了: a.png (字幕付き)");
-        assert_eq!(save_note(&both, true, true, 0), "保存＆コピー完了: a.png + a_sub.png");
-        assert_eq!(save_note(&both, false, true, 2), "保存完了: a.png + a_sub.png (プラグイン失敗 2件)");
-    }
-
-    #[test]
-    fn sink_notes_say_what_was_sent() {
-        assert_eq!(sink_note("Eagle", 1, false), "Eagle 完了");
-        assert_eq!(sink_note("Eagle", 1, true), "Eagle 完了 (字幕あり)");
-        assert_eq!(sink_note("Eagle", 2, true), "Eagle 完了 (字幕あり＋なし 2枚)");
+        assert_eq!(save_note(&one, false, false), "保存完了: a.png");
+        assert_eq!(save_note(&one, true, false), "保存＆コピー完了: a.png");
+        assert_eq!(save_note(&one, false, true), "保存完了: a.png (字幕付き)");
+        assert_eq!(save_note(&both, true, true), "保存＆コピー完了: a.png + a_sub.png");
     }
 
     #[test]

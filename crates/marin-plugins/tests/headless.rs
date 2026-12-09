@@ -17,7 +17,7 @@ fn built(name: &str, src: &Path) -> PathBuf {
 }
 
 fn hello(name: &str) -> PathBuf {
-    built(name, &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins-next/hello"))
+    built(name, &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hello"))
 }
 
 fn fixture(name: &str) -> PathBuf {
@@ -213,7 +213,7 @@ fn filters_out(plugin: &Plugin) -> Vec<marin_plugins::api::FilterSpec> {
 
 #[test]
 fn the_delogo_sample_enables_and_updates_native_delogo_from_its_settings() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins-next/delogo");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/delogo");
     let plugin = Plugin::open(&built("delogo-sample", &src)).unwrap();
     let _engine = plugin.start_headless().unwrap();
     assert_eq!(filters_out(&plugin), [], "no .lgd picked: no filter");

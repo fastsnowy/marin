@@ -1,32 +1,34 @@
-# marin: first slice
+# marin: plan
 
-Goal: a Mirakurun viewer for macOS and Windows that can also capture anime frames straight from the TS. The full design is in the design artifact (roadmap P0 to P6). This slice proves the riskiest parts on macOS: GPUI video playback, audio sync, frame-exact capture, and the colour pipeline. Everything is checked against a generated TS (`scripts/make-fixture.sh`) and a fake Mirakurun, so it runs without a tuner.
+Goal: a Mirakurun viewer for macOS and Windows that can also capture anime frames straight from the TS. Everything is checked against generated TS files (`scripts/make-fixture.sh` and friends) and a fake Mirakurun, so it runs without a tuner. Windows is checked in CI only. Dated decisions and their evidence are in `docs/decisions.tsv`.
 
-## Done when
+## Architecture
 
-1. `marin` plays `fixtures/sample.ts`, or a stream from the fake Mirakurun, in a GPUI window with deinterlaced 59.94p video and audio. A/V offset stays within ±40 ms over 60 s, measured from the player's own log.
-2. Pressing C opens a frame picker around the shown frame. Stepping left and right moves one frame. Saving writes a 1920x1080 PNG whose burned-in testsrc counter matches the selected frame.
-3. The BT.709 limited-range conversion and the 1440 to 1920 resize match an FFmpeg reference at PSNR ≥ 45 dB.
-4. A TS packet index maps PTS to byte offset and broadcast time (TOT), and seeking back inside the disk buffer works.
+| Layer | Crates | Does |
+| --- | --- | --- |
+| App | `marin-shell` (binary `marin`) | The windows (player, guide, capture, library, settings, setup), drawn by Native Shell's native backends (`nsh-platform-macos`: AppKit, `nsh-platform-windows`: Win32). The host UI is Rust `#[component]`s. The video is a native component: Metal on macOS, Direct2D on Windows. Builds on macOS and Windows only. |
+| Plugins | `marin-plugins` | TSX plugins on nsh's QuickJS: manifest, settings, capabilities, the `@marin/host` module, native whole-frame filters (delogo), packaging and trust. Its `marin-plugin` bin bundles plugins and writes their declarations. See `docs/plugins.md`. |
+| Player | `marin-player-core` | Settings, playback state, tuning, timeshift, recording, the programme feed and the keymap, free of UI code. |
+| Media | `marin-media`, `marin-image`, `marin-caption`, `marin-capture` | FFmpeg decode with bwdif and the audio clock, YUV to RGB and resize, ARIB captions, frame-exact capture and saving. |
+| Stream | `marin-ts`, `marin-buffer`, `marin-source`, `marin-guide`, `marin-core` | TS parsing and index, the timeshift ring buffer, Mirakurun / EPGStation / KonomiTV clients, the in-memory guide, shared types. |
+| Test support | `fake-mirakurun` | A fake Mirakurun that loops a TS file. |
 
-Windows is out of reach on this machine. The image path that Windows will use is built and measured on macOS as a proxy, and the gap is stated.
+Samples of plugins are in `plugins/`, and the generated declarations go to `sdk/generated/`.
 
-## Units
+## Checks
 
-| id | crate(s) | builds | check |
-| --- | --- | --- | --- |
-| W-player | marin-media, marin-app | decode thread, bwdif, cpal audio, audio-clock sync, GPUI player view | screenshot of frames advancing; A/V offset log |
-| W-ts | marin-ts, marin-buffer | TS packets, PAT/PMT, PES PTS, TOT, disk ring buffer with index | unit tests on the fixture with injected TOT |
-| W-image | marin-image | BT.709 YUV to RGB, crop, Lanczos, PNG with iTXt metadata | PSNR against FFmpeg's own conversion |
-| W-source | marin-source, tools/fake-mirakurun | Mirakurun client (services, programs, stream) and a fake server | client tests against the fake server |
-| integrate | marin-capture, marin-app | capture picker joining player + image + index, channel list from source | done-when 1 to 4 on the real binary |
+- `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (fixtures from `scripts/make-fixture.sh`, `make-tot-fixture.sh`, `make-tracks-fixture.sh`). On Linux, CI excludes `marin-shell`.
+- `scripts/check-{player,live,guide,settings,library,capture,image,filters,plugins,record}.sh` drive the release binary on macOS through System Events and write their evidence to `target/`.
+- `npx -p typescript@5.9.3 tsc -p plugins` after `marin-plugin types sdk/generated`.
 
-W-player, W-ts, W-image and W-source touch disjoint crates and run in parallel. Each worker adds dependencies only in its own crate's `Cargo.toml`. `Cargo.lock` is regenerated at merge.
+## How it got here
 
-## Slice 2: programme guide
+1. **First slice (GPUI).** Video playback, A/V sync, frame-exact capture and the colour pipeline, first proved in a GPUI app (`marin-app`). Gates: A/V within ±40 ms over 60 s, capture PSNR ≥ 45 dB against FFmpeg's bwdif field.
+2. **Guide, live, recording, library, plugins.** Built on that app, with plugins on an embedded rquickjs host.
+3. **Native Shell migration (2026-12-09 to 12-10).** The B1 spike showed nsh's native backends matching GPUI on the same files. The shared player core moved out of the GPUI app (A3, A4), the six screens moved to `marin-shell` (D0–D5), and G1 and G2 closed the gaps on Windows and in the UI. TSX plugins on nsh's QuickJS replaced the rquickjs host (P1, P2a–P2c), and the release moved to `marin-shell` (F1). F2 removed `marin-app`, the rquickjs host, its CLI, SDK and plugins, and renamed the binary to `marin`.
 
-`marin-guide` holds the TV services and their programmes in memory, from one `GET /api/programs` and then `/api/events/stream`. Playback starts as soon as the services arrive. The player shows now/next for the tuned service, and the channel list shows what is on air. G opens the guide: one band (GR/BS/CS) at a time, services as columns, 3 px per minute, a now line, genre colours, アニメのみ強調, search with /. Clicking a programme on air tunes it.
+## Open
 
-Checks: `cargo test -p marin-guide` on generated schedules, and `scripts/check-guide.sh` driving the release binary against the fake. Real-server numbers are in `docs/decisions.tsv`; real data and screenshots stay out of the repo.
-
-Later slices: しょぼいカレンダー metadata, Eagle sink, WASM plugin host (wasmtime component model), lgd delogo, Windows.
+- P2d: the rest of the `marin-plugin` CLI (`new`, `check`, `dev`, `package`, `verify`) and the npm SDK with its publish workflow.
+- Rebuilding the earlier plugins (syobocal-enricher, lgd-delogo, eagle-sink) on the TSX API.
+- Windows checks on hardware; today Windows compiles and runs its unit tests in CI only.
