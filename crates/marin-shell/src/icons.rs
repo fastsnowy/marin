@@ -47,6 +47,7 @@ icons! {
     Image => "image",
     FilePlus => "file-plus",
     ChevronDown => "chevron-down",
+    Search => "search",
 }
 
 /// `icon` at `size` points in `color`.

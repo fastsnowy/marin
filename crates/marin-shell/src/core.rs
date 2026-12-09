@@ -114,6 +114,7 @@ type Listener = Box<dyn Fn() + Send>;
 struct Shared {
     snapshot: Mutex<Arc<Snapshot>>,
     settings: Mutex<Arc<SettingsView>>,
+    guide: crate::guide::GuideFeed,
     listeners: Mutex<Vec<Listener>>,
     feed: Arc<Feed>,
 }
@@ -144,6 +145,10 @@ impl CoreHandle {
 
     pub fn settings(&self) -> Arc<SettingsView> {
         self.shared.settings.lock().unwrap().clone()
+    }
+
+    pub fn guide(&self) -> &crate::guide::GuideFeed {
+        &self.shared.guide
     }
 
     #[cfg(windows)]
@@ -194,7 +199,7 @@ pub fn spawn(origin: Origin, settings: Settings, launched: Instant) -> CoreHandl
     let (tx, rx) = mpsc::channel();
     let feed = Arc::new(Feed::default());
     feed.set_captions(&settings);
-    let shared = Arc::new(Shared { snapshot: Mutex::default(), settings: Mutex::default(), listeners: Mutex::default(), feed });
+    let shared = Arc::new(Shared { snapshot: Mutex::default(), settings: Mutex::default(), guide: Default::default(), listeners: Mutex::default(), feed });
     let thread_shared = shared.clone();
     std::thread::Builder::new()
         .name("marin-core".into())
@@ -238,6 +243,7 @@ fn run(mut core: PlayerCore<YuvFrame>, rx: mpsc::Receiver<Msg>, shared: &Shared)
                 _ => {}
             }
         }
+        shared.guide.publish(&core);
         let snapshot = present::snapshot(&core, band);
         let mut changed = false;
         let mut current = shared.snapshot.lock().unwrap();

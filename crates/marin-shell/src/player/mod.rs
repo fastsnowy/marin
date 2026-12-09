@@ -137,7 +137,7 @@ impl Ui {
             Key::PrevChapter => core.command(Command::JumpChapter { forward: false }),
             Key::NextChapter => core.command(Command::JumpChapter { forward: true }),
             Key::ClosePanel => self.panel.set(Panel::None),
-            Key::OpenGuide => not_ported("番組表"),
+            Key::OpenGuide => crate::guide::open(core),
             Key::OpenLibrary => not_ported("ライブラリ"),
             _ => {}
         }
