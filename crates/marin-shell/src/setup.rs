@@ -1,19 +1,23 @@
-//! The window shown when there is nothing to play: asks for a Mirakurun, connects to it, saves it
-//! and opens the player. The full setup (recorders, plugins) comes with the settings screen.
+//! The window shown when there is nothing to play: asks for a Mirakurun (and a capture folder),
+//! connects to it, saves it and opens the player, or opens a local MPEG-TS file instead.
 
+use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Instant;
 
 use marin_player_core::player::Live;
 use marin_player_core::state;
+use marin_source::BaseUrl;
 use nsh_core::prelude::*;
 use nsh_engine::{HostChannel, Root};
 
 use crate::core::{self, Origin};
+use crate::icons::{Icon, icon};
 use crate::kit::{button, text_input};
 use crate::player::PlayerScreen;
-use crate::theme::{BODY, CONTENT_BG, SMALL, TEXT, TEXT_2, TITLE, WARN, c};
-use crate::windows::{self, AppView, Screen, WindowSpec};
+use crate::settings::rows::{self, Probe, probe_note};
+use crate::theme::{ACCENT, BODY, BORDER, CAPTION, CONTENT_BG, SMALL, TEXT, TEXT_2, TEXT_3, TITLE, c};
+use crate::windows::{self, AppView, Screen, TITLE_BAR, WindowSpec};
 
 const KIND: &str = "setup";
 
@@ -38,61 +42,152 @@ impl SetupScreen {
 
 impl Screen for SetupScreen {
     fn spec(&self) -> WindowSpec {
-        WindowSpec { kind: KIND, title: "marin のセットアップ".into(), size: (560., 320.), min_size: (420., 260.), keeps_app: true, hidden_title: false }
+        WindowSpec { kind: KIND, title: "marin 初期設定".into(), size: (540., 420.), min_size: (460., 360.), keeps_app: true, hidden_title: true }
     }
 
     fn load(&self, view: &AppView, host: &HostChannel) {
         let _ = CONTEXT.set(Context { error: self.error.clone(), launched: self.launched, host: host.clone() });
+        println!("setup: open");
         view.load(Root::of::<Setup>().into());
     }
 }
 
-/// Connects to `url` off the engine thread; on success the player replaces this window.
+/// Saves the capture folder typed in the field; an empty field means the default folder.
+fn save_capture_dir(raw: &str) {
+    let raw = raw.trim();
+    let mut settings = state::load_settings();
+    let dir = (!raw.is_empty()).then(|| PathBuf::from(raw));
+    if settings.capture_dir != dir {
+        settings.capture_dir = dir;
+        state::save_settings(&settings);
+    }
+}
+
+/// Opens the player on `origin` in place of this window.
+fn play(origin: Origin, title: String) {
+    let context = CONTEXT.get().expect("set on load");
+    let core = core::spawn(origin, state::load_settings(), context.launched);
+    windows::open(PlayerScreen::new(core, title));
+    windows::close(KIND);
+}
+
+/// Connects to `url` off the engine thread; on success it is saved and the player replaces this
+/// window.
 fn connect(url: String) {
     let context = CONTEXT.get().expect("set on load");
     let (launched, host) = (context.launched, context.host.clone());
     std::thread::spawn(move || match Live::connect(&url, None, launched) {
         Ok(live) => windows::on_main(move || {
+            println!("setup: connected {url}");
             let mut settings = state::load_settings();
             settings.mirakurun = Some(url);
             state::save_settings(&settings);
             let title = format!("{} - marin", live.service.name);
-            let core = core::spawn(Origin::Mirakurun(Box::new(live)), settings, launched);
-            windows::open(PlayerScreen::new(core, title));
-            windows::close(KIND);
+            play(Origin::Mirakurun(Box::new(live)), title);
         }),
         Err(e) => {
-            let _ = host.send("error", nsh_core::JsonValue::String(format!("{url} に接続できませんでした: {e}")));
+            println!("setup: connect failed {url}: {e}");
+            let _ = host.send("error", nsh_core::JsonValue::String(format!("接続エラー: {e}")));
         }
     });
+}
+
+fn label(line: &'static str) -> Text {
+    text(line).text_size(px(SMALL)).text_color(c(TEXT_2))
 }
 
 #[component]
 fn Setup() -> impl IntoElement {
     let context = CONTEXT.get().expect("set on load");
-    let url = signal("http://127.0.0.1:40772".to_owned());
-    let error = signal(context.error.clone());
-    let busy = signal(false);
-    on_host_event("error", move |e| {
-        busy.set(false);
-        error.set(e.as_str().map(str::to_owned));
-    });
+    let saved = state::load_settings();
+    let url = signal(saved.mirakurun.clone().unwrap_or_default());
+    let capture_dir = signal(saved.capture_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
+    let probe = signal(context.error.clone().map_or(Probe::Idle, |e| Probe::Done(Err(e))));
+    on_host_event("error", move |e| probe.set(Probe::Done(Err(e.as_str().unwrap_or_default().to_owned()))));
+    let running = computed(move || probe.get().running());
     let submit = move || {
-        busy.set(true);
-        error.set(None);
-        connect(url.get_untracked());
+        if probe.get_untracked().running() {
+            return;
+        }
+        let target = url.get_untracked().trim().to_owned();
+        if target.is_empty() {
+            probe.set(Probe::Done(Err("Mirakurun URL を入力してください".into())));
+            return;
+        }
+        if let Err(e) = BaseUrl::parse(&target) {
+            probe.set(Probe::Done(Err(format!("URLが不正です: {e}"))));
+            return;
+        }
+        save_capture_dir(&capture_dir.get_untracked());
+        probe.set(Probe::Running);
+        connect(target);
     };
-    view()
-        .size_full()
-        .bg(c(CONTENT_BG))
+    let open_file = move || {
+        if probe.get_untracked().running() {
+            return;
+        }
+        save_capture_dir(&capture_dir.get_untracked());
+        windows::pick_ts_file(|path| {
+            println!("setup: open file {}", path.display());
+            let title = marin_player_core::player::file_window_title(&path);
+            play(Origin::File(path), title);
+        });
+    };
+    let in_use = computed(move || {
+        let raw = capture_dir.get();
+        let dir = if raw.trim().is_empty() { marin_capture::default_dir() } else { PathBuf::from(raw.trim()) };
+        format!("使用中: {}", dir.display())
+    });
+    let dimmed = move || if running.get() { 0.5_f32 } else { 1.0 };
+
+    let title_bar = view()
+        .flex_row()
+        .h(px(TITLE_BAR.max(16.) + 16.))
+        .pl(px(if cfg!(target_os = "macos") { 84. } else { 16. }))
+        .items_center()
+        .gap(px(8.))
+        .border_b_1()
+        .border_color(c(BORDER))
+        .child(icon(Icon::Channels, 15., ACCENT))
+        .child(text("marin 初期設定").text_size(px(BODY)).font_weight(FontWeight::MEDIUM).text_color(c(TEXT)));
+    let body = view()
+        .flex_1()
         .p(px(24.))
-        .pt(px(crate::windows::TITLE_BAR + 16.))
-        .gap(px(14.))
-        .child(text("Mirakurun に接続").text_size(px(TITLE)).font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)))
-        .child(text("視聴に使う Mirakurun の URL を入力してください。").text_size(px(BODY)).text_color(c(TEXT_2)))
-        .child(text_input(url, "http://host:40772", submit))
-        .child(when(move || error.with(Option::is_some), move || text(move || error.get().unwrap_or_default()).text_size(px(SMALL)).text_color(c(WARN))))
-        .child(view().flex_row().justify_end().child(dynamic(move || {
-            if busy.get() { text("接続中...").text_size(px(BODY)).text_color(c(TEXT_2)).into_element() } else { button("接続", None, true, submit).into_element() }
-        })))
+        .gap(px(18.))
+        .child(
+            view()
+                .gap(px(6.))
+                .child(text("Mirakurun に接続").text_size(px(TITLE)).font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)))
+                .child(
+                    text("視聴する Mirakurun サーバーの URL を入力してください。設定画面から後から変更できます。").text_size(px(BODY)).text_color(c(TEXT_2)),
+                ),
+        )
+        .child(view().gap(px(6.)).child(label("Mirakurun URL")).child(text_input(url, "http://localhost:40772", submit).auto_focus(true)).child(probe_note(probe)))
+        .child(
+            view()
+                .gap(px(6.))
+                .child(label("キャプチャ保存先（省略時はデフォルト）"))
+                .child(rows::field_row(
+                    text_input(capture_dir, &crate::settings::CAPTURE_DIR, submit),
+                    vec![
+                        button("参照...", Some(Icon::FolderOpen), false, move || {
+                            rows::browse_folder("キャプチャ保存先フォルダを選択", move |path| capture_dir.set(path.display().to_string()))
+                        })
+                        .into_element(),
+                    ],
+                ))
+                .child(text(move || in_use.get()).truncate().text_size(px(CAPTION)).text_color(c(TEXT_3))),
+        );
+    let footer = view()
+        .flex_row()
+        .mx(px(24.))
+        .py(px(14.))
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .border_t_1()
+        .border_color(c(BORDER))
+        .child(button("TS ファイルを開く...", Some(Icon::FolderOpen), false, open_file).opacity(dimmed))
+        .child(button("接続して開始", Some(Icon::Play), true, submit).opacity(dimmed));
+    view().size_full().bg(c(CONTENT_BG)).child(title_bar).child(body).child(footer)
 }
