@@ -1,4 +1,4 @@
-// Not a plugin: `tsc -p plugins-next` fails if any line marked @ts-expect-error stops being an error,
+// Not a plugin: `tsc -p plugins` fails if any line marked @ts-expect-error stops being an error,
 // so this file pins that the declarations catch misuse of @marin/host.
 import { Marin } from "@marin/host";
 

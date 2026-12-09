@@ -1,7 +1,7 @@
-# sdk-next: TSX plugins for marin
+# sdk: TSX plugins for marin
 
 Plugins written in TSX that run on Native Shell's QuickJS runtime. The API and its rules are in
-[docs/plugins-next.md](../docs/plugins-next.md); the samples are in [plugins-next/](../plugins-next).
+[docs/plugins.md](../docs/plugins.md); the samples are in [plugins/](../plugins).
 
 ## Layout of a plugin
 
@@ -46,19 +46,19 @@ The `marin-plugin` CLI that authors will use is specified in the doc and built i
 
 ```sh
 # Declarations of nsh and @marin/host, and a tsconfig.base.json that resolves them
-cargo run -p marin-plugins --bin marin-plugin-next -- types sdk-next/generated
+cargo run -p marin-plugins --bin marin-plugin -- types sdk/generated
 
-# Type check (any TypeScript 5.x; plugins-next/tsconfig.json extends sdk-next/generated)
-npx -p typescript@5.9.3 tsc -p plugins-next
+# Type check (any TypeScript 5.x; plugins/tsconfig.json extends sdk/generated)
+npx -p typescript@5.9.3 tsc -p plugins
 
 # Bundle: writes main.js, panel.<id>.js, overlay.<id>.js and plugin.json to the output folder
-cargo run -p marin-plugins --bin marin-plugin-next -- build plugins-next/hello target/plugins-next/hello
+cargo run -p marin-plugins --bin marin-plugin -- build plugins/hello target/plugins/hello
 
-# Native filters: plugins-next/delogo turns on delogo with the .lgd its `lgd` setting names.
-# Without a plugin host, marin-shell takes the same FilterSpec[] from a file:
+# Native filters: plugins/delogo turns on delogo with the .lgd its `lgd` setting names.
+# Without a plugin host, marin takes the same FilterSpec[] from a file:
 scripts/make-logo-fixture.sh && cargo run --release -p marin-shell -- --filters fixtures/logo-filters.json fixtures/logo.ts
 
 # Run main headless, or see the panel and overlay over a video
-cargo run -p marin-plugins --example headless -- target/plugins-next/hello
-cargo run -p marin-plugins --example shell_demo -- fixtures/sample.ts target/plugins-next/hello
+cargo run -p marin-plugins --example headless -- target/plugins/hello
+cargo run -p marin-plugins --example shell_demo -- fixtures/sample.ts target/plugins/hello
 ```

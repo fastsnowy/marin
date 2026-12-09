@@ -1,5 +1,5 @@
-//! `marin-plugin-next build <src> <out> [--release]` bundles a TSX plugin;
-//! `marin-plugin-next types <dir>` writes the declarations of `nsh` and `@marin/host` and a
+//! `marin-plugin build <src> <out> [--release]` bundles a TSX plugin;
+//! `marin-plugin types <dir>` writes the declarations of `nsh` and `@marin/host` and a
 //! `tsconfig.base.json` resolving them into `<dir>`.
 
 use std::path::Path;
@@ -22,7 +22,7 @@ fn main() -> ExitCode {
         ["build", src, out, rest @ ..] => marin_plugins::build::build(Path::new(src), Path::new(out), rest.contains(&"--release"))
             .map(|m| println!("built {} {} -> {out}", m.id, m.version)),
         ["types", dir] => write_types(Path::new(dir)),
-        _ => Err("usage: marin-plugin-next build <src> <out> [--release] | types <dir>".into()),
+        _ => Err("usage: marin-plugin build <src> <out> [--release] | types <dir>".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

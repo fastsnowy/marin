@@ -53,7 +53,7 @@ pub struct Plugin {
 }
 
 impl Plugin {
-    /// Reads `dir/plugin.json` and the bundles `marin-plugin-next build` wrote next to it.
+    /// Reads `dir/plugin.json` and the bundles `marin-plugin build` wrote next to it.
     pub fn open(dir: &Path) -> Result<Plugin, String> {
         let manifest = Manifest::read(&dir.join("plugin.json"))?;
         let (out_tx, out_rx) = channel();

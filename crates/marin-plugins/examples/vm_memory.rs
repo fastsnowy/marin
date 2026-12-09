@@ -27,8 +27,8 @@ fn settle() {
 
 fn main() {
     let n: usize = std::env::args().nth(1).and_then(|a| a.parse().ok()).unwrap_or(10);
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins-next/hello");
-    let out = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/plugins-next/hello-memory");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hello");
+    let out = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/plugins/hello-memory");
     marin_plugins::build::build(&src, &out, true).unwrap();
 
     // One engine first, so the process-wide parts (tokio runtime, network stack) are counted once.
