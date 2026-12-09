@@ -2,12 +2,11 @@
 # Fails when a release archive is missing its license files or bundles anything but an LGPL
 # FFmpeg. The release workflow runs it on every archive before publishing.
 #
-#   scripts/check-release-licenses.sh app ARCHIVE       # marin-v*-macos-*.dmg, marin-v*-windows-*.zip, .tar.gz, or .app dir
-#   scripts/check-release-licenses.sh plugins ARCHIVE   # marin-v*-plugins.zip
+#   scripts/check-release-licenses.sh app ARCHIVE   # marin-v*-macos-*.dmg, marin-v*-windows-*.zip, .tar.gz, or .app dir
 set -euo pipefail
 
-kind="${1:?usage: check-release-licenses.sh app|plugins ARCHIVE}"
-archive="${2:?usage: check-release-licenses.sh app|plugins ARCHIVE}"
+kind="${1:?usage: check-release-licenses.sh app ARCHIVE}"
+archive="${2:?usage: check-release-licenses.sh app ARCHIVE}"
 
 work="$(mktemp -d)"
 mount_dir=""
@@ -59,17 +58,13 @@ require() {
 }
 
 case "$kind" in
-  plugins)
-    require "$inspect_root" LICENSE
-    ok="license files present"
-    ;;
   app)
     licenses="$(find "$inspect_root" -type d -name licenses -print -quit)"
     if [[ -z "$licenses" ]]; then
       fail "no licenses directory"
     else
       require "$licenses" README.txt LICENSE THIRD-PARTY-NOTICES.txt \
-        ffmpeg/COPYING.LGPLv2.1 ffmpeg/LICENSE.md ffmpeg/SOURCE.txt lucide/LICENSE sucrase/sucrase.txt
+        ffmpeg/COPYING.LGPLv2.1 ffmpeg/LICENSE.md ffmpeg/SOURCE.txt lucide/LICENSE
     fi
 
     # Every bundled shared library must be one of FFmpeg's, and each FFmpeg library must have

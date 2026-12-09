@@ -551,16 +551,39 @@ struct DrcsPlacement<'a> {
 /// background boxes where the run has one, a drop shadow where it has none, and DRCS patterns
 /// tinted with the run's colour. An empty screen leaves the image untouched.
 pub fn burn_caption(image: &mut RgbImage, screen: &Screen, font_family: Option<&str>) {
+    if image.data.len() < image.width as usize * image.height as usize * 3 {
+        return;
+    }
+    if let Some(pixmap) = rasterize(screen, image.width, image.height, font_family) {
+        blend_onto(image, &pixmap);
+    }
+}
+
+/// Draws `screen` stretched over a `width` x `height` canvas, as [`burn_caption`] lays it out,
+/// and returns its premultiplied RGBA pixels, rows top to bottom. `None` when nothing shows.
+pub fn render_caption(
+    screen: &Screen,
+    width: u32,
+    height: u32,
+    font_family: Option<&str>,
+) -> Option<Vec<u8>> {
+    rasterize(screen, width, height, font_family).map(tiny_skia::Pixmap::take)
+}
+
+fn rasterize(
+    screen: &Screen,
+    w: u32,
+    h: u32,
+    font_family: Option<&str>,
+) -> Option<tiny_skia::Pixmap> {
     if screen.runs.is_empty()
         || screen.plane.width == 0
         || screen.plane.height == 0
-        || image.width == 0
-        || image.height == 0
-        || image.data.len() < image.width as usize * image.height as usize * 3
+        || w == 0
+        || h == 0
     {
-        return;
+        return None;
     }
-    let (w, h) = (image.width, image.height);
     let sx = w as f32 / f32::from(screen.plane.width);
     let sy = h as f32 / f32::from(screen.plane.height);
 
@@ -627,11 +650,9 @@ pub fn burn_caption(image: &mut RgbImage, screen: &Screen, font_family: Option<&
     }
     svg.push_str("</svg>");
     if !has_vector && drcs_list.is_empty() {
-        return;
+        return None;
     }
-    let Some(mut pixmap) = tiny_skia::Pixmap::new(w, h) else {
-        return;
-    };
+    let mut pixmap = tiny_skia::Pixmap::new(w, h)?;
     if has_vector {
         let options = usvg::Options {
             fontdb: font_db(),
@@ -653,7 +674,7 @@ pub fn burn_caption(image: &mut RgbImage, screen: &Screen, font_family: Option<&
     for placement in &drcs_list {
         draw_drcs(&mut pixmap, placement);
     }
-    blend_onto(image, &pixmap);
+    Some(pixmap)
 }
 
 /// Composites a DRCS alpha pattern, scaled bilinearly to its box and tinted, over the pixmap.

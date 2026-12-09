@@ -1,0 +1,388 @@
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use marin_plugins::api::{
+    Chapter, ChapterKind, CommandSpec, Enrichment, MediaInfo, NotifyLevel, Program, Recording, RecordingState, Region,
+    SinkFile, SinkKind, Tune,
+};
+use marin_plugins::filter::{FilterChain, NativeFilters, StubFilters, YuvFrame};
+use marin_plugins::{Event, Outgoing, PlayerState, Plugin, Surface};
+use nsh_engine::{Engine, EngineConfig, Limits};
+use serde_json::json;
+
+fn built(name: &str, src: &Path) -> PathBuf {
+    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    marin_plugins::build::build(src, &out, false).unwrap();
+    out
+}
+
+fn hello(name: &str) -> PathBuf {
+    built(name, &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hello"))
+}
+
+fn fixture(name: &str) -> PathBuf {
+    built(&format!("fixture-{name}"), &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name))
+}
+
+fn wait_outgoing(plugin: &Plugin, n: usize) -> Vec<Outgoing> {
+    let mut got = Vec::new();
+    for _ in 0..300 {
+        got.extend(plugin.take_outgoing());
+        if got.len() >= n {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    got
+}
+
+fn notices(out: Vec<Outgoing>) -> Vec<String> {
+    out.into_iter()
+        .filter_map(|o| match o {
+            Outgoing::Notify { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+fn wait_notice(plugin: &Plugin) -> String {
+    for _ in 0..300 {
+        if let Some(text) = notices(plugin.take_outgoing()).pop() {
+            return text;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("no notice; errors: {:?}", plugin.errors());
+}
+
+/// Waits until the headless engine has run `main` far enough to register its command.
+fn started(plugin: &Plugin, command: &str) {
+    for _ in 0..300 {
+        if plugin.commands().iter().any(|c| c.id == command) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("{command} was not registered; errors: {:?}", plugin.errors());
+}
+
+#[test]
+fn commands_register_with_their_shortcuts_and_run_by_id() {
+    let plugin = Plugin::open(&hello("hello-commands")).unwrap();
+    let _engine = plugin.start_headless().unwrap();
+    started(&plugin, "hello.greet");
+    assert_eq!(
+        plugin.commands(),
+        vec![CommandSpec { id: "hello.greet".into(), label: "あいさつする".into(), shortcuts: vec!["secondary-shift-h".into()] }]
+    );
+    assert!(plugin.take_outgoing().contains(&Outgoing::Commands { plugin: "dev.marin.hello".into() }));
+
+    plugin.run_command("hello.greet").unwrap();
+    assert_eq!(wait_notice(&plugin), "こんにちは");
+    assert!(plugin.run_command("hello.nope").is_err());
+}
+
+#[test]
+fn typed_events_reach_their_listeners() {
+    let plugin = Plugin::open(&hello("hello-events")).unwrap();
+    let _engine = plugin.start_headless().unwrap();
+    started(&plugin, "hello.greet");
+    plugin.emit(Event::Tune(Tune { service: "TOKYO MX1".into(), ..Default::default() }));
+    assert_eq!(wait_notice(&plugin), "hello: TOKYO MX1 を選局しました");
+    plugin.emit(Event::Recording(Recording { state: RecordingState::Stopped, path: "/rec/a.ts".into(), duration_ms: Some(1.0) }));
+    assert_eq!(wait_notice(&plugin), "録画を保存しました: /rec/a.ts");
+}
+
+#[test]
+fn settings_are_validated_saved_per_plugin_and_delivered() {
+    let data = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("settings-data/dev.marin.hello");
+    let _ = std::fs::remove_dir_all(&data);
+    let mut plugin = Plugin::open(&hello("hello-settings")).unwrap();
+    plugin.set_data_dir(data.clone());
+    assert_eq!(plugin.settings(), json!({ "greeting": "こんにちは", "invert_logo": false }).as_object().unwrap().clone());
+    let _engine = plugin.start_headless().unwrap();
+    started(&plugin, "hello.greet");
+
+    let bad = json!({ "greeting": 1, "nope": true }).as_object().unwrap().clone();
+    assert_eq!(plugin.set_settings(bad).unwrap_err(), vec!["greeting: not a string", "nope: no such setting"]);
+
+    plugin.set_settings(json!({ "greeting": "やあ" }).as_object().unwrap().clone()).unwrap();
+    // The `settings` event is queued before the command, so the command sees the new value.
+    plugin.run_command("hello.greet").unwrap();
+    assert_eq!(wait_notice(&plugin), "やあ");
+
+    let mut again = Plugin::open(&hello("hello-settings")).unwrap();
+    again.set_data_dir(data);
+    assert_eq!(again.settings()["greeting"], "やあ");
+}
+
+#[test]
+fn the_enricher_gets_a_programme_and_returns_typed_metadata() {
+    let plugin = Plugin::open(&hello("hello-enrich")).unwrap();
+    let _engine = plugin.start_headless().unwrap();
+    started(&plugin, "hello.greet");
+    let program = Program { name: "【新】作品名 #1".into(), ..Default::default() };
+    let enriched = plugin.enrich(&program, Duration::from_secs(5)).unwrap();
+    assert_eq!(enriched, Some(Enrichment { work: Some("作品名 #1".into()), tags: vec!["hello".into()], ..Default::default() }));
+}
+
+#[test]
+fn the_chapter_provider_answers_for_a_file() {
+    let plugin = Plugin::open(&hello("hello-chapters")).unwrap();
+    let _engine = plugin.start_headless().unwrap();
+    started(&plugin, "hello.greet");
+    let media = MediaInfo { source: "/rec/a.ts".into(), duration_ms: Some(60_000.0), ..Default::default() };
+    let chapters = plugin.chapters(&media, Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        chapters,
+        vec![
+            Chapter { start_ms: 0.0, end_ms: Some(30_000.0), kind: ChapterKind::Main, title: Some("前半".into()) },
+            Chapter { start_ms: 30_000.0, end_ms: None, kind: ChapterKind::Main, title: Some("後半".into()) },
+        ]
+    );
+}
+
+#[test]
+fn the_sink_gets_a_capture_with_its_bytes_and_a_recording_by_path() {
+    let plugin = Plugin::open(&hello("hello-sink")).unwrap();
+    let _engine = plugin.start_headless().unwrap();
+    started(&plugin, "hello.greet");
+    assert!(plugin.provides().sink);
+    let capture = SinkFile {
+        kind: SinkKind::Capture,
+        path: "/cap/a.png".into(),
+        mime: "image/png".into(),
+        data: Some(vec![0; 4096]),
+        ..Default::default()
+    };
+    plugin.sink(capture, Duration::from_secs(5)).unwrap();
+    assert_eq!(wait_notice(&plugin), "capture: /cap/a.png (4096 bytes)");
+    let recording = SinkFile { kind: SinkKind::Recording, path: "/rec/a.ts".into(), mime: "video/mp2t".into(), ..Default::default() };
+    plugin.sink(recording, Duration::from_secs(5)).unwrap();
+    assert_eq!(wait_notice(&plugin), "recording: /rec/a.ts (0 bytes)");
+}
+
+#[test]
+fn notifications_carry_their_level_and_are_cut_to_length() {
+    let plugin = Plugin::open(&fixture("sandboxed")).unwrap();
+    let _engine = plugin.start_headless().unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    plugin.emit(Event::Tune(Tune { service: "long".into(), ..Default::default() }));
+    let out = wait_outgoing(&plugin, 1);
+    let [Outgoing::Notify { text, level, .. }] = out.as_slice() else { panic!("{out:?}") };
+    assert_eq!((text.chars().count(), *level), (marin_plugins::MAX_NOTIFY_CHARS, NotifyLevel::Warn));
+}
+
+#[test]
+fn a_plugin_selects_native_filters_and_processes_a_small_region_in_js() {
+    let plugin = Plugin::open(&hello("hello-filters")).unwrap();
+    let _engine = plugin.start_headless().unwrap();
+    started(&plugin, "hello.greet");
+    let _ = plugin.take_outgoing();
+    plugin.set_settings(json!({ "invert_logo": true }).as_object().unwrap().clone()).unwrap();
+    let filters = loop {
+        let out = wait_outgoing(&plugin, 1);
+        if let Some(Outgoing::Filters { filters, .. }) = out.into_iter().find(|o| matches!(o, Outgoing::Filters { .. })) {
+            break filters;
+        }
+    };
+    assert_eq!(filters[0].region, Some(Region { x: 0, y: 0, width: 320, height: 120 }));
+
+    let (w, h) = (640usize, 360usize);
+    let mut y = vec![10u8; w * h];
+    let (mut u, mut v) = (vec![128u8; w * h / 4], vec![128u8; w * h / 4]);
+    let mut frame = YuvFrame { width: w as u32, height: h as u32, y: &mut y, u: &mut u, v: &mut v, y_stride: w, uv_stride: w / 2 };
+    let mut chain = FilterChain::default();
+    chain.set("dev.marin.hello", &filters, &StubFilters).unwrap();
+    chain.apply(&mut frame);
+    assert!(plugin.process_region(&mut frame, Duration::from_secs(5)).unwrap());
+    // Native invert over the logo box, then the JS processor's region (16,16 64x32) back again.
+    assert_eq!((y[0], y[319], y[320], y[120 * w]), (245, 245, 10, 10));
+    assert_eq!((y[16 * w + 16], y[47 * w + 79], y[48 * w + 16]), (10, 10, 245));
+}
+
+fn filters_out(plugin: &Plugin) -> Vec<marin_plugins::api::FilterSpec> {
+    for _ in 0..300 {
+        if let Some(Outgoing::Filters { filters, .. }) = plugin.take_outgoing().into_iter().rfind(|o| matches!(o, Outgoing::Filters { .. })) {
+            return filters;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("no filters; errors: {:?}", plugin.errors());
+}
+
+#[test]
+fn the_delogo_sample_enables_and_updates_native_delogo_from_its_settings() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/delogo");
+    let plugin = Plugin::open(&built("delogo-sample", &src)).unwrap();
+    let _engine = plugin.start_headless().unwrap();
+    assert_eq!(filters_out(&plugin), [], "no .lgd picked: no filter");
+
+    let delogo = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/delogo");
+    let settings = json!({ "lgd": delogo.join("test.lgd"), "strength": 80, "offset_x": -2, "offset_y": 3 });
+    plugin.set_settings(settings.as_object().unwrap().clone()).unwrap();
+    let filters = filters_out(&plugin);
+    let mut chain = FilterChain::default();
+    chain.set("dev.marin.delogo-sample", &filters, &NativeFilters).unwrap();
+    let (w, h) = (256, 144);
+    let mut planes = std::fs::read(delogo.join("input.yuv")).unwrap();
+    let (y, chroma) = planes.split_at_mut(w * h);
+    let (u, v) = chroma.split_at_mut(w * h / 4);
+    chain.apply(&mut YuvFrame { width: w as u32, height: h as u32, y, u, v, y_stride: w, uv_stride: w / 2 });
+    assert!(planes == std::fs::read(delogo.join("expected.yuv")).unwrap(), "the frame plugins/lgd-delogo made");
+
+    plugin.set_settings(json!({ "lgd": "" }).as_object().unwrap().clone()).unwrap();
+    assert_eq!(filters_out(&plugin), [], "clearing the file turns it off");
+}
+
+#[test]
+fn fetch_outside_declared_hosts_is_refused() {
+    let plugin = Plugin::open(&fixture("sandboxed")).unwrap();
+    let _engine = plugin.start_headless().unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    let program = Program { name: "https://example.com/".into(), ..Default::default() };
+    let answer = plugin.enrich(&program, Duration::from_secs(5)).unwrap().unwrap();
+    assert_eq!(answer.extra, [("code".into(), "ERR_ACCESS_DENIED".into()), ("permission".into(), "network".into())].into());
+}
+
+#[test]
+fn a_call_past_its_budget_is_cut_off_and_the_plugin_goes_on() {
+    let mut plugin = Plugin::open(&fixture("sandboxed")).unwrap();
+    plugin.limits = Limits { call_budget: Duration::from_millis(100), ..plugin.limits };
+    let _engine = plugin.start_headless().unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    plugin.emit(Event::Tune(Tune { service: "spin".into(), ..Default::default() }));
+    plugin.emit(Event::Tune(Tune { service: "ping".into(), ..Default::default() }));
+    assert_eq!(wait_notice(&plugin), "pong ping");
+    assert!(plugin.errors().iter().any(|e| e.contains("budget")), "{:?}", plugin.errors());
+}
+
+#[test]
+fn a_runaway_plugin_never_stalls_the_caller() {
+    let plugin = Plugin::open(&fixture("sandboxed")).unwrap();
+    let _engine = plugin.start_headless().unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    plugin.emit(Event::Tune(Tune { service: "spin".into(), ..Default::default() }));
+    std::thread::sleep(Duration::from_millis(50));
+
+    let started = Instant::now();
+    for i in 0..10_000 {
+        plugin.set_player(PlayerState { position_ms: i as f64, ..Default::default() });
+        plugin.emit(Event::Tune(Tune { service: format!("t{i}"), ..Default::default() }));
+    }
+    let emitting = started.elapsed();
+    assert!(emitting < Duration::from_millis(200), "emitting took {emitting:?}");
+    assert!(plugin.dropped() > 0);
+
+    let started = Instant::now();
+    let program = Program::default();
+    assert!(plugin.enrich(&program, Duration::from_millis(50)).is_err());
+    assert!(started.elapsed() < Duration::from_millis(150), "{:?}", started.elapsed());
+}
+
+#[derive(serde::Deserialize)]
+struct Report {
+    players: u32,
+    #[serde(rename = "lastPosition")]
+    last_position: f64,
+    recordings: Vec<f64>,
+}
+
+#[test]
+fn a_slow_listener_gets_the_newest_state_and_discrete_events_in_order_up_to_the_queue() {
+    let mut plugin = Plugin::open(&fixture("backpressure")).unwrap();
+    plugin.queue = 64;
+    let _engine = plugin.start_headless().unwrap();
+    started(&plugin, "report");
+
+    let started = Instant::now();
+    for i in 0..300 {
+        plugin.set_player(PlayerState { position_ms: i as f64, ..Default::default() });
+        plugin.emit(Event::Recording(Recording { state: RecordingState::Started, path: String::new(), duration_ms: Some(i as f64) }));
+    }
+    plugin.set_player(PlayerState { position_ms: 9999.0, ..Default::default() });
+    assert!(started.elapsed() < Duration::from_millis(50), "emitting took {:?}", started.elapsed());
+    std::thread::sleep(Duration::from_millis(300));
+    plugin.run_command("report").unwrap();
+
+    let report: Report = serde_json::from_str(&wait_notice(&plugin)).unwrap();
+    assert_eq!(report.last_position, 9999.0);
+    assert!(report.players < 300, "{} player events were delivered", report.players);
+    assert!(report.recordings.windows(2).all(|w| w[0] < w[1]), "out of order: {:?}", report.recordings);
+    assert_eq!(report.recordings.len() as u64 + plugin.dropped(), 300);
+    assert!(plugin.dropped() > 0);
+}
+
+#[test]
+fn a_view_attaches_reloads_and_detaches_with_its_view() {
+    let plugin = Plugin::open(&fixture("views")).unwrap();
+    let view = plugin.open_view(Surface::Panel("side".into())).unwrap();
+    assert!(!view.transparent);
+    assert_eq!(view.host.params()["kind"], "panel");
+    let start = |host: nsh_engine::HostChannel| {
+        let config = EngineConfig {
+            ui_sets: marin_plugins::ui_sets(),
+            host,
+            ..EngineConfig::new(plugin.bundle(&Surface::Panel("side".into())).unwrap())
+        };
+        Engine::start(config, || nsh_core::ApproxTextEngine, Discard).unwrap()
+    };
+
+    let first = start(view.host.clone());
+    started(&plugin, "panel.ping");
+    plugin.run_command("panel.ping").unwrap();
+    assert_eq!(wait_notice(&plugin), "panel/side attached=true");
+    drop(first);
+
+    let reloaded = start(view.host.clone());
+    std::thread::sleep(Duration::from_millis(300));
+    plugin.run_command("panel.ping").unwrap();
+    assert_eq!(wait_notice(&plugin), "panel/side attached=true");
+    assert_eq!(plugin.commands().len(), 1);
+
+    let host = view.host.clone();
+    drop(view);
+    assert!(plugin.commands().is_empty());
+    drop(reloaded);
+    let _closed = start(host);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(plugin.commands().is_empty());
+}
+
+struct Discard;
+
+impl nsh_engine::MountSink for Discard {
+    fn submit(&self, _batch: nsh_core::MountBatch) {}
+}
+
+fn keys() -> (nsh_package::TrustStore, nsh_package::SecretKey, nsh_package::Certificate) {
+    let root = nsh_package::SecretKey::generate().unwrap();
+    let release = nsh_package::SecretKey::generate().unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let cert = nsh_package::certify(&root, &release.public(), &["dev.marin.*".into()], now - 60, now + 3600);
+    let mut trust = nsh_package::TrustStore::new();
+    trust.add_root(root.public());
+    (trust, release, cert)
+}
+
+#[test]
+fn a_signed_package_runs_and_a_tampered_one_is_refused() {
+    let out = hello("hello-pkg");
+    let (trust, key, cert) = keys();
+    let bytes = marin_plugins::build::package(&out, 1, &key, &cert).unwrap();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("packages");
+
+    let plugin = Plugin::open_package(&bytes, &trust, &dir).unwrap();
+    let _engine = plugin.start_headless().unwrap();
+    started(&plugin, "hello.greet");
+    let enriched = plugin.enrich(&Program { name: "作品".into(), ..Default::default() }, Duration::from_secs(5)).unwrap();
+    assert_eq!(enriched.and_then(|e| e.work).as_deref(), Some("作品"));
+    assert!(plugin.bundle(&Surface::Panel("main".into())).is_ok());
+    assert!(plugin.bundle(&Surface::Overlay("title".into())).is_ok());
+
+    let mut tampered = bytes.clone();
+    let at = tampered.windows(5).position(|w| w == b"hello").unwrap();
+    tampered[at] = b'j';
+    assert!(Plugin::open_package(&tampered, &trust, &dir).is_err());
+    assert!(Plugin::open_package(&bytes, &nsh_package::TrustStore::new(), &dir).is_err());
+}

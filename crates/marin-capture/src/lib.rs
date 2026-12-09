@@ -1,9 +1,8 @@
 //! Frame capture from the ring buffer: decode the frames around one PTS exactly as playback
 //! showed them, then save one as a 1920x1080 PNG with metadata and copy it to the clipboard.
-//! Plugins run during the save through a resolved [`marin_plugin_host::Pipeline`].
 //! ARIB captions around the target are read from the same buffer, and can be burned into the
 //! saved image with the system fonts.
-//! No GPUI here, so all of it runs headless in tests.
+//! No UI here, so all of it runs headless in tests.
 
 mod caption;
 mod save;
@@ -19,17 +18,19 @@ use marin_buffer::{AtEnd, ReadError, RingBuffer};
 use marin_core::{Plane, Pts90k, VideoFrame};
 use marin_ts::{IndexEntry, StreamIndex};
 
-pub use caption::{CaptionTimeline, burn_caption, extract_caption_at, extract_caption_timeline};
+pub use caption::{CaptionTimeline, burn_caption, extract_caption_at, extract_caption_timeline, render_caption};
 pub use jiff::Timestamp;
 pub use marin_caption::Screen;
 pub use save::{
-    CAPTION_TAG, CaptionBurnMode, CaptionBurnOptions, DEFAULT_CAPTION_SUFFIX, DEFAULT_JPEG_QUALITY,
-    DEFAULT_SINK_TEMP_TTL, Format, MAX_JPEG_QUALITY, MIN_JPEG_QUALITY, Meta, OutputSize,
-    SaveOptions, Saved, Sent, cleanup_stale_sink_files, copy_to_clipboard, default_dir, file_name,
-    render_with, render_with_caption, sanitize, save, save_with, save_with_caption, send_with,
-    send_with_caption,
+    CAPTION_TAG, CaptionBurnMode, CaptionBurnOptions, DEFAULT_CAPTION_SUFFIX, DEFAULT_JPEG_QUALITY, Format,
+    MAX_JPEG_QUALITY, MIN_JPEG_QUALITY, Meta, OutputSize, SaveOptions, Saved, copy_to_clipboard, default_dir,
+    file_name, render_with, render_with_caption, sanitize, save, save_with, save_with_caption,
 };
 pub use template::{DEFAULT_TEMPLATE, DEFAULT_TIME_FMT, NameTemplate, TemplateError};
+
+/// Changes each frame a session or a save decodes the way playback changed it before showing it:
+/// the native filters plugins turned on.
+pub type FrameFilter = Arc<dyn Fn(&mut VideoFrame) + Send + Sync>;
 
 /// The frame to capture.
 #[derive(Clone, Copy, Debug)]
@@ -185,17 +186,19 @@ pub fn open_preview_session(
     target: Target,
     window: Duration,
 ) -> Result<Session, Error> {
-    open_preview_session_with_caption(buffer, target, window, None, 0)
+    open_preview_session_with_caption(buffer, target, window, None, 0, None)
 }
 
 /// Like [`open_preview_session`], with the captions of `caption_pid` (`None`: the first caption
-/// stream) in `caption_language` (the `language_tag`; 0 is the first language).
+/// stream) in `caption_language` (the `language_tag`; 0 is the first language), and each frame
+/// through `filter` before it is downsampled.
 pub fn open_preview_session_with_caption(
     buffer: &RingBuffer,
     target: Target,
     window: Duration,
     caption_pid: Option<marin_ts::Pid>,
     caption_language: u8,
+    filter: Option<&FrameFilter>,
 ) -> Result<Session, Error> {
     let pick = CaptionPick {
         pid: caption_pid,
@@ -208,7 +211,7 @@ pub fn open_preview_session_with_caption(
         Mode::FULL,
         pick,
         Arc::default(),
-        downsample_half,
+        filtered(filter, downsample_half),
     )
 }
 
@@ -220,11 +223,11 @@ pub fn open_preview_session_immediate(
     window: Duration,
     stop: Arc<AtomicBool>,
 ) -> Result<Session, Error> {
-    open_preview_session_immediate_with_caption(buffer, target, window, stop, None, 0)
+    open_preview_session_immediate_with_caption(buffer, target, window, stop, None, 0, None)
 }
 
 /// Like [`open_preview_session_immediate`], with the captions of `caption_pid` in
-/// `caption_language`, as in [`open_preview_session_with_caption`].
+/// `caption_language` and `filter`, as in [`open_preview_session_with_caption`].
 pub fn open_preview_session_immediate_with_caption(
     buffer: &RingBuffer,
     target: Target,
@@ -232,6 +235,7 @@ pub fn open_preview_session_immediate_with_caption(
     stop: Arc<AtomicBool>,
     caption_pid: Option<marin_ts::Pid>,
     caption_language: u8,
+    filter: Option<&FrameFilter>,
 ) -> Result<Session, Error> {
     let pick = CaptionPick {
         pid: caption_pid,
@@ -244,7 +248,7 @@ pub fn open_preview_session_immediate_with_caption(
         Mode::IMMEDIATE,
         pick,
         stop,
-        downsample_half,
+        filtered(filter, downsample_half),
     )
 }
 
@@ -295,6 +299,11 @@ pub fn decode_keyframe_preview(
 /// Decodes only the GOP containing `target.pts` at full resolution, returning the exact
 /// [`VideoFrame`] for `target.pts`.
 pub fn decode_frame(buffer: &RingBuffer, target: Target) -> Result<VideoFrame, Error> {
+    decode_frame_with(buffer, target, None)
+}
+
+/// [`decode_frame`], with the frame through `filter`.
+pub fn decode_frame_with(buffer: &RingBuffer, target: Target, filter: Option<&FrameFilter>) -> Result<VideoFrame, Error> {
     // Step back at least one coded frame so bwdif has temporal context even when `target.pts`
     // sits directly on a keyframe boundary.
     let start = buffer.with_index(|index| start_point(index, &target, MAX_FRAME_TICKS))?;
@@ -314,7 +323,11 @@ pub fn decode_frame(buffer: &RingBuffer, target: Target) -> Result<VideoFrame, E
         }
         frame.pts.since(target.pts) <= MAX_FRAME_TICKS
     })?;
-    found.ok_or(Error::FrameMissing(target.pts))
+    let mut frame = found.ok_or(Error::FrameMissing(target.pts))?;
+    if let Some(filter) = filter {
+        filter(&mut frame);
+    }
+    Ok(frame)
 }
 
 fn open_session_with(
@@ -421,6 +434,16 @@ fn open_session_with(
         read_before,
         captions,
     })
+}
+
+/// `then` after `filter`.
+fn filtered(filter: Option<&FrameFilter>, then: fn(VideoFrame) -> VideoFrame) -> impl FnMut(VideoFrame) -> VideoFrame + '_ {
+    move |mut frame| {
+        if let Some(filter) = filter {
+            filter(&mut frame);
+        }
+        then(frame)
+    }
 }
 
 fn downsample_half(frame: VideoFrame) -> VideoFrame {

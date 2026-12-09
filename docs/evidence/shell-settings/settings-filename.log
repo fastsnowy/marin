@@ -1,0 +1,20 @@
+open: file fixtures/sample.ts
+startup: opened 1 ms bytes=32768
+window: always_on_top=false
+tune: fixtures/sample.ts opened in 70 ms
+startup: first_video_packet 71 ms pts=129003
+startup: first_keyframe 71 ms pts=129003
+startup: first_audio 71 ms pts=127083
+startup: first_decoded 74 ms 
+startup: first_deinterlaced 75 ms pts=129003
+startup: audio_device 85 ms 
+startup: first_shown 96 ms pts=129003
+frame: first shown 153 ms after launch
+startup: clock_started 106 ms pts=127083
+settings: open FileName
+resize: 0x0 pt scale=1 drawable=1x1 drawn=true
+resize: 0x0 pt scale=2 drawable=1x1 drawn=true
+resize: 1120x630 pt scale=2 drawable=2240x1260 drawn=true
+startup: first_due 163 ms pts=130505 clock=130908
+t=   1.0s pts=2.284 clock=2.291 epoch=0 av_ms=-3.9 av_min=-4.6 av_max=-2.8 shown=51 dropped=0 dropped_total=0 decoded=60 decode_ms=2.07 convert_ms=0.00 upload_ms=1.49 vq=8 aq_ms=1152 out_latency_ms=13.7
+t=   2.0s pts=3.302 clock=3.308 epoch=0 av_ms=-3.0 av_min=-3.7 av_max=-1.8 shown=61 dropped=0 dropped_total=0 decoded=61 decode_ms=2.95 convert_ms=0.00 upload_ms=1.88 vq=8 aq_ms=1205 out_latency_ms=13.7

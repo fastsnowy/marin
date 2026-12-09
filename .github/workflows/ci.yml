@@ -41,10 +41,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config libclang-dev nasm ffmpeg \
-            libasound2-dev libfontconfig1-dev \
-            libxkbcommon-dev libxkbcommon-x11-dev \
-            libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libx11-dev libwayland-dev \
+            libasound2-dev \
             fonts-noto-cjk
 
       - name: Restore FFmpeg build cache (Linux)
@@ -72,8 +69,9 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2.9.3
 
+      # The app (marin-shell) builds on macOS and Windows only.
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --exclude marin-shell --all-targets -- -D warnings
 
       - name: Generate test fixtures
         run: |
@@ -82,7 +80,14 @@ jobs:
           scripts/make-tracks-fixture.sh fixtures/tracks.ts
 
       - name: Run tests
-        run: cargo test -- --test-threads=2
+        run: cargo test --workspace --exclude marin-shell -- --test-threads=2
+
+      # Node from the runner image; any TypeScript 5.x checks the sample plugins against the
+      # declarations marin-plugin generates.
+      - name: Type check plugins
+        run: |
+          cargo run -q -p marin-plugins --bin marin-plugin -- types sdk/generated
+          npx -y -p typescript@5.9.3 tsc -p plugins
 
   rust-macos:
     name: Rust (macOS)
@@ -142,7 +147,10 @@ jobs:
         uses: Swatinem/rust-cache@v2.9.3
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test marin-shell
+        run: cargo test -p marin-shell
 
   ffmpeg-windows:
     name: FFmpeg (Windows)
@@ -196,75 +204,8 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2.9.3
 
-      - name: Cargo check
-        run: cargo check --all-targets
-
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
-  plugins-js:
-    name: Plugins (JavaScript)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7.0.1
-
-      # Node from the runner image, used only as a syntax checker. marin runs plugins in its
-      # embedded QuickJS, and their behaviour is tested by the Rust jobs. The .mjs copy makes
-      # every Node version parse the file as an ES module.
-      - name: Syntax check
-        run: |
-          set -euo pipefail
-          for f in plugins/*/main.js; do
-            cp "$f" "$RUNNER_TEMP/check.mjs"
-            node --check "$RUNNER_TEMP/check.mjs" || { echo "::error file=$f::syntax error"; exit 1; }
-          done
-
-      - name: Package plugins
-        run: scripts/build-plugins.sh
-
-  sdk:
-    name: Plugin SDK (TypeScript)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7.0.1
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6.1.1
-        with:
-          version: 10
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7.2.0
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: sdk/pnpm-lock.yaml
-
-      - name: Install dependencies
-        run: pnpm --dir sdk install --frozen-lockfile
-
-      - name: Typecheck
-        run: pnpm --dir sdk run typecheck
-
-      - name: Lint
-        run: pnpm --dir sdk run lint
-
-      - name: Test
-        run: pnpm --dir sdk run test
-
-      - name: Build
-        run: pnpm --dir sdk run build
-
-      - name: Verify vendored SDK is up to date
-        run: |
-          scripts/vendor-sdk.sh
-          git diff --exit-code crates/marin-plugin-host/vendor/marin.js
-
-      - name: Check CLI platform package metadata
-        run: node sdk/scripts/stage-cli.mjs --check
-
-      - name: Verify npm pack
-        working-directory: sdk
-        run: npm pack --dry-run
+      - name: Test marin-shell
+        run: cargo test -p marin-shell -- --nocapture

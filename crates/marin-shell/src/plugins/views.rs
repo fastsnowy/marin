@@ -1,0 +1,350 @@
+//! Plugin panels and overlays in the player window, each its own nsh `AppView` and VM
+//! (`Plugin::open_view`), placed by the shell over the player's view: the panel in the drawer's
+//! body, the overlays over the whole video. Main thread only, except the `open`/`close`/`reload`
+//! entry points, which hop there.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use marin_plugins::{Plugin, Surface, View};
+
+use super::host;
+use crate::windows::{self, AppView};
+
+/// Where the drawer's body is, in points from the player view's edges: right, top, bottom; and
+/// its width. The drawer's header is drawn by the player above `top`.
+pub const DRAWER_RIGHT: f64 = 13.;
+pub const DRAWER_TOP: f64 = 64. + 53.;
+pub const DRAWER_BOTTOM: f64 = 89.;
+pub const DRAWER_WIDTH: f64 = 338.;
+
+struct Mount {
+    plugin: Arc<Plugin>,
+    view: View,
+    app: Rc<AppView>,
+    #[cfg_attr(windows, allow(dead_code))]
+    frame: platform::Frame,
+}
+
+impl Mount {
+    fn open(plugin: &Arc<Plugin>, surface: Surface) -> Result<Mount, String> {
+        let view = plugin.open_view(surface)?;
+        let options = platform::AppOptions {
+            transparent: view.transparent,
+            host: view.host.clone(),
+            limits: view.limits,
+            data_dir: view.data_dir.clone(),
+            ..platform::AppOptions::default()
+        };
+        let (app, frame) = platform::make(options, &view)?;
+        if let Err(e) = app.set_theme_overrides(Some(&theme())) {
+            println!("plugins: theme: {e}");
+        }
+        app.load(view.bundle.clone().into());
+        Ok(Mount { plugin: plugin.clone(), view, app, frame })
+    }
+
+    fn id(&self) -> &str {
+        &self.plugin.manifest.id
+    }
+
+    fn close(self) {
+        self.app.stop();
+        platform::remove(&self);
+        println!("plugins: closed {} {:?}", self.id(), self.view.surface);
+    }
+}
+
+#[derive(Default)]
+struct Mounted {
+    panel: Option<Mount>,
+    overlays: Vec<Mount>,
+}
+
+thread_local! {
+    static MOUNTED: RefCell<Mounted> = RefCell::default();
+}
+
+/// Lets plugin views import `@marin/host` next to `nsh/base`. Before the first view loads.
+pub fn init() {
+    platform::set_ui_sets(marin_plugins::ui_sets());
+}
+
+/// Opens panel `panel` of plugin `plugin` in the drawer, in place of the one open.
+pub fn open_panel(plugin: String, panel: String) {
+    windows::on_main(move || {
+        close_panel_now();
+        let Some(p) = host().and_then(|h| h.plugin(&plugin)) else { return };
+        match Mount::open(&p, Surface::Panel(panel.clone())) {
+            Ok(mount) => {
+                platform::place_panel(&mount);
+                println!("plugins: opened {plugin} panel {panel}");
+                MOUNTED.with_borrow_mut(|m| m.panel = Some(mount));
+            }
+            Err(e) => println!("plugins: panel {plugin}/{panel} does not open: {e}"),
+        }
+    });
+}
+
+pub fn close_panel() {
+    windows::on_main(close_panel_now);
+}
+
+fn close_panel_now() {
+    if let Some(mount) = MOUNTED.with_borrow_mut(|m| m.panel.take()) {
+        mount.close();
+    }
+}
+
+/// Runs the open panel's bundle again, read from disk, in the same view.
+pub fn reload_panel() {
+    windows::on_main(|| {
+        MOUNTED.with_borrow(|m| {
+            let Some(mount) = &m.panel else { return };
+            match mount.plugin.bundle(&mount.view.surface) {
+                Ok(bundle) => {
+                    mount.app.load(bundle.into());
+                    println!("plugins: reloaded {} {:?}", mount.id(), mount.view.surface);
+                }
+                Err(e) => println!("plugins: reload {}: {e}", mount.id()),
+            }
+        });
+    });
+}
+
+/// Follows the plugin list: views of plugins turned off, removed or replaced close; each enabled
+/// plugin's overlays show.
+pub fn sync() {
+    let Some(host) = host() else { return };
+    if windows::view_of(crate::player::KIND).is_none() {
+        return;
+    }
+    let listing = host.listing();
+    let live = |mount: &Mount| {
+        listing.plugins.iter().any(|p| p.enabled && p.id == mount.id()) && host.plugin(mount.id()).is_some_and(|p| Arc::ptr_eq(&p, &mount.plugin))
+    };
+    let (stale_panel, stale_overlays) = MOUNTED.with_borrow_mut(|m| {
+        let panel = m.panel.take_if(|p| !live(p));
+        let (keep, stale): (Vec<_>, Vec<_>) = std::mem::take(&mut m.overlays).into_iter().partition(|o| live(o));
+        m.overlays = keep;
+        (panel, stale)
+    });
+    stale_panel.into_iter().chain(stale_overlays).for_each(Mount::close);
+    for item in listing.plugins.iter().filter(|p| p.enabled) {
+        let Some(plugin) = host.plugin(&item.id) else { continue };
+        for (id, _) in &item.overlays {
+            let surface = Surface::Overlay(id.clone());
+            if MOUNTED.with_borrow(|m| m.overlays.iter().any(|o| o.id() == item.id && o.view.surface == surface)) {
+                continue;
+            }
+            match Mount::open(&plugin, surface) {
+                Ok(mount) => {
+                    platform::place_overlay(&mount);
+                    println!("plugins: overlay {} {id} over the video", item.id);
+                    MOUNTED.with_borrow_mut(|m| m.overlays.push(mount));
+                }
+                Err(e) => println!("plugins: overlay {}/{id} does not open: {e}", item.id),
+            }
+        }
+    }
+}
+
+/// Places the views again after the player window changed size or moved (Windows; AppKit
+/// resizes them itself).
+#[cfg(windows)]
+pub fn follow() {
+    MOUNTED.with_borrow(|m| {
+        if let Some(panel) = &m.panel {
+            platform::place_panel(panel);
+        }
+        m.overlays.iter().for_each(platform::place_overlay);
+    });
+}
+
+/// marin's look as shadcn `cssVars`, so a view's `bg-background`, `text-foreground` and
+/// `bg-primary` match the player's panels.
+fn theme() -> String {
+    use crate::theme::{ACCENT, BORDER, FILL, FILL_ACTIVE, LIVE, SURFACE, TEXT, TEXT_2};
+    let hex = |c: u32| format!("#{c:08x}");
+    let vars = serde_json::json!({
+        "background": hex(SURFACE), "foreground": hex(TEXT),
+        "card": hex(SURFACE), "card-foreground": hex(TEXT),
+        "popover": hex(SURFACE), "popover-foreground": hex(TEXT),
+        "primary": hex(ACCENT), "primary-foreground": hex(0x0B0C10FF),
+        "secondary": hex(FILL_ACTIVE), "secondary-foreground": hex(TEXT),
+        "muted": hex(FILL), "muted-foreground": hex(TEXT_2),
+        "accent": hex(FILL_ACTIVE), "accent-foreground": hex(TEXT),
+        "destructive": hex(LIVE), "border": hex(BORDER), "input": hex(BORDER), "ring": hex(ACCENT),
+    });
+    serde_json::json!({ "cssVars": { "theme": { "radius": "0.625rem" }, "light": vars, "dark": vars } }).to_string()
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use std::rc::Rc;
+
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
+    use objc2_app_kit::{NSAutoresizingMaskOptions, NSView, NSWindowOrderingMode};
+    use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSSize};
+
+    pub use nsh_platform_macos::{AppOptions, set_ui_sets};
+
+    /// What the view is placed with: its own view, or for an overlay the holder around it.
+    pub type Frame = Retained<NSView>;
+
+    use super::{DRAWER_BOTTOM, DRAWER_RIGHT, DRAWER_TOP, DRAWER_WIDTH, Mount, View};
+    use crate::windows::{self, AppView};
+
+    define_class!(
+        /// Holds an overlay: never the target of a click, so the player's chrome under it keeps
+        /// the mouse. Overlays are for showing; their controls get no input on macOS.
+        #[unsafe(super(NSView))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "MarinPluginOverlay"]
+        struct PassThrough;
+
+        unsafe impl NSObjectProtocol for PassThrough {}
+
+        impl PassThrough {
+            #[unsafe(method(hitTest:))]
+            fn hit_test(&self, _point: NSPoint) -> *mut AnyObject {
+                std::ptr::null_mut()
+            }
+        }
+    );
+
+    pub fn make(options: AppOptions, view: &View) -> Result<(Rc<AppView>, Frame), String> {
+        let mtm = MainThreadMarker::new().ok_or("not on the main thread")?;
+        let app = AppView::new(mtm, options);
+        let frame: Retained<NSView> = if view.transparent {
+            let this = PassThrough::alloc(mtm).set_ivars(());
+            let holder: Retained<PassThrough> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+            let inner = app.view();
+            inner.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+            holder.addSubview(&inner);
+            Retained::into_super(holder)
+        } else {
+            app.view()
+        };
+        Ok((app, frame))
+    }
+
+    fn player() -> Option<Retained<NSView>> {
+        windows::view_of(crate::player::KIND).map(|v| v.view())
+    }
+
+    /// In the drawer's body, under its header, following the window's size.
+    pub fn place_panel(mount: &Mount) {
+        let Some(parent) = player() else { return };
+        let size = parent.bounds().size;
+        let height = (size.height - DRAWER_TOP - DRAWER_BOTTOM).max(0.);
+        mount.frame.setFrame(NSRect::new(NSPoint::new(size.width - DRAWER_RIGHT - DRAWER_WIDTH, DRAWER_BOTTOM), NSSize::new(DRAWER_WIDTH, height)));
+        mount.frame.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin | NSAutoresizingMaskOptions::ViewHeightSizable);
+        parent.addSubview(&mount.frame);
+    }
+
+    /// Over the whole video, under an open panel.
+    pub fn place_overlay(mount: &Mount) {
+        let Some(parent) = player() else { return };
+        let bounds = parent.bounds();
+        mount.frame.setFrame(bounds);
+        mount.frame.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+        if let Some(inner) = mount.frame.subviews().firstObject() {
+            inner.setFrame(NSRect::new(NSPoint::new(0., 0.), bounds.size));
+        }
+        let panel = super::MOUNTED.with_borrow(|m| m.panel.as_ref().map(|p| p.frame.clone()));
+        match panel {
+            Some(panel) => parent.addSubview_positioned_relativeTo(&mount.frame, NSWindowOrderingMode::Below, Some(&panel)),
+            None => parent.addSubview(&mount.frame),
+        }
+    }
+
+    pub fn remove(mount: &Mount) {
+        mount.frame.removeFromSuperview();
+    }
+}
+
+#[cfg(windows)]
+mod platform {
+    use std::rc::Rc;
+
+    use nsh_platform_windows::windows::Win32::Foundation::{HWND, POINT, RECT};
+    use nsh_platform_windows::windows::Win32::Graphics::Gdi::ClientToScreen;
+    use nsh_platform_windows::windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use nsh_platform_windows::windows::Win32::UI::WindowsAndMessaging::{
+        DestroyWindow, GWL_EXSTYLE, GWLP_HWNDPARENT, GetClientRect, GetWindowLongPtrW, HWND_TOP, MoveWindow, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    };
+
+    pub use nsh_platform_windows::{AppOptions, set_ui_sets};
+
+    /// Windows places the view's own window.
+    pub type Frame = ();
+
+    use super::{DRAWER_BOTTOM, DRAWER_RIGHT, DRAWER_TOP, DRAWER_WIDTH, Mount, View};
+    use crate::windows::{self, AppView};
+
+    fn player() -> Option<HWND> {
+        windows::hwnd_of(crate::player::KIND)
+    }
+
+    /// A panel is a child window of the player's; an overlay a borderless, see-through popup the
+    /// player's window owns (nsh composes transparency for top-level windows only), which takes
+    /// no input and never activates.
+    pub fn make(mut options: AppOptions, view: &View) -> Result<(Rc<AppView>, ()), String> {
+        let owner = player().ok_or("no player window")?;
+        if view.transparent {
+            options.skip_taskbar = true;
+            let app = AppView::new(None, options).map_err(|e| e.to_string())?;
+            let hwnd = app.hwnd();
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner.0 as isize);
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0) as isize);
+            }
+            Ok((app, ()))
+        } else {
+            Ok((AppView::new(Some(owner), options).map_err(|e| e.to_string())?, ()))
+        }
+    }
+
+    fn client(window: HWND) -> Option<(RECT, f64)> {
+        let mut rect = RECT::default();
+        unsafe { GetClientRect(window, &mut rect) }.ok()?;
+        Some((rect, f64::from(unsafe { GetDpiForWindow(window) }) / 96.0))
+    }
+
+    pub fn place_panel(mount: &Mount) {
+        let Some(owner) = player() else { return };
+        let Some((rect, scale)) = client(owner) else { return };
+        let px = |pt: f64| (pt * scale).round() as i32;
+        let x = rect.right - px(DRAWER_RIGHT + DRAWER_WIDTH);
+        let y = px(DRAWER_TOP);
+        let h = (rect.bottom - px(DRAWER_TOP + DRAWER_BOTTOM)).max(0);
+        unsafe {
+            let _ = MoveWindow(mount.app.hwnd(), x, y, px(DRAWER_WIDTH), h, true);
+            let _ = SetWindowPos(mount.app.hwnd(), Some(HWND_TOP), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+        }
+    }
+
+    pub fn place_overlay(mount: &Mount) {
+        let Some(owner) = player() else { return };
+        let Some((rect, _)) = client(owner) else { return };
+        let mut origin = POINT { x: 0, y: 0 };
+        if !unsafe { ClientToScreen(owner, &mut origin) }.as_bool() {
+            return;
+        }
+        let hwnd = mount.app.hwnd();
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, origin.x, origin.y, rect.right - rect.left, rect.bottom - rect.top, SWP_NOACTIVATE);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    pub fn remove(mount: &Mount) {
+        let _ = unsafe { DestroyWindow(mount.app.hwnd()) };
+    }
+}

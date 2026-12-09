@@ -1,0 +1,407 @@
+//! Loading plugins, running their engines and calling their extension points.
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use nsh_core::JsonValue;
+use nsh_core::MountBatch;
+use nsh_core::access::Capabilities;
+use nsh_core::element::EngineContext;
+use nsh_engine::{AppError, Bundle, Engine, EngineConfig, HostChannel, Limits, MountSink};
+use serde_json::Map;
+
+use crate::api::{Chapter, CommandSpec, Enrichment, Event, MediaInfo, PlayerState, Program, SettingValues, SinkFile};
+use crate::bridge::{Bridge, Outgoing, Provides, Shared, ToPlugin};
+use crate::filter::{YuvFrame, clip, crop, paste};
+use crate::host_module::{Bound, offer, withdraw};
+use crate::manifest::{Manifest, Surface};
+
+/// Messages an engine's inbox holds before it refuses more.
+pub const DEFAULT_QUEUE: usize = 256;
+
+/// The limits of each plugin VM unless the host sets others.
+pub fn default_limits() -> Limits {
+    Limits {
+        memory_bytes: 64 << 20,
+        load_budget: Duration::from_secs(5),
+        call_budget: Duration::from_millis(500),
+        max_nodes: 20_000,
+        ..Limits::default()
+    }
+}
+
+type Bridges = Arc<Mutex<Vec<Arc<Bridge>>>>;
+
+/// A plugin read from its built directory: its manifest, bundles and settings.
+pub struct Plugin {
+    pub manifest: Manifest,
+    dir: PathBuf,
+    data_dir: Option<PathBuf>,
+    shared: Arc<Shared>,
+    bridges: Bridges,
+    out_tx: Sender<Outgoing>,
+    out_rx: Mutex<Receiver<Outgoing>>,
+    errors: Arc<Mutex<Vec<String>>>,
+    /// What the user allows this plugin at most; `None`: what it declares.
+    pub granted: Option<Capabilities>,
+    pub limits: Limits,
+    /// How many messages each engine's inbox holds.
+    pub queue: usize,
+}
+
+impl Plugin {
+    /// Reads `dir/plugin.json` and the bundles `marin-plugin build` wrote next to it.
+    pub fn open(dir: &Path) -> Result<Plugin, String> {
+        let manifest = Manifest::read(&dir.join("plugin.json"))?;
+        let (out_tx, out_rx) = channel();
+        let shared = Arc::new(Shared::default());
+        *shared.settings.lock().unwrap() = crate::settings::resolve(&manifest.settings, &Map::new());
+        Ok(Plugin {
+            manifest,
+            dir: dir.to_path_buf(),
+            data_dir: None,
+            shared,
+            bridges: Arc::default(),
+            out_tx,
+            out_rx: Mutex::new(out_rx),
+            errors: Arc::default(),
+            granted: None,
+            limits: default_limits(),
+            queue: DEFAULT_QUEUE,
+        })
+    }
+
+    /// Verifies the package `bytes` against `trust`, unpacks it under `dir/<id>/<sha256>` and opens
+    /// it. Its capabilities are the ones the signed header declares.
+    pub fn open_package(bytes: &[u8], trust: &nsh_package::TrustStore, dir: &Path) -> Result<Plugin, String> {
+        let package = trust.verify(bytes, nsh_engine::BYTECODE_VERSION).map_err(|e| e.to_string())?;
+        if let Some(path) = package.assets.iter().map(|(path, _)| path).find(|p| p.contains(['/', '\\']) || p.starts_with('.')) {
+            return Err(format!("package asset `{path}` is not a plain file name"));
+        }
+        let root = dir.join(&package.app.id).join(&package.sha256);
+        let unpacked = (|| {
+            std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+            for (path, data) in &package.assets {
+                std::fs::write(root.join(path), data).map_err(|e| format!("{path}: {e}"))?;
+            }
+            std::fs::write(root.join(Surface::Main.file_name()), &package.source).map_err(|e| e.to_string())?;
+            let plugin = Plugin::open(&root)?;
+            if plugin.manifest.id != package.app.id {
+                return Err(format!("plugin.json names {}, the package {}", plugin.manifest.id, package.app.id));
+            }
+            Ok(plugin)
+        })();
+        let mut plugin = unpacked.inspect_err(|_| {
+            let _ = std::fs::remove_dir_all(&root);
+            let _ = std::fs::remove_dir(dir.join(&package.app.id));
+        })?;
+        plugin.manifest.capabilities = match package.capabilities {
+            Some(c) => crate::manifest::Capabilities::from_nsh(&c)?,
+            None => Default::default(),
+        };
+        Ok(plugin)
+    }
+
+    /// Keeps the plugin's data in `dir`: the settings the user saved (`settings.json`, the host's)
+    /// and the plugin's own storage (`data/`). Without one, both live in memory.
+    pub fn set_data_dir(&mut self, dir: PathBuf) {
+        let saved = crate::settings::load(&dir);
+        *self.shared.settings.lock().unwrap() = crate::settings::resolve(&self.manifest.settings, &saved);
+        self.data_dir = Some(dir);
+    }
+
+    /// The directory nsh keeps the plugin's own storage in.
+    pub fn storage_dir(&self) -> Option<PathBuf> {
+        self.data_dir.as_ref().map(|d| d.join("data"))
+    }
+
+    /// The bundle of `surface` with the plugin's declared capabilities and the user's grant.
+    pub fn bundle(&self, surface: &Surface) -> Result<Bundle, String> {
+        if !self.manifest.has(surface) {
+            return Err(format!("{} has no {surface:?}", self.manifest.id));
+        }
+        let path = self.dir.join(surface.file_name());
+        let code = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let capabilities = self.manifest.capabilities.to_nsh().to_string();
+        let mut bundle = Bundle::source(code).with_capabilities_json(Some(&capabilities))?.with_app_id(Some(&self.manifest.id));
+        bundle.policy.granted = self.granted.clone();
+        Ok(bundle)
+    }
+
+    fn register(&self, token: Option<String>) -> (Arc<Bridge>, Registration) {
+        let bridge = Bridge::new(self.manifest.id.clone(), self.shared.clone(), self.out_tx.clone(), self.queue);
+        self.bridges.lock().unwrap().push(bridge.clone());
+        if let Some(token) = &token {
+            offer(token.clone(), bridge.clone());
+        }
+        let registration = Registration { bridges: Arc::downgrade(&self.bridges), bridge: bridge.clone(), token };
+        (bridge, registration)
+    }
+
+    /// Starts the plugin's logic (`main`) on an engine with no window. Dropping what it returns
+    /// stops the engine and its VM.
+    pub fn start_headless(&self) -> Result<Headless, String> {
+        let bundle = self.bundle(&Surface::Main)?;
+        let (bridge, registration) = self.register(None);
+        let config = EngineConfig {
+            ui_sets: crate::ui_sets(),
+            limits: self.limits,
+            network: Some(nsh_engine::net::network()),
+            context: EngineContext::default().with(Bound(bridge)),
+            data_dir: self.storage_dir(),
+            ..EngineConfig::new(bundle)
+        };
+        let sink = Sink { plugin: self.manifest.id.clone(), errors: self.errors.clone() };
+        let engine = Engine::start(config, || nsh_core::ApproxTextEngine, sink).map_err(|e| e.to_string())?;
+        Ok(Headless { engine, _registration: registration })
+    }
+
+    /// What the shell needs to mount the panel or overlay `surface` in an nsh `AppView`. The view's
+    /// code binds to the plugin with `Marin.attach(host.params.marin)`; dropping the `View`
+    /// unbinds it.
+    pub fn open_view(&self, surface: Surface) -> Result<View, String> {
+        let (kind, id) = match &surface {
+            Surface::Panel(id) => ("panel", id.clone()),
+            Surface::Overlay(id) => ("overlay", id.clone()),
+            Surface::Main => return Err("main is not a view".into()),
+        };
+        let bundle = self.bundle(&surface)?;
+        let token = format!("{}#{kind}.{id}#{:032x}", self.manifest.id, unique());
+        let (_, registration) = self.register(Some(token.clone()));
+        let host = HostChannel::new();
+        let mut params = Map::new();
+        params.insert("marin".into(), JsonValue::String(token));
+        params.insert("kind".into(), JsonValue::String(kind.into()));
+        params.insert("view".into(), JsonValue::String(id));
+        host.set_params(params);
+        Ok(View {
+            transparent: matches!(surface, Surface::Overlay(_)),
+            surface,
+            host,
+            bundle,
+            limits: self.limits,
+            data_dir: self.storage_dir(),
+            _registration: registration,
+        })
+    }
+
+    /// Updates what `Marin.player()` returns and emits `player`.
+    pub fn set_player(&self, state: PlayerState) {
+        *self.shared.player.lock().unwrap() = state.clone();
+        self.emit(Event::Player(state));
+    }
+
+    /// Updates what `Marin.program()` returns and emits `program`.
+    pub fn set_program(&self, program: Option<Program>) {
+        *self.shared.program.lock().unwrap() = program.clone();
+        self.emit(Event::Program(program));
+    }
+
+    /// Queues `event` for every engine listening to it. Never blocks: a full inbox drops it
+    /// (`dropped`), and a newer state event replaces a queued one.
+    pub fn emit(&self, event: Event) {
+        for bridge in self.bridges.lock().unwrap().iter() {
+            if bridge.listens(event.name()) {
+                bridge.inbox.push(ToPlugin::Event(event.clone()));
+            }
+        }
+    }
+
+    /// Events and calls refused because an inbox was full.
+    pub fn dropped(&self) -> u64 {
+        self.bridges.lock().unwrap().iter().map(|b| b.inbox.dropped()).sum()
+    }
+
+    /// The settings the plugin gets: what the user saved over the manifest's defaults.
+    pub fn settings(&self) -> Map<String, JsonValue> {
+        self.shared.settings.lock().unwrap().clone()
+    }
+
+    /// Saves the user's `values` (each checked against the manifest) and hands them to the plugin's
+    /// engines with a `settings` event.
+    pub fn set_settings(&self, values: Map<String, JsonValue>) -> Result<(), Vec<String>> {
+        crate::settings::validate(&self.manifest.settings, &values)?;
+        if let Some(dir) = &self.data_dir {
+            crate::settings::save(dir, &values).map_err(|e| vec![e])?;
+        }
+        let resolved = crate::settings::resolve(&self.manifest.settings, &values);
+        *self.shared.settings.lock().unwrap() = resolved.clone();
+        self.emit(Event::Settings(SettingValues(resolved)));
+        Ok(())
+    }
+
+    /// The commands the plugin's engines registered, for the palette and the keymap.
+    pub fn commands(&self) -> Vec<CommandSpec> {
+        self.bridges.lock().unwrap().iter().flat_map(|b| b.commands.lock().unwrap().clone()).collect()
+    }
+
+    /// Runs command `id` (the user picked it or pressed its shortcut).
+    pub fn run_command(&self, id: &str) -> Result<(), String> {
+        let bridge = self
+            .bridges
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|b| b.commands.lock().unwrap().iter().any(|c| c.id == id))
+            .cloned()
+            .ok_or_else(|| format!("{} has no command {id}", self.manifest.id))?;
+        if bridge.inbox.push(ToPlugin::Command { id: id.to_owned() }) { Ok(()) } else { Err("the plugin is busy".into()) }
+    }
+
+    /// The extension points the plugin's engines provide.
+    pub fn provides(&self) -> Provides {
+        let mut all = Provides::default();
+        for b in self.bridges.lock().unwrap().iter() {
+            let p = b.provides.lock().unwrap();
+            all.enricher |= p.enricher;
+            all.chapters |= p.chapters;
+            all.sink |= p.sink;
+            all.region = all.region.or(p.region);
+        }
+        all
+    }
+
+    fn provider(&self, what: &str, pick: impl Fn(&Provides) -> bool) -> Result<Arc<Bridge>, String> {
+        self.bridges
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|b| pick(&b.provides.lock().unwrap()))
+            .cloned()
+            .ok_or_else(|| format!("{} provides no {what}", self.manifest.id))
+    }
+
+    fn call<T>(&self, bridge: &Bridge, make: impl FnOnce(crate::bridge::Reply<T>) -> ToPlugin, timeout: Duration) -> Result<T, String> {
+        let (reply, rx) = std::sync::mpsc::channel();
+        if !bridge.inbox.push(make(reply)) {
+            return Err("the plugin is busy".into());
+        }
+        wait(rx, timeout)
+    }
+
+    /// Asks the plugin's enricher about `program`. Blocks up to `timeout`: call it off the
+    /// player thread.
+    pub fn enrich(&self, program: &Program, timeout: Duration) -> Result<Option<Enrichment>, String> {
+        let bridge = self.provider("enricher", |p| p.enricher)?;
+        self.call(&bridge, |reply| ToPlugin::Enrich { program: program.clone(), reply }, timeout)
+    }
+
+    /// Asks the plugin's chapter provider for chapters of `media`. Blocks up to `timeout`.
+    pub fn chapters(&self, media: &MediaInfo, timeout: Duration) -> Result<Vec<Chapter>, String> {
+        let bridge = self.provider("chapter provider", |p| p.chapters)?;
+        self.call(&bridge, |reply| ToPlugin::Chapters { media: media.clone(), reply }, timeout)
+    }
+
+    /// Hands `file` to the plugin's sink and waits until it settles. Blocks up to `timeout`.
+    pub fn sink(&self, file: SinkFile, timeout: Duration) -> Result<(), String> {
+        let bridge = self.provider("sink", |p| p.sink)?;
+        self.call(&bridge, |reply| ToPlugin::Sink { file, reply }, timeout)
+    }
+
+    /// Runs the plugin's region processor on its region of `frame`. `Ok(false)`: it has none, or
+    /// its region is outside the frame. On an error or a timeout the frame is left as it was.
+    pub fn process_region(&self, frame: &mut YuvFrame<'_>, timeout: Duration) -> Result<bool, String> {
+        let Ok(bridge) = self.provider("region processor", |p| p.region.is_some()) else { return Ok(false) };
+        let Some(region) = bridge.provides.lock().unwrap().region else { return Ok(false) };
+        let Some(region) = clip(region, frame.width, frame.height) else { return Ok(false) };
+        let data = crop(frame, region);
+        let (width, height) = (region.width, region.height);
+        let out = self.call(&bridge, |reply| ToPlugin::Region { data, width, height, reply }, timeout)?;
+        paste(frame, region, &out)?;
+        Ok(true)
+    }
+
+    /// What the plugin asked of the player since the last call.
+    pub fn take_outgoing(&self) -> Vec<Outgoing> {
+        self.out_rx.lock().unwrap().try_iter().collect()
+    }
+
+    /// Errors its engines reported.
+    pub fn errors(&self) -> Vec<String> {
+        self.errors.lock().unwrap().clone()
+    }
+}
+
+/// A running headless engine; dropping it stops the engine and unbinds it from the plugin.
+pub struct Headless {
+    engine: Engine,
+    _registration: Registration,
+}
+
+impl Headless {
+    pub fn engine(&self) -> &Engine {
+        &self.engine
+    }
+}
+
+/// A panel or overlay for the shell to mount: the `AppOptions` fields it sets and the bundle it
+/// loads. Load `bundle` again (`Plugin::bundle(view.surface)`) to reload; the token in `host`
+/// stays valid until the `View` is dropped.
+pub struct View {
+    pub surface: Surface,
+    /// `AppOptions::host`: carries `{ marin, kind, view }` in its params.
+    pub host: HostChannel,
+    pub bundle: Bundle,
+    /// `AppOptions::transparent`: true for an overlay.
+    pub transparent: bool,
+    /// `AppOptions::limits`.
+    pub limits: Limits,
+    /// `AppOptions::data_dir`.
+    pub data_dir: Option<PathBuf>,
+    _registration: Registration,
+}
+
+struct Registration {
+    bridges: Weak<Mutex<Vec<Arc<Bridge>>>>,
+    bridge: Arc<Bridge>,
+    token: Option<String>,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        if let Some(token) = &self.token {
+            withdraw(token);
+        }
+        if let Some(bridges) = self.bridges.upgrade() {
+            bridges.lock().unwrap().retain(|b| !Arc::ptr_eq(b, &self.bridge));
+        }
+        if !self.bridge.commands.lock().unwrap().is_empty() {
+            self.bridge.send_out(|plugin| Outgoing::Commands { plugin });
+        }
+    }
+}
+
+fn wait<T>(rx: std::sync::mpsc::Receiver<Result<T, String>>, timeout: Duration) -> Result<T, String> {
+    use std::sync::mpsc::RecvTimeoutError;
+    match rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Disconnected) => Err("the plugin dropped the call".into()),
+        Err(RecvTimeoutError::Timeout) => Err(format!("the plugin did not answer within {timeout:?}")),
+    }
+}
+
+fn unique() -> u128 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+    let a = h.finish();
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(a);
+    (u128::from(a) << 64) | u128::from(h.finish())
+}
+
+struct Sink {
+    plugin: String,
+    errors: Arc<Mutex<Vec<String>>>,
+}
+
+impl MountSink for Sink {
+    fn submit(&self, _batch: MountBatch) {}
+
+    fn report(&self, error: &AppError) {
+        log::warn!("plugin {}: {error}", self.plugin);
+        self.errors.lock().unwrap().push(error.to_string());
+    }
+}

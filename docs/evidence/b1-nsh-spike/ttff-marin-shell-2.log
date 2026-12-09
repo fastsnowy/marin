@@ -1,0 +1,13 @@
+resize: 0x0 pt scale=1 drawable=1x1 drawn=false
+resize: 1200x800 pt scale=1 drawable=1200x800 drawn=false
+resize: 1280x720 pt scale=1 drawable=1280x720 drawn=false
+resize: 1280x720 pt scale=2 drawable=2560x1440 drawn=false
+startup: opened 85 ms bytes=32768
+startup: first_video_packet 145 ms pts=129003
+startup: first_keyframe 145 ms pts=129003
+startup: first_audio 146 ms pts=127083
+startup: first_decoded 148 ms 
+startup: first_deinterlaced 150 ms pts=129003
+startup: audio_device 153 ms 
+startup: first_shown 168 ms pts=129003
+startup: clock_started 174 ms pts=127083

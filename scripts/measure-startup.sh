@@ -9,7 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 url="$1"; runs="$2"; out="$3"; shift 3
 mkdir -p "$out"
-cargo build -q --release -p marin-app
+cargo build -q --release -p marin-shell
 bin=target/release/marin
 . scripts/drive.sh
 

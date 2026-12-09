@@ -1,0 +1,169 @@
+//! The channel between the player and one engine of a plugin.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde_json::Map;
+use tokio::sync::Notify;
+
+use crate::api::{
+    Chapter, CommandSpec, Enrichment, Event, FilterSpec, MediaInfo, NotifyLevel, PlayerState, Program, Region, SinkFile,
+};
+
+pub(crate) type Reply<T> = std::sync::mpsc::Sender<Result<T, String>>;
+
+/// What the player sends a plugin's engine.
+pub(crate) enum ToPlugin {
+    Event(Event),
+    Command { id: String },
+    Enrich { program: Program, reply: Reply<Option<Enrichment>> },
+    Chapters { media: MediaInfo, reply: Reply<Vec<Chapter>> },
+    Sink { file: SinkFile, reply: Reply<()> },
+    Region { data: Vec<u8>, width: u32, height: u32, reply: Reply<Vec<u8>> },
+}
+
+/// What a plugin asks of the player.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outgoing {
+    /// Show a notice over the player.
+    Notify { plugin: String, text: String, level: NotifyLevel },
+    /// The plugin's commands changed: bind their shortcuts again (`Plugin::commands`).
+    Commands { plugin: String },
+    /// Replace the plugin's native filters with these.
+    Filters { plugin: String, filters: Vec<FilterSpec> },
+}
+
+/// The extension points an engine provides.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Provides {
+    pub enricher: bool,
+    pub chapters: bool,
+    pub sink: bool,
+    /// The region a JS frame processor works on.
+    pub region: Option<Region>,
+}
+
+/// An engine's queue: bounded, never blocking the sender, and keeping only the newest of each
+/// state event.
+pub(crate) struct Inbox {
+    queue: Mutex<VecDeque<ToPlugin>>,
+    ready: Notify,
+    capacity: usize,
+    dropped: AtomicU64,
+}
+
+impl Inbox {
+    pub(crate) fn new(capacity: usize) -> Inbox {
+        Inbox { queue: Mutex::default(), ready: Notify::new(), capacity, dropped: AtomicU64::new(0) }
+    }
+
+    /// Queues `message`. A state event replaces the queued one of its name and is always taken
+    /// (at most one per name is queued); anything else is refused by a full queue (a call's reply
+    /// is dropped, so its caller hears at once).
+    pub(crate) fn push(&self, message: ToPlugin) -> bool {
+        let mut queue = self.queue.lock().unwrap();
+        let state = matches!(&message, ToPlugin::Event(e) if e.coalesces());
+        if let ToPlugin::Event(event) = &message
+            && state
+        {
+            let name = event.name();
+            queue.retain(|m| !matches!(m, ToPlugin::Event(e) if e.name() == name));
+        }
+        let held = queue.iter().filter(|m| !matches!(m, ToPlugin::Event(e) if e.coalesces())).count();
+        if !state && held >= self.capacity {
+            drop(queue);
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        queue.push_back(message);
+        drop(queue);
+        self.ready.notify_one();
+        true
+    }
+
+    /// Puts back a message taken by a pump that is giving way to a newer one.
+    pub(crate) fn unshift(&self, message: ToPlugin) {
+        self.queue.lock().unwrap().push_front(message);
+        self.ready.notify_one();
+    }
+
+    pub(crate) async fn next(&self) -> ToPlugin {
+        loop {
+            if let Some(message) = self.queue.lock().unwrap().pop_front() {
+                return message;
+            }
+            self.ready.notified().await;
+        }
+    }
+
+    pub(crate) fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+/// State every engine of a plugin reads.
+#[derive(Default)]
+pub struct Shared {
+    pub player: Mutex<PlayerState>,
+    pub program: Mutex<Option<Program>>,
+    pub settings: Mutex<Map<String, serde_json::Value>>,
+}
+
+/// One engine's end: its inbox, what it registered, and the plugin's shared state.
+pub struct Bridge {
+    pub plugin_id: String,
+    pub shared: Arc<Shared>,
+    pub(crate) inbox: Inbox,
+    /// Bumped each time a VM binds to the bridge (a view's reload), retiring the old VM's pump.
+    pub(crate) generation: AtomicU64,
+    pub(crate) provides: Mutex<Provides>,
+    pub(crate) commands: Mutex<Vec<CommandSpec>>,
+    /// Listeners per event name: events nobody listens to are not queued.
+    pub(crate) listening: Mutex<HashMap<String, usize>>,
+    out: std::sync::mpsc::Sender<Outgoing>,
+}
+
+impl Bridge {
+    pub(crate) fn new(
+        plugin_id: String,
+        shared: Arc<Shared>,
+        out: std::sync::mpsc::Sender<Outgoing>,
+        capacity: usize,
+    ) -> Arc<Self> {
+        Arc::new(Bridge {
+            plugin_id,
+            shared,
+            inbox: Inbox::new(capacity),
+            generation: AtomicU64::new(0),
+            provides: Mutex::default(),
+            commands: Mutex::default(),
+            listening: Mutex::default(),
+            out,
+        })
+    }
+
+    pub(crate) fn send_out(&self, make: impl FnOnce(String) -> Outgoing) {
+        let _ = self.out.send(make(self.plugin_id.clone()));
+    }
+
+    pub(crate) fn listens(&self, event: &str) -> bool {
+        self.listening.lock().unwrap().get(event).is_some_and(|n| *n > 0)
+    }
+
+    pub(crate) fn unlisten(&self, event: &str) {
+        if let Some(n) = self.listening.lock().unwrap().get_mut(event) {
+            *n = n.saturating_sub(1);
+        }
+    }
+
+    /// Forgets what the previous VM registered.
+    pub(crate) fn reset(&self) {
+        *self.provides.lock().unwrap() = Provides::default();
+        self.listening.lock().unwrap().clear();
+        let had_commands = !std::mem::take(&mut *self.commands.lock().unwrap()).is_empty();
+        if had_commands {
+            self.send_out(|plugin| Outgoing::Commands { plugin });
+        }
+    }
+}

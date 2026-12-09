@@ -1,0 +1,35 @@
+open: file fixtures/tracks.ts
+startup: opened 1 ms bytes=32768
+window: always_on_top=false
+tune: fixtures/tracks.ts opened in 61 ms
+startup: first_video_packet 62 ms pts=129003
+startup: first_keyframe 62 ms pts=129003
+startup: first_audio 63 ms pts=127083
+startup: first_decoded 66 ms 
+startup: first_deinterlaced 67 ms pts=129003
+startup: audio_device 68 ms 
+startup: first_shown 69 ms pts=129003
+frame: first shown 113 ms after launch
+startup: clock_started 78 ms pts=127083
+resize: 0x0 pt scale=1 drawable=1x1 drawn=true
+startup: first_due 135 ms pts=130505 clock=130985
+resize: 0x0 pt scale=2 drawable=1x1 drawn=true
+resize: 1120x630 pt scale=2 drawable=2240x1260 drawn=true
+t=   1.0s pts=2.301 clock=2.319 epoch=0 av_ms=-4.7 av_min=-5.3 av_max=-3.6 shown=52 dropped=0 dropped_total=0 decoded=61 decode_ms=2.18 convert_ms=0.00 upload_ms=2.37 vq=8 aq_ms=1120 out_latency_ms=13.7
+t=   2.0s pts=3.319 clock=3.335 epoch=0 av_ms=-3.6 av_min=-4.5 av_max=-2.5 shown=61 dropped=0 dropped_total=0 decoded=61 decode_ms=3.65 convert_ms=0.00 upload_ms=2.25 vq=8 aq_ms=1173 out_latency_ms=13.7
+key: Capture
+capture: shown pts=384258 read_before=1605632
+t=   3.0s pts=4.336 clock=4.352 epoch=0 av_ms=-2.7 av_min=-3.4 av_max=-1.5 shown=61 dropped=0 dropped_total=0 decoded=61 decode_ms=1.56 convert_ms=0.00 upload_ms=1.25 vq=8 aq_ms=1120 out_latency_ms=13.7
+capture: session frames=143 first=264138 last=477351 selected=80 pts=384258
+resize: 0x0 pt scale=1 drawable=1x1 drawn=true
+resize: 0x0 pt scale=2 drawable=1x1 drawn=true
+resize: 1120x493 pt scale=2 drawable=2240x986 drawn=true
+capture: caption drawn 1753x986 "一行目は白 / 二行目は黄色"
+t=   4.1s pts=5.354 clock=5.368 epoch=0 av_ms=-1.8 av_min=-2.4 av_max=-0.4 shown=61 dropped=0 dropped_total=0 decoded=61 decode_ms=1.12 convert_ms=0.00 upload_ms=1.01 vq=8 aq_ms=1162 out_latency_ms=13.7
+capture: saved path=target/check-shell-capture/out-caption/tracks/tracks_20261209_170737_4269.png pts=384258
+capture: saved path=target/check-shell-capture/out-caption/tracks/tracks_20261209_170737_4269_sub.png pts=384258
+capture: copied to clipboard
+t=   5.1s pts=6.338 clock=6.369 epoch=0 av_ms=-7.6 av_min=-17.5 av_max=-0.2 shown=59 dropped=0 dropped_total=0 decoded=59 decode_ms=1.27 convert_ms=0.00 upload_ms=1.02 vq=8 aq_ms=1130 out_latency_ms=13.7
+resize: 1120x493 pt scale=1 drawable=1120x493 drawn=true
+capture: closed
+# caption: PASS itxt_caption(clean,captioned)=None,True changed_px=17454 overlay_drawn=1 files=tracks_20261209_170737_4269.png,tracks_20261209_170737_4269_sub.png

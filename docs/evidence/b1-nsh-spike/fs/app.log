@@ -1,0 +1,28 @@
+resize: 0x0 pt scale=1 drawable=1x1 drawn=false
+resize: 1200x800 pt scale=1 drawable=1200x800 drawn=false
+resize: 1280x720 pt scale=1 drawable=1280x720 drawn=false
+resize: 1280x720 pt scale=2 drawable=2560x1440 drawn=false
+startup: opened 184 ms bytes=32768
+startup: first_video_packet 300 ms pts=129003
+startup: first_keyframe 300 ms pts=129003
+startup: first_audio 301 ms pts=127083
+startup: audio_device 310 ms 
+startup: first_decoded 314 ms 
+startup: first_deinterlaced 316 ms pts=129003
+startup: first_shown 323 ms pts=129003
+startup: clock_started 331 ms pts=127083
+startup: first_due 390 ms pts=130505 clock=131133
+t=   1.0s pts=2.368 clock=2.375 epoch=0 av_ms=-6.5 av_min=-7.0 av_max=-5.6 shown=56 dropped=0 dropped_total=0 decoded=65 decode_ms=2.94 convert_ms=0.00 upload_ms=1.02 vq=8 aq_ms=1173 out_latency_ms=13.7
+t=   2.0s pts=3.385 clock=3.391 epoch=0 av_ms=-5.5 av_min=-6.1 av_max=-4.6 shown=61 dropped=0 dropped_total=0 decoded=61 decode_ms=1.34 convert_ms=0.00 upload_ms=0.90 vq=8 aq_ms=1226 out_latency_ms=13.7
+resize: 1280x752 pt scale=2 drawable=2560x1504 drawn=true
+resize: 1710x1073 pt scale=2 drawable=3420x2146 drawn=true
+t=   3.0s pts=4.403 clock=4.407 epoch=0 av_ms=-4.4 av_min=-5.0 av_max=-3.0 shown=59 dropped=2 dropped_total=2 decoded=61 decode_ms=0.84 convert_ms=0.00 upload_ms=1.52 vq=8 aq_ms=1162 out_latency_ms=13.7
+t=   4.0s pts=5.387 clock=5.408 epoch=0 av_ms=-13.1 av_min=-20.3 av_max=-2.8 shown=59 dropped=0 dropped_total=2 decoded=59 decode_ms=1.82 convert_ms=0.00 upload_ms=1.04 vq=8 aq_ms=1130 out_latency_ms=13.7
+t=   5.1s pts=6.405 clock=6.424 epoch=0 av_ms=-19.1 av_min=-19.7 av_max=-18.1 shown=61 dropped=0 dropped_total=2 decoded=61 decode_ms=0.83 convert_ms=0.00 upload_ms=0.77 vq=8 aq_ms=1173 out_latency_ms=13.7
+t=   6.1s pts=7.423 clock=7.441 epoch=0 av_ms=-18.1 av_min=-18.7 av_max=-17.2 shown=61 dropped=0 dropped_total=2 decoded=61 decode_ms=0.89 convert_ms=0.00 upload_ms=0.77 vq=8 aq_ms=1120 out_latency_ms=13.7
+resize: 1710x1041 pt scale=2 drawable=3420x2082 drawn=true
+resize: 1280x720 pt scale=2 drawable=2560x1440 drawn=true
+t=   7.1s pts=8.440 clock=8.458 epoch=0 av_ms=-19.2 av_min=-117.1 av_max=-16.3 shown=47 dropped=14 dropped_total=16 decoded=61 decode_ms=0.76 convert_ms=0.00 upload_ms=5.90 vq=8 aq_ms=1173 out_latency_ms=13.7
+t=   8.1s pts=9.441 clock=9.465 epoch=0 av_ms=-16.0 av_min=-16.6 av_max=-14.9 shown=60 dropped=0 dropped_total=16 decoded=60 decode_ms=0.70 convert_ms=0.00 upload_ms=8.12 vq=8 aq_ms=1120 out_latency_ms=13.7
+t=   9.1s pts=10.442 clock=10.466 epoch=0 av_ms=-14.9 av_min=-15.5 av_max=-14.0 shown=60 dropped=0 dropped_total=16 decoded=60 decode_ms=0.80 convert_ms=0.00 upload_ms=8.74 vq=8 aq_ms=1184 out_latency_ms=13.7
+t=  10.1s pts=11.460 clock=11.474 epoch=0 av_ms=-13.9 av_min=-14.5 av_max=-12.6 shown=60 dropped=1 dropped_total=17 decoded=61 decode_ms=1.31 convert_ms=0.00 upload_ms=6.24 vq=8 aq_ms=1141 out_latency_ms=13.7

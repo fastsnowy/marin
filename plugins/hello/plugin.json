@@ -1,0 +1,15 @@
+{
+  "id": "dev.marin.hello",
+  "name": "Hello",
+  "version": "0.2.0",
+  "api": 1,
+  "description": "@marin/host のすべての拡張点を使うサンプル。",
+  "main": "main.ts",
+  "panels": [{ "id": "main", "title": "Hello", "entry": "Panel.tsx" }],
+  "overlays": [{ "id": "title", "title": "番組名", "entry": "Overlay.tsx" }],
+  "capabilities": {},
+  "settings": [
+    { "key": "greeting", "type": "string", "label": "あいさつ", "default": "こんにちは" },
+    { "key": "invert_logo", "type": "boolean", "label": "左上を反転する", "default": false }
+  ]
+}

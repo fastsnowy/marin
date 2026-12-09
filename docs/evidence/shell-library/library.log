@@ -1,0 +1,319 @@
+open: file fixtures/sample.ts
+startup: opened 1 ms bytes=32768
+window: always_on_top=false
+tune: fixtures/sample.ts opened in 70 ms
+startup: first_video_packet 71 ms pts=129003
+startup: first_keyframe 71 ms pts=129003
+startup: first_audio 72 ms pts=127083
+startup: first_decoded 76 ms 
+startup: first_deinterlaced 78 ms pts=129003
+startup: audio_device 84 ms 
+startup: first_shown 90 ms pts=129003
+frame: first shown 155 ms after launch
+startup: clock_started 95 ms pts=127083
+startup: first_due 156 ms pts=130505 clock=131330
+resize: 0x0 pt scale=1 drawable=1x1 drawn=true
+resize: 0x0 pt scale=2 drawable=1x1 drawn=true
+resize: 1120x630 pt scale=2 drawable=2240x1260 drawn=true
+t=   1.0s pts=2.284 clock=2.304 epoch=0 av_ms=-9.6 av_min=-10.2 av_max=-8.4 shown=51 dropped=0 dropped_total=0 decoded=60 decode_ms=2.75 convert_ms=0.00 upload_ms=1.80 vq=8 aq_ms=1141 out_latency_ms=13.7
+t=   2.0s pts=3.302 clock=3.320 epoch=0 av_ms=-8.5 av_min=-9.3 av_max=-7.4 shown=60 dropped=1 dropped_total=1 decoded=61 decode_ms=2.87 convert_ms=0.00 upload_ms=7.53 vq=8 aq_ms=1184 out_latency_ms=13.7
+key: OpenLibrary
+library: open
+library: shown tab=Recordings query="" series=None groups=0 items=0
+library: captures=8
+library: EPGStation recordings=4
+library: shown tab=Recordings query="" series=None groups=1 items=4
+library: thumb ok=true ready=1
+library: thumb ok=true ready=2
+library: thumb ok=true ready=3
+library: thumb ok=true ready=4
+library: local recordings=306
+library: shown tab=Recordings query="" series=None groups=5 items=310
+library: thumb ok=true ready=5
+library: thumb ok=true ready=6
+library: thumb ok=true ready=7
+library: thumb ok=true ready=8
+library: thumb ok=true ready=9
+library: thumb ok=true ready=10
+library: thumb ok=true ready=11
+library: thumb ok=true ready=12
+library: thumb ok=true ready=13
+library: thumb ok=true ready=14
+library: thumb ok=true ready=15
+library: thumb ok=true ready=16
+t=   3.0s pts=4.303 clock=4.326 epoch=0 av_ms=-7.5 av_min=-8.1 av_max=-6.4 shown=59 dropped=1 dropped_total=2 decoded=60 decode_ms=4.96 convert_ms=0.00 upload_ms=7.43 vq=8 aq_ms=1141 out_latency_ms=13.7
+library: thumb ok=true ready=17
+library: thumb ok=true ready=18
+library: thumb ok=true ready=19
+library: thumb ok=true ready=20
+t=   4.0s pts=5.321 clock=5.341 epoch=0 av_ms=-6.6 av_min=-7.3 av_max=-5.3 shown=61 dropped=0 dropped_total=2 decoded=61 decode_ms=2.49 convert_ms=0.00 upload_ms=1.59 vq=8 aq_ms=1194 out_latency_ms=13.7
+t=   5.0s pts=6.322 clock=6.342 epoch=0 av_ms=-5.6 av_min=-6.3 av_max=-4.3 shown=60 dropped=0 dropped_total=2 decoded=60 decode_ms=2.96 convert_ms=0.00 upload_ms=1.84 vq=8 aq_ms=1152 out_latency_ms=13.7
+library: thumb ok=true ready=21
+library: thumb ok=true ready=22
+library: thumb ok=true ready=23
+library: thumb ok=true ready=24
+library: thumb ok=true ready=25
+library: thumb ok=true ready=26
+library: thumb ok=true ready=27
+library: thumb ok=true ready=28
+library: thumb ok=true ready=29
+t=   6.1s pts=7.339 clock=7.356 epoch=0 av_ms=-4.6 av_min=-5.3 av_max=-3.7 shown=59 dropped=2 dropped_total=4 decoded=61 decode_ms=1.56 convert_ms=0.00 upload_ms=3.35 vq=8 aq_ms=1098 out_latency_ms=13.7
+library: thumb ok=true ready=30
+library: thumb ok=true ready=31
+library: thumb ok=true ready=32
+library: thumb ok=true ready=33
+library: thumb ok=true ready=34
+library: thumb ok=true ready=35
+library: thumb ok=true ready=36
+library: thumb ok=true ready=37
+library: thumb ok=true ready=38
+library: thumb ok=true ready=39
+library: thumb ok=true ready=40
+library: thumb ok=true ready=41
+library: thumb ok=true ready=42
+library: thumb ok=true ready=43
+library: thumb ok=true ready=44
+library: thumb ok=true ready=45
+library: thumb ok=true ready=46
+library: thumb ok=true ready=47
+library: thumb ok=true ready=48
+library: thumb ok=true ready=49
+library: thumb ok=true ready=50
+library: thumb ok=true ready=51
+library: thumb ok=true ready=52
+library: thumb ok=true ready=53
+library: thumb ok=true ready=54
+library: thumb ok=true ready=55
+library: thumb ok=true ready=56
+library: thumb ok=true ready=57
+library: thumb ok=true ready=58
+library: thumb ok=true ready=59
+library: thumb ok=true ready=60
+library: thumb ok=true ready=61
+library: thumb ok=true ready=62
+library: thumb ok=true ready=63
+library: thumb ok=true ready=64
+library: thumb ok=true ready=65
+library: thumb ok=true ready=66
+library: thumb ok=true ready=67
+library: thumb ok=true ready=68
+library: thumb ok=true ready=69
+library: thumb ok=true ready=70
+library: thumb ok=true ready=71
+library: thumb ok=true ready=72
+library: thumb ok=true ready=73
+library: thumb ok=true ready=74
+library: thumb ok=true ready=75
+library: thumb ok=true ready=76
+library: thumb ok=true ready=77
+t=   7.1s pts=8.324 clock=8.357 epoch=0 av_ms=-14.5 av_min=-20.6 av_max=-3.0 shown=58 dropped=1 dropped_total=5 decoded=59 decode_ms=1.10 convert_ms=0.00 upload_ms=6.75 vq=8 aq_ms=1162 out_latency_ms=13.7
+library: thumb ok=true ready=78
+library: thumb ok=true ready=79
+library: thumb ok=true ready=80
+library: thumb ok=true ready=81
+library: thumb ok=true ready=82
+library: thumb ok=true ready=83
+library: thumb ok=true ready=84
+library: thumb ok=true ready=85
+library: thumb ok=true ready=86
+library: thumb ok=true ready=87
+library: thumb ok=true ready=88
+library: thumb ok=true ready=89
+library: thumb ok=true ready=90
+library: thumb ok=true ready=91
+library: thumb ok=true ready=92
+library: thumb ok=true ready=93
+library: thumb ok=true ready=94
+library: thumb ok=true ready=95
+library: thumb ok=true ready=96
+library: thumb ok=true ready=97
+library: thumb ok=true ready=98
+library: thumb ok=true ready=99
+library: thumb ok=true ready=100
+library: thumb ok=true ready=101
+library: thumb ok=true ready=102
+library: thumb ok=true ready=103
+library: thumb ok=true ready=104
+library: thumb ok=true ready=105
+library: thumb ok=true ready=106
+library: thumb ok=true ready=107
+library: thumb ok=true ready=108
+library: thumb ok=true ready=109
+library: thumb ok=true ready=110
+library: thumb ok=true ready=111
+library: thumb ok=true ready=112
+library: thumb ok=true ready=113
+library: thumb ok=true ready=114
+library: thumb ok=true ready=115
+library: thumb ok=true ready=116
+library: thumb ok=true ready=117
+library: thumb ok=true ready=118
+library: thumb ok=true ready=119
+library: thumb ok=true ready=120
+library: thumb ok=true ready=121
+library: thumb ok=true ready=122
+library: thumb ok=true ready=123
+library: thumb ok=true ready=124
+library: thumb ok=true ready=125
+t=   8.1s pts=9.325 clock=9.359 epoch=0 av_ms=-19.2 av_min=-19.8 av_max=-18.2 shown=59 dropped=1 dropped_total=6 decoded=60 decode_ms=0.82 convert_ms=0.00 upload_ms=3.02 vq=8 aq_ms=1120 out_latency_ms=13.7
+library: thumb ok=true ready=126
+library: thumb ok=true ready=127
+library: thumb ok=true ready=128
+library: thumb ok=true ready=129
+library: thumb ok=true ready=130
+library: thumb ok=true ready=131
+library: thumb ok=true ready=132
+library: thumb ok=true ready=133
+library: thumb ok=true ready=134
+library: thumb ok=true ready=135
+library: thumb ok=true ready=136
+library: thumb ok=true ready=137
+library: thumb ok=true ready=138
+library: thumb ok=true ready=139
+library: thumb ok=true ready=140
+library: thumb ok=true ready=141
+library: thumb ok=true ready=142
+library: thumb ok=true ready=143
+library: thumb ok=true ready=144
+library: thumb ok=true ready=145
+library: thumb ok=true ready=146
+library: thumb ok=true ready=147
+library: thumb ok=true ready=148
+library: thumb ok=true ready=149
+library: thumb ok=true ready=150
+library: thumb ok=true ready=151
+library: thumb ok=true ready=152
+library: thumb ok=true ready=153
+library: thumb ok=true ready=154
+library: thumb ok=true ready=155
+library: thumb ok=true ready=156
+library: thumb ok=true ready=157
+library: thumb ok=true ready=158
+library: thumb ok=true ready=159
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+t=   9.1s pts=10.326 clock=10.359 epoch=0 av_ms=-18.4 av_min=-18.9 av_max=-17.1 shown=60 dropped=0 dropped_total=6 decoded=60 decode_ms=0.79 convert_ms=0.00 upload_ms=0.81 vq=8 aq_ms=1056 out_latency_ms=13.7
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+t=  10.1s pts=11.343 clock=11.363 epoch=0 av_ms=-17.1 av_min=-18.0 av_max=-16.0 shown=61 dropped=0 dropped_total=6 decoded=58 decode_ms=1.61 convert_ms=0.00 upload_ms=1.00 vq=5 aq_ms=53 out_latency_ms=13.7
+t=  11.1s pts=11.427 clock=11.439 epoch=0 av_ms=-15.7 av_min=-16.9 av_max=-12.0 shown=5 dropped=0 dropped_total=6 decoded=0 decode_ms=0.00 convert_ms=0.00 upload_ms=1.39 vq=0 aq_ms=0 out_latency_ms=13.7
+t=  12.1s pts=11.427 clock=11.439 epoch=0 av_ms=NaN av_min=NaN av_max=NaN shown=0 dropped=0 dropped_total=6 decoded=0 decode_ms=0.00 convert_ms=0.00 upload_ms=NaN vq=0 aq_ms=0 out_latency_ms=13.7
+t=  13.1s pts=11.427 clock=11.439 epoch=0 av_ms=NaN av_min=NaN av_max=NaN shown=0 dropped=0 dropped_total=6 decoded=0 decode_ms=0.00 convert_ms=0.00 upload_ms=NaN vq=0 aq_ms=0 out_latency_ms=13.7
+library: shown tab=Recordings query="ドラマ" series=None groups=1 items=2
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+t=  14.1s pts=11.427 clock=11.439 epoch=0 av_ms=NaN av_min=NaN av_max=NaN shown=0 dropped=0 dropped_total=6 decoded=0 decode_ms=0.00 convert_ms=0.00 upload_ms=NaN vq=0 aq_ms=0 out_latency_ms=13.7
+t=  15.1s pts=11.427 clock=11.439 epoch=0 av_ms=NaN av_min=NaN av_max=NaN shown=0 dropped=0 dropped_total=6 decoded=0 decode_ms=0.00 convert_ms=0.00 upload_ms=NaN vq=0 aq_ms=0 out_latency_ms=13.7
+library: play Local ドラマB 第2話
+open: file /var/folders/8y/hq1l1f2s2j12xqylxypx5dxr0000gn/T/marin-library.7MRd8Cvu1C/rec/ドラマB/2025-11-12 2100 ドラマB 第2話.ts
+startup: opened 1 ms bytes=32768
+tune: /var/folders/8y/hq1l1f2s2j12xqylxypx5dxr0000gn/T/marin-library.7MRd8Cvu1C/rec/ドラマB/2025-11-12 2100 ドラマB 第2話.ts opened in 5 ms
+startup: first_video_packet 5 ms pts=129003
+startup: first_keyframe 5 ms pts=129003
+startup: first_audio 6 ms pts=127083
+startup: audio_device 7 ms 
+startup: first_decoded 9 ms 
+startup: first_deinterlaced 10 ms pts=129003
+startup: first_shown 23 ms pts=129003
+startup: clock_started 28 ms pts=127083
+startup: first_due 90 ms pts=130505 clock=131420
+t=  16.1s pts=1.650 clock=1.663 epoch=0 av_ms=-9.9 av_min=-10.2 av_max=-9.2 shown=13 dropped=0 dropped_total=6 decoded=0 decode_ms=0.00 convert_ms=0.00 upload_ms=1.51 vq=8 aq_ms=1141 out_latency_ms=13.7
+t=  17.1s pts=2.668 clock=2.680 epoch=0 av_ms=-9.3 av_min=-9.9 av_max=-8.2 shown=61 dropped=0 dropped_total=6 decoded=61 decode_ms=2.44 convert_ms=0.00 upload_ms=1.52 vq=8 aq_ms=1184 out_latency_ms=13.7
+t=  18.1s pts=3.686 clock=3.696 epoch=0 av_ms=-8.3 av_min=-8.9 av_max=-7.1 shown=61 dropped=0 dropped_total=6 decoded=61 decode_ms=2.80 convert_ms=0.00 upload_ms=1.54 vq=8 aq_ms=1130 out_latency_ms=13.7
+t=  19.1s pts=4.687 clock=4.696 epoch=0 av_ms=-7.3 av_min=-7.9 av_max=-6.8 shown=60 dropped=0 dropped_total=6 decoded=60 decode_ms=1.91 convert_ms=0.00 upload_ms=1.41 vq=8 aq_ms=1194 out_latency_ms=13.7
+key: OpenLibrary
+t=  20.1s pts=5.671 clock=5.698 epoch=0 av_ms=-6.3 av_min=-6.9 av_max=-5.0 shown=59 dropped=0 dropped_total=6 decoded=60 decode_ms=2.03 convert_ms=0.00 upload_ms=3.29 vq=8 aq_ms=1152 out_latency_ms=13.7
+library: shown tab=Recordings query="" series=None groups=5 items=310
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+library: thumb ok=true ready=160
+t=  21.1s pts=6.672 clock=6.699 epoch=0 av_ms=-5.1 av_min=-5.8 av_max=-4.1 shown=60 dropped=0 dropped_total=6 decoded=60 decode_ms=1.51 convert_ms=0.00 upload_ms=9.18 vq=8 aq_ms=1120 out_latency_ms=13.7
+library: source filter EpgStation
+library: shown tab=Recordings query="" series=None groups=1 items=4
+t=  22.1s pts=7.690 clock=7.715 epoch=0 av_ms=-4.1 av_min=-4.8 av_max=-3.1 shown=59 dropped=2 dropped_total=8 decoded=61 decode_ms=2.23 convert_ms=0.00 upload_ms=9.83 vq=8 aq_ms=1162 out_latency_ms=13.7
+t=  23.1s pts=8.691 clock=8.716 epoch=0 av_ms=-3.1 av_min=-3.7 av_max=-2.0 shown=60 dropped=0 dropped_total=8 decoded=60 decode_ms=2.66 convert_ms=0.00 upload_ms=9.35 vq=8 aq_ms=1130 out_latency_ms=13.7
+library: play EpgStation リモート番組 #4
+open: recorded 4 http://127.0.0.1:40790/api/videos/4
+startup: opened 0 ms bytes=32768
+tune: http://127.0.0.1:40790/api/videos/4 opened in 5 ms
+startup: first_video_packet 5 ms pts=129003
+startup: first_keyframe 5 ms pts=129003
+startup: first_audio 6 ms pts=127083
+startup: audio_device 7 ms 
+startup: first_decoded 9 ms 
+startup: first_deinterlaced 10 ms pts=129003
+startup: first_shown 34 ms pts=129003
+startup: clock_started 39 ms pts=127083
+startup: first_due 101 ms pts=130505 clock=131393
+t=  24.2s pts=1.450 clock=1.463 epoch=0 av_ms=-8.6 av_min=-19.0 av_max=-1.4 shown=56 dropped=1 dropped_total=9 decoded=0 decode_ms=0.00 convert_ms=0.00 upload_ms=6.66 vq=8 aq_ms=1120 out_latency_ms=13.7
+t=  25.2s pts=2.468 clock=2.482 epoch=0 av_ms=-9.6 av_min=-10.1 av_max=-8.7 shown=61 dropped=0 dropped_total=9 decoded=61 decode_ms=3.20 convert_ms=0.00 upload_ms=1.97 vq=8 aq_ms=1173 out_latency_ms=13.7
+t=  26.2s pts=3.469 clock=3.490 epoch=0 av_ms=-8.5 av_min=-9.1 av_max=-7.4 shown=60 dropped=0 dropped_total=9 decoded=60 decode_ms=3.89 convert_ms=0.00 upload_ms=1.87 vq=8 aq_ms=1120 out_latency_ms=13.7
+t=  27.2s pts=4.486 clock=4.497 epoch=0 av_ms=-7.5 av_min=-8.1 av_max=-6.3 shown=61 dropped=0 dropped_total=9 decoded=61 decode_ms=2.85 convert_ms=0.00 upload_ms=1.46 vq=8 aq_ms=1184 out_latency_ms=13.7
+t=  28.2s pts=5.504 clock=5.513 epoch=0 av_ms=-6.5 av_min=-7.1 av_max=-5.6 shown=61 dropped=0 dropped_total=9 decoded=61 decode_ms=2.33 convert_ms=0.00 upload_ms=1.59 vq=8 aq_ms=1130 out_latency_ms=13.7
+key: OpenLibrary
+t=  29.2s pts=6.505 clock=6.514 epoch=0 av_ms=-5.5 av_min=-6.1 av_max=-4.3 shown=60 dropped=0 dropped_total=9 decoded=60 decode_ms=2.42 convert_ms=0.00 upload_ms=1.42 vq=8 aq_ms=1194 out_latency_ms=13.7
+library: tab Captures
+library: shown tab=Captures query="" series=None groups=2 items=8
+t=  30.2s pts=7.523 clock=7.530 epoch=0 av_ms=-4.4 av_min=-5.1 av_max=-3.1 shown=61 dropped=0 dropped_total=9 decoded=61 decode_ms=2.64 convert_ms=0.00 upload_ms=1.58 vq=8 aq_ms=1141 out_latency_ms=13.7
+t=  31.2s pts=8.524 clock=8.530 epoch=0 av_ms=-3.4 av_min=-4.0 av_max=-2.1 shown=60 dropped=0 dropped_total=9 decoded=60 decode_ms=2.93 convert_ms=0.00 upload_ms=1.52 vq=8 aq_ms=1205 out_latency_ms=13.7
+library: preview /var/folders/8y/hq1l1f2s2j12xqylxypx5dxr0000gn/T/marin-library.7MRd8Cvu1C/cap/未分類/frame_02.png
+t=  32.2s pts=9.525 clock=9.547 epoch=0 av_ms=-16.2 av_min=-19.6 av_max=-2.0 shown=60 dropped=0 dropped_total=9 decoded=60 decode_ms=1.94 convert_ms=0.00 upload_ms=2.10 vq=8 aq_ms=1152 out_latency_ms=13.7
+t=  33.3s pts=10.542 clock=10.563 epoch=0 av_ms=-18.0 av_min=-18.8 av_max=-16.9 shown=61 dropped=0 dropped_total=9 decoded=61 decode_ms=2.23 convert_ms=0.00 upload_ms=1.46 vq=8 aq_ms=853 out_latency_ms=13.7
+t=  34.3s pts=11.427 clock=11.439 epoch=0 av_ms=-17.0 av_min=-17.7 av_max=-12.0 shown=52 dropped=1 dropped_total=10 decoded=45 decode_ms=1.62 convert_ms=0.00 upload_ms=1.58 vq=0 aq_ms=0 out_latency_ms=13.7

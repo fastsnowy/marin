@@ -1,508 +1,686 @@
-# Writing marin plugins
+# Plugins: TSX on Native Shell's JS runtime
 
-A marin plugin is a folder holding a `manifest.json` and an ES module (TypeScript or JavaScript) whose default export is a class extending `Plugin` from `"marin"`.
-In `onload()` the plugin registers what it offers: commands, panels, overlays, frame processors, metadata enrichers, capture sinks, chapter providers and player event callbacks.
-marin runs each plugin in an isolated QuickJS runtime, so the same files run on macOS, Windows and Linux without native compilation.
+Status: API v1 fixed in P2a, 2026-12-09; the shell host landed in P2c. The packaged CLI and SDK
+(P2d) are not built yet.
+Code: `crates/marin-plugins`, `plugins/` (samples), `sdk/`. Evidence: `docs/plugins-next-evidence/`
+(the folder keeps its P1/P2 name).
 
-```text
-my-plugin/
-├── manifest.json
-├── main.ts            entry module ("main" in the manifest; default main.js)
-├── src/               more modules, imported by relative path
-└── settings.schema.json
-```
+Plugins are written in TSX and run on nsh 0.8.1's QuickJS runtime, with no other JS engine.
+They are not compatible with the earlier rquickjs plugin API (`manifest.json` and a `Plugin`
+class), which F2 removed together with its SDK and plugins. Those plugins (syobocal-enricher,
+lgd-delogo, eagle-sink) will be rebuilt on this API separately. The samples in `plugins/` are
+`hello`, `delogo` and a syobocal spike port.
 
-```ts
-import { Plugin } from "marin";
-import { summary } from "./src/summary";
+## Writing a plugin today
 
-export default class MyPlugin extends Plugin {
-  async onload() {
-    this.addCommand({
-      id: "copy-summary",
-      name: "Copy program summary",
-      hotkeys: ["mod+shift+c"],
-      callback: (ctx) => this.app.clipboard.writeText(summary(ctx)),
-    });
-    this.registerEvent("program-changed", (event) => {
-      if (event.program?.name) this.app.ui.notify(`Now airing: ${event.program.name}`);
-    });
-  }
-}
-```
-
-## Getting started
-
-`marin-plugin-sdk` on npm ships both the TypeScript SDK and the `marin-plugin` CLI (prebuilt for macOS `arm64`, Windows `x64` and Linux `x64`), so you can create, check and link plugins against a prebuilt marin app with Node.js (>= 22) alone — no marin source checkout or Rust toolchain needed.
+Until P2d packages the CLI, run it from the repo:
 
 ```sh
-npx marin-plugin-sdk init dev.example.my-plugin                # esbuild project (npm packages allowed)
-npx marin-plugin-sdk init dev.example.quick --template minimal # no build step
+# Declarations of nsh and @marin/host, and a tsconfig.base.json that resolves them
+cargo run -p marin-plugins --bin marin-plugin -- types sdk/generated
+# Type check (any TypeScript 5.x; plugins/tsconfig.json extends sdk/generated)
+npx -p typescript@5.9.3 tsc -p plugins
+# Bundle main.js, panel.<id>.js, overlay.<id>.js and plugin.json
+cargo run -p marin-plugins --bin marin-plugin -- build plugins/hello target/plugins/hello
+# Install the built folder (developer mode) and start marin
+cargo run --release -p marin-shell -- --install-plugin target/plugins/hello fixtures/sample.ts
 ```
 
-**esbuild template** (default, like obsidian-sample-plugin): `manifest.json` (with `"main": "main.js"`), `package.json`, `esbuild.config.mjs`, `tsconfig.json`, `src/main.ts`, `src/format.ts`.
-The SDK is installed as `marin` (`"marin": "npm:marin-plugin-sdk@^0.2.0"`), providing `"marin"` types and placing `marin-plugin` in `node_modules/.bin`.
+The layout of a plugin and a short example are in `sdk/README.md`.
 
-**minimal template**: `manifest.json` (with `"main": "main.ts"`), `main.ts` and `src/format.ts`, loaded by marin as they are.
+## Decisions at a glance
 
-Both templates include `AGENTS.md` and `.claude/skills/marin-plugin/SKILL.md`, which describe the plugin API to coding agents (source: [`sdk/agent/plugin-guide.md`](../sdk/agent/plugin-guide.md)).
+| Question | Decision |
+| --- | --- |
+| Manifest | `plugin.json` with `api: 1`, `main`, `panels[]`, `overlays[]`, required `capabilities` (`network`, `clipboard`, `files`), `settings[]`. Validated on load. |
+| Settings forms | A declarative schema in the manifest, rendered by marin's settings window (P2c). The host stores the values per plugin and delivers them. |
+| Events | Six typed events via `Marin.on` overloads, so `tsc` rejects unknown names and wrong payloads. Each engine has a bounded inbox. State events coalesce and are never dropped. Discrete events are dropped when the inbox is full. `emit` never blocks. |
+| Extension points | Commands with shortcuts, enricher, sink, chapter provider, notifications, native filters, region processor. Each has a host call path on `Plugin` and a test. |
+| Frames | Whole-frame work runs in native Rust filters that a plugin selects with `Marin.setFilters` (name, params, region). JS only gets regions of up to 512×512. marin ships `delogo`, which runs on the video thread under a per-frame deadline and on captures (P2b). |
+| Views | `Plugin::open_view` returns everything the shell needs for an `AppView`: host channel and params, bundle, transparency, limits, data dir. Lifecycle: open, reload and close. |
+| Limits | 64 MiB heap, 500 ms per call, 5 s to load and 20,000 nodes per VM. Measured cost: see Limits. |
+| Packaging | Signed `.nshpkg`. marin's offline root certifies author keys per id namespace. Users can also trust a third-party root on install. Unsigned folders load only in developer mode. P2d builds the `marin-plugin` CLI to this spec. |
 
-The local development loop (esbuild template):
+## Architecture
 
-```sh
-cd dev.example.my-plugin
-npm install
-npm run install-dev   # typechecks, builds main.js, validates and links the folder into marin
-npm run dev           # rebuilds main.js on every change
+```
+            marin (Rust)                                 one QuickJS VM per box below
+ ┌───────────────────────────────┐  Bridge + Inbox (per   ┌──────────────────────────────┐
+ │ marin_plugins::Plugin          │  engine): events,  ──▶ │ main.js        headless      │
+ │  manifest, settings,           │  commands, calls       │                Engine        │
+ │  capabilities, limits,         │ ◀── Outgoing: notify,  │ panel.<id>.js  AppView       │
+ │  shared player state           │  commands, filters     │ overlay.<id>.js AppView,     │
+ └───────────────────────────────┘                         │                transparent   │
+                                                           └──────────────────────────────┘
+                                   all import "@marin/host" (nsh #[module] Marin)
 ```
 
-marin watches its `plugins` folder: a newly linked or copied plugin shows up automatically without a manual reload; turn it on with its switch in **設定 → プラグイン**.
-For linked plugins, marin restarts that plugin whenever a loaded module changes on disk (such as `main.js` after `npm run dev` rebuilds it), and reloads all plugins when `manifest.json` changes.
+- **`@marin/host`.** An nsh UI set (`#[native_module("@marin/host")]`) with one `#[module]`, `Marin`.
+  It is served to every plugin engine next to `nsh_base::registry()` (`marin_plugins::ui_sets()`).
+  Its TypeScript declarations are generated from the Rust doc comments.
+- **Binding an engine to its plugin.** A headless engine gets its `Bridge` through
+  `EngineConfig::context`. A view gets a random token in its launch parameters and calls
+  `Marin.attach(host.params.marin)`. The token stays valid until the host drops the `View`, so a
+  reload can attach again.
+- **Per-engine JS state** lives in a thread-local, because each engine has its own thread:
+  listeners, commands and providers. `attach` resets it, so a reloaded VM never sees its
+  predecessor's callbacks.
+- `marin-plugins` must not depend on `marin-player-core`. With Cargo feature unification, that
+  dependency was what pulled the rquickjs host into its test binaries while that host existed. The
+  shell is what joins plugins to the player and the keymap.
 
-## Modules and npm packages
-
-- A plugin can import `"marin"` and relative paths inside its folder: `./src/util`, `../data.json`.
-  An import without an extension tries the path as given, then `.ts`, `.mts`, `.js`, `.mjs`, `.json`, then `/index.ts`, `/index.mts`, `/index.js`, `/index.mjs`.
-  A path that leaves the plugin folder, through `..` or a symbolic link, is refused.
-- `.ts` / `.mts` files have their types stripped at load by [Sucrase](https://github.com/alangpierce/sucrase), each file on its own: there is no type checking at load (run `tsc --noEmit`), decorators and value-holding `namespace` blocks are unsupported, and line numbers are kept so stack traces name the right `.ts` line.
-- `.json` files import as their parsed value (`import data from "./data.json"`).
-- Dynamic `import("./x.js")` works the same way.
-- Bare specifiers (`lodash`, `node:fs`) are refused at load with a hint: bundle npm packages into the entry file with esbuild and keep `marin` external, as the esbuild template does.
-- There is no Node.js API (`fs`, `path`, `process`, `Buffer`, `require`). npm packages that use only standard JavaScript and the web APIs below (such as `date-fns`, `zod`) work; ones that need Node built-ins do not.
-- Prepared module sources are cached by path, size and modification time, so restarting a plugin does not strip its TypeScript again.
-
-## `manifest.json`
-
-Unknown keys anywhere in the manifest are rejected at load.
+## Manifest (`plugin.json`)
 
 ```json
 {
-  "id": "dev.example.toolkit",
-  "name": "Example Toolkit",
-  "version": "0.1.0",
-  "minAppVersion": "0.1.0",
-  "description": "Optional summary.",
-  "author": "Author Name",
-  "authorUrl": "https://example.com",
-  "license": "MIT",
-  "homepage": "https://example.com",
-  "repository": "https://github.com/owner/repo",
+  "id": "dev.marin.hello",
+  "name": "Hello",
+  "version": "0.2.0",
+  "api": 1,
+  "description": "…",
   "main": "main.ts",
-  "settingsSchema": "settings.schema.json",
-  "permissions": {
-    "hosts": ["api.example.com", "localhost:41595"],
-    "ipc": ["discord-ipc"],
-    "storage": true,
-    "capture": false,
-    "program": true,
+  "panels": [{ "id": "main", "title": "Hello", "entry": "Panel.tsx" }],
+  "overlays": [{ "id": "title", "title": "番組名", "entry": "Overlay.tsx" }],
+  "capabilities": {
+    "network": { "hosts": ["api.example.com"] },
     "clipboard": true,
-    "notify": true,
-    "export": false,
-    "control": false
-  }
+    "files": { "read": ["${dataDir}"], "write": [] }
+  },
+  "settings": [{ "key": "greeting", "type": "string", "label": "あいさつ", "default": "こんにちは" }]
 }
 ```
 
-- `id`: 1-64 of `[a-z0-9._-]`, starting with `[a-z0-9]`, no `..`. It names the plugin's data folder.
-- `version` and `minAppVersion` are semver; a plugin that needs a newer marin does not load.
-- `main` defaults to `main.js` and must stay inside the folder.
-- `settingsSchema` is a path to a JSON file in the folder or an inline JSON Schema object (see [Settings](#settings)).
-
-### Permissions
-
-All permissions default to off. Each `marin.*` call and `fetch` checks them when called and throws `permission denied: ...` naming the missing one.
-
-| Key | Type | Grants |
-| --- | --- | --- |
-| `hosts` | `string[]` | `fetch` and `marin.ws` to these hosts. Patterns: `example.com`, `example.com:8080`, `*.example.com` (subdomains only), `[::1]:8080`, or `*`. |
-| `ipc` | `string[]` | `marin.ipc` local sockets and pipes. Patterns: 1-64 of `[a-z0-9._-]` with an optional trailing `*` (`"discord-ipc"`, `"discord-ipc-*"`, `"*"`). |
-| `storage` | `bool` | `marin.storage.*`. (`loadData` / `saveData` need no permission.) |
-| `capture` | `bool` | Required to register a sink (`addSink` throws without it). |
-| `program` | `bool` | Required to register an enricher. Program info, the guide (`marin.guide`), enrichment, captions and source paths in contexts, captures, media info and events; without it they arrive blanked. |
-| `clipboard` | `bool` | `marin.clipboard.writeText`. |
-| `notify` | `bool` | `marin.ui.notify`. |
-| `export` | `bool` | `marin.ui.saveFile`. |
-| `control` | `bool` | `marin.player.*`. |
-
-marin shows the requested permissions before installing a plugin. What a plugin registers is only known once it runs.
-
-## The `Plugin` class and lifecycle
-
-```ts
-import { Plugin } from "marin";
-
-interface Settings { greeting?: string }
-
-export default class MyPlugin extends Plugin<Settings> {
-  async onload() {}                       // register here
-  onSettingsChange(settings: Settings) {} // after the user saves settings
-  onunload() {}                           // before the instance retires
-}
-```
-
-- marin parses manifests without running any plugin code. A newly installed plugin is off; turning it on (the switch in 設定 → プラグイン, remembered across launches) constructs the class, sets `this.settings` to the saved settings (`{}` if none) and awaits `onload()`. Enabled plugins start when marin launches.
-- `this.app` is marin's host API (the same object as the global `marin`); `this.manifest` is `{ id, name, version }`.
-- Every `add*` call returns `{ id, unregister() }`. Registrations can be added and removed at any time (from a timer, an event, a command); marin's menus, settings and shortcuts follow.
-- `register(cleanup)`, `registerInterval(setInterval(...))` and `registerEvent(...)` are undone automatically on unload, after `onunload()`.
-- `loadData()` returns what `saveData(data)` saved last (the plugin's `data.json`, up to 4 MiB, written atomically), or `null`.
-- A settings change calls `onSettingsChange(settings)` on the running instance (it is not restarted).
-- Unload happens when the plugin is turned off, reloaded, uninstalled or marin quits; `onunload()` gets 500 ms.
-- A failed `onload()` (an exception, a timeout) leaves the plugin stopped with nothing registered; its log says why.
-- An uncaught exception or timeout in a call, or running out of memory, fails that call and drops the instance. An enabled plugin restarts (on its next call, or after 1 s / 5 s / 30 s); after 3 crashes within a minute it stays stopped until it is turned off and on again.
-
-## Registrations
-
-| Method | Called as | Time limit |
-| --- | --- | --- |
-| `addProcessor({ id, name, format, process })` | `process(frame, ctx)` on each capture | 2 s |
-| `addEnricher({ id, name, enrich })` | `enrich(program, ctx)` before a capture is named | 2 s |
-| `addSink({ id, name, send })` | `send(capture, ctx)` after a capture is saved | 30 s |
-| `addOverlay({ id, name, render })` | `render(ctx)` about once a second | 2 s |
-| `addPanel({ id, name, render, onAction? })` | `render(ctx)` about once a second; `onAction(actionId, payload, ctx)` | 2 s / 30 s |
-| `addCommand({ id, name, hotkeys?, callback })` | `callback(ctx)` when the user runs it | 30 s |
-| `addChapterProvider({ id, name, provide })` | `provide(media, ctx)` when a recording opens | 30 s |
-| `registerEvent(type, callback)` | `callback(event, ctx)` for each player event of `type` | 30 s |
-
-Every spec takes an `id` (1-64 of `[a-z0-9._-]`, unique per kind within the plugin), a `name` shown in marin and an optional `description`.
-Registering an id twice throws. Handlers may be `async` except processors.
-marin refers to an extension as `plugin-id/extension-id`, for example in its saved pipeline and shortcuts.
-
-Commands are available while their plugin runs. Processors, enrichers, sinks, overlays, panels and chapter providers are also switched on one by one in marin, and processors, enrichers, sinks and chapter providers run in the order the user sets.
-
-Contexts: every handler gets `{ extensionId, plugin: { id, name, version }, app: { version, platform, pid } }`.
-`PlayerContext` (overlays, panels, commands, events) adds `{ program, nextProgram, enrichment, playback, captionText, chapters }`.
-`playback` is `{ mode, paused, positionMs, durationMs, serviceItemId, recording, source }`; `source` is the file path or Mirakurun stream URL playing (the same string as `MediaInfo.source` and `CaptureMeta.source`), `null` while idle and without `permissions.program`.
-
-### Processors
-
-```ts
-this.addProcessor({
-  id: "luma-clamp",
-  name: "Clamp black level",
-  format: "yuv420p",
-  process(frame) {
-    const y = frame.planes[0].data;
-    for (let i = 0; i < y.length; i++) if (y[i] < 16) y[i] = 16;
-  },
-});
-```
-
-- `format` is `"yuv420p"` (runs on the decoded frame before RGB conversion) or `"rgb8"` (runs on the packed RGB image).
-- `frame` is `{ width, height, format, planes: [{ data: Uint8Array, stride }] }`: `yuv420p` has 3 planes (Y full size, U and V at half width and height), `rgb8` one packed plane.
-- Edit `planes[i].data` in place and return nothing, or return a frame with the same `width`, `height` and `format`.
-- `ctx.program` is the `ProgramInfo` with `permissions.program`, otherwise `null`.
-- Processors must be synchronous and have no side effects: `fetch`, timers, `marin.storage`, `loadData`/`saveData` and every other side-effect API throw while one runs (`console` and pure helpers work). A promise that does not settle right away fails the call.
-- QuickJS is an interpreter: touching a small region (as `lgd-delogo` does) is quick, looping over every pixel of a 1920x1080 RGB frame takes about 270 ms on Apple Silicon (`crates/marin-plugin-host/examples/measure.rs`).
-
-### Enrichers
-
-```ts
-this.addEnricher({
-  id: "parser",
-  name: "Work and episode",
-  enrich: async (program) => (program.name ? { work: "灯台守のマリン", episode: "7", subtitle: "霧の夜に", tags: ["アニメ"], extra: {} } : null),
-});
-```
-
-- Requires `permissions.program`.
-- `program` is `ProgramInfo` (`name`, `service`, `broadcastTime`, `description`, `extended`, `genres`, `startAt`, `durationMs`, `serviceId`, `networkId`, `eventId`, `channelType`).
-- Several enrichers merge in the configured order: for `work`, `episode`, `subtitle` and each `extra` key the first non-empty string wins; `tags` are unioned in order of first appearance.
-
-### Sinks
-
-```ts
-this.addSink({
-  id: "webhook",
-  name: "Send to webhook",
-  send: async (capture) => {
-    const res = await fetch("http://localhost:8080/captures", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ path: capture.path, mime: capture.mime, work: capture.meta.work }),
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  },
-});
-```
-
-- Requires `permissions.capture`.
-- `capture` is `{ path, mime, data: Uint8Array, meta: CaptureMeta }`.
-- Without `permissions.program`, `meta.work`, `episode`, `subtitle`, `tags`, `extra`, `program`, `service` and `source` are blanked.
-
-### Overlays
-
-```ts
-this.addOverlay({
-  id: "badge",
-  name: "Program badge",
-  render: (ctx) => (ctx.program?.name ? [{ corner: "top-right", text: ctx.program.name, subtext: ctx.playback.mode, accentRgba: 0x3db2ffff }] : []),
-});
-```
-
-`corner` is `"top-left"`, `"top-right"`, `"bottom-left"` or `"bottom-right"`; `accentRgba` is an optional `0xRRGGBBAA` integer.
-
-### Panels
-
-```ts
-let count = 0;
-this.addPanel({
-  id: "counter",
-  name: "Counter",
-  render: (ctx) => ({
-    title: ctx.program?.name ?? "Counter",
-    badges: [{ text: ctx.playback.mode.toUpperCase() }],
-    progress: { value: 0.5, label: "50%" },
-    rows: [{ label: "Clicks", value: String(count) }],
-    inputs: [{ id: "q", label: "Note", actionId: "set-note", submitLabel: "Save" }],
-    items: [{ title: "Reset to 0", action: { id: "reset", payload: { value: 0 } } }],
-    actions: [{ id: "inc", label: "Increment", primary: true }],
-    links: [{ label: "Documentation", url: "https://example.com" }],
-    body: ctx.captionText,
-  }),
-  onAction: (actionId, payload) => {
-    if (actionId === "inc") count += 1;
-    if (actionId === "reset") count = (payload as { value: number }).value;
-  },
-});
-```
-
-- Submitting a `PanelInput` calls `onAction(input.actionId, { id: input.id, value }, ctx)`.
-- Clicking a `PanelAction` or a `PanelItem.action` calls `onAction(action.id, action.payload ?? null, ctx)`.
-- `PanelItem.secondaryAction` is a small button at the right end of the row (such as delete next to a memo); clicking it calls `onAction` with its own `id` and `payload` only.
-
-### Commands
-
-```ts
-this.addCommand({
-  id: "copy-title",
-  name: "Copy title",
-  hotkeys: ["mod+shift+c"],
-  callback: (ctx) => {
-    this.app.clipboard.writeText(ctx.program?.name ?? "");
-    this.app.ui.notify("Copied");
-  },
-});
-```
-
-Commands appear in the player's plugin menu, on the plugin's settings page and in the keyboard settings. `hotkeys` are default shortcuts (`mod` is ⌘ on macOS and Ctrl elsewhere); the user can change or remove them.
-
-### Chapter providers
-
-```ts
-this.addChapterProvider({
-  id: "intro",
-  name: "Intro",
-  provide: (media) =>
-    media.durationMs && media.durationMs >= 90_000
-      ? [{ startMs: 0, endMs: 90_000, kind: "main", title: "Intro" }, { startMs: 90_000, kind: "main", title: "Main" }]
-      : [],
-});
-```
-
-`kind` is `"main"`, `"commercial"` or `"marker"`. The answers of all enabled chapter providers are merged and sorted by `startMs`.
-
-### Player events
-
-```ts
-this.registerEvent("capture-saved", (event) => {
-  marin.log("info", "saved capture:", event.path);
-});
-```
-
-| `event.type` | Event fields | Without `program` |
-| --- | --- | --- |
-| `"program-changed"` | `program: ProgramInfo \| null` | `program` becomes `null` |
-| `"enrichment-changed"` | `enrichment: Enrichment` | fields become empty |
-| `"playback-changed"` | `playback: PlaybackState` | `playback.source` becomes `null` |
-| `"recording-started"` | `path: string` | unchanged |
-| `"recording-finished"` | `path: string, durationMs: number \| null` | unchanged |
-| `"capture-saved"` | `path: string, meta: CaptureMeta` | `meta` program fields blanked |
-| `"caption"` | `text: string, pts90k: number \| null` (the 90 kHz PTS of the audio heard while the caption showed) | `text` becomes `""` |
-| `"chapter-changed"` | `chapter: ChapterInfo \| null` | unchanged |
-
-Events are delivered in order on one worker. For periodic work use `this.registerInterval(setInterval(...))`.
-
-## Timers, `fetch` and the event loop
-
-A plugin instance keeps running between calls.
-Its timers and requests run on an event loop: while a call waits on a promise, marin runs the instance's due timers and finished requests until the promise settles; between calls, one host thread wakes the instance when a timer is due or a request finishes.
-
-- `setTimeout`, `setInterval`, `clearTimeout`, `clearInterval` and `queueMicrotask` behave as in browsers. An exception in a timer callback is logged, not thrown.
-- `fetch(input, init)` returns a `Response` (`status`, `ok`, `headers`, `url`, `text()`, `json()`, `arrayBuffer()`, `bytes()`, `clone()`); `Headers`, `Request`, `Response.json()` and `AbortController` / `AbortSignal` (`AbortSignal.timeout(ms)`) are available.
-  - Only `http://` and `https://`, and only hosts in `permissions.hosts`; redirects are not followed; the `Host` header cannot be set; response bodies are read in full, up to 16 MiB; non-2xx statuses resolve normally.
-  - `init.timeoutMs` bounds the whole request (default 10 s, at most 60 s). Requests run on host I/O threads, several at a time.
-- A call's promise that nothing pending can settle (no timer, no request) fails at once with "the returned promise never settled". One that is still waiting when the call's time limit passes fails as a timeout, which restarts the instance.
-- Code between awaits runs under the same time limit; a loop that never yields is stopped there.
-
-Add `"types": ["marin/globals"]` to a tsconfig that compiles without DOM or Node types to get these globals' types (the esbuild template does).
-
-## Host API (`this.app` / `marin`)
-
-### Metadata and logging
-
-| API | Description |
-| --- | --- |
-| `marin.apiVersion` | `2`. |
-| `marin.app` | Frozen `{ version, platform, pid }` (`platform`: `"macos"`, `"windows"`, `"linux"`, ...). |
-| `marin.plugin` | Frozen `{ id, name, version }`. |
-| `marin.log(level, ...args)` | Appends to the plugin's log (200 entries, 4096 bytes per line) and stderr. `level` is `"debug"`, `"info"`, `"warn"` or `"error"`. `console.*` writes there too. |
-
-An error thrown by a `marin.*` helper names the plugin line that called it, such as `boom (at src/util.ts:42:7)`.
-
-### Hashing (`marin.crypto`)
-
-Pure, available everywhere (processors included), no permission. Strings are hashed as UTF-8.
-
-| API | Returns |
-| --- | --- |
-| `marin.crypto.sha256(input)` | The 32-byte digest as a `Uint8Array`. |
-| `marin.crypto.sha256Hex(input)` | 64 lowercase hex digits. |
-| `marin.crypto.sha256Base64(input)` | Padded standard base64. |
-
-### Storage (`marin.storage`)
-
-Requires `permissions.storage`. Stored under `<data dir>/<plugin id>/storage/`. Keys are 1-128 of `[A-Za-z0-9._-]` not starting with `.`; values are at most 1 MiB, written atomically.
-
-`get(key): Uint8Array | null`, `getText(key)`, `getJson<T>(key)`, `set(key, value)`, `setJson(key, value)`, `delete(key): boolean`, `list(prefix?): string[]` (sorted), `clear(): number`.
-
-For one JSON document per plugin, `this.loadData()` / `this.saveData()` need no permission.
-
-### WebSocket (`marin.ws`)
-
-Requires a matching pattern in `permissions.hosts`. `ws://` and `wss://` (rustls). Up to 8 connections per instance, 4 MiB per message. Synchronous and polled:
-
-`connect(url, { headers?, timeoutMs? }?): number`, `send(handle, data)` (a string sends a text frame, bytes a binary frame), `recv(handle, timeoutMs = 0): WsMessage | null` (`{ type: "text", data }`, `{ type: "binary", data }` or `{ type: "close", code, reason }`), `close(handle): boolean`, `isOpen(handle): boolean`.
-
-### Local IPC (`marin.ipc`)
-
-Requires a matching pattern in `permissions.ipc`. Unix domain sockets on macOS/Linux, named pipes on Windows. Up to 8 connections per instance, 1 MiB per read. Synchronous and polled:
-
-`connect(target, { timeoutMs? }?): number`, `write(handle, data): number`, `read(handle, maxBytes = 65536, timeoutMs = 0): Uint8Array | null` (throws when the peer closes), `close(handle)`, `isOpen(handle)`.
-
-Targets resolve in order: `HostConfig::ipc_overrides[target]` (`marin-plugin run --ipc-override <target>=<path>`), the environment variable `MARIN_IPC_OVERRIDE_<TARGET>` (upper case, `-` and `.` as `_`), then built-ins: `"discord-ipc"` probes `discord-ipc-0` to `-9`, `"discord-ipc-N"` connects to that slot.
-
-### Program guide (`marin.guide`)
-
-Requires `permissions.program`. Reads marin's current EPG snapshot (`limit` defaults to 50, at most 1000).
-
-`services(): ServiceInfo[]`, `nowNext(): NowNext[]`, `programs(serviceId, { limit? }?): GuideEntry[]`, `search(query, { limit? }?): GuideEntry[]`.
-
-### UI, clipboard and player
-
-Effects are queued and carried out by the app on its main thread.
-
-- `marin.ui.notify(message, level = "info")` (`permissions.notify`; truncated at 1024 bytes).
-- `marin.ui.saveFile({ suggestedName, content, mime? })` (`permissions.export`; a plain file name of 1-255 characters; at most 16 MiB).
-- `marin.clipboard.writeText(text)` (`permissions.clipboard`; at most 1 MiB).
-- `marin.player` (`permissions.control`): `pause()`, `resume()`, `togglePause()`, `seekMs(ms)`, `seekRelativeMs(deltaMs)`, `nextChapter()`, `prevChapter()`, `nextChannel()`, `prevChannel()`, `tune(serviceId)`, `capture()`, `toggleRecording()`, `refreshChapters()`, `refreshEnrichment()`, `openUrl(url)` (`http://` / `https://` only).
-
-### Globals
-
-Everywhere, processors included: `console`, `TextEncoder` / `TextDecoder` (UTF-8), `atob` / `btoa`, `URL` / `URLSearchParams`, `structuredClone` (plain objects, arrays, `Date`, `RegExp`, `Map`, `Set`, `ArrayBuffer`, `DataView`, typed arrays, `Error`, cycles), `Event` / `EventTarget`, and outside processors the timer and `fetch` globals above.
-
-### Helpers from `"marin"`
-
-`createJsonCache<T>(prefix, ttlSeconds)` (TTL cache on `marin.storage`), `stripAribMarkers`, `foldFullwidth`, `extractSeriesTitle`, `extractEpisode`, `normalizeChannelName`, `formatJstDate(unixSecs, dayBoundaryHour?)`, `parseRfc3339Unix`, `normalizeHostPath`, `bytesToBase64` / `base64ToBytes`, `buildMultipartFormData(parts, boundary?)`, `encodeDiscordIpcFrame` / `decodeDiscordIpcFrame`, plus every type (`PlayerContext`, `ProgramInfo`, `PanelView`, `Frame`, `PluginEvent`, `PluginEventOf<K>`, the `*Spec` types, ...).
+`Manifest::parse` refuses unknown keys and reports every problem at once:
+
+- `id` is reverse-DNS: 3–64 of `a-z 0-9 . -`, with at least one dot.
+- `version` is `major.minor.patch[-pre]`.
+- `api` must equal `API_VERSION` (1).
+- The manifest has at least one entry.
+- View ids are 1–32 of `a-z 0-9 -` and unique per kind.
+- The settings schema is valid (see below).
+
+**Entries.** `main` is headless logic. `panels` and `overlays` are views, each a TSX file with an
+id and a title. The bundles are `main.js`, `panel.<id>.js` and `overlay.<id>.js`.
+
+**Capabilities** are required. `{}` reaches nothing beyond the plugin's own engines and data
+directory. P1 found that a missing key granted everything, so the key can't be left out now.
+The allowed keys are a subset of nsh's capability JSON:
+
+- `network`: nsh's own `network` object (`hosts`, or `http` rules with methods and schemes).
+- `clipboard`: a boolean.
+- `files`: becomes nsh's `fs`. Its roots are `read` and `write` lists such as `${dataDir}` or
+  `${home}/Pictures`.
+
+`Capabilities::to_nsh` builds the JSON that `Bundle::with_capabilities_json` and the signed
+package header use. Other nsh capabilities (process, webview, application, …) are refused. A
+request must pass both the declaration and the user's grant (`Plugin::granted`), and nsh checks
+every redirect hop.
 
 ## Settings
 
-Settings live in `<data dir>/<plugin id>/settings.json` as a JSON object and reach the plugin as `this.settings`.
-When they are saved (in marin, or with `marin-plugin validate --settings` / `run --settings`), marin validates them against `settingsSchema`:
+**Decision: a declarative schema that the host renders.** The alternative was a settings panel
+written by the plugin in TSX. Reasons for the schema:
 
-- Checked keywords: `type` (one type or an array of `"string"`, `"number"`, `"integer"`, `"boolean"`, `"array"`, `"object"`, `"null"`), `enum`, `minimum`, `maximum`, `minLength`, `maxLength`, `items`, `properties`, `required`, `additionalProperties: false`. An optional property set to `null` counts as unset.
-- The settings form in marin uses `title`, `description`, `default`, `format = "password"` (masked), `format = "textarea"`, `format = "file-base64"` (a file picker storing the file as Base64), `enum` with optional `enumNames`, arrays with `items`, and `minimum` / `maximum`.
+- Plugins without a view need settings too. syobocal-enricher, eagle-sink and lgd-delogo are
+  headless or filter-only, so a panel would mean UI written only for settings.
+- The form is drawn before any VM starts. A disabled plugin, or one that fails to load, can still
+  be configured.
+- Values are checked in Rust before the plugin sees them. A plugin can't save a value that breaks
+  its own schema.
+- marin's settings window keeps one look, one keyboard model and Japanese labels.
+- The host knows which fields are secrets and which are file paths. P2c can mask secrets and move
+  them into the OS keychain (deferred, below). A `file` field's path can go to a native filter
+  with no `files` capability in JS.
+- The three settings schemas of the earlier plugins carry over one to one, so their rebuilds
+  need no redesign.
 
-## Sandbox and limits
+A plugin that needs a richer UI (lists, previews) builds a panel and keeps that data in its own
+storage. The schema covers the configuration.
 
-- QuickJS heap: 256 MiB per instance; stack: 2 MiB.
-- Time limits: 2 s for processors, enrichers, overlay and panel renders; 30 s for `onload()`, sinks, commands, panel actions, events and chapter providers; 500 ms for `onunload()`; 2 s for timer callbacks and request callbacks run between calls.
-- Up to 256 pending host effects before further effect calls are refused until the app drains them.
-- No filesystem access (`marin.storage` and `loadData`/`saveData` are scoped to the plugin's data folder, `marin.ui.saveFile` hands the file to the app), no processes, environment variables, native code, raw TCP/UDP or Node.js APIs.
+**Schema.** `settings` is an ordered list of fields:
 
-## `marin-plugin` CLI
+| Field key | Meaning |
+| --- | --- |
+| `key` | 1–64 of `a-z 0-9 _`, unique. |
+| `type` | `string`, `secret`, `number`, `integer`, `boolean`, `select`, `file`. |
+| `label`, `description` | Shown in the form (Japanese). |
+| `default` | Checked against the field. Without one: `""`, `0` (or `min`), `false`, or the first option. |
+| `min`, `max` | `number` and `integer`. |
+| `multiline` | `string`: a text area. |
+| `options` | `select`: `[{ "value", "label" }]`, required. |
+| `extensions` | `file`: the extensions the picker offers. |
 
-Included in `marin-plugin-sdk`: run `npx marin-plugin <command>` inside a project with `"marin"` installed, `npx marin-plugin-sdk <command>` anywhere, or `cargo run -p marin-plugin-cli -- <command>` when working in the marin repository. Set `MARIN_PLUGIN_BINARY` to override the binary path on platforms without a prebuilt package.
+**Storage and delivery.**
 
-### `init`
+- The host calls `Plugin::set_data_dir(<marin data>/plugins/<id>)`.
+- Saved values go to `settings.json` there, which the host owns and writes atomically through a
+  temp file and a rename.
+- The plugin's own nsh storage goes to `data/`. `View::data_dir` and the headless engine's
+  `EngineConfig::data_dir` point there.
+- `Plugin::settings()` returns the saved values over the defaults. A saved value that no longer
+  fits its field, after a plugin update, falls back to the default. Keys the manifest no longer
+  has are dropped.
+- `Plugin::set_settings(values)` validates and returns every error. It saves, updates what
+  `Marin.settings()` returns, and emits the `settings` event.
+- In JS, `Marin.settings(): SettingValues` returns `Record<string, string | number | boolean>`;
+  `Marin.on("settings", …)` delivers changes.
 
-```sh
-npx marin-plugin-sdk init dev.example.my-plugin [--template esbuild|minimal] [--out <dir>]
-```
+## `@marin/host` API v1
 
-See [Getting started](#getting-started).
+| Function | Purpose |
+| --- | --- |
+| `attach(token)` | Binds a view to its plugin. A view calls it first. |
+| `id()`, `player()`, `program()`, `settings()` | Plugin id, `PlayerState`, the guide's `Program \| null`, `SettingValues`. |
+| `notify(text, level?: "info" \| "warn" \| "error")` | A notice over the player, cut at 512 characters. |
+| `registerCommand(spec: CommandSpec, run)` | `spec`: `{ id, label, shortcuts? }`. Shortcuts are in marin's keymap syntax (`secondary-shift-h`) and checked when registered. |
+| `on(event, listener) => () => void` | Typed events (below). |
+| `provideEnricher(program => Enrichment \| null \| Promise<…>)` | Programme metadata. |
+| `provideChapters(media => Chapter[] \| Promise<…>)` | Chapters for the timeline. |
+| `provideSink(file => void \| Promise<void>)` | A saved capture or recording. |
+| `setFilters(FilterSpec[])` | Native whole-frame filters. |
+| `provideRegionProcessor(region, (frame, w, h) => Uint8Array)` | JS on a region of at most 512×512. |
 
-### `validate`
+The data types are generated from `crates/marin-plugins/src/api.rs` into
+`sdk/generated/types/@marin/host.d.ts`: `PlayerState`, `Program`, `Enrichment`, `Chapter`,
+`MediaInfo`, `SinkFile`, `Recording`, `CaptureSaved`, `Tune`, `CommandSpec`, `FilterSpec` and
+`Region`. They follow the earlier SDK's shapes (`ProgramInfo`, `Enrichment`, `ChapterInfo`), so rebuilt
+plugins keep their logic. Values the plugin returns are converted with nsh's `JsObject` rules:
+a wrong shape is an error for that call, not a crash.
 
-Loads a plugin folder or `.zip` the way the app does, resolves its imports, starts it (running `onload()`), lists what it registered and checks the settings against `settingsSchema`:
+## Typed events and delivery
 
-```sh
-marin-plugin validate ./my-plugin
-marin-plugin validate ./my-plugin --settings '{"greeting":"Hi"}'
-marin-plugin validate ./my-plugin.zip --json
-```
+| Event | Payload | Kind |
+| --- | --- | --- |
+| `player` | `PlayerState` (mode, service, title, paused, positionMs, durationMs, recording) | state |
+| `program` | `Program \| null` | state |
+| `settings` | `SettingValues` | state |
+| `recording` | `{ state: "started" \| "stopped", path, durationMs? }` | discrete |
+| `captureSaved` | `{ path, mime, width, height, program? }` | discrete |
+| `tune` | `{ service, networkId?, serviceId? }` | discrete |
 
-### `run`
+**Typing.** `Marin.on` has one overload per event (`#[overload]` with string-literal types), so
+the declarations carry no catch-all `string` signature. `plugins/type-checks.ts` pins this
+with `@ts-expect-error` lines: an unknown event name, a wrong listener parameter, a missing field,
+a wrong notification level, a wrong enricher or chapter result, and a command without a label.
+`tsc -p plugins` fails if any of them stops being an error. In Rust, `Plugin::emit` takes
+the `Event` enum.
 
-Starts a plugin and runs one registered extension the way marin calls it, or delivers player events to its callbacks, then prints the result, the effects it queued, its logs and the time taken:
+**Delivery rules** (`bridge::Inbox`):
 
-```sh
-marin-plugin run ./my-plugin --list
-marin-plugin run ./my-plugin --ext copy-title --input '{"program":{"name":"A"}}'
-marin-plugin run ./my-plugin --ext now --action reset --payload '{"n":1}'
-marin-plugin run ./my-plugin --event '{"type":"program-changed","program":{"name":"A"}}' --event '{"type":"caption","text":"x"}'
-marin-plugin run ./my-plugin --ext later --wait 2000
-marin-plugin run ./plugins/lgd-delogo --format yuv420p --size 1920x1080
-```
+1. `emit` queues the event only for engines with a listener for that name, and never blocks. It
+   takes a mutex that the engine thread holds only for a pop.
+2. Each engine has one FIFO inbox (`Plugin::queue`, default 256) for events, commands and calls.
+   Messages run in order. Each listener call is its own `call_async` and is awaited, so it gets
+   its own JS turn and its own time budget.
+3. **State events coalesce.** A new `player`, `program` or `settings` event replaces the queued
+   one of the same name and moves to the back. State events don't count toward the capacity, so
+   the newest state always arrives, and at most three are ever queued.
+4. **Discrete events, commands and calls** are refused when the inbox already holds `queue` of
+   them. A refused event is counted (`Plugin::dropped()`). A refused call fails at once with "the
+   plugin is busy".
+5. If a listener runs past the call budget, only that call is cut off. The next message is
+   delivered. This is the P1 drop bug: with `post`, one cut-off turn dropped everything queued
+   behind it.
 
-Options: `--list`, `--ext <id>` (optional when the plugin registered one), `--settings`, `--input` (`ProgramInfo` for processors and enrichers, `CaptureMeta` for sinks, `PlayerContext` for overlays, panels, commands and events, `MediaInfo` for chapters), `--guide <GuideSnapshot>`, `--event` (repeatable; delivered in order to one live instance, stopping at the first failure), `--action` / `--payload` (panels), `--format` / `--size` (processors), `--capture <image>` (sinks), `--ipc-override <target>=<path>`, `--data-dir <dir>` (keep settings, storage and `data.json` across runs), `--wait <ms>` (keep timers and requests running before collecting results), `--dispose` (unload before collecting), `--json`.
+Tests:
 
-`<file|json>` arguments take JSON text, `@path` or the path of an existing file.
+- `a_slow_listener_gets_the_newest_state_and_discrete_events_in_order_up_to_the_queue` (a 2 ms
+  listener, 300 player and 300 recording events, `queue = 64`). It checks four things:
+  - the last state arrives;
+  - fewer than 300 player events run;
+  - recordings arrive in order;
+  - delivered plus dropped is exactly 300.
 
-### `pack`
+  When coalescing is turned off, the test fails (checked by mutation).
+- `a_call_past_its_budget_is_cut_off_and_the_plugin_goes_on`: the P1 drop bug.
 
-Validates a plugin folder and writes an installable `.zip` under `<plugin-id>/`.
-A project with a `package.json` is packed as released: `manifest.json`, the built entry file, the settings schema file, `LICENSE*` and `README*` (with a warning when a file under `src/` is newer than the build). Any other folder is packed whole, without hidden files and `node_modules`.
+## Extension points
 
-```sh
-marin-plugin pack ./my-plugin [--out ./dist/my-plugin.zip]
-```
+| Point | Plugin side | Host call path | Test (`tests/headless.rs`) |
+| --- | --- | --- | --- |
+| Commands and shortcuts | `registerCommand(spec, run)` | `Plugin::commands()` → keymap and palette. `Outgoing::Commands` means "bind again". `Plugin::run_command(id)` runs it on the engine that registered it. | `commands_register_with_their_shortcuts_and_run_by_id` |
+| Enricher | `provideEnricher` | `Plugin::enrich(&Program, timeout) -> Option<Enrichment>` | `the_enricher_gets_a_programme_and_returns_typed_metadata` |
+| Sink | `provideSink` | `Plugin::sink(SinkFile, timeout)` | `the_sink_gets_a_capture_with_its_bytes_and_a_recording_by_path` |
+| Chapter provider | `provideChapters` | `Plugin::chapters(&MediaInfo, timeout) -> Vec<Chapter>` | `the_chapter_provider_answers_for_a_file` |
+| Notifications | `notify(text, level)` | `Plugin::take_outgoing()` → `Outgoing::Notify` | `notifications_carry_their_level_and_are_cut_to_length` |
+| Native filters | `setFilters` | `Outgoing::Filters` → `FilterChain::set` | `a_plugin_selects_native_filters_and_processes_a_small_region_in_js` |
+| Region processor | `provideRegionProcessor` | `Plugin::process_region(&mut YuvFrame, timeout)` | same |
+| Events | `on(...)` | `Plugin::emit`, `set_player`, `set_program`, `set_settings` | `typed_events_reach_their_listeners`, `settings_are_validated_saved_per_plugin_and_delivered` |
 
-### `install-dev`
+How each extension point works:
 
-Validates a plugin and copies (or with `--link`, links) it into marin's plugins folder, replacing an installed plugin with the same id and keeping its `plugin-data/<id>/` settings and data:
+- **Calls.** A call goes to the engine that provided the extension point (`Plugin::provides()`).
+  It blocks its caller for at most `timeout`, so the shell makes these calls from a worker, never
+  from the player thread. Nothing provided gives an error right away.
+- **Keymap.** Command shortcuts are defaults. The user's overrides live in the keymap settings
+  under `(plugin id, command id)`. P2c added that `BindingTarget` in
+  `marin-player-core::keymap` and feeds it from `Plugin::commands()`. Panel and overlay engines
+  can register commands too; closing the view removes them.
+- **Sinks.** Decision (P1 open question 7): a sink gets the path, the metadata and, for a capture
+  only, the bytes as a `Uint8Array`. A 4 MB PNG copy costs little next to an upload. A recording
+  gets its path only, because the file can be gigabytes. eagle-sink's `addFromPath` needs only
+  the path. A plugin that must read a recording declares `files.read` for that root.
+- **Notifications.** Notices are cut at 512 characters (`MAX_NOTIFY_CHARS`). How they are shown
+  (toast, queue, rate) is up to the shell (P2c).
 
-```sh
-marin-plugin install-dev ./my-plugin --link
-marin-plugin install-dev ./my-plugin.zip --dir /custom/plugins
-```
+## Frame processing contract (P2b)
 
-The default folder is `$MARIN_STATE_DIR/plugins` when `MARIN_STATE_DIR` is set, otherwise:
+Measured in P1: JS costs 69.7 ms for a whole 1440×1080 frame, against a frame budget of 16.7 ms.
+So:
 
-- macOS: `~/Library/Application Support/marin/plugins/`
-- Windows: `%APPDATA%\marin\plugins\`
-- Linux: `${XDG_DATA_HOME:-~/.local/share}/marin/plugins/`
+- **Plugin side.**
+  - `Marin.setFilters([{ name, params, region? }])` replaces the plugin's filters; `[]` turns
+    them off.
+  - `name` names a filter marin ships. `params` is that filter's own JSON. `region` limits the
+    filter to a rectangle; without it the filter covers the whole frame.
+  - A plugin typically calls `setFilters` again from `on("settings")`. `plugins/delogo`
+    passes its `file` setting's path in `params`, and the Rust filter reads the `.lgd`.
+  - The declarations type `FilterSpec` per filter (`DelogoFilter | InvertFilter`), so `tsc`
+    rejects a delogo spec without `lgd` or with an unknown param.
+- **Host side** (`marin_plugins::filter`):
+  - `trait NativeFilter: Send { fn configure(&mut self, params) -> Result<(), String>; fn apply(&mut self, frame: &mut YuvFrame, region: Region); }`
+  - `trait FilterFactory: Send + Sync { fn create(&self, name) -> Option<Box<dyn NativeFilter>>; }`
+  - `YuvFrame` is borrowed yuv420p planes with strides. The pipeline adapts its frames to it.
+  - `FilterChain` holds every plugin's active filters, in order. `set(plugin, specs, factory)`
+    reports unknown names and refused params, and leaves those filters out. `apply(frame)` clips
+    each region to the frame on even coordinates.
+  - `NativeFilters` is the factory the shell uses. It offers `delogo` only. `StubFilters`
+    (`invert`) is for tests; hello's `invert_logo` is refused in the shell. No other filter was
+    added because no repo plugin needs one.
+  - `apply_within(frame, budget)` runs the chain under a deadline (see Native filters below).
+- **JS regions.** `provideRegionProcessor(region, process)` accepts at most `MAX_REGION_PIXELS`
+  (512×512). The host crops the region as packed yuv420p, calls JS and pastes the result back.
+  A result of the wrong size is refused and leaves the frame as it was. The region is fixed when
+  the processor is registered; calling again changes it. Whoever hosts plugins in the shell calls
+  `process_region` from the video thread with what is left of the frame's budget, and on a
+  timeout shows the frame unchanged (not wired yet, see Deferred).
+- **Threads.** `FilterChain` runs on the video pipeline's thread. `Outgoing::Filters` reaches it
+  through the shell's drain of `take_outgoing()`, which calls `CoreHandle::set_filters(plugin,
+  specs)`, so JS never touches a frame that the pipeline holds.
 
-## Bundled examples
+### Native filters (P2b)
 
-- [`plugins/syobocal-enricher`](../plugins/syobocal-enricher): an enricher split into `main.js` and `src/match.js`, querying Syoboi Calendar with `fetch` and caching in `marin.storage`, with an offline title fallback.
-- [`plugins/eagle-sink`](../plugins/eagle-sink): a sink posting saved captures to Eagle's local HTTP API.
-- [`plugins/lgd-delogo`](../plugins/lgd-delogo): a `yuv420p` processor removing transparent station logos using `.lgd` / `.lgd2` files (`format = "file-base64"`).
-- [`sdk/examples/program-toolkit`](../sdk/examples/program-toolkit): a TypeScript plugin combining an overlay, a panel with inputs and actions, a command and event callbacks.
+- **delogo.** `marin_plugins::filter::Delogo` is the earlier lgd-delogo plugin's maths in Rust: the same
+  `.lgd` / `.lgd2` parser, the inverse blend in YC48 with f64 and JavaScript's rounding, and the
+  same chroma averaging over each 2×2 block. Params: `{ lgd, logoIndex?, strength?, offsetX?,
+  offsetY? }`, numbers truncated as the JS did. The logo's own position (plus the offsets) says
+  where it works; a spec `region` only narrows that. The output equals the JS plugin's byte for
+  byte: `tests/fixtures/delogo/reference.mjs` ran the old `main.js` once on a 256×144 frame with a
+  logo that is clipped by the frame edge, sits on odd coordinates, and has negative, zero and
+  over-full depths, and its output is committed as `expected.yuv`.
+- **Where filters run.** The shell's presenter, the closure marin passes to `Player::open`
+  through `PlayerCore`, calls `Filters::play` on the decoded yuv420p `VideoFrame` on the video
+  thread, then hands the frame to the platform's presenter. On macOS that frame goes to Metal as
+  planes. On Windows it is then converted to BGRA. So both platforms filter the same yuv420p
+  planes, in place, and filters never see BGRA. With no filter on, `play` reads one atomic and
+  returns: no lock, no copy.
+- **Deadline.** The filters get `BUDGET` (8.3 ms, half a field period at 59.94 fps) per frame.
+  `FilterChain::apply_within` leaves out a filter whose last run took longer than what remains of
+  the budget, and returns it as `Skipped`. A filter can't be stopped midway, so its last cost
+  predicts the next one. Each time it is left out, that cost halves, so a filter that overran
+  once is tried again a few frames later instead of never. Playback never waits for a filter
+  beyond one overrun. The shell prints one `filters:` line a second (frames, mean and max ms,
+  skipped, and which filters overran), next to the player's meter.
+- **Captures.** `marin_capture::FrameFilter` is what a capture runs each decoded frame through:
+  the session around the frame on screen (before the preview's downsampling), the capture
+  window's jumps, and the full-resolution decode a save or copy makes. `PlayerCore::set_capture_filter`
+  takes it, and the capture window gets it from `CoreHandle::capture_filter`. It is built from the
+  same specs as playback but holds a chain of its own, without a deadline, so a capture never
+  takes the video thread's lock and always applies every filter.
+- **Without a plugin.** `marin --filters FILE.json` turns on a `FilterSpec[]` as plugin
+  `cli`. The check scripts use it; `scripts/make-logo-fixture.sh` writes `fixtures/logo.ts` (a
+  synthetic logo burned in) and `fixtures/logo-filters.json`.
+- **Feature.** marin-shell links marin-plugins only with its default `js` feature; a build
+  without it has no plugins and no filters.
 
-`scripts/build-plugins.sh` lays out the folder plugins under `plugins/` as installable folders in `plugins/dist/`.
+Bench (`cargo run --release -p marin-plugins --example frame_bench`,
+`docs/plugins-next-evidence/frame-bench.txt`): see Measurements.
 
-## Installing, updating and sharing
+## Panel and overlay mount contract (for P2c)
 
-### Installing in marin
+`Plugin::open_view(Surface::Panel(id) | Surface::Overlay(id)) -> View`. The shell builds an
+`AppView` from it:
 
-In **設定 → プラグイン**:
+| `View` field | `AppOptions` / call | Meaning |
+| --- | --- | --- |
+| `host: HostChannel` | `AppOptions::host` | Params `{ marin: token, kind: "panel" \| "overlay", view: id }`. |
+| `bundle: Bundle` | `view.load(bundle.into())` | Already carries the capabilities, the user's grant and the app id. |
+| `transparent` | `AppOptions::transparent` | `true` for overlays. |
+| `limits` | `AppOptions::limits` | `Plugin::limits`. |
+| `data_dir` | `AppOptions::data_dir` | The plugin's `data/`, shared by all of its VMs. |
 
-- **URL から追加** accepts `owner/repo` or `https://github.com/owner/repo` (default branch), `https://github.com/owner/repo/tree/<ref>/<path>` (a folder), `https://github.com/owner/repo/releases` or `.../releases/tag/<tag>` (a `.zip` release asset, preferring `*plugin*.zip`, else the source archive), or a direct `http(s)` link to a `.zip`.
-- **ファイルから追加...** (or dropping a file on the window) accepts a `.zip`. For a local folder, use `marin-plugin install-dev`.
+What the shell gives a view, and how:
 
-marin stages downloads first (64 MiB download limit, 256 MiB unpacked, folders searched up to 6 levels deep skipping dot-folders and `node_modules`) and shows each plugin's id, version and permissions before installing. Installed plugins start turned off.
+- **Size.** The `AppView` frame, set by the shell's layout:
+  - a panel gets the drawer's width and the window's height;
+  - an overlay gets the video rect.
 
-### Updates and sharing
+  The plugin reads the size from nsh's environment (`window`) and lays out with flex.
+- **Theme tokens.** `AppView::set_theme_overrides(Some(json))` with marin's theme as shadcn
+  `cssVars` JSON, built from `marin-shell::theme`. The view then styles with `bg-background`,
+  `text-foreground`, `bg-primary`, … Light and dark follow the system appearance. hello's panel
+  uses only tokens.
+- **Host module handle.** `Marin.attach(host.params.marin)` binds the view to the same plugin
+  state as its `main`: player, programme, settings, events and notifications.
+- **Input.** An overlay's root uses `style={{ pointerEvents: "box-none" }}`, so only its own
+  controls take input.
 
-- Plugins installed from GitHub remember where they came from (`plugin-data/<id>/source.json`). An update check compares the remote manifest's `version` by semver and offers an update only when it is higher; updating keeps `settings.json`, `data.json` and `storage/`.
-- To publish a plugin, put its folder in a public GitHub repository, or attach a `.zip` made by `marin-plugin pack` to a GitHub Release, and raise `version` with each release.
+Lifecycle:
+
+1. **Open.** `open_view`, `AppView::new`, `load`. The view's code calls `attach`. Until then its
+   `Marin` calls are no-ops.
+2. **Reload.** `view.load(plugin.bundle(&view.surface)?.into())` on the same `AppView`. The new VM
+   attaches with the same token. What the old VM registered (listeners, commands, providers) is
+   dropped, and `Outgoing::Commands` is sent so the keymap updates. For a plugin update, the shell
+   opens the new `Plugin` and opens its views again.
+3. **Close.** Drop the `AppView`, then the `View`. Dropping the `View` withdraws the token,
+   removes the engine's commands and providers, and sends `Outgoing::Commands`. A VM that tries
+   to attach after that is not bound.
+
+Test: `a_view_attaches_reloads_and_detaches_with_its_view` runs the panel bundle in a headless
+engine with the view's `HostChannel`, which is how an `AppView` passes it. It checks open, reload
+and close. `examples/shell_demo.rs` mounts hello's panel and overlay in real `AppView`s through
+`open_view` (screenshot: `docs/plugins-next-evidence/panel-overlay.png`, from P1).
+
+nsh 0.8.1 can't mount a TSX subtree inside a Rust root, so each view is its own `AppView` and VM,
+a sibling `NSView` (or child HWND) that the shell window places. P2c owns that layout.
+
+## In the shell (P2c)
+
+Code: `crates/marin-shell/src/plugins/` (host, store, views, drawer, conversions),
+`crates/marin-shell/src/settings/plugins.rs` (the プラグイン page). Check:
+`scripts/check-plugins.sh`. Evidence: `docs/evidence/shell-p2c/`.
+
+**Where plugins live.** The old host's rule is kept: everything is under marin's state folder
+(`MARIN_STATE_DIR`, else the OS data folder), as the doc above already said for data.
+
+| Path | What |
+| --- | --- |
+| `plugins/<id>/package.nshpkg` | The signed package as installed. It is verified again on every start (`Plugin::open_package`), so a revocation or a tampered file stops it. |
+| `plugins/<id>/<sha256>/` | Where that package is unpacked. |
+| `plugins/<id>/settings.json`, `plugins/<id>/data/` | The plugin's saved settings and its own storage (`Plugin::set_data_dir`). |
+| `plugins-dev/<id>/` | Unsigned built folders, loaded only in developer mode. |
+| `plugins/host.json` | The plugins turned on, developer mode, and the roots the user trusted, each for one plugin id. |
+| `plugins/nsh-trust.json` | nsh's accepted builds (rollback protection). |
+
+A folder under `plugins/` without a `package.nshpkg` (such as an earlier plugin) is not loaded. A newly
+installed plugin is off until the user turns it on, as before.
+
+**Host.** `plugins::Host` is a process-wide object that the core thread, the windows and a pump
+thread share:
+
+- On start it loads every plugin and starts the enabled ones' `main` engines. A plugin that does
+  not load stays in the list with its error, so it can still be removed.
+- The core thread calls `Host::observe` after each tick. It sends `player` when anything but the
+  position changed, or the position moved by a second or more. It looks for a new programme every
+  500 ms and after a tune, an open or a reconnect. It also sends `tune` (a live tune finished) and
+  `recording` (started, stopped). With no plugin running, `observe` reads one atomic and returns.
+- A capture save sends `captureSaved`. Sinks get every saved capture with its bytes, and every
+  finished recording by path, each call on its own thread.
+- Enrichers are asked about each new programme, off the core thread, and their answers are merged:
+  the first plugin to name a field wins, and tags are joined. The merged enrichment:
+  - fills the capture metadata (`Meta`) when a capture opens;
+  - fills the file name preview on the ファイル名 page (it replaces the D4 placeholder that
+    repeated the programme name as the work);
+  - shows under the programme details as 「プラグインによる情報」.
+- Chapter providers are asked when a file or recording opens. The first non-empty answer goes on
+  the timeline (`Command::SetChapters`).
+- A plugin that starts its enricher or chapter provider after the programme or file arrived is
+  asked again as soon as the pump sees the new provider.
+- The pump drains `take_outgoing()` every 50 ms:
+  - `Notify` goes to the player's notice (`Command::Notify`), so plugin notices use the same
+    corner pill and the same 6 s timeout as marin's own.
+  - `Filters` goes to `CoreHandle::set_filters`. The specs left out (an unknown name, refused
+    params) are shown on the plugin's card as 「使えないフィルタ」.
+  - `Commands` rebinds the keymap.
+- **JS regions.** `Filters::play` (P2b) runs the native filters, then each running plugin's
+  region processor with what is left of the 8.3 ms budget (`Host::process_regions`). A plugin that
+  does not answer in time leaves its region unchanged for that frame.
+- Disabling a plugin drops its engine, turns its filters off and closes its views. Removing it
+  also deletes its folder, its data and the roots trusted for it.
+
+**Keymap.** `BindingTarget::PluginCommand { plugin, command }`
+and `PluginBinding` in `marin-player-core::keymap`:
+
+- The user's shortcuts are stored in `Settings::plugin_command_keys` under `plugin-id/command-id`.
+  Until then, the shortcuts the plugin registered apply.
+- `plugin_command_conflicts` reports clashes with the player's own shortcuts and between plugins.
+- The player window binds the enabled plugins' commands in its `Player && !Search` context, next
+  to its own (`plugins::drawer::bind`).
+- The プラグイン page lists each command with its keys. Rebinding them in the ホットキー page is
+  not built yet (Deferred).
+
+**Panel drawer.** The bottom bar shows a puzzle button while an enabled plugin has a panel. It
+opens a drawer at the right, the same size and place as the programme details drawer. Its frame
+is a Rust component: one tab per panel, reload (runs the bundle again from disk, which is what
+`marin-plugin dev` copies), and close. Its body is the panel's own `AppView` (`Plugin::open_view`):
+
+- One panel runs at a time. Switching tabs closes the old view (VM, token, commands) and opens the
+  new one.
+- macOS: the view's `NSView` is a subview of the player's view, over the drawer's body, and follows
+  window resizes with autoresizing.
+- Windows: a child window of the player's, placed again on `WM_SIZE`.
+- The view gets marin's theme as shadcn `cssVars`, so `bg-background`, `text-foreground` and
+  `bg-primary` match the player's panels.
+
+**Overlays.** Each enabled plugin's overlays are mounted over the whole video as soon as the plugin
+runs. They close when it is disabled, removed or replaced. An overlay is above the player's own
+view, so it draws over the player's bars and drawers too. Plugins keep their overlay content away
+from the top bar and the right edge (hello's sits at the top right, under the title bar).
+
+- macOS: the overlay's `AppView` is transparent and sits in a holder `NSView` whose `hitTest:`
+  returns nil, above the player's view and below an open panel. nsh's root view takes every mouse
+  event inside it, so without the holder an overlay would block the player's chrome. So overlays
+  show but get no input on macOS. hello's overlay has no controls, and the `pointerEvents:
+  "box-none"` contract is kept for a later nsh that hit-tests through.
+- **Windows (how it composes; checked only on Windows CI and by the user).**
+  - nsh 0.8.1 composes transparency only for top-level windows (`AppOptions::transparent`:
+    "top-level windows only"). The video is not a separate window either: `marin-video` draws
+    with Direct2D inside the player's own nsh surface. So a transparent child `HWND` over the
+    video would draw opaque.
+  - Instead the overlay is a top-level, frameless, transparent nsh window (DirectComposition,
+    premultiplied alpha). The player's window owns it (`GWLP_HWNDPARENT`), so it stays above the
+    player and minimizes with it, and it has `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE |
+    WS_EX_TOOLWINDOW`: clicks go through to the player, it never takes focus, and it has no
+    taskbar button.
+  - It covers the player's client area. It is moved on the owner's `WM_MOVE` and `WM_SIZE`
+    (`windows/win.rs` calls `plugins::follow`).
+  - The desktop compositor (DWM) blends it over the player's surface. Whether its alpha blends
+    over the D2D video without flicker has not been checked: `cargo check` cannot run here, and
+    only CI compiles the code path. Also, `nsh-platform-windows` 0.8.1 does not yet pass
+    `nsh_engine::with_inline_root` in `AppView::load` (unlike `nsh-platform-macos` 0.8.1), so
+    `mount(...)` in an embedded view opens an implicit `"main"` window on Windows until the next
+    nsh release.
+
+**プラグイン page.**
+
+- **List.** Each installed plugin, with:
+  - its switch and version;
+  - 未署名 for a developer folder, 実行中 while its engine runs;
+  - its capabilities in words (「なし（自分のデータフォルダのみ）」 for `{}`);
+  - its views, commands with shortcuts, and active filters;
+  - its last error;
+  - 削除, which takes a second press to confirm.
+- **Settings form.** Rendered from the schema:
+  - `string`: a text field (`multiline`: a text area);
+  - `secret`: a masked field;
+  - `number` and `integer`: a field parsed on Enter;
+  - `boolean`: a switch;
+  - `select`: segmented buttons;
+  - `file`: a field and 参照..., which offers the field's `extensions`.
+
+  Each change goes through `Plugin::set_settings`, so a value the schema refuses shows its error
+  under the form and is not saved.
+- **Install.**
+  - パッケージを追加... picks a `.nshpkg`. A package signed under a root nobody trusts yet opens
+    the trust prompt the Packaging section specifies: the plugin's name, version and id, the root
+    key's fingerprint (nsh's key id), and its capabilities, with 信頼してインストール and
+    キャンセル.
+  - The root comes from next to the package, in `<name>.root.pub` or `root.pub` (base64, as
+    `nsh keygen` and `marin-plugin keygen` print it). Accepting stores the root scoped to that
+    plugin id. A package from a root trusted for another id is refused.
+  - `MARIN_ROOTS` (marin's compiled-in roots) is empty until F1 creates the release key, so for
+    now every package goes through the prompt.
+  - フォルダを追加... picks a built folder and copies it to `plugins-dev/<id>/` (developer mode
+    only).
+  - `marin --install-plugin <dir | file.nshpkg>` does the same from the command line. A
+    package opens the プラグイン page with its prompt.
+- **Developer mode.** A switch. Turning it on or off loads or unloads the developer folders.
+
+**Frame filters (P2b).** P2b landed before this phase ended, so the page shows each plugin's active
+filters (「フィルタ」) and the ones the video path refused. `plugins/delogo` is driven by the
+check script: its `.lgd` set in the form turns delogo on in the video path.
+
+## Limits
+
+`marin_plugins::default_limits()`, applied to every VM unless the host overrides
+`Plugin::limits`:
+
+| Limit | Default | nsh's embedded default | Why |
+| --- | --- | --- | --- |
+| Heap | 64 MiB | 256 MiB | An idle VM's JS heap is 0.34 MiB and its whole cost about 2 MiB (Measurements). The syobocal cache stays under 1 MiB. 64 MiB still fits a decoded capture several times over. |
+| Call budget | 500 ms | 2 s | P1 open question 8. An enricher that waits on `fetch` is not affected, because awaiting is not a call. |
+| Load budget | 5 s | 10 s | Bundles are small. |
+| Nodes | 20,000 | 200,000 | A panel is a few hundred nodes. |
+
+**The player thread is never stalled by a plugin:**
+
+- JS runs only on engine threads.
+- `emit`, `set_player`, `set_program` and `set_settings` only take short mutexes, which JS
+  never holds across a call.
+- Calls block their caller only up to their timeout, and the shell makes them off the player
+  thread.
+- `a_runaway_plugin_never_stalls_the_caller`: a plugin stuck in `for (;;) {}` takes 20,000
+  emits in under 200 ms (they are dropped or coalesced), and an enrich with a 50 ms timeout
+  returns within 150 ms.
+- `a_call_past_its_budget_is_cut_off_and_the_plugin_goes_on`: after the budget, the plugin
+  serves the next event.
+
+## Packaging, signing and trust (spec for the P2d CLI)
+
+**Format.** `build::package` writes a `.nshpkg`:
+
+- `main.js` is the source;
+- `plugin.json` and each view bundle are assets;
+- the capabilities go in the signed header, in nsh's form.
+
+`Plugin::open_package(bytes, trust, dir)`:
+
+- verifies the certificate chain, revocations, signature, file hashes, app id and build
+  (rollback);
+- refuses asset names with path separators;
+- unpacks to `<dir>/<id>/<sha256>/`;
+- takes its capabilities from the header.
+
+**Keys and trust.**
+
+- **marin root.** One offline root key (`nsh keygen`), held by the marin maintainer and kept off
+  any CI machine. Its public key is compiled into marin's `TrustStore`. It signs only
+  certificates, never packages.
+- **marin's own plugins.** A release key certified for `dev.marin.*` (`nsh certify`), stored as a
+  CI secret. A publish workflow uses it once P2d packages the SDK (F2 removed the old one).
+- **Third-party authors**, two paths:
+  1. **Certified.** The author generates a key and asks for a certificate scoped to their id
+     namespace (`dev.example.*`). marin's root signs it with a 1-year expiry. Their packages
+     install with no prompt. The scope stops them from shipping a package with someone else's id.
+  2. **Self-signed.** The author ships their own root. On first install, marin shows the root's
+     fingerprint, the plugin id and its capabilities. Accepting adds that root to the user's trust
+     store, scoped to that id. Later updates must chain to the same root.
+- **Revocation.** The certificate serials revoked by marin are compiled into each marin release
+  and also fetched with the app's update check (F1 owns the feed). A revoked key's packages stop
+  loading.
+- **Developer mode.** A setting (off by default) loads unsigned plugin folders from
+  `<marin data>/plugins-dev/<id>/` through `Plugin::open`. Such plugins show 「未署名」 in the
+  plugin list. Capabilities still apply. Only folders the user placed are loaded; nothing is
+  downloaded unsigned.
+
+**CLI** (`marin-plugin`). Today the bin in `crates/marin-plugins` has `build` and `types`; P2d
+adds the rest and distributes it through an npm package:
+
+| Command | Does |
+| --- | --- |
+| `marin-plugin new <dir> [--panel] [--overlay]` | Scaffolds `plugin.json`, `main.ts`, the views, `tsconfig.json` and the generated types. |
+| `marin-plugin types [<dir>]` | Writes the `nsh` and `@marin/host` declarations for the installed marin API. |
+| `marin-plugin check [<dir>]` | Validates the manifest (`Manifest::parse`), then runs `tsc --noEmit` if TypeScript is installed. |
+| `marin-plugin build [<dir>] [--out <dir>] [--release]` | Bundles every entry (`build::build`). |
+| `marin-plugin dev [<dir>]` | Builds on each change and copies to `plugins-dev/<id>/`. marin, in developer mode, reloads the plugin's engines and views. |
+| `marin-plugin keygen <key>` | Makes a release key (`nsh_package::SecretKey`). |
+| `marin-plugin certify --root <key> --public <pub> --scope <glob> [--days N]` | Root holders only: issues a certificate. |
+| `marin-plugin package [<dir>] --key <key> --cert <cert> --build <n>` | Builds with `--release` and signs the `.nshpkg` (`build::package`). |
+| `marin-plugin verify <pkg> [--root <pub>]` | Runs the same checks marin runs on install. |
+
+## Measurements
+
+### Memory per VM
+
+`cargo run --release -p marin-plugins --example vm_memory -- 10`, Apple Silicon, macOS 26
+(`docs/plugins-next-evidence/vm-memory.txt`). The example measures the process footprint
+(`phys_footprint`) for 10 hello plugins, each its own `Plugin`, after one warm-up engine. Panels
+run without native views.
+
+| Measured | MiB |
+| --- | --- |
+| Process base, after one warm-up engine (tokio runtime, network stack) | 9.3 |
+| Each headless engine (`main.js`) | 1.95 |
+| Each panel engine (`panel.main.js`, mounted with nsh's approximate text engine) | 2.38 |
+| **Headless and one panel, per plugin** | **4.33** |
+| JS heap of a panel VM (nsh perf monitor, after a GC) | 0.34 |
+
+Ten plugins with a panel each add about 43 MiB. Most of a VM's cost is the engine (thread stack,
+core, op queue), not the JS heap. That cost is why marin starts a view's VM only while the view
+is shown, and keeps only `main` running for an enabled plugin. The perf monitor reads the heap
+only after a GC that follows node changes, so a headless VM, which has no nodes, reports none.
+
+The panel figure leaves out the native views (`NSView`s, layers), which the platform owns. The
+JS heap limit is not the cost; it is the most a VM may grow.
+
+### Frames
+
+`docs/plugins-next-evidence/frame-bench.txt`, 1440×1080 yuv420p:
+
+| Work | ms per frame (mean / p95) |
+| --- | --- |
+| Native `invert` filter over the whole frame (`FilterChain`) | 0.105 / 0.152 |
+| Native `delogo`, 480×200 logo (`tests/filters.rs`, release, idle; `p2b/tests.txt`) | 0.538 / 0.564 |
+| `delogo` in marin while playing `fixtures/long.ts` (`filters:` lines, `p2b/tests.txt`) | 0.498 mean, 4.86 max, 0 skipped |
+| JS delogo over a 322×120 region (crop, copy in, JS, copy out, paste) | 3.55 / 4.30 |
+| P1, for reference: JS invert of the whole Y plane | 69.7 / 71.1 |
+
+The budget at 59.94 fps is 16.7 ms, shared with decoding and drawing. Regions of logo size fit in
+JS; whole frames don't, so the API offers them only through native filters.
+
+## Deferred, with owners
+
+| Item | Owner |
+| --- | --- |
+| Windows plugin views and overlay (an owned, transparent top-level nsh window over the player, see In the shell). Compiles in CI only; blending over the D2D video is unchecked, and `nsh-platform-windows` 0.8.1 lacks `with_inline_root` on `AppView::load`. | Windows CI, then hardware in G1 / next nsh |
+| Secrets (`secret` fields) in the OS keychain instead of `settings.json`. The form masks them; they are still saved in plain text. | Open. Keychain access needs a crate and a Windows Credential Manager path. |
+| Overlay input on macOS. nsh's root view takes every click, so overlays are display-only. | Open, with the next nsh |
+| Rebinding plugin commands on the ホットキー page. The storage and the conflict check exist (`keymap::plugin_command_conflicts`). | Open |
+| marin's offline root key compiled into `MARIN_ROOTS`, so certified packages install without a prompt | F1 |
+| The rest of the `marin-plugin` CLI and `sdk/` becoming the npm SDK, with its publish workflow | P2d |
+| Rebuilding the earlier plugins (syobocal-enricher with its missing-`Title` bug, lgd-delogo, eagle-sink) | Separate, later |
+| Hot reload through nsh's dev server (`AppSource::DevServer`). `marin-plugin dev` uses build-and-copy until then. | P2d |
+| Bytecode in packages (`Contents::bytecode`); packages ship source until then | P2d |
+| Revocation feed and the release key in CI | F1 |
+| WASM for third-party native-speed filters | No owner. Reopen when a plugin needs a filter marin doesn't ship. It would add a second runtime and its own sandbox. |
+
+## Linking
+
+Output: `docs/plugins-next-evidence/linking.txt` (from P1).
+
+- marin has one QuickJS, nsh's (quickjs-jit, 189 `_JS_` symbols). The rquickjs host exported the
+  same unprefixed `JS_*` symbols and the linker kept one of each, so the two could not share a
+  binary. F2 removed rquickjs, so workspace commands run as single `--workspace` invocations.
+
+## Tooling
+
+- `marin-plugin` (`crates/marin-plugins`, feature `tooling`) has two commands:
+  - `build <src> <out> [--release]` bundles each entry with `nsh-bundler` as a library (rolldown
+    and nsh's JSX compiler; no Node).
+  - `types <dir>` writes the declarations of `nsh` and `@marin/host`, plus a
+    `tsconfig.base.json`.
+- Hosts that only run plugins (marin-shell) leave `tooling` off.
+- `Cargo.lock` pins rolldown, oxc_resolver and oxc_index to nsh-cli 0.8.1's lock. Newer patch
+  releases break nsh-bundler 0.8.1.
+- The `nsh` CLI is not used, because `nsh build` doesn't know the `@marin/host` specifier.

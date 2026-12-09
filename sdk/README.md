@@ -1,90 +1,64 @@
-# marin-plugin-sdk
+# sdk: TSX plugins for marin
 
-Types, the `Plugin` base class, runtime helpers and the `marin-plugin` CLI for [marin](https://github.com/fastsnowy/marin) plugins.
+Plugins written in TSX that run on Native Shell's QuickJS runtime. The API and its rules are in
+[docs/plugins.md](../docs/plugins.md); the samples are in [plugins/](../plugins).
 
-Developing and verifying plugins against a prebuilt marin app requires only Node.js (>= 22); marin's source code and Rust toolchain are not needed.
+## Layout of a plugin
 
-## Quickstart
-
-Scaffold a plugin project, link it into marin's plugins folder, and start watch builds:
-
-```sh
-npx marin-plugin-sdk init dev.example.title
-cd dev.example.title
-npm install
-npm run install-dev   # typechecks, builds main.js, validates and links into marin
-npm run dev           # rebuilds main.js on every change; marin reloads it automatically
+```
+my-plugin/
+  plugin.json     id, version, api, entries, capabilities, settings
+  main.ts         optional: logic without a view (events, commands, extension points)
+  Panel.tsx       optional: a side panel (any number, listed in "panels")
+  Overlay.tsx     optional: drawn over the video (any number, listed in "overlays")
 ```
 
-Turn the plugin on in marin (**設定 → プラグイン**). For a single-file TypeScript plugin with no build step, pass `--template minimal`:
-
-```sh
-npx marin-plugin-sdk init dev.example.quick --template minimal
-npx marin-plugin-sdk install-dev dev.example.quick --link
-```
-
-## Installing in an existing project
-
-marin provides this module to plugins at run time as `"marin"`. Install the package under that alias so editors and `tsc` resolve `"marin"`, and `marin-plugin` is added to `node_modules/.bin`:
-
-```sh
-npm install -D marin@npm:marin-plugin-sdk@^0.2.0
-```
-
-## Usage
-
-```ts
-import { Plugin, extractEpisode, extractSeriesTitle, type ProgramInfo } from "marin";
-
-export default class TitleEnricher extends Plugin {
-  onload() {
-    this.addEnricher({
-      id: "title",
-      name: "Parse title",
-      enrich: (program: ProgramInfo) => {
-        if (!program.name) return null;
-        const ep = extractEpisode(program.name);
-        return { work: extractSeriesTitle(program.name), episode: ep.episode, subtitle: ep.subtitle };
-      },
-    });
-  }
+```json
+{
+  "id": "dev.example.my-plugin",
+  "name": "My plugin",
+  "version": "0.1.0",
+  "api": 1,
+  "main": "main.ts",
+  "panels": [{ "id": "main", "title": "My plugin", "entry": "Panel.tsx" }],
+  "capabilities": { "network": { "hosts": ["api.example.com"] } },
+  "settings": [{ "key": "token", "type": "secret", "label": "API トークン" }]
 }
 ```
 
-with a `manifest.json` beside it:
+A plugin imports `nsh` (components, signals, `fetch`, timers) and `@marin/host` (the player).
+A panel or overlay calls `Marin.attach(host.params.marin as string)` first, which binds its view
+to the plugin.
 
-```json
-{ "id": "dev.example.title", "name": "Title", "version": "0.1.0", "minAppVersion": "0.1.0",
-  "main": "main.ts", "permissions": { "program": true } }
+```ts
+import { Marin } from "@marin/host";
+
+Marin.on("tune", (tune) => Marin.notify(`${tune.service} を選局しました`));
+Marin.registerCommand({ id: "greet", label: "あいさつ", shortcuts: ["secondary-shift-g"] }, () =>
+  Marin.notify(String(Marin.settings().greeting)),
+);
+Marin.provideEnricher(async (program) => ({ work: program.name, tags: [] }));
 ```
 
-`Plugin` only exists inside marin: constructing it under Node.js throws. Bundle npm packages your plugin uses into its entry file (esbuild with `external: ["marin"]`); marin does not resolve `node_modules`.
+## Commands
 
-For `fetch`, timers and `AbortController` types in a project without DOM or Node types, add `"types": ["marin/globals"]` to `compilerOptions`.
-
-## CLI (`marin-plugin`)
-
-`marin-plugin-sdk` installs a prebuilt `marin-plugin` binary for macOS (`arm64`), Windows (`x64`) and Linux (`x64`) via `optionalDependencies`, running the same QuickJS sandbox as the marin app:
+The `marin-plugin` CLI that authors will use is specified in the doc and built in P2d. Until then:
 
 ```sh
-npx marin-plugin validate .
-npx marin-plugin run . --list
-npx marin-plugin run . --ext copy-title --input '{"program":{"name":"News"}}'
-npx marin-plugin install-dev . --link
-npx marin-plugin pack .
+# Declarations of nsh and @marin/host, and a tsconfig.base.json that resolves them
+cargo run -p marin-plugins --bin marin-plugin -- types sdk/generated
+
+# Type check (any TypeScript 5.x; plugins/tsconfig.json extends sdk/generated)
+npx -p typescript@5.9.3 tsc -p plugins
+
+# Bundle: writes main.js, panel.<id>.js, overlay.<id>.js and plugin.json to the output folder
+cargo run -p marin-plugins --bin marin-plugin -- build plugins/hello target/plugins/hello
+
+# Native filters: plugins/delogo turns on delogo with the .lgd its `lgd` setting names.
+# Without a plugin host, marin takes the same FilterSpec[] from a file:
+scripts/make-logo-fixture.sh && cargo run --release -p marin-shell -- --filters fixtures/logo-filters.json fixtures/logo.ts
+
+# Run main headless, or see the panel and overlay over a video
+cargo run -p marin-plugins --example headless -- target/plugins/hello
+cargo run -p marin-plugins --example shell_demo -- fixtures/sample.ts target/plugins/hello
 ```
-
-On other platforms, build `crates/marin-plugin-cli` from source and set `MARIN_PLUGIN_BINARY` to the binary path.
-
-## Exports
-
-- **`Plugin`** and its spec types: `CommandSpec`, `PanelSpec`, `OverlaySpec`, `ProcessorSpec`, `EnricherSpec`, `SinkSpec`, `ChapterProviderSpec`, `Registration`, `EventRef`, `PluginEventOf`.
-- **Storage cache**: `createJsonCache` (`JsonCache`).
-- **EPG / broadcast text**: `stripAribMarkers`, `foldFullwidth`, `extractSeriesTitle`, `extractEpisode`, `normalizeChannelName`, `formatJstDate`, `parseRfc3339Unix`.
-- **Binary / IPC**: `normalizeHostPath`, `bytesToBase64`, `base64ToBytes`, `buildMultipartFormData` (`MultipartPart`), `DiscordIpcOpcode`, `encodeDiscordIpcFrame`, `decodeDiscordIpcFrame`.
-- **Host types** (also from `marin-plugin-sdk/types`): `MarinHostApi`, `PlayerContext`, `PluginContext`, `ProcessorContext`, `ProgramInfo`, `Enrichment`, `Capture`, `Frame`, `OverlayItem`, `PanelView`, `PluginEvent`, `ChapterInfo`, `SettingsSchema`, and the global `marin`.
-- **`marin-plugin-sdk/globals`**: types for `fetch`, `Headers`, `Request`, `Response`, `AbortController`, `AbortSignal` and the timer functions.
-
-## Documentation
-
-The plugin guide, manifest and permissions, host API and CLI: https://github.com/fastsnowy/marin/blob/main/docs/plugins.md

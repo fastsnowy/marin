@@ -1,0 +1,16 @@
+{
+  "id": "dev.marin.syobocal-enricher",
+  "name": "しょぼいカレンダー",
+  "version": "0.4.0",
+  "api": 1,
+  "description": "しょぼいカレンダーの番組表から作品名・話数・サブタイトルを補完します。",
+  "main": "main.ts",
+  "capabilities": {
+    "network": { "http": [{ "host": "cal.syoboi.jp", "methods": ["GET"], "schemes": ["https"] }] }
+  },
+  "settings": [
+    { "key": "api_base", "type": "string", "label": "APIベースURL", "default": "https://cal.syoboi.jp" },
+    { "key": "cache_ttl_minutes", "type": "integer", "label": "キャッシュ有効時間 (分)", "min": 0, "default": 60 },
+    { "key": "enabled_tags", "type": "boolean", "label": "アニメタグを自動付与", "default": true }
+  ]
+}

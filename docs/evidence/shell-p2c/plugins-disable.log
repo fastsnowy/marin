@@ -1,0 +1,21 @@
+open: file fixtures/sample.ts
+plugins: loaded dev.marin.hello 0.2.0 dev=true
+plugins: started dev.marin.hello
+window: always_on_top=false
+plugins: commands of dev.marin.hello: ["hello.greet"]
+plugins: filters of dev.marin.hello: ["invert"]
+filters: set dev.marin.hello active=[dev.marin.hello/invert] errors=["dev.marin.hello: no filter `invert`"]
+tune: fixtures/sample.ts opened in 71 ms
+plugins: 2 chapters from dev.marin.hello
+plugin: 2 chapters for fixtures/sample.ts
+frame: first shown 167 ms after launch
+plugins: overlay dev.marin.hello title over the video
+settings: open Plugins
+resize: 0x0 pt scale=1 drawable=1x1 drawn=true
+resize: 0x0 pt scale=2 drawable=1x1 drawn=true
+resize: 1120x630 pt scale=2 drawable=2240x1260 drawn=true
+settings: plugin dev.marin.hello enabled=false
+plugins: disabled dev.marin.hello
+filters: set dev.marin.hello active=[] errors=[]
+plugins: closed dev.marin.hello Overlay("title")
+plugins: commands of dev.marin.hello: []

@@ -1,0 +1,43 @@
+# marin-shell (default features: js) — nsh QuickJS only
+$ cargo tree -i rquickjs -p marin-shell
+error: package ID specification `rquickjs` did not match any packages
+$ cargo tree -i marin-plugin-host -p marin-shell
+error: package ID specification `marin-plugin-host` did not match any packages
+$ cargo tree -i quickjs-jit-sys -p marin-shell -e normal --depth 4
+quickjs-jit-sys v0.14.2
+├── quickjs-jit-core v0.14.2
+│   └── quickjs-jit v0.14.2
+│       ├── nsh-js v0.8.1
+│       │   └── nsh-engine v0.8.1
+│       └── quickjs-jit-stdlib v0.14.2
+│           └── nsh-js v0.8.1 (*)
+└── quickjs-jit-core v0.14.2
+    └── quickjs-jit-macro v0.14.2 (proc-macro)
+        └── quickjs-jit v0.14.2 (*)
+
+$ nm -gU target/debug/marin-shell | grep -c ' _JS_'   (C symbols of the one QuickJS)
+189
+$ nm target/debug/marin-shell | grep -oE 'Cs…_1[23]rquickjs_(sys|core)' | sort | uniq -c   (crate instances; quickjs-jit's lib targets are named rquickjs_sys/rquickjs_core)
+10400 Csl5AUeptPJ4G_13rquickjs_core
+2908 Csyyc3AilISU_12rquickjs_sys
+
+# For contrast: marin-shell --features legacy-plugins (js + rquickjs) — two QuickJS copies
+$ cargo tree -i rquickjs -p marin-shell --features legacy-plugins --depth 2
+rquickjs v0.15.0
+└── marin-plugin-host v0.1.0 (crates/marin-plugin-host)
+    └── marin-shell v0.1.0 (crates/marin-shell)
+$ nm target/debug/marin-shell | grep -oE … | sort | uniq -c
+2145 Cs1nBZ2Hg3hr_13rquickjs_core
+ 101 CsdWsrSKw4N5Q_12rquickjs_sys
+10400 Csl5AUeptPJ4G_13rquickjs_core
+2908 Csyyc3AilISU_12rquickjs_sys
+
+# marin-app keeps the legacy host
+$ cargo tree -i rquickjs -p marin-app --depth 3
+rquickjs v0.15.0
+└── marin-plugin-host v0.1.0 (crates/marin-plugin-host)
+    ├── marin-app v0.1.0 (crates/marin-app)
+    ├── marin-capture v0.1.0 (crates/marin-capture)
+    │   ├── marin-app v0.1.0 (crates/marin-app)
+    │   └── marin-player-core v0.1.0 (crates/marin-player-core)
+    └── marin-player-core v0.1.0 (crates/marin-player-core) (*)

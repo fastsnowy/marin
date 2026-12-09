@@ -1,0 +1,26 @@
+resize: 0x0 pt scale=1 drawable=1x1 drawn=false
+resize: 1200x800 pt scale=1 drawable=1200x800 drawn=false
+resize: 1280x720 pt scale=1 drawable=1280x720 drawn=false
+resize: 1280x720 pt scale=2 drawable=2560x1440 drawn=false
+startup: opened 86 ms bytes=32768
+startup: first_video_packet 146 ms pts=129003
+startup: first_keyframe 146 ms pts=129003
+startup: first_audio 146 ms pts=127083
+startup: first_decoded 149 ms 
+startup: first_deinterlaced 150 ms pts=129003
+startup: audio_device 154 ms 
+startup: first_shown 172 ms pts=129003
+startup: clock_started 175 ms pts=127083
+startup: first_due 238 ms pts=130505 clock=131563
+t=   1.0s pts=2.368 clock=2.380 epoch=0 av_ms=-11.1 av_min=-11.8 av_max=-9.8 shown=56 dropped=0 dropped_total=0 decoded=65 decode_ms=2.36 convert_ms=0.00 upload_ms=1.82 vq=8 aq_ms=1162 out_latency_ms=13.7
+t=   2.0s pts=3.369 clock=3.381 epoch=0 av_ms=-9.9 av_min=-10.9 av_max=-8.8 shown=60 dropped=0 dropped_total=0 decoded=60 decode_ms=3.22 convert_ms=0.00 upload_ms=2.27 vq=8 aq_ms=1130 out_latency_ms=13.7
+t=   3.0s pts=4.386 clock=4.396 epoch=0 av_ms=-8.9 av_min=-9.8 av_max=-7.9 shown=61 dropped=0 dropped_total=0 decoded=61 decode_ms=3.53 convert_ms=0.00 upload_ms=2.27 vq=8 aq_ms=1173 out_latency_ms=13.7
+t=   4.0s pts=5.404 clock=5.413 epoch=0 av_ms=-8.1 av_min=-8.7 av_max=-7.4 shown=60 dropped=1 dropped_total=1 decoded=61 decode_ms=1.82 convert_ms=0.00 upload_ms=1.66 vq=8 aq_ms=1120 out_latency_ms=13.7
+overlay: button pressed
+overlay: paused=true
+t=   5.1s pts=5.571 clock=5.583 epoch=0 av_ms=-7.6 av_min=-7.8 av_max=-7.0 shown=10 dropped=0 dropped_total=1 decoded=10 decode_ms=0.68 convert_ms=0.00 upload_ms=0.66 vq=8 aq_ms=1184 out_latency_ms=13.7 paused
+t=   6.1s pts=5.571 clock=5.583 epoch=0 av_ms=NaN av_min=NaN av_max=NaN shown=0 dropped=0 dropped_total=1 decoded=0 decode_ms=0.00 convert_ms=0.00 upload_ms=NaN vq=8 aq_ms=1184 out_latency_ms=13.7 paused
+overlay: button pressed
+overlay: paused=false
+t=   7.1s pts=6.538 clock=6.541 epoch=0 av_ms=-2.1 av_min=-2.9 av_max=-1.1 shown=58 dropped=0 dropped_total=1 decoded=58 decode_ms=1.88 convert_ms=0.00 upload_ms=1.31 vq=8 aq_ms=1162 out_latency_ms=13.7
+t=   8.1s pts=7.539 clock=7.558 epoch=0 av_ms=-1.6 av_min=-16.7 av_max=-0.0 shown=60 dropped=0 dropped_total=1 decoded=60 decode_ms=1.05 convert_ms=0.00 upload_ms=0.93 vq=8 aq_ms=1109 out_latency_ms=13.7

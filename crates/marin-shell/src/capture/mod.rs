@@ -1,0 +1,119 @@
+//! The capture window (キャプチャ): a large preview of the selected field, a filmstrip timeline
+//! with a playhead, the timeshift buffer around it, and save and copy. It opens when the player's
+//! capture session is ready, and a new session replaces the one it shows.
+
+mod model;
+#[cfg(target_os = "macos")]
+mod preview;
+#[cfg(windows)]
+#[path = "preview_win.rs"]
+mod preview;
+mod scrub;
+mod view;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use marin_buffer::RingBuffer;
+use marin_player_core::player::CaptureReady;
+use nsh_core::JsonValue;
+use nsh_engine::{HostChannel, Root};
+
+use crate::core::CoreHandle;
+use crate::windows::{self, AppView, Screen, WindowSpec};
+use model::Scene;
+use preview::Preview;
+
+const KIND: &str = "capture";
+
+static CORE: OnceLock<CoreHandle> = OnceLock::new();
+/// `--out`: the capture folder for this run.
+static OUT: OnceLock<Option<PathBuf>> = OnceLock::new();
+/// The scene the window takes next.
+static INBOX: Mutex<Option<Scene>> = Mutex::new(None);
+/// The open window's channel and preview.
+static OPEN: Mutex<Option<(HostChannel, Arc<Preview>)>> = Mutex::new(None);
+/// Bumped by every scene load the window starts; a load delivers only while it is the latest.
+static LOADS: AtomicU64 = AtomicU64::new(0);
+
+fn core() -> &'static CoreHandle {
+    CORE.get().expect("capture::open sets the core")
+}
+
+fn out() -> Option<PathBuf> {
+    OUT.get().cloned().flatten()
+}
+
+fn preview() -> Option<Arc<Preview>> {
+    OPEN.lock().unwrap().as_ref().map(|(_, p)| p.clone())
+}
+
+/// The timeshift bar's keyframe preview, shown in the open window.
+fn scrubber() -> &'static scrub::Scrub<RingBuffer> {
+    static SCRUB: OnceLock<scrub::Scrub<RingBuffer>> = OnceLock::new();
+    SCRUB.get_or_init(|| {
+        scrub::Scrub::spawn(
+            |buffer: &RingBuffer, offset, stop| marin_capture::decode_keyframe_preview(buffer, offset, stop).ok().map(|f| (offset, f)),
+            |(offset, frame)| {
+                let Some(p) = preview() else { return };
+                println!("capture: scrub preview offset={offset} pts={}", frame.pts.ticks());
+                p.show(&frame, None);
+            },
+        )
+    })
+}
+
+/// Sends `name` to the open window's engine.
+fn send(name: &str, data: JsonValue) {
+    if let Some((host, _)) = OPEN.lock().unwrap().as_ref() {
+        let _ = host.send(name, data);
+    }
+}
+
+/// Sets the folder captures go to for this run, over the saved one.
+pub fn set_out(out: Option<PathBuf>) {
+    let _ = OUT.set(out);
+}
+
+/// Shows `ready` in the capture window, opening it or bringing the open one forward.
+pub fn open(core: &CoreHandle, ready: CaptureReady) {
+    let _ = CORE.set(core.clone());
+    LOADS.fetch_add(1, Ordering::AcqRel);
+    deliver(Scene::from_ready(ready));
+}
+
+/// Puts `scene` in the window: the open one takes it, or a new one opens on it.
+fn deliver(scene: Scene) {
+    *INBOX.lock().unwrap() = Some(scene);
+    windows::on_main(|| {
+        if windows::raise(KIND) {
+            send("scene", JsonValue::Null);
+        } else {
+            windows::open(CaptureScreen);
+        }
+    });
+}
+
+struct CaptureScreen;
+
+impl Screen for CaptureScreen {
+    fn spec(&self) -> WindowSpec {
+        WindowSpec { kind: KIND, title: "キャプチャ".into(), size: (1140., 740.), min_size: (760., 520.), keeps_app: false, hidden_title: true }
+    }
+
+    fn load(&self, view: &AppView, host: &HostChannel) {
+        let preview = Preview::attach(view);
+        *OPEN.lock().unwrap() = Some((host.clone(), preview));
+        static SUBSCRIBED: std::sync::Once = std::sync::Once::new();
+        SUBSCRIBED.call_once(|| core().subscribe(|| send("core", JsonValue::Null)));
+        view.load(Root::of::<view::Capture>().into());
+    }
+
+    fn closed(&self) {
+        LOADS.fetch_add(1, Ordering::AcqRel);
+        OPEN.lock().unwrap().take();
+        INBOX.lock().unwrap().take();
+        println!("capture: closed");
+    }
+}

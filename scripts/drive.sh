@@ -5,6 +5,9 @@
 # first service plays.
 MARIN_STATE_DIR=$(mktemp -d -t marin-state); export MARIN_STATE_DIR
 
+# Window owner name matches the running binary's basename.
+MARIN_BIN_NAME="${MARIN_BIN_NAME:-$(basename "${bin:-marin}")}"
+
 winid_bin=target/tools/winid
 if [ ! -x "$winid_bin" ] || [ scripts/tools/winid.swift -nt "$winid_bin" ]; then
   mkdir -p target/tools && swiftc -O scripts/tools/winid.swift -o "$winid_bin"
@@ -17,9 +20,9 @@ fi
 
 # click <content_h> <x> <y>: clicks the marin window at a point of its content area. The app logs
 # its content height (viewport=WxH), which tells the tool how tall the title bar is.
-click() { "$mouse_bin" marin "$1" click "$2" "$3"; }
+click() { "$mouse_bin" "$MARIN_BIN_NAME" "$1" click "$2" "$3"; }
 # wheel <content_h> <x> <y> <dy> [dx]: scrolls there by pixels; negative dy scrolls down.
-wheel() { "$mouse_bin" marin "$1" scroll "$2" "$3" "$4" "${5:-0}"; }
+wheel() { "$mouse_bin" "$MARIN_BIN_NAME" "$1" scroll "$2" "$3" "$4" "${5:-0}"; }
 # type_text <text>: types into the frontmost window as one Unicode key event, as an IME commit does.
 type_text() { "$mouse_bin" type "$1"; }
 
@@ -33,7 +36,7 @@ start_fake() {
 
 # The on-screen window id of the running marin.
 window_id() {
-  "$winid_bin" marin | awk '$5==1 && $3>100 {print $1; exit}'
+  "$winid_bin" "$MARIN_BIN_NAME" | awk '$5==1 && $3>100 {print $1; exit}'
 }
 
 # shot <out.png>: captures the marin window only.
