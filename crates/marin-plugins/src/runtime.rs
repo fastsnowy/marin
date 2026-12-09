@@ -73,37 +73,6 @@ impl Plugin {
         })
     }
 
-    /// Verifies the package `bytes` against `trust`, unpacks it under `dir/<id>/<sha256>` and opens
-    /// it. Its capabilities are the ones the signed header declares.
-    pub fn open_package(bytes: &[u8], trust: &nsh_package::TrustStore, dir: &Path) -> Result<Plugin, String> {
-        let package = trust.verify(bytes, nsh_engine::BYTECODE_VERSION).map_err(|e| e.to_string())?;
-        if let Some(path) = package.assets.iter().map(|(path, _)| path).find(|p| p.contains(['/', '\\']) || p.starts_with('.')) {
-            return Err(format!("package asset `{path}` is not a plain file name"));
-        }
-        let root = dir.join(&package.app.id).join(&package.sha256);
-        let unpacked = (|| {
-            std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-            for (path, data) in &package.assets {
-                std::fs::write(root.join(path), data).map_err(|e| format!("{path}: {e}"))?;
-            }
-            std::fs::write(root.join(Surface::Main.file_name()), &package.source).map_err(|e| e.to_string())?;
-            let plugin = Plugin::open(&root)?;
-            if plugin.manifest.id != package.app.id {
-                return Err(format!("plugin.json names {}, the package {}", plugin.manifest.id, package.app.id));
-            }
-            Ok(plugin)
-        })();
-        let mut plugin = unpacked.inspect_err(|_| {
-            let _ = std::fs::remove_dir_all(&root);
-            let _ = std::fs::remove_dir(dir.join(&package.app.id));
-        })?;
-        plugin.manifest.capabilities = match package.capabilities {
-            Some(c) => crate::manifest::Capabilities::from_nsh(&c)?,
-            None => Default::default(),
-        };
-        Ok(plugin)
-    }
-
     /// Keeps the plugin's data in `dir`: the settings the user saved (`settings.json`, the host's)
     /// and the plugin's own storage (`data/`). Without one, both live in memory.
     pub fn set_data_dir(&mut self, dir: PathBuf) {

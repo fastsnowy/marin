@@ -1,28 +1,22 @@
-//! Where plugins live on disk and how they get there: signed packages under
-//! `<marin data>/plugins/<id>/`, unsigned folders under `<marin data>/plugins-dev/<id>/`, the host's
-//! own state (`plugins/host.json`) and the trust a package is verified against.
+//! Where plugins live on disk and how they get there: plugins installed from a GitHub release
+//! under `<marin data>/plugins/<id>/bundle/` with the release they came from in `source.json`,
+//! built folders under `<marin data>/plugins-dev/<id>/` (developer mode), and the host's own state
+//! (`plugins/host.json`).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use marin_plugins::Manifest;
 use marin_plugins::manifest::Capabilities;
-use nsh_package::{PublicKey, TrustStore};
 use serde_json::{Value, json};
 
-/// The package file kept for each installed plugin, verified again on every start.
-const PACKAGE: &str = "package.nshpkg";
 const CONFIG: &str = "host.json";
-
-/// The public keys of marin's offline roots, compiled in. Empty until the release key exists
-/// (F1); until then every package goes through the trust prompt.
-const MARIN_ROOTS: &[&str] = &[];
 
 #[derive(Clone, Debug)]
 pub struct Layout {
-    /// Packages, the plugins' data and the host's state.
+    /// Installed plugins, their data and the host's state.
     pub root: PathBuf,
-    /// Unsigned folders, loaded in developer mode only.
+    /// Built folders, loaded in developer mode only.
     pub dev: PathBuf,
 }
 
@@ -32,13 +26,18 @@ impl Layout {
     }
 
     /// The plugin's data directory (`Plugin::set_data_dir`): its saved settings and storage, and
-    /// for a package, the package and where it is unpacked.
+    /// for an installed plugin, its bundles and where they came from.
     pub fn data(&self, id: &str) -> PathBuf {
         self.root.join(id)
     }
 
-    pub fn package(&self, id: &str) -> PathBuf {
-        self.data(id).join(PACKAGE)
+    pub fn bundle(&self, id: &str) -> PathBuf {
+        self.data(id).join("bundle")
+    }
+
+    /// Where a release of `id` is downloaded before it replaces the bundle.
+    pub fn staging(&self, id: &str) -> PathBuf {
+        self.root.join(format!(".{id}.download"))
     }
 
     pub fn dev_dir(&self, id: &str) -> PathBuf {
@@ -46,34 +45,23 @@ impl Layout {
     }
 }
 
-/// What the host remembers: the plugins turned on, developer mode, and the roots the user trusted,
-/// each for one plugin id.
+/// What the host remembers: the plugins turned on and developer mode.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Config {
     pub enabled: BTreeSet<String>,
     pub dev_mode: bool,
-    /// `(plugin id, root public key in base64)`.
-    pub roots: Vec<(String, String)>,
 }
 
 impl Config {
     pub fn load(layout: &Layout) -> Config {
         let Ok(text) = std::fs::read_to_string(layout.root.join(CONFIG)) else { return Config::default() };
         let Ok(v) = serde_json::from_str::<Value>(&text) else { return Config::default() };
-        let strings = |v: &Value| v.as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect()).unwrap_or_default();
-        Config {
-            enabled: strings(&v["enabled"]),
-            dev_mode: v["devMode"].as_bool().unwrap_or(false),
-            roots: v["trustedRoots"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|r| Some((r["plugin"].as_str()?.to_owned(), r["key"].as_str()?.to_owned()))).collect())
-                .unwrap_or_default(),
-        }
+        let enabled = v["enabled"].as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+        Config { enabled, dev_mode: v["devMode"].as_bool().unwrap_or(false) }
     }
 
     pub fn save(&self, layout: &Layout) -> Result<(), String> {
-        let roots: Vec<Value> = self.roots.iter().map(|(plugin, key)| json!({ "plugin": plugin, "key": key })).collect();
-        let v = json!({ "enabled": self.enabled, "devMode": self.dev_mode, "trustedRoots": roots });
+        let v = json!({ "enabled": self.enabled, "devMode": self.dev_mode });
         write_atomic(&layout.root.join(CONFIG), serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?.as_slice())
     }
 }
@@ -86,137 +74,104 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// The release an installed plugin came from (`source.json`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Source {
+    /// `owner/name` on GitHub.
+    pub repo: String,
+    pub tag: String,
+}
+
+impl Source {
+    pub fn load(layout: &Layout, id: &str) -> Option<Source> {
+        let v: Value = serde_json::from_slice(&std::fs::read(layout.data(id).join("source.json")).ok()?).ok()?;
+        Some(Source { repo: v["repo"].as_str()?.to_owned(), tag: v["tag"].as_str().unwrap_or_default().to_owned() })
+    }
+
+    fn save(&self, layout: &Layout, id: &str) -> Result<(), String> {
+        let v = json!({ "repo": self.repo, "tag": self.tag });
+        write_atomic(&layout.data(id).join("source.json"), v.to_string().as_bytes())
+    }
+}
+
 /// An installed plugin found on disk.
 #[derive(Debug, PartialEq)]
 pub enum Found {
-    Package { id: String },
+    Installed { id: String },
     Dev { id: String },
 }
 
-/// The installed packages, and in developer mode the unsigned folders, by id. A folder holding
-/// no package (a legacy plugin) is not a plugin of this host.
+/// The installed plugins, and in developer mode the built folders, by id.
 pub fn scan(layout: &Layout, dev_mode: bool) -> Vec<Found> {
-    let ids = |dir: &Path, has: &dyn Fn(&Path) -> bool| -> Vec<String> {
+    let ids = |dir: &Path, manifest: &dyn Fn(&Path) -> PathBuf| -> Vec<String> {
         let mut ids: Vec<String> = std::fs::read_dir(dir)
             .into_iter()
             .flatten()
             .flatten()
-            .filter(|e| has(&e.path()))
+            .filter(|e| manifest(&e.path()).is_file())
             .filter_map(|e| e.file_name().to_str().map(str::to_owned))
             .collect();
         ids.sort();
         ids
     };
-    let mut out: Vec<Found> = ids(&layout.root, &|p| p.join(PACKAGE).is_file()).into_iter().map(|id| Found::Package { id }).collect();
+    let mut out: Vec<Found> = ids(&layout.root, &|p| p.join("bundle/plugin.json")).into_iter().map(|id| Found::Installed { id }).collect();
     if dev_mode {
-        out.extend(ids(&layout.dev, &|p| p.join("plugin.json").is_file()).into_iter().map(|id| Found::Dev { id }));
+        out.extend(ids(&layout.dev, &|p| p.join("plugin.json")).into_iter().map(|id| Found::Dev { id }));
     }
     out
 }
 
-/// What a package of `id` is verified against: marin's roots and the roots the user trusted for
-/// that id, with the builds accepted before (rollback protection, `nsh-trust.json`).
-pub fn trust_for(layout: &Layout, config: &Config, id: &str, extra: Option<&str>) -> Result<TrustStore, String> {
-    let mut trust = TrustStore::open(&layout.root).map_err(|e| e.to_string())?;
-    let keys = MARIN_ROOTS.iter().copied().chain(config.roots.iter().filter(|(p, _)| p == id).map(|(_, k)| k.as_str())).chain(extra);
-    for key in keys {
-        trust.add_root(PublicKey::from_base64(key).map_err(|e| e.to_string())?);
+/// Makes the release downloaded to `staged` the bundle of its plugin, in place of an earlier
+/// one, and records where it came from. A plugin installed from another repository keeps its id.
+/// Returns the id.
+pub fn install_release(layout: &Layout, staged: &Path, source: &Source) -> Result<String, String> {
+    let id = check_built(staged)?.id;
+    if let Some(other) = Source::load(layout, &id).filter(|s| !s.repo.eq_ignore_ascii_case(&source.repo)) {
+        return Err(format!("{id} は {} からインストール済みです。先に削除してください", other.repo));
     }
-    Ok(trust)
-}
-
-/// What the user is asked before trusting a self-signed package's root.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Prompt {
-    pub path: PathBuf,
-    pub id: String,
-    pub name: String,
-    pub version: String,
-    /// The root key's id (the first 8 bytes of its SHA-256, in hex).
-    pub fingerprint: String,
-    pub capabilities: Vec<String>,
-    /// The root's public key, base64.
-    pub root: String,
-}
-
-/// A package checked before installing it.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Inspection {
-    /// Signed under a root marin or the user trusts already.
-    Trusted,
-    /// Signed under a root nobody trusted yet, shipped next to it (`<name>.root.pub` or
-    /// `root.pub`): installs once the user accepts the prompt.
-    NeedsTrust(Prompt),
-}
-
-/// Checks the package at `path` against the trust it would install with.
-pub fn inspect(layout: &Layout, config: &Config, path: &Path) -> Result<Inspection, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let id = nsh_package::verify_signature(&bytes).map_err(|e| e.to_string())?.app().id.clone();
-    let trust = trust_for(layout, config, &id, None)?;
-    match trust.verify(&bytes, nsh_engine::BYTECODE_VERSION) {
-        Ok(_) => return Ok(Inspection::Trusted),
-        Err(nsh_package::Error::UntrustedKey(_)) => {}
-        Err(e) => return Err(e.to_string()),
-    }
-    let root = shipped_root(path).ok_or("この署名のルート鍵を信頼していません（パッケージの隣に root.pub がありません）")?;
-    let key = PublicKey::from_base64(root.trim()).map_err(|e| format!("root.pub: {e}"))?;
-    let mut alone = TrustStore::new();
-    alone.add_root(key);
-    let package = alone.verify(&bytes, nsh_engine::BYTECODE_VERSION).map_err(|e| format!("同梱のルート鍵で検証できません: {e}"))?;
-    let manifest = package
-        .assets
-        .iter()
-        .find(|(p, _)| p == "plugin.json")
-        .and_then(|(_, b)| std::str::from_utf8(b).ok())
-        .ok_or("plugin.json がありません")
-        .and_then(|text| Manifest::parse(text).map_err(|_| "plugin.json が正しくありません"))?;
-    let capabilities = match &package.capabilities {
-        Some(c) => Capabilities::from_nsh(c)?,
-        None => Capabilities::default(),
-    };
-    Ok(Inspection::NeedsTrust(Prompt {
-        path: path.to_path_buf(),
-        id: package.app.id.clone(),
-        name: manifest.name,
-        version: package.app.version.clone(),
-        fingerprint: key.id(),
-        capabilities: capability_labels(&capabilities),
-        root: key.to_base64(),
-    }))
-}
-
-fn shipped_root(path: &Path) -> Option<String> {
-    let stem = path.file_stem()?.to_string_lossy().into_owned();
-    let dir = path.parent()?;
-    [dir.join(format!("{stem}.root.pub")), dir.join("root.pub")].iter().find_map(|p| std::fs::read_to_string(p).ok())
-}
-
-/// Verifies the package at `path` (with `root` trusted too, when the user just accepted it) and
-/// keeps it as the plugin's package. Returns its id.
-pub fn install_package(layout: &Layout, config: &Config, path: &Path, root: Option<&str>) -> Result<String, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let id = nsh_package::verify_signature(&bytes).map_err(|e| e.to_string())?.app().id.clone();
-    let mut trust = trust_for(layout, config, &id, root)?;
-    let package = trust.verify(&bytes, nsh_engine::BYTECODE_VERSION).map_err(|e| e.to_string())?;
-    write_atomic(&layout.package(&id), &bytes)?;
-    trust.accept(&package).map_err(|e| e.to_string())?;
+    swap_in(staged, &layout.bundle(&id))?;
+    source.save(layout, &id)?;
     Ok(id)
+}
+
+/// The manifest of the built folder `dir`, once every bundle it lists is there.
+fn check_built(dir: &Path) -> Result<Manifest, String> {
+    let manifest = Manifest::read(&dir.join("plugin.json"))?;
+    if let Some((surface, _)) = manifest.surfaces().into_iter().find(|(s, _)| !dir.join(s.file_name()).is_file()) {
+        return Err(format!("{} がありません。先にビルドしてください", surface.file_name()));
+    }
+    Ok(manifest)
+}
+
+/// Moves `src` to `dest`, replacing what was there only once the move succeeded.
+fn swap_in(src: &Path, dest: &Path) -> Result<(), String> {
+    let old = dest.with_extension("old");
+    let _ = std::fs::remove_dir_all(&old);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let had = dest.exists();
+    if had {
+        std::fs::rename(dest, &old).map_err(|e| format!("{}: {e}", dest.display()))?;
+    }
+    if let Err(e) = std::fs::rename(src, dest) {
+        if had {
+            let _ = std::fs::rename(&old, dest);
+        }
+        return Err(format!("{}: {e}", dest.display()));
+    }
+    let _ = std::fs::remove_dir_all(&old);
+    Ok(())
 }
 
 /// Copies the built plugin folder `src` (its `plugin.json` and bundles) to the developer folders.
 /// Returns its id.
 pub fn install_folder(layout: &Layout, src: &Path) -> Result<String, String> {
-    let manifest = Manifest::read(&src.join("plugin.json"))?;
-    if let Some((surface, _)) = manifest.surfaces().into_iter().find(|(s, _)| !src.join(s.file_name()).is_file()) {
-        return Err(format!("{} がありません。先にビルドしてください", surface.file_name()));
-    }
-    let dest = layout.dev_dir(&manifest.id);
+    let manifest = check_built(src)?;
     let tmp = layout.dev.join(format!(".{}.tmp", manifest.id));
     let _ = std::fs::remove_dir_all(&tmp);
     copy_dir(src, &tmp).map_err(|e| format!("{}: {e}", src.display()))?;
-    let _ = std::fs::remove_dir_all(&dest);
-    std::fs::rename(&tmp, &dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    swap_in(&tmp, &layout.dev_dir(&manifest.id))?;
     Ok(manifest.id)
 }
 
@@ -234,7 +189,7 @@ fn copy_dir(src: &Path, dest: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Removes everything of plugin `id`: its package or folder, its settings and its storage.
+/// Removes everything of plugin `id`: its bundle or folder, its settings and its storage.
 pub fn uninstall(layout: &Layout, id: &str) -> Result<(), String> {
     for dir in [layout.data(id), layout.dev_dir(id)] {
         if dir.exists() {
@@ -244,7 +199,7 @@ pub fn uninstall(layout: &Layout, id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// What a plugin may reach, in words for the plugin list and the trust prompt.
+/// What a plugin may reach, in words for the plugin list and the install prompt.
 pub fn capability_labels(c: &Capabilities) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(network) = &c.network {
@@ -268,8 +223,6 @@ pub fn capability_labels(c: &Capabilities) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use nsh_package::{App, Contents, SecretKey};
-
     use super::*;
 
     fn temp(name: &str) -> PathBuf {
@@ -282,48 +235,47 @@ mod tests {
     const MANIFEST: &str = r#"{ "id": "dev.example.hi", "name": "Hi", "version": "1.0.0", "api": 1, "main": "main.ts",
         "capabilities": { "network": { "hosts": ["api.example.com"] } } }"#;
 
-    fn signed_package(dir: &Path) -> (PathBuf, PublicKey) {
-        let root = SecretKey::generate().unwrap();
-        let release = SecretKey::generate().unwrap();
-        let cert = nsh_package::certify(&root, &release.public(), &["dev.example.*".into()], 0, u64::MAX / 2);
-        let contents = Contents {
-            app: App { id: "dev.example.hi".into(), name: "Hi".into(), version: "1.0.0".into(), build: 1 },
-            capabilities: Some(json!({ "network": { "hosts": ["api.example.com"] } })),
-            source: "export {};".into(),
-            bytecode: None,
-            source_map: None,
-            assets: vec![("plugin.json".into(), MANIFEST.as_bytes().to_vec())],
-            min_runtime: None,
-        };
-        let bytes = nsh_package::build(&contents, &release, &cert).unwrap();
-        let path = dir.join("hi.nshpkg");
-        std::fs::write(&path, bytes).unwrap();
-        (path, root.public())
+    fn built(dir: &Path, main: &str) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("plugin.json"), MANIFEST).unwrap();
+        std::fs::write(dir.join("main.js"), main).unwrap();
+        dir.to_path_buf()
     }
 
     #[test]
-    fn a_self_signed_package_needs_the_users_trust_then_installs_and_verifies_again_on_its_own() {
-        let dir = temp("trust");
+    fn a_release_installs_records_its_source_and_keeps_its_id_for_its_own_repository() {
+        let dir = temp("release");
         let layout = Layout::new(&dir.join("state"));
-        let mut config = Config::default();
-        let (path, root) = signed_package(&dir);
-        assert!(inspect(&layout, &config, &path).unwrap_err().contains("root.pub"));
-        std::fs::write(dir.join("root.pub"), root.to_base64()).unwrap();
-        let Inspection::NeedsTrust(prompt) = inspect(&layout, &config, &path).unwrap() else { panic!("trusted without a prompt") };
-        assert_eq!((prompt.id.as_str(), prompt.name.as_str(), prompt.fingerprint.clone()), ("dev.example.hi", "Hi", root.id()));
-        assert_eq!(prompt.capabilities, vec!["ネットワーク: api.example.com"]);
+        let source = Source { repo: "o/hi".into(), tag: "v1".into() };
+        assert_eq!(install_release(&layout, &built(&layout.staging("dev.example.hi"), "// v1"), &source).unwrap(), "dev.example.hi");
+        assert_eq!(scan(&layout, false), vec![Found::Installed { id: "dev.example.hi".into() }]);
+        assert_eq!(Source::load(&layout, "dev.example.hi"), Some(source));
+        assert!(!layout.staging("dev.example.hi").exists());
+        std::fs::write(layout.data("dev.example.hi").join("settings.json"), "{}").unwrap();
+
+        let v2 = Source { repo: "O/HI".into(), tag: "v2".into() };
+        install_release(&layout, &built(&layout.staging("dev.example.hi"), "// v2"), &v2).unwrap();
+        assert_eq!(std::fs::read_to_string(layout.bundle("dev.example.hi").join("main.js")).unwrap(), "// v2");
+        assert!(layout.data("dev.example.hi").join("settings.json").is_file(), "an update keeps the settings");
+
+        let other = Source { repo: "someone/else".into(), tag: "v9".into() };
+        assert!(install_release(&layout, &built(&layout.staging("dev.example.hi"), "// evil"), &other).unwrap_err().contains("O/HI"));
+        assert_eq!(std::fs::read_to_string(layout.bundle("dev.example.hi").join("main.js")).unwrap(), "// v2");
+
+        uninstall(&layout, "dev.example.hi").unwrap();
+        assert_eq!(scan(&layout, false), vec![]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_host_state_survives_a_restart_and_capabilities_read_in_words() {
+        let dir = temp("config");
+        let layout = Layout::new(&dir);
+        let config = Config { enabled: ["dev.example.hi".to_owned()].into(), dev_mode: true };
+        config.save(&layout).unwrap();
+        assert_eq!(Config::load(&layout), config);
         let http = Capabilities::from_nsh(&json!({ "network": { "http": [{ "host": "cal.syoboi.jp", "methods": ["GET"] }] } })).unwrap();
         assert_eq!(capability_labels(&http), vec!["ネットワーク: cal.syoboi.jp"]);
-        assert!(install_package(&layout, &config, &path, None).is_err());
-        let id = install_package(&layout, &config, &path, Some(&prompt.root)).unwrap();
-        config.roots.push((id.clone(), prompt.root.clone()));
-        config.save(&layout).unwrap();
-        let config = Config::load(&layout);
-        assert_eq!(inspect(&layout, &config, &path).unwrap(), Inspection::Trusted);
-        assert_eq!(scan(&layout, false), vec![Found::Package { id: id.clone() }]);
-        let other = Config { roots: vec![("dev.example.other".into(), prompt.root)], ..Config::default() };
-        let bytes = std::fs::read(layout.package(&id)).unwrap();
-        assert!(trust_for(&layout, &other, &id, None).unwrap().verify(&bytes, nsh_engine::BYTECODE_VERSION).is_err(), "a root is trusted for its own id only");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -49,7 +49,7 @@ The layout of a plugin and a short example are in `sdk/README.md`.
 | Frames | Whole-frame work runs in native Rust filters that a plugin selects with `Marin.setFilters` (name, params, region). JS only gets regions of up to 512×512. marin ships `delogo`, which runs on the video thread under a per-frame deadline and on captures (P2b). |
 | Views | `Plugin::open_view` returns everything the shell needs for an `AppView`: host channel and params, bundle, transparency, limits, data dir. Lifecycle: open, reload and close. |
 | Limits | 64 MiB heap, 500 ms per call, 5 s to load and 20,000 nodes per VM. Measured cost: see Limits. |
-| Packaging | Signed `.nshpkg`. marin's offline root certifies author keys per id namespace. Users can also trust a third-party root on install. Unsigned folders load only in developer mode. P2d builds the `marin-plugin` CLI to this spec. |
+| Distribution | Unsigned, as in Obsidian. The author attaches the `marin-plugin build` output to a GitHub Release; the user enters the repository, sees the plugin and its capabilities, and installs. marin checks the latest release for a newer `version` and updates on a button press. Built folders load only in developer mode. See Distribution and updates. |
 
 ## Architecture
 
@@ -121,8 +121,7 @@ The allowed keys are a subset of nsh's capability JSON:
 - `files`: becomes nsh's `fs`. Its roots are `read` and `write` lists such as `${dataDir}` or
   `${home}/Pictures`.
 
-`Capabilities::to_nsh` builds the JSON that `Bundle::with_capabilities_json` and the signed
-package header use. Other nsh capabilities (process, webview, application, …) are refused. A
+`Capabilities::to_nsh` builds the JSON that `Bundle::with_capabilities_json` uses. Other nsh capabilities (process, webview, application, …) are refused. A
 request must pass both the declaration and the user's grant (`Plugin::granted`), and nsh checks
 every redirect hop.
 
@@ -406,15 +405,14 @@ Code: `crates/marin-shell/src/plugins/` (host, store, views, drawer, conversions
 
 | Path | What |
 | --- | --- |
-| `plugins/<id>/package.nshpkg` | The signed package as installed. It is verified again on every start (`Plugin::open_package`), so a revocation or a tampered file stops it. |
-| `plugins/<id>/<sha256>/` | Where that package is unpacked. |
-| `plugins/<id>/settings.json`, `plugins/<id>/data/` | The plugin's saved settings and its own storage (`Plugin::set_data_dir`). |
-| `plugins-dev/<id>/` | Unsigned built folders, loaded only in developer mode. |
-| `plugins/host.json` | The plugins turned on, developer mode, and the roots the user trusted, each for one plugin id. |
-| `plugins/nsh-trust.json` | nsh's accepted builds (rollback protection). |
+| `plugins/<id>/bundle/` | The plugin as installed from its release: `plugin.json` and its bundles. |
+| `plugins/<id>/source.json` | The repository (`owner/name`) and release tag it came from, for update checks. |
+| `plugins/<id>/settings.json`, `plugins/<id>/data/` | The plugin's saved settings and its own storage (`Plugin::set_data_dir`). An update keeps them. |
+| `plugins-dev/<id>/` | Built folders, loaded only in developer mode. |
+| `plugins/host.json` | The plugins turned on and developer mode. |
 
-A folder under `plugins/` without a `package.nshpkg` (such as an earlier plugin) is not loaded. A newly
-installed plugin is off until the user turns it on, as before.
+A folder under `plugins/` without a `bundle/` (such as an earlier plugin or a signed package from
+before) is not loaded. A newly installed plugin is off until the user turns it on, as before.
 
 **Host.** `plugins::Host` is a process-wide object that the core thread, the windows and a pump
 thread share:
@@ -447,7 +445,7 @@ thread share:
   region processor with what is left of the 8.3 ms budget (`Host::process_regions`). A plugin that
   does not answer in time leaves its region unchanged for that frame.
 - Disabling a plugin drops its engine, turns its filters off and closes its views. Removing it
-  also deletes its folder, its data and the roots trusted for it.
+  also deletes its folder and its data.
 
 **Keymap.** `BindingTarget::PluginCommand { plugin, command }`
 and `PluginBinding` in `marin-player-core::keymap`:
@@ -506,7 +504,8 @@ from the top bar and the right edge (hello's sits at the top right, under the ti
 
 - **List.** Each installed plugin, with:
   - its switch and version;
-  - 未署名 for a developer folder, 実行中 while its engine runs;
+  - 開発 for a developer folder, 実行中 while its engine runs;
+  - the repository it came from, and 更新 (vX.Y.Z) when a newer release is found;
   - its capabilities in words (「なし（自分のデータフォルダのみ）」 for `{}`);
   - its views, commands with shortcuts, and active filters;
   - its last error;
@@ -522,19 +521,15 @@ from the top bar and the right edge (hello's sits at the top right, under the ti
   Each change goes through `Plugin::set_settings`, so a value the schema refuses shows its error
   under the form and is not saved.
 - **Install.**
-  - パッケージを追加... picks a `.nshpkg`. A package signed under a root nobody trusts yet opens
-    the trust prompt the Packaging section specifies: the plugin's name, version and id, the root
-    key's fingerprint (nsh's key id), and its capabilities, with 信頼してインストール and
-    キャンセル.
-  - The root comes from next to the package, in `<name>.root.pub` or `root.pub` (base64, as
-    `nsh keygen` and `marin-plugin keygen` print it). Accepting stores the root scoped to that
-    plugin id. A package from a root trusted for another id is refused.
-  - `MARIN_ROOTS` (marin's compiled-in roots) is empty until F1 creates the release key, so for
-    now every package goes through the prompt.
+  - A field takes `owner/repo` or a GitHub link; 追加 fetches the latest release and shows the
+    plugin's name, version, id, repository and tag, and capabilities, with インストール and
+    キャンセル, before anything is downloaded beyond `plugin.json`.
+  - 更新を確認 checks every plugin installed from a repository (marin also checks once on start).
+    更新 on a card installs the newer release at once, or first shows the capabilities it adds.
   - フォルダを追加... picks a built folder and copies it to `plugins-dev/<id>/` (developer mode
     only).
-  - `marin --install-plugin <dir | file.nshpkg>` does the same from the command line. A
-    package opens the プラグイン page with its prompt.
+  - `marin --install-plugin <dir | owner/repo>` does the same from the command line. A
+    repository opens the プラグイン page with its prompt.
 - **Developer mode.** A switch. Turning it on or off loads or unloads the developer folders.
 
 **Frame filters (P2b).** P2b landed before this phase ended, so the page shows each plugin's active
@@ -566,43 +561,47 @@ check script: its `.lgd` set in the form turns delogo on in the video path.
 - `a_call_past_its_budget_is_cut_off_and_the_plugin_goes_on`: after the budget, the plugin
   serves the next event.
 
-## Packaging, signing and trust (spec for the P2d CLI)
+## Distribution and updates
 
-**Format.** `build::package` writes a `.nshpkg`:
+Plugins are not signed. As in Obsidian, an author publishes a plugin on GitHub and a user installs
+it by its repository. Code: `crates/marin-shell/src/plugins/{remote,store}.rs`.
 
-- `main.js` is the source;
-- `plugin.json` and each view bundle are assets;
-- the capabilities go in the signed header, in nsh's form.
+**Release format.** The repository's latest release (`GET /repos/{owner}/{repo}/releases/latest`,
+which leaves out drafts and pre-releases) carries `plugin.json` and every bundle it lists as
+separate assets: `main.js`, `panel.<id>.js`, `overlay.<id>.js`. That is the `marin-plugin build`
+output as it is:
 
-`Plugin::open_package(bytes, trust, dir)`:
+```sh
+marin-plugin build . dist
+gh release create v1.2.0 dist/*
+```
 
-- verifies the certificate chain, revocations, signature, file hashes, app id and build
-  (rollback);
-- refuses asset names with path separators;
-- unpacks to `<dir>/<id>/<sha256>/`;
-- takes its capabilities from the header.
+The tag name is free. `plugin.json`'s `version` decides what is newer (semver). One repository
+holds one plugin. `sdk/README.md` has a workflow that does this on a tag.
 
-**Keys and trust.**
+**Install.** marin downloads `plugin.json` first and shows the plugin and its capabilities. On
+インストール it downloads the bundles the manifest lists to `plugins/.<id>.download/` and moves them
+to `plugins/<id>/bundle/` only once all arrived, then writes `source.json`.
 
-- **marin root.** One offline root key (`nsh keygen`), held by the marin maintainer and kept off
-  any CI machine. Its public key is compiled into marin's `TrustStore`. It signs only
-  certificates, never packages.
-- **marin's own plugins.** A release key certified for `dev.marin.*` (`nsh certify`), stored as a
-  CI secret. A publish workflow uses it once P2d packages the SDK (F2 removed the old one).
-- **Third-party authors**, two paths:
-  1. **Certified.** The author generates a key and asks for a certificate scoped to their id
-     namespace (`dev.example.*`). marin's root signs it with a 1-year expiry. Their packages
-     install with no prompt. The scope stops them from shipping a package with someone else's id.
-  2. **Self-signed.** The author ships their own root. On first install, marin shows the root's
-     fingerprint, the plugin id and its capabilities. Accepting adds that root to the user's trust
-     store, scoped to that id. Later updates must chain to the same root.
-- **Revocation.** The certificate serials revoked by marin are compiled into each marin release
-  and also fetched with the app's update check (F1 owns the feed). A revoked key's packages stop
-  loading.
-- **Developer mode.** A setting (off by default) loads unsigned plugin folders from
-  `<marin data>/plugins-dev/<id>/` through `Plugin::open`. Such plugins show 「未署名」 in the
-  plugin list. Capabilities still apply. Only folders the user placed are loaded; nothing is
-  downloaded unsigned.
+- File names come from the validated manifest (ids are `a-z 0-9 . -`), never from the server.
+- An asset over 16 MiB, a missing bundle or a manifest that does not validate stops the install,
+  and the installed version stays.
+- An id installed from another repository is refused until the user removes it, so a repository
+  cannot take over another plugin's settings and data.
+- An id loaded from a developer folder is refused too.
+
+**Updates.** On start and on 更新を確認, marin fetches each installed plugin's latest release and
+its `plugin.json`. A higher `version` shows 更新 on the card. Nothing updates by itself. An update
+that declares capabilities the installed version does not have shows them first. Settings and
+storage are kept.
+
+**What is not checked.** There is no signature. marin trusts the repository the user entered, as
+Obsidian does. Capabilities still apply, so a plugin reaches only what its manifest declares and
+the prompt showed. The GitHub API allows 60 unauthenticated requests an hour per address; one
+check costs one request per plugin, plus one asset download.
+
+`MARIN_GITHUB_API` points marin at a stand-in for the API. The tests and `check-plugins.sh` use
+one.
 
 **npm SDK** (`marin-plugin-sdk`, `sdk/`). The package holds the generated declarations
 (`generated/`), a `tsconfig.base.json` for a plugin's `tsconfig.json` to extend, and a
@@ -625,10 +624,6 @@ adds the rest:
 | `marin-plugin check [<dir>]` | Validates the manifest (`Manifest::parse`), then runs `tsc --noEmit` if TypeScript is installed. |
 | `marin-plugin build [<dir>] [--out <dir>] [--release]` | Bundles every entry (`build::build`). |
 | `marin-plugin dev [<dir>]` | Builds on each change and copies to `plugins-dev/<id>/`. marin, in developer mode, reloads the plugin's engines and views. |
-| `marin-plugin keygen <key>` | Makes a release key (`nsh_package::SecretKey`). |
-| `marin-plugin certify --root <key> --public <pub> --scope <glob> [--days N]` | Root holders only: issues a certificate. |
-| `marin-plugin package [<dir>] --key <key> --cert <cert> --build <n>` | Builds with `--release` and signs the `.nshpkg` (`build::package`). |
-| `marin-plugin verify <pkg> [--root <pub>]` | Runs the same checks marin runs on install. |
 
 ## Measurements
 
@@ -678,12 +673,9 @@ JS; whole frames don't, so the API offers them only through native filters.
 | Secrets (`secret` fields) in the OS keychain instead of `settings.json`. The form masks them; they are still saved in plain text. | Open. Keychain access needs a crate and a Windows Credential Manager path. |
 | Overlay input on macOS. nsh's root view takes every click, so overlays are display-only. | Open, with the next nsh |
 | Rebinding plugin commands on the ホットキー page. The storage and the conflict check exist (`keymap::plugin_command_conflicts`). | Open |
-| marin's offline root key compiled into `MARIN_ROOTS`, so certified packages install without a prompt | F1 |
-| The rest of the `marin-plugin` CLI (`new`, `check`, `dev`, `keygen`, `certify`, `package`, `verify`) | P2d |
+| The rest of the `marin-plugin` CLI (`new`, `check`, `dev`) | P2d |
 | Rebuilding the earlier plugins (syobocal-enricher with its missing-`Title` bug, lgd-delogo, eagle-sink) | Separate, later |
 | Hot reload through nsh's dev server (`AppSource::DevServer`). `marin-plugin dev` uses build-and-copy until then. | P2d |
-| Bytecode in packages (`Contents::bytecode`); packages ship source until then | P2d |
-| Revocation feed and the release key in CI | F1 |
 | WASM for third-party native-speed filters | No owner. Reopen when a plugin needs a filter marin doesn't ship. It would add a second runtime and its own sandbox. |
 
 ## Linking

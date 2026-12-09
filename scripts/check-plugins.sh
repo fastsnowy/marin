@@ -12,8 +12,9 @@
 #   6. hello disabled with its switch: its engine stops and its overlay closes,
 #   7. plugins/delogo installed and enabled, its .lgd set in the form: the delogo filter goes
 #      on in the video path,
-#   8. a self-signed package (hello.nshpkg) opens the trust prompt; accepting installs it, and it
-#      verifies and loads again on the next start.
+#   8. hello published as a GitHub release (a stand-in for the API serves it): --install-plugin
+#      o/hello opens its prompt and インストール installs it; a newer release shows 更新 on its
+#      card, and pressing it installs the new version.
 # Usage: scripts/check-plugins.sh [out_dir]   (default target/shell-evidence/plugins)
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -24,7 +25,6 @@ mkdir -p "$out"
 cargo build -q --release -p marin-shell
 built=target/plugins
 for p in hello delogo; do cargo run -q -p marin-plugins --bin marin-plugin -- build "plugins/$p" "$built/$p" > /dev/null; done
-cargo run -q -p marin-plugins --example self_signed -- "$built/hello" "$built/hello.nshpkg" > /dev/null
 . scripts/drive.sh
 # A name of its own, so other marin windows on the machine are never captured or clicked.
 bin=target/tools/marin-plugins
@@ -116,18 +116,42 @@ step "$log" "filters: set dev.marin.delogo-sample active=\[dev.marin.delogo-samp
 sleep 1; capture 880 "$out/settings-plugins-filter.png"
 stop
 
-# 8. A self-signed package: the trust prompt, accepted; loaded again after a restart.
+# 8. A GitHub release: installed from its prompt, then updated to a newer release.
 MARIN_STATE_DIR=$(mktemp -d -t marin-state); export MARIN_STATE_DIR
-log="$out/plugins-trust.log"
-"$bin" --install-plugin "$built/hello.nshpkg" fixtures/sample.ts > "$log" 2>&1 & app_pid=$!
-step "$log" "settings: plugin trust prompt dev.marin.hello"
-sleep 2; capture 880 "$out/settings-plugins-trust.png"
-front
-pointer 620 click 357 401
-step "$log" "plugins: installed dev.marin.hello from"
+srv=$(mktemp -d -t marin-github)
+port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+python3 -m http.server "$port" --bind 127.0.0.1 --directory "$srv" > /dev/null 2>&1 & srv_pid=$!
+trap 'cleanup; kill $srv_pid 2>/dev/null || true' EXIT
+export MARIN_GITHUB_API="http://127.0.0.1:$port"
+# release <tag> <version>: publishes hello at <version> as the latest release of o/hello.
+release() {
+  mkdir -p "$srv/repos/o/hello/releases" "$srv/dl/$1"
+  cp "$built/hello/"*.js "$srv/dl/$1/"
+  python3 - "$built/hello/plugin.json" "$srv" "$1" "$2" "$MARIN_GITHUB_API" <<'PY'
+import json, os, sys
+src, srv, tag, version, api = sys.argv[1:]
+manifest = json.load(open(src)); manifest["version"] = version
+json.dump(manifest, open(f"{srv}/dl/{tag}/plugin.json", "w"))
+assets = [{"name": n, "browser_download_url": f"{api}/dl/{tag}/{n}"} for n in sorted(os.listdir(f"{srv}/dl/{tag}"))]
+json.dump({"tag_name": tag, "assets": assets}, open(f"{srv}/repos/o/hello/releases/latest", "w"))
+PY
+}
+release v0.2.0 0.2.0
+log="$out/plugins-github.log"
+"$bin" --install-plugin o/hello fixtures/sample.ts > "$log" 2>&1 & app_pid=$!
+step "$log" "plugins: preview dev.marin.hello 0.2.0 from o/hello"
+wait_for "$log" "settings: open Plugins" 10; sleep 2; front
+capture 880 "$out/settings-plugins-github.png"
+settings_click 333 382
+step "$log" "plugins: installed dev.marin.hello 0.2.0 from o/hello v0.2.0"
 stop
-"$bin" fixtures/sample.ts >> "$log" 2>&1 & app_pid=$!
-step "$log" "plugins: loaded dev.marin.hello 0.2.0 dev=false"
+release v0.3.0 0.3.0
+"$bin" --settings plugins fixtures/sample.ts >> "$log" 2>&1 & app_pid=$!
+step "$log" "plugins: update dev.marin.hello 0.2.0 -> 0.3.0"
+wait_for "$log" "settings: open Plugins" 10; sleep 2; front
+capture 880 "$out/settings-plugins-update.png"
+settings_click 638 419
+step "$log" "plugins: installed dev.marin.hello 0.3.0 from o/hello v0.3.0"
 stop
 
 # Logs are committed as evidence: no local paths.

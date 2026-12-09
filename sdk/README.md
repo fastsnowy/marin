@@ -30,6 +30,43 @@ pnpm marin-plugin build . dist  # writes main.js, panel.<id>.js, overlay.<id>.js
 The CLI ships for macOS arm64, Linux x64 and Windows x64. On other platforms, build it with
 `cargo build --release -p marin-plugins --bin marin-plugin` and set `MARIN_PLUGIN_BINARY` to it.
 
+## Publishing
+
+Attach the build output to a GitHub Release. Users enter your repository (`owner/repo`) in marin's
+プラグイン settings; marin installs the latest release and offers updates when `version` in
+`plugin.json` goes up. Plugins are not signed.
+
+```sh
+pnpm marin-plugin build . dist
+gh release create v1.2.0 dist/*   # plugin.json, main.js, panel.<id>.js, overlay.<id>.js
+```
+
+On each tag, with GitHub Actions (`.github/workflows/release.yml`):
+
+```yaml
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 22
+      - run: npm install
+      - run: npx tsc -p .
+      - run: npx marin-plugin build . dist
+      - run: gh release create "$GITHUB_REF_NAME" dist/*
+        env:
+          GH_TOKEN: ${{ github.token }}
+```
+
+Pin the actions to commit SHAs in your own repository.
+
 ## Layout of a plugin
 
 ```
