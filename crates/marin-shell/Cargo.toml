@@ -37,7 +37,8 @@ dispatch2 = "0.3.1"
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", features = ["NSOpenPanel", "NSSavePanel", "NSWindow", "NSApplication", "NSCursor", "NSResponder", "NSView", "NSScreen", "NSGraphics", "NSRunningApplication"] }
 objc2-foundation = { version = "0.3.2", features = ["NSString", "NSArray", "NSURL", "NSGeometry", "NSNotification"] }
-objc2-core-foundation = "0.3.2"
+objc2-core-foundation = { version = "0.3.2", features = ["CFArray", "CFString"] }
+objc2-core-text = { version = "0.3.2", default-features = false, features = ["std", "CTFontManager"] }
 objc2-core-video = { version = "0.3.2", features = ["CVDisplayLink", "CVReturn", "CVBase"] }
 objc2-metal = { version = "0.3.2", features = ["MTLDevice", "MTLLibrary", "MTLRenderPipeline", "MTLTexture", "MTLCommandQueue", "MTLCommandBuffer", "MTLRenderCommandEncoder", "MTLCommandEncoder", "MTLRenderPass", "MTLPixelFormat", "MTLTypes", "MTLDrawable", "MTLResource", "MTLSampler", "MTLBlitCommandEncoder"] }
 objc2-quartz-core = { version = "0.3.2", features = ["CAMetalLayer", "CALayer", "objc2-metal"] }

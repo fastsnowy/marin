@@ -7,7 +7,7 @@ use marin_player_core::player::Command;
 use marin_player_core::timeshift::Goal;
 use nsh_core::prelude::*;
 
-use super::{Panel, Ui, core, not_ported, open_file};
+use super::{Panel, Ui, core, open_file};
 use crate::icons::Icon;
 use crate::kit::{icon_button, slider};
 use crate::theme::{ACCENT, ACCENT_SOFT, BAR, BODY, CAPTION, FILL, LIVE, SMALL, TEXT, TEXT_2, TEXT_3, WARN, c};
@@ -343,7 +343,7 @@ fn right_controls(ui: Ui) -> View {
             },
         ))
         .child(icon_button(32., || Icon::Camera, || false, move || ui.run(Key::Capture)))
-        .child(icon_button(32., || Icon::Settings, || false, || not_ported("設定")))
+        .child(icon_button(32., || Icon::Settings, || false, || crate::settings::open(core().clone(), crate::settings::model::Category::Appearance)))
         .child(icon_button(32., || Icon::Pin, move || on_top.get(), move || ui.run(Key::ToggleAlwaysOnTop)))
         .child(icon_button(32., || Icon::Maximize, || false, || {
             windows::toggle_fullscreen(super::KIND);

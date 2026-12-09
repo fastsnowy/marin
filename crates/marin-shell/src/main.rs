@@ -4,7 +4,8 @@
 //! Usage: `marin-shell [--out DIR] [--file] FILE.ts`, or
 //! `marin-shell [--out DIR] --mirakurun http://host:40772 [--service NAME_OR_ID]`. With neither, it
 //! plays the saved Mirakurun, or opens the setup window when there is none or it does not answer.
-//! `--kit` opens the component kit; `--bars FILE.ts` checks the video shader's colours (macOS).
+//! `--settings PAGE` opens a settings page over the player; `--kit` opens the component kit;
+//! `--bars FILE.ts` checks the video shader's colours (macOS).
 //! Built with `legacy-plugins` (and without `js`), `--plugins DIR` enables the plugins in `DIR`
 //! with marin-plugin-host's QuickJS.
 
@@ -39,6 +40,8 @@ mod player;
 mod present;
 #[cfg(target_os = "macos")]
 mod render;
+#[cfg(any(target_os = "macos", windows))]
+mod settings;
 #[cfg(any(target_os = "macos", windows))]
 mod setup;
 #[cfg(any(target_os = "macos", windows))]
@@ -98,6 +101,9 @@ fn main() -> std::process::ExitCode {
                     core::Origin::Mirakurun(_) => "marin".into(),
                 };
                 let core = core::spawn(origin, settings, launched);
+                if let Some(page) = args.settings.as_deref().and_then(crate::settings::model::Category::parse) {
+                    crate::settings::open(core.clone(), page);
+                }
                 windows::open(player::PlayerScreen::new(core, title));
             }
             Ok(Start::Setup(error)) => windows::open(setup::SetupScreen::new(error, launched)),

@@ -22,6 +22,8 @@ pub struct Args {
     pub service: Option<String>,
     pub out: Option<PathBuf>,
     pub file: Option<PathBuf>,
+    /// A settings page to open over the player (`--settings keyboard`).
+    pub settings: Option<String>,
 }
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
@@ -35,6 +37,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--out" => out.out = Some(value()?.into()),
             "--file" => out.file = Some(value()?.into()),
             "--kit" => out.mode = Mode::Kit,
+            "--settings" => out.settings = Some(value()?),
             "--bars" => out.mode = Mode::Bars(value()?),
             #[cfg(feature = "legacy-plugins")]
             "--plugins" => out.mode = Mode::Plugins(value()?),
@@ -125,5 +128,6 @@ mod tests {
         assert_eq!(a.mirakurun.as_deref(), Some("http://h:40772"));
         assert_eq!(a.service.as_deref(), Some("NHK"));
         assert_eq!(a.mode, Mode::Kit);
+        assert_eq!(args(&["--settings", "keyboard"]).unwrap().settings.as_deref(), Some("keyboard"));
     }
 }

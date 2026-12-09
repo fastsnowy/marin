@@ -81,10 +81,39 @@ impl Feed {
     }
 }
 
+/// What the settings window shows of the core: the settings, the Mirakurun playing, the timeshift
+/// buffer's retained seconds and size in MB while live TV plays, and what plays.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SettingsView {
+    pub settings: Settings,
+    pub playing: Option<String>,
+    pub buffer: Option<(u64, u32)>,
+    /// The service, programme and broadcast time playing, for the file name preview.
+    pub meta: (Option<String>, Option<String>, Option<marin_capture::Timestamp>),
+}
+
+impl SettingsView {
+    fn of(core: &PlayerCore<YuvFrame>) -> Self {
+        let buffer = core.current_timeline().map(|t| {
+            let retained = ((t.live - t.oldest).max(0) / marin_player_core::timeshift::SECOND) as u64;
+            let mb = core.tuned().map_or(core.settings().clamped_timeshift_buffer_mb(), |t| (t.buffer.capacity() / (1 << 20)) as u32);
+            (retained, mb)
+        });
+        let meta = core.capture_meta();
+        SettingsView {
+            settings: core.settings().clone(),
+            playing: core.live().map(|l| l.client.base().to_string()),
+            buffer,
+            meta: (meta.service, meta.program, meta.broadcast_time),
+        }
+    }
+}
+
 type Listener = Box<dyn Fn() + Send>;
 
 struct Shared {
     snapshot: Mutex<Arc<Snapshot>>,
+    settings: Mutex<Arc<SettingsView>>,
     listeners: Mutex<Vec<Listener>>,
     feed: Arc<Feed>,
 }
@@ -111,6 +140,10 @@ impl CoreHandle {
 
     pub fn snapshot(&self) -> Arc<Snapshot> {
         self.shared.snapshot.lock().unwrap().clone()
+    }
+
+    pub fn settings(&self) -> Arc<SettingsView> {
+        self.shared.settings.lock().unwrap().clone()
     }
 
     #[cfg(windows)]
@@ -161,7 +194,7 @@ pub fn spawn(origin: Origin, settings: Settings, launched: Instant) -> CoreHandl
     let (tx, rx) = mpsc::channel();
     let feed = Arc::new(Feed::default());
     feed.set_captions(&settings);
-    let shared = Arc::new(Shared { snapshot: Mutex::default(), listeners: Mutex::default(), feed });
+    let shared = Arc::new(Shared { snapshot: Mutex::default(), settings: Mutex::default(), listeners: Mutex::default(), feed });
     let thread_shared = shared.clone();
     std::thread::Builder::new()
         .name("marin-core".into())
@@ -206,10 +239,21 @@ fn run(mut core: PlayerCore<YuvFrame>, rx: mpsc::Receiver<Msg>, shared: &Shared)
             }
         }
         let snapshot = present::snapshot(&core, band);
+        let mut changed = false;
         let mut current = shared.snapshot.lock().unwrap();
         if **current != snapshot {
             *current = Arc::new(snapshot);
-            drop(current);
+            changed = true;
+        }
+        drop(current);
+        let view = SettingsView::of(&core);
+        let mut current = shared.settings.lock().unwrap();
+        if **current != view {
+            *current = Arc::new(view);
+            changed = true;
+        }
+        drop(current);
+        if changed {
             for listener in shared.listeners.lock().unwrap().iter() {
                 listener();
             }
