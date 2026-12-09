@@ -2,8 +2,7 @@
 // Queries `cal.syoboi.jp`, caches the schedule in memory with a TTL, and matches the guide's
 // programme by normalized title, broadcast time and channel; falls back to parsing its name.
 
-// @ts-nocheck
-import { Marin } from "@marin/host";
+import { Marin, type Enrichment, type Program } from "@marin/host";
 import {
   asInt,
   asString,
@@ -17,17 +16,17 @@ import {
 
 const cache = new Map();
 
-const DEFAULT_API_BASE = "https://cal.syoboi.jp";
-const DEFAULT_CACHE_TTL_MINUTES = 60;
 const MAX_STORAGE_BYTES = 1_048_576;
 
-const settings = {
-  api_base: DEFAULT_API_BASE,
-  cache_ttl_minutes: DEFAULT_CACHE_TTL_MINUTES,
-  enabled_tags: true,
-};
+type Settings = { api_base: string; cache_ttl_minutes: number; enabled_tags: boolean };
 
-async function enrich(program: any) {
+let settings = Marin.settings() as Settings;
+Marin.on("settings", (values) => {
+  settings = values as Settings;
+  cache.clear();
+});
+
+async function enrich(program: Program): Promise<Enrichment | null> {
   const broadcastUnix = program.broadcastTime ? parseRfc3339Unix(program.broadcastTime) : null;
   const endpoint = buildEndpoint(settings.api_base, broadcastUnix);
   const nowUnix = Math.floor(Date.now() / 1000) || broadcastUnix || 0;
@@ -45,7 +44,9 @@ async function enrich(program: any) {
   return fallbackEnrichment(program);
 }
 
-function buildEndpoint(apiBase, broadcastUnix) {
+type Endpoint = { url: string; query: Record<string, string | number>; cacheKey: string };
+
+function buildEndpoint(apiBase: string, broadcastUnix: number | null): Endpoint {
   if (broadcastUnix != null) {
     const startDate = jstScheduleStartDate(broadcastUnix);
     return {
@@ -61,7 +62,7 @@ function buildEndpoint(apiBase, broadcastUnix) {
   };
 }
 
-async function loadSchedule({ url, query, cacheKey }, nowUnix) {
+async function loadSchedule({ url, query, cacheKey }: Endpoint, nowUnix: number) {
   const ttlSecs = settings.cache_ttl_minutes * 60;
   if (ttlSecs > 0) {
     try {
@@ -125,7 +126,7 @@ async function loadSchedule({ url, query, cacheKey }, nowUnix) {
   return entries;
 }
 
-function parseScheduleJson(root) {
+function parseScheduleJson(root: any) {
   let rawItems = [];
   if (root && typeof root === "object" && !Array.isArray(root)) {
     if ("Programs" in root) {

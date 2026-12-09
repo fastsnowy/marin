@@ -1,243 +1,481 @@
-# plugins-next: TSX plugins on Native Shell's JS runtime (P1)
+# plugins-next: TSX plugins on Native Shell's JS runtime
 
-Status: spike, 2026-12-09. Code: `crates/marin-plugins`, `plugins-next/`, `sdk-next/`.
-Evidence: `docs/plugins-next-evidence/`.
+Status: API v1 fixed in P2a, 2026-12-09. P2b, P2c and P2d build on it.
+Code: `crates/marin-plugins`, `plugins-next/`, `sdk-next/`. Evidence: `docs/plugins-next-evidence/`.
 
-## Recommendation
+Plugins are written in TSX and run on nsh 0.8.1's QuickJS runtime, with no other JS engine.
+They are not compatible with the legacy plugin API (`marin-plugin-host`, `sdk/`, `plugins/`),
+which F2 removes. The P1 spike's findings (architecture, linking, the frame bench) are kept below
+where they still hold.
 
-Build P2 on this design. Every part the task asked about works on nsh 0.8.1's own runtime with
-no extra JS engine:
+## Decisions at a glance
 
-- headless logic, with one event hook and one enricher;
-- a panel and a transparent overlay over `marin-video`;
-- per-plugin capabilities and limits, enforced by nsh;
-- signed `.nshpkg` packages;
-- bundling and type checking from Rust, with no Node at build time.
-
-Retire `marin-plugin-host` (rquickjs) at cutover. That also ends the `JS_*` symbol clash.
-
-Pixel processing is the exception. JS is fine for small regions of a frame (a logo box costs
-3.5–3.8 ms) but not for whole frames (69 ms against a 16.7 ms budget). Ship the heavy frame
-processors as native Rust code that plugins configure, and keep a JS processor for small regions
-only. A WASM path is an open question, not a requirement.
+| Question | Decision |
+| --- | --- |
+| Manifest | `plugin.json` with `api: 1`, `main`, `panels[]`, `overlays[]`, required `capabilities` (`network`, `clipboard`, `files`), `settings[]`. Validated on load. |
+| Settings forms | A declarative schema in the manifest, rendered by marin's settings window (P2c). The host stores the values per plugin and delivers them. |
+| Events | Six typed events via `Marin.on` overloads, so `tsc` rejects unknown names and wrong payloads. Each engine has a bounded inbox. State events coalesce and are never dropped. Discrete events are dropped when the inbox is full. `emit` never blocks. |
+| Extension points | Commands with shortcuts, enricher, sink, chapter provider, notifications, native filters, region processor. Each has a host call path on `Plugin` and a test. |
+| Frames | Whole-frame work runs in native Rust filters that a plugin selects with `Marin.setFilters` (name, params, region). JS only gets regions of up to 512×512. P2b implements `FilterFactory`. |
+| Views | `Plugin::open_view` returns everything the shell needs for an `AppView`: host channel and params, bundle, transparency, limits, data dir. Lifecycle: open, reload and close. |
+| Limits | 64 MiB heap, 500 ms per call, 5 s to load and 20,000 nodes per VM. Measured cost: see Limits. |
+| Packaging | Signed `.nshpkg`. marin's offline root certifies author keys per id namespace. Users can also trust a third-party root on install. Unsigned folders load only in developer mode. P2d builds the `marin-plugin` CLI to this spec. |
 
 ## Architecture
 
 ```
             marin (Rust)                                 one QuickJS VM per box below
- ┌───────────────────────────────┐   Bridge (per engine)   ┌──────────────────────────────┐
- │ marin_plugins::Plugin          │ ── events, enrich, ──▶ │ main.js   headless Engine    │
- │  manifest, capabilities,       │    frames (tokio mpsc) │           (no window)        │
- │  limits, Shared player state   │ ◀── notify, commands ─ │ panel.js  AppView (panel)    │
- │                                │    (std mpsc)          │ overlay.js AppView,          │
- └───────────────────────────────┘                         │           transparent        │
+ ┌───────────────────────────────┐  Bridge + Inbox (per   ┌──────────────────────────────┐
+ │ marin_plugins::Plugin          │  engine): events,  ──▶ │ main.js        headless      │
+ │  manifest, settings,           │  commands, calls       │                Engine        │
+ │  capabilities, limits,         │ ◀── Outgoing: notify,  │ panel.<id>.js  AppView       │
+ │  shared player state           │  commands, filters     │ overlay.<id>.js AppView,     │
+ └───────────────────────────────┘                         │                transparent   │
                                                            └──────────────────────────────┘
                                    all import "@marin/host" (nsh #[module] Marin)
 ```
 
-- **`@marin/host`.** An nsh UI set (`#[native_module("@marin/host")]`) with one `#[module]`,
-  `Marin`. It is served to every plugin engine next to `nsh_base::registry()`
-  (`marin_plugins::ui_sets()`).
-- **Engine to plugin binding.** A headless engine gets its `Bridge` through
-  `EngineConfig::context` (`engine_context::<Bound>()`). macOS `AppView` does not expose the
-  engine context, so a view gets a one-time random token in its launch parameters
-  (`HostChannel::set_params`), and its code calls `Marin.attach(host.params.marin)`.
-- **Event delivery.** Each engine has its own thread, so per-engine JS state (listeners, the
-  enricher, the processor) lives in a thread-local. The first `on` / `provide*` call starts a task
-  (`CallCx::start`) that drains the inbox. Each listener call is `call_async` and is awaited, so
-  every call gets its own JS turn and its own time budget. Spike finding: with `post`, a listener
-  that hit the call budget cut off the whole turn and dropped the events queued behind it (see
-  `a_call_past_its_budget_is_cut_off_and_the_plugin_goes_on`).
+- **`@marin/host`.** An nsh UI set (`#[native_module("@marin/host")]`) with one `#[module]`, `Marin`.
+  It is served to every plugin engine next to `nsh_base::registry()` (`marin_plugins::ui_sets()`).
+  Its TypeScript declarations are generated from the Rust doc comments.
+- **Binding an engine to its plugin.** A headless engine gets its `Bridge` through
+  `EngineConfig::context`. A view gets a random token in its launch parameters and calls
+  `Marin.attach(host.params.marin)`. The token stays valid until the host drops the `View`, so a
+  reload can attach again.
+- **Per-engine JS state** lives in a thread-local, because each engine has its own thread:
+  listeners, commands and providers. `attach` resets it, so a reloaded VM never sees its
+  predecessor's callbacks.
+- `marin-plugins` must not depend on `marin-player-core`. With Cargo feature unification, that
+  dependency would bring `legacy-plugins` (rquickjs) into its test binaries and cause the `JS_*`
+  symbol clash. The shell is what joins plugins to the player and the keymap.
 
-## API shape (`@marin/host`)
+## Manifest (`plugin.json`)
 
-Declarations are generated from the Rust doc comments (`marin-plugin-next types`).
+```json
+{
+  "id": "dev.marin.hello",
+  "name": "Hello",
+  "version": "0.2.0",
+  "api": 1,
+  "description": "…",
+  "main": "main.ts",
+  "panels": [{ "id": "main", "title": "Hello", "entry": "Panel.tsx" }],
+  "overlays": [{ "id": "title", "title": "番組名", "entry": "Overlay.tsx" }],
+  "capabilities": {
+    "network": { "hosts": ["api.example.com"] },
+    "clipboard": true,
+    "files": { "read": ["${dataDir}"], "write": [] }
+  },
+  "settings": [{ "key": "greeting", "type": "string", "label": "あいさつ", "default": "こんにちは" }]
+}
+```
 
-| Function | Kind | Purpose |
-| --- | --- | --- |
-| `attach(token)` | sync | Binds a panel or overlay view to its plugin. |
-| `id()`, `player()`, `program()` | sync | Plugin id, `PlayerState` (service, title, paused, positionMs, recording), the guide's programme. |
-| `notify(text, level?)` | sync | A notice over the video. |
-| `registerCommand(id, label)` | sync | Adds a command; running it emits `command` `{ id }`. |
-| `on(event, listener)` | sync, returns `() => void` | `player`, `tune`, `command`, `recording`, … |
-| `provideEnricher(program => metadata)` | sync | The function can be async (`fetch`). |
-| `provideFrameProcessor((frame, w, h) => frame)` | sync | Gets yuv420p bytes as a `Uint8Array`. |
+`Manifest::parse` refuses unknown keys and reports every problem at once:
 
-How today's plugin features map to this API:
+- `id` is reverse-DNS: 3–64 of `a-z 0-9 . -`, with at least one dot.
+- `version` is `major.minor.patch[-pre]`.
+- `api` must equal `API_VERSION` (1).
+- The manifest has at least one entry.
+- View ids are 1–32 of `a-z 0-9 -` and unique per kind.
+- The settings schema is valid (see below).
 
-| Today (`marin-plugin-host`) | plugins-next |
+**Entries.** `main` is headless logic. `panels` and `overlays` are views, each a TSX file with an
+id and a title. The bundles are `main.js`, `panel.<id>.js` and `overlay.<id>.js`.
+
+**Capabilities** are required. `{}` reaches nothing beyond the plugin's own engines and data
+directory. P1 found that a missing key granted everything, so the key can't be left out now.
+The allowed keys are a subset of nsh's capability JSON:
+
+- `network`: nsh's own `network` object (`hosts`, or `http` rules with methods and schemes).
+- `clipboard`: a boolean.
+- `files`: becomes nsh's `fs`. Its roots are `read` and `write` lists such as `${dataDir}` or
+  `${home}/Pictures`.
+
+`Capabilities::to_nsh` builds the JSON that `Bundle::with_capabilities_json` and the signed
+package header use. Other nsh capabilities (process, webview, application, …) are refused. A
+request must pass both the declaration and the user's grant (`Plugin::granted`), and nsh checks
+every redirect hop.
+
+## Settings
+
+**Decision: a declarative schema that the host renders.** The alternative was a settings panel
+written by the plugin in TSX. Reasons for the schema:
+
+- Plugins without a view need settings too. syobocal-enricher, eagle-sink and lgd-delogo are
+  headless or filter-only, so a panel would mean UI written only for settings.
+- The form is drawn before any VM starts. A disabled plugin, or one that fails to load, can still
+  be configured.
+- Values are checked in Rust before the plugin sees them. A plugin can't save a value that breaks
+  its own schema.
+- marin's settings window keeps one look, one keyboard model and Japanese labels.
+- The host knows which fields are secrets and which are file paths. P2c can mask secrets and move
+  them into the OS keychain (deferred, below). A `file` field's path can go to a native filter
+  with no `files` capability in JS.
+- All three legacy schemas carry over one to one. P2d does not need to redesign them.
+
+A plugin that needs a richer UI (lists, previews) builds a panel and keeps that data in its own
+storage. The schema covers the configuration.
+
+**Schema.** `settings` is an ordered list of fields:
+
+| Field key | Meaning |
 | --- | --- |
-| Panels, overlays | `panel` / `overlay` TSX entries, each in its own `AppView` (below). |
-| Commands, shortcuts | `registerCommand` plus the `command` event. P2: the player's keymap lists them the way `keymap::plugin_commands` does today. |
-| Event hooks (player, recording) | `on(...)`; the host emits through `Plugin::emit` / `set_player`. |
-| Enrichers | `provideEnricher`; the host calls `Plugin::enrich(program, timeout)`. |
-| Sinks (eagle-sink) | P2: a `provideSink(capture)` with the bytes as a `Uint8Array`, the same pattern as frames; `fetch` with `network` capabilities covers the upload. |
-| Chapter providers | P2: `provideChapters(program) => Chapter[]`, the same pattern as the enricher. |
-| Frame processors | `provideFrameProcessor` for small regions; native processors for whole frames (below). |
-| Timers, fetch | nsh's own `setTimeout` / `setInterval` / `fetch`, checked against capabilities. |
-| Settings forms | Open: nsh `Storage` per plugin, plus a panel or a schema-driven form (see open questions). |
+| `key` | 1–64 of `a-z 0-9 _`, unique. |
+| `type` | `string`, `secret`, `number`, `integer`, `boolean`, `select`, `file`. |
+| `label`, `description` | Shown in the form (Japanese). |
+| `default` | Checked against the field. Without one: `""`, `0` (or `min`), `false`, or the first option. |
+| `min`, `max` | `number` and `integer`. |
+| `multiline` | `string`: a text area. |
+| `options` | `select`: `[{ "value", "label" }]`, required. |
+| `extensions` | `file`: the extensions the picker offers. |
 
-## Lifecycle
+**Storage and delivery.**
 
-1. **Install.** Either copy a built folder (`plugin.json`, `main.js`, `panel.js`, `overlay.js`)
-   or verify a `.nshpkg` (`Plugin::open_package`), which unpacks to `<dir>/<id>/<sha256>/`.
-2. **Enable.** `start_headless()` runs `main.js`. Panels and overlays are views created when the
-   UI shows them: `AppOptions { host: plugin.view_channel(), limits, transparent, .. }` and
-   `view.load(plugin.bundle(surface))`.
-3. **Run.** The host pushes state and events. The plugin answers enrich and frame calls and sends
-   notices and commands, which the host drains with `take_outgoing()`.
-4. **Disable.** Drop the `Engine` and stop the views. Each VM goes away with its engine.
+- The host calls `Plugin::set_data_dir(<marin data>/plugins/<id>)`.
+- Saved values go to `settings.json` there, which the host owns and writes atomically through a
+  temp file and a rename.
+- The plugin's own nsh storage goes to `data/`. `View::data_dir` and the headless engine's
+  `EngineConfig::data_dir` point there.
+- `Plugin::settings()` returns the saved values over the defaults. A saved value that no longer
+  fits its field, after a plugin update, falls back to the default. Keys the manifest no longer
+  has are dropped.
+- `Plugin::set_settings(values)` validates and returns every error. It saves, updates what
+  `Marin.settings()` returns, and emits the `settings` event.
+- In JS, `Marin.settings(): SettingValues` returns `Record<string, string | number | boolean>`;
+  `Marin.on("settings", …)` delivers changes.
 
-## Capabilities and limits
+## `@marin/host` API v1
 
-- A plugin declares nsh capabilities in `plugin.json` `capabilities`, in the same JSON format as
-  `nsh.json`. A plugin without the key would be granted everything, so P2 should require it.
-- The user's grant is `Plugin::granted` (`Policy::granted`). A request must pass both the
-  declaration and the grant, and nsh checks every redirect hop.
-- A refused `fetch` rejects with `code: "ERR_ACCESS_DENIED"`, `permission: "network"`
-  (test `fetch_outside_declared_hosts_is_refused`).
-- `Plugin::limits` applies `nsh_engine::Limits` per VM: heap, stack, load and call budgets,
-  nodes, ops. When a call exceeds its budget it is cut off and the plugin keeps running (test
-  `a_call_past_its_budget_is_cut_off_and_the_plugin_goes_on`).
-- Release bundles are hardened by nsh: no `eval` or `Function`, and frozen prototypes.
+| Function | Purpose |
+| --- | --- |
+| `attach(token)` | Binds a view to its plugin. A view calls it first. |
+| `id()`, `player()`, `program()`, `settings()` | Plugin id, `PlayerState`, the guide's `Program \| null`, `SettingValues`. |
+| `notify(text, level?: "info" \| "warn" \| "error")` | A notice over the player, cut at 512 characters. |
+| `registerCommand(spec: CommandSpec, run)` | `spec`: `{ id, label, shortcuts? }`. Shortcuts are in marin's keymap syntax (`secondary-shift-h`) and checked when registered. |
+| `on(event, listener) => () => void` | Typed events (below). |
+| `provideEnricher(program => Enrichment \| null \| Promise<…>)` | Programme metadata. |
+| `provideChapters(media => Chapter[] \| Promise<…>)` | Chapters for the timeline. |
+| `provideSink(file => void \| Promise<void>)` | A saved capture or recording. |
+| `setFilters(FilterSpec[])` | Native whole-frame filters. |
+| `provideRegionProcessor(region, (frame, w, h) => Uint8Array)` | JS on a region of at most 512×512. |
 
-## Packaging and signing
+The data types are generated from `crates/marin-plugins/src/api.rs` into
+`sdk-next/generated/types/@marin/host.d.ts`: `PlayerState`, `Program`, `Enrichment`, `Chapter`,
+`MediaInfo`, `SinkFile`, `Recording`, `CaptureSaved`, `Tune`, `CommandSpec`, `FilterSpec` and
+`Region`. They follow the legacy SDK's shapes (`ProgramInfo`, `Enrichment`, `ChapterInfo`), so the
+P2d ports keep their logic. Values the plugin returns are converted with nsh's `JsObject` rules:
+a wrong shape is an error for that call, not a crash.
 
-- `build::package(out, build, key, cert)` writes a `.nshpkg`. `main.js` is the package source;
-  `plugin.json`, `panel.js` and `overlay.js` are assets, which the signature covers. The
-  capabilities go in the signed header.
-- `Plugin::open_package(bytes, trust, dir)` checks, through `TrustStore::verify`:
-  - the certificate chain to a trusted root;
-  - revocations;
-  - the signature and file hashes;
-  - the app id and build (rollback).
+## Typed events and delivery
 
-  It uses the header's capabilities.
-- Test `a_signed_package_runs_and_a_tampered_one_is_refused` checks three cases: a valid package
-  runs, one flipped byte is refused, and an unknown root is refused.
-- Packages ship source only; no bytecode is compiled yet. Keys and certificates work as
-  `nsh keygen` / `nsh certify` make them (an offline root plus release keys).
+| Event | Payload | Kind |
+| --- | --- | --- |
+| `player` | `PlayerState` (mode, service, title, paused, positionMs, durationMs, recording) | state |
+| `program` | `Program \| null` | state |
+| `settings` | `SettingValues` | state |
+| `recording` | `{ state: "started" \| "stopped", path, durationMs? }` | discrete |
+| `captureSaved` | `{ path, mime, width, height, program? }` | discrete |
+| `tune` | `{ service, networkId?, serviceId? }` | discrete |
 
-## How panels and overlays mount
+**Typing.** `Marin.on` has one overload per event (`#[overload]` with string-literal types), so
+the declarations carry no catch-all `string` signature. `plugins-next/type-checks.ts` pins this
+with `@ts-expect-error` lines: an unknown event name, a wrong listener parameter, a missing field,
+a wrong notification level, a wrong enricher or chapter result, and a command without a label.
+`tsc -p plugins-next` fails if any of them stops being an error. In Rust, `Plugin::emit` takes
+the `Event` enum.
 
-- nsh 0.8.1 cannot mount a TSX subtree inside a Rust root. A JS bundle runs as the app of its own
-  `AppView` (one engine and VM per view). So each surface is its own `AppView`.
-  - **Panel.** An `AppView` placed beside the video.
-  - **Overlay.** An `AppView` with `AppOptions::transparent = true`, stacked over the view that
-    holds the `marin-video` native component. The plugin's root uses
-    `style={{ pointerEvents: "box-none" }}`, so only its own controls take input.
-- The `shell_demo` example reuses `crates/marin-shell/src/{video,render,meter}.rs` read-only
-  through `#[path]`. It plays `fixtures/sample.ts` with the hello plugin's panel and overlay;
-  the screenshot is `docs/plugins-next-evidence/panel-overlay.png`.
-- For D1: the shell's own Rust root, the video view, and the plugin views are sibling `NSView`s.
-  P2 needs a layout owner (the shell window) that places them. Rust-root code can't place a
-  plugin view.
+**Delivery rules** (`bridge::Inbox`):
 
-## Headless model
+1. `emit` queues the event only for engines with a listener for that name, and never blocks. It
+   takes a mutex that the engine thread holds only for a pop.
+2. Each engine has one FIFO inbox (`Plugin::queue`, default 256) for events, commands and calls.
+   Messages run in order. Each listener call is its own `call_async` and is awaited, so it gets
+   its own JS turn and its own time budget.
+3. **State events coalesce.** A new `player`, `program` or `settings` event replaces the queued
+   one of the same name and moves to the back. State events don't count toward the capacity, so
+   the newest state always arrives, and at most three are ever queued.
+4. **Discrete events, commands and calls** are refused when the inbox already holds `queue` of
+   them. A refused event is counted (`Plugin::dropped()`). A refused call fails at once with "the
+   plugin is busy".
+5. If a listener runs past the call budget, only that call is cut off. The next message is
+   delivered. This is the P1 drop bug: with `post`, one cut-off turn dropped everything queued
+   behind it.
 
-- `Plugin::start_headless` uses `nsh_engine::Engine::start` with:
-  - `nsh_core::ApproxTextEngine` and a sink that discards mount batches and records errors;
-  - nsh's ureq network stack (`nsh_engine::net::network()`, feature `net`).
-- Timers, `fetch`, promises and capabilities behave as they do in a view. `nsh-testing`'s
-  headless driver was not needed; it targets tests, not production.
-- Logs: `docs/plugins-next-evidence/headless.log`.
-  - hello: the command registered, two hook notices, and an enrich answer in 1.3 ms.
-  - syobocal port: a live fetch from `cal.syoboi.jp` in about 480 ms.
-- Port finding: today's syobocal-enricher matches nothing. `json.php` ignores `Start` and returns
-  entries without `Title`, which `parseScheduleJson` skips. The plugin falls back to parsing the
-  programme name. The old `plugins/syobocal-enricher` has the same logic, so the bug is in the
-  plugin, not the runtime.
+Tests:
 
-## Frame processors
+- `a_slow_listener_gets_the_newest_state_and_discrete_events_in_order_up_to_the_queue` (a 2 ms
+  listener, 300 player and 300 recording events, `queue = 64`). It checks four things:
+  - the last state arrives;
+  - fewer than 300 player events run;
+  - recordings arrive in order;
+  - delivered plus dropped is exactly 300.
 
-`cargo run --release -p marin-plugins --example frame_bench` times a 1440×1080 yuv420p frame
-(2.33 MB) as a full round trip: copy into a `Uint8Array`, JS, copy back.
+  When coalescing is turned off, the test fails (checked by mutation).
+- `a_call_past_its_budget_is_cut_off_and_the_plugin_goes_on`: the P1 drop bug.
+
+## Extension points
+
+| Point | Plugin side | Host call path | Test (`tests/headless.rs`) |
+| --- | --- | --- | --- |
+| Commands and shortcuts | `registerCommand(spec, run)` | `Plugin::commands()` → keymap and palette. `Outgoing::Commands` means "bind again". `Plugin::run_command(id)` runs it on the engine that registered it. | `commands_register_with_their_shortcuts_and_run_by_id` |
+| Enricher | `provideEnricher` | `Plugin::enrich(&Program, timeout) -> Option<Enrichment>` | `the_enricher_gets_a_programme_and_returns_typed_metadata` |
+| Sink | `provideSink` | `Plugin::sink(SinkFile, timeout)` | `the_sink_gets_a_capture_with_its_bytes_and_a_recording_by_path` |
+| Chapter provider | `provideChapters` | `Plugin::chapters(&MediaInfo, timeout) -> Vec<Chapter>` | `the_chapter_provider_answers_for_a_file` |
+| Notifications | `notify(text, level)` | `Plugin::take_outgoing()` → `Outgoing::Notify` | `notifications_carry_their_level_and_are_cut_to_length` |
+| Native filters | `setFilters` | `Outgoing::Filters` → `FilterChain::set` | `a_plugin_selects_native_filters_and_processes_a_small_region_in_js` |
+| Region processor | `provideRegionProcessor` | `Plugin::process_region(&mut YuvFrame, timeout)` | same |
+| Events | `on(...)` | `Plugin::emit`, `set_player`, `set_program`, `set_settings` | `typed_events_reach_their_listeners`, `settings_are_validated_saved_per_plugin_and_delivered` |
+
+How each extension point works:
+
+- **Calls.** A call goes to the engine that provided the extension point (`Plugin::provides()`).
+  It blocks its caller for at most `timeout`, so the shell makes these calls from a worker, never
+  from the player thread. Nothing provided gives an error right away.
+- **Keymap.** Command shortcuts are defaults. The user's overrides live in the keymap settings
+  under `(plugin id, command id)`. P2c adds that non-legacy `BindingTarget` in
+  `marin-player-core::keymap` and feeds it from `Plugin::commands()`. Panel and overlay engines
+  can register commands too; closing the view removes them.
+- **Sinks.** Decision (P1 open question 7): a sink gets the path, the metadata and, for a capture
+  only, the bytes as a `Uint8Array`. A 4 MB PNG copy costs little next to an upload. A recording
+  gets its path only, because the file can be gigabytes. eagle-sink's `addFromPath` needs only
+  the path. A plugin that must read a recording declares `files.read` for that root.
+- **Notifications.** Notices are cut at 512 characters (`MAX_NOTIFY_CHARS`). How they are shown
+  (toast, queue, rate) is up to the shell (P2c).
+
+## Frame processing contract (for P2b)
+
+Measured in P1: JS costs 69.7 ms for a whole 1440×1080 frame, against a frame budget of 16.7 ms.
+So:
+
+- **Plugin side.**
+  - `Marin.setFilters([{ name, params, region? }])` replaces the plugin's filters; `[]` turns
+    them off.
+  - `name` names a filter marin ships. `params` is that filter's own JSON. `region` limits the
+    filter to a rectangle; without it the filter covers the whole frame.
+  - A plugin typically calls `setFilters` again from `on("settings")`. hello's `invert_logo`
+    setting does this. lgd-delogo passes its `file` setting's path in `params`, and the Rust filter
+    reads the `.lgd`.
+- **Host side** (`marin_plugins::filter`):
+  - `trait NativeFilter: Send { fn configure(&mut self, params) -> Result<(), String>; fn apply(&mut self, frame: &mut YuvFrame, region: Region); }`
+  - `trait FilterFactory: Send + Sync { fn create(&self, name) -> Option<Box<dyn NativeFilter>>; }`
+  - `YuvFrame` is borrowed yuv420p planes with strides. The pipeline adapts its frames to it.
+  - `FilterChain` holds every plugin's active filters, in order. `set(plugin, specs, factory)`
+    reports unknown names and refused params, and leaves those filters out. `apply(frame)` clips
+    each region to the frame on even coordinates.
+  - This phase ships `StubFilters` with one filter, `invert`. P2b adds `delogo` (and `crop` or
+    color filters as needed) behind its own `FilterFactory`. The target is 2 ms or less at
+    1440×1080.
+- **JS regions.** `provideRegionProcessor(region, process)` accepts at most `MAX_REGION_PIXELS`
+  (512×512). The host crops the region as packed yuv420p, calls JS and pastes the result back.
+  A result of the wrong size is refused and leaves the frame as it was. The region is fixed when
+  the processor is registered; calling again changes it. P2b calls `process_region` with a
+  deadline of about one frame period, and on a timeout shows the frame unchanged.
+- **Threads.** `FilterChain` runs on the video pipeline's thread. `Outgoing::Filters` reaches it
+  through the shell's drain of `take_outgoing()`, so JS never touches a frame that the pipeline
+  holds.
+
+Bench (`cargo run --release -p marin-plugins --example frame_bench`,
+`docs/plugins-next-evidence/frame-bench.txt`): see Measurements.
+
+## Panel and overlay mount contract (for P2c)
+
+`Plugin::open_view(Surface::Panel(id) | Surface::Overlay(id)) -> View`. The shell builds an
+`AppView` from it:
+
+| `View` field | `AppOptions` / call | Meaning |
+| --- | --- | --- |
+| `host: HostChannel` | `AppOptions::host` | Params `{ marin: token, kind: "panel" \| "overlay", view: id }`. |
+| `bundle: Bundle` | `view.load(bundle.into())` | Already carries the capabilities, the user's grant and the app id. |
+| `transparent` | `AppOptions::transparent` | `true` for overlays. |
+| `limits` | `AppOptions::limits` | `Plugin::limits`. |
+| `data_dir` | `AppOptions::data_dir` | The plugin's `data/`, shared by all of its VMs. |
+
+What the shell gives a view, and how:
+
+- **Size.** The `AppView` frame, set by the shell's layout:
+  - a panel gets the drawer's width and the window's height;
+  - an overlay gets the video rect.
+
+  The plugin reads the size from nsh's environment (`window`) and lays out with flex.
+- **Theme tokens.** `AppView::set_theme_overrides(Some(json))` with marin's theme as shadcn
+  `cssVars` JSON, built from `marin-shell::theme`. The view then styles with `bg-background`,
+  `text-foreground`, `bg-primary`, … Light and dark follow the system appearance. hello's panel
+  uses only tokens.
+- **Host module handle.** `Marin.attach(host.params.marin)` binds the view to the same plugin
+  state as its `main`: player, programme, settings, events and notifications.
+- **Input.** An overlay's root uses `style={{ pointerEvents: "box-none" }}`, so only its own
+  controls take input.
+
+Lifecycle:
+
+1. **Open.** `open_view`, `AppView::new`, `load`. The view's code calls `attach`. Until then its
+   `Marin` calls are no-ops.
+2. **Reload.** `view.load(plugin.bundle(&view.surface)?.into())` on the same `AppView`. The new VM
+   attaches with the same token. What the old VM registered (listeners, commands, providers) is
+   dropped, and `Outgoing::Commands` is sent so the keymap updates. For a plugin update, the shell
+   opens the new `Plugin` and opens its views again.
+3. **Close.** Drop the `AppView`, then the `View`. Dropping the `View` withdraws the token,
+   removes the engine's commands and providers, and sends `Outgoing::Commands`. A VM that tries
+   to attach after that is not bound.
+
+Test: `a_view_attaches_reloads_and_detaches_with_its_view` runs the panel bundle in a headless
+engine with the view's `HostChannel`, which is how an `AppView` passes it. It checks open, reload
+and close. `examples/shell_demo.rs` mounts hello's panel and overlay in real `AppView`s through
+`open_view` (screenshot: `docs/plugins-next-evidence/panel-overlay.png`, from P1).
+
+nsh 0.8.1 can't mount a TSX subtree inside a Rust root, so each view is its own `AppView` and VM,
+a sibling `NSView` (or child HWND) that the shell window places. P2c owns that layout.
+
+## Limits
+
+`marin_plugins::default_limits()`, applied to every VM unless the host overrides
+`Plugin::limits`:
+
+| Limit | Default | nsh's embedded default | Why |
+| --- | --- | --- | --- |
+| Heap | 64 MiB | 256 MiB | An idle VM's JS heap is 0.34 MiB and its whole cost about 2 MiB (Measurements). The syobocal cache stays under 1 MiB. 64 MiB still fits a decoded capture several times over. |
+| Call budget | 500 ms | 2 s | P1 open question 8. An enricher that waits on `fetch` is not affected, because awaiting is not a call. |
+| Load budget | 5 s | 10 s | Bundles are small. |
+| Nodes | 20,000 | 200,000 | A panel is a few hundred nodes. |
+
+**The player thread is never stalled by a plugin:**
+
+- JS runs only on engine threads.
+- `emit`, `set_player`, `set_program` and `set_settings` only take short mutexes, which JS
+  never holds across a call.
+- Calls block their caller only up to their timeout, and the shell makes them off the player
+  thread.
+- `a_runaway_plugin_never_stalls_the_caller`: a plugin stuck in `for (;;) {}` takes 20,000
+  emits in under 200 ms (they are dropped or coalesced), and an enrich with a 50 ms timeout
+  returns within 150 ms.
+- `a_call_past_its_budget_is_cut_off_and_the_plugin_goes_on`: after the budget, the plugin
+  serves the next event.
+
+## Packaging, signing and trust (CLI for P2d)
+
+**Format.** `build::package` writes a `.nshpkg`:
+
+- `main.js` is the source;
+- `plugin.json` and each view bundle are assets;
+- the capabilities go in the signed header, in nsh's form.
+
+`Plugin::open_package(bytes, trust, dir)`:
+
+- verifies the certificate chain, revocations, signature, file hashes, app id and build
+  (rollback);
+- refuses asset names with path separators;
+- unpacks to `<dir>/<id>/<sha256>/`;
+- takes its capabilities from the header.
+
+**Keys and trust.**
+
+- **marin root.** One offline root key (`nsh keygen`), held by the marin maintainer and kept off
+  any CI machine. Its public key is compiled into marin's `TrustStore`. It signs only
+  certificates, never packages.
+- **marin's own plugins.** A release key certified for `dev.marin.*` (`nsh certify`), stored as a
+  CI secret. The publish workflow uses it (P2d / F1).
+- **Third-party authors**, two paths:
+  1. **Certified.** The author generates a key and asks for a certificate scoped to their id
+     namespace (`dev.example.*`). marin's root signs it with a 1-year expiry. Their packages
+     install with no prompt. The scope stops them from shipping a package with someone else's id.
+  2. **Self-signed.** The author ships their own root. On first install, marin shows the root's
+     fingerprint, the plugin id and its capabilities. Accepting adds that root to the user's trust
+     store, scoped to that id. Later updates must chain to the same root.
+- **Revocation.** The certificate serials revoked by marin are compiled into each marin release
+  and also fetched with the app's update check (F1 owns the feed). A revoked key's packages stop
+  loading.
+- **Developer mode.** A setting (off by default) loads unsigned plugin folders from
+  `<marin data>/plugins-dev/<id>/` through `Plugin::open`. Such plugins show 「未署名」 in the
+  plugin list. Capabilities still apply. Only folders the user placed are loaded; nothing is
+  downloaded unsigned.
+
+**CLI** (`marin-plugin`, distributed through the npm package as today; P2d builds it from
+`marin-plugin-next`):
+
+| Command | Does |
+| --- | --- |
+| `marin-plugin new <dir> [--panel] [--overlay]` | Scaffolds `plugin.json`, `main.ts`, the views, `tsconfig.json` and the generated types. |
+| `marin-plugin types [<dir>]` | Writes the `nsh` and `@marin/host` declarations for the installed marin API. |
+| `marin-plugin check [<dir>]` | Validates the manifest (`Manifest::parse`), then runs `tsc --noEmit` if TypeScript is installed. |
+| `marin-plugin build [<dir>] [--out <dir>] [--release]` | Bundles every entry (`build::build`). |
+| `marin-plugin dev [<dir>]` | Builds on each change and copies to `plugins-dev/<id>/`. marin, in developer mode, reloads the plugin's engines and views. |
+| `marin-plugin keygen <key>` | Makes a release key (`nsh_package::SecretKey`). |
+| `marin-plugin certify --root <key> --public <pub> --scope <glob> [--days N]` | Root holders only: issues a certificate. |
+| `marin-plugin package [<dir>] --key <key> --cert <cert> --build <n>` | Builds with `--release` and signs the `.nshpkg` (`build::package`). |
+| `marin-plugin verify <pkg> [--root <pub>]` | Runs the same checks marin runs on install. |
+
+## Measurements
+
+### Memory per VM
+
+`cargo run --release -p marin-plugins --example vm_memory -- 10`, Apple Silicon, macOS 26
+(`docs/plugins-next-evidence/vm-memory.txt`). The example measures the process footprint
+(`phys_footprint`) for 10 hello plugins, each its own `Plugin`, after one warm-up engine. Panels
+run without native views.
+
+| Measured | MiB |
+| --- | --- |
+| Process base, after one warm-up engine (tokio runtime, network stack) | 9.3 |
+| Each headless engine (`main.js`) | 1.95 |
+| Each panel engine (`panel.main.js`, mounted with nsh's approximate text engine) | 2.38 |
+| **Headless and one panel, per plugin** | **4.33** |
+| JS heap of a panel VM (nsh perf monitor, after a GC) | 0.34 |
+
+Ten plugins with a panel each add about 43 MiB. Most of a VM's cost is the engine (thread stack,
+core, op queue), not the JS heap. That cost is why marin starts a view's VM only while the view
+is shown, and keeps only `main` running for an enabled plugin. The perf monitor reads the heap
+only after a GC that follows node changes, so a headless VM, which has no nodes, reports none.
+
+The panel figure leaves out the native views (`NSView`s, layers), which the platform owns. The
+JS heap limit is not the cost; it is the most a VM may grow.
+
+### Frames
+
+`docs/plugins-next-evidence/frame-bench.txt`, 1440×1080 yuv420p:
 
 | Work | ms per frame (mean / p95) |
 | --- | --- |
-| Round trip, JS returns the frame untouched | 0.81 / 0.90 |
-| Delogo blend over a 320×120 box (lgd-delogo-like) | 3.77 / 4.33 |
-| Invert the whole Y plane in JS | 69.7 / 71.1 |
-| Invert the whole Y plane in Rust | 0.14 |
+| Native `invert` filter over the whole frame (`FilterChain`) | 0.105 / 0.152 |
+| JS delogo over a 322×120 region (crop, copy in, JS, copy out, paste) | 3.55 / 4.30 |
+| P1, for reference: JS invert of the whole Y plane | 69.7 / 71.1 |
 
-The budget at 59.94 fps is 16.7 ms, and processing shares that budget with decoding and drawing.
+The budget at 59.94 fps is 16.7 ms, shared with decoding and drawing. Regions of logo size fit in
+JS; whole frames don't, so the API offers them only through native filters.
 
-- JS works for small regions and for capture-time processing (one frame).
-- JS is ruled out for whole-frame live filters.
-- Proposal: native processors in Rust (delogo, crop, color) that a plugin enables and configures
-  from TSX (`Marin.useProcessor("delogo", { mask })`), plus the JS hook for small regions.
-- WASM (wasmtime or wasmer) for third-party native-speed filters is the remaining open question.
-  It means another runtime and its own sandbox story. Defer it until a plugin needs it.
+## Deferred, with owners
 
-## Linking
+| Item | Owner |
+| --- | --- |
+| Shell layout of the panel drawer and overlay views; settings page rendering the schema; install and trust dialogs; developer-mode toggle; non-legacy keymap `BindingTarget` for plugin commands | P2c |
+| Windows: a transparent overlay `AppView` (child HWND) composited over the D3D video child. Unverified, because Windows can't be built locally. | P2c, checked on Windows CI and hardware in G1 |
+| Secrets (`secret` fields) in the OS keychain instead of `settings.json` | P2c |
+| `delogo` and the other native filters; the per-frame deadline for `process_region` | P2b |
+| `marin-plugin` CLI, the four ports (syobocal's missing-`Title` bug included), sdk-next becoming the npm SDK | P2d |
+| Hot reload through nsh's dev server (`AppSource::DevServer`). `marin-plugin dev` uses build-and-copy until then. | P2d |
+| Bytecode in packages (`Contents::bytecode`); packages ship source until then | P2d |
+| Revocation feed and the release key in CI | F1 |
+| WASM for third-party native-speed filters | No owner. Reopen when a plugin needs a filter marin doesn't ship. It would add a second runtime and its own sandbox. |
+
+## Linking (from P1, still current)
 
 Output: `docs/plugins-next-evidence/linking.txt`.
 
-- `marin-player-core` feature `legacy-plugins` gates:
-  - `app_state`, `enrich`, `plugin_bridge`, `plugin_ui`, `plugins`, `ui_plugins`;
-  - the plugin keymap parts;
-  - the legacy `Settings` fields. Without the feature these are kept as raw JSON through
-    `#[serde(flatten)]`, so a save doesn't lose them.
-- marin-capture also depended on `marin-plugin-host` (its save pipeline). It gets the same
-  feature. Without it, `no_plugins.rs` supplies an empty pipeline.
-- marin-app turns both features on.
-- marin-shell:
-  - `default = ["js"]` (`nsh-platform-macos/js`);
-  - the `--plugins` rquickjs check moved behind `legacy-plugins`. This needed two `#[cfg]` lines
-    in `main.rs`; the rest is `Cargo.toml`.
-- `cargo tree -i rquickjs -p marin-shell` matches nothing. The default binary has one QuickJS:
-  quickjs-jit's two crates, whose lib targets are named `rquickjs_sys` and `rquickjs_core`, and
-  189 `_JS_` symbols. With `--features legacy-plugins` it has a second pair, which is the clash.
-- Caveat: Cargo unifies features across a workspace build. Once marin-shell depends on
-  `marin-player-core`, `cargo build --workspace` turns `legacy-plugins` on there through
-  marin-app. marin-shell turns that into a compile error (`marin_player_core::LEGACY_PLUGINS`
-  under `js`), so workspace commands run as `--workspace --exclude marin-shell` plus
-  `-p marin-shell`, until the legacy host is retired.
+- `marin-player-core` and `marin-capture` gate the legacy host behind `legacy-plugins`. marin-app
+  turns both on.
+- marin-shell's default build has one QuickJS (quickjs-jit, 189 `_JS_` symbols). With
+  `legacy-plugins` it would have a second, which is the clash. marin-shell turns that into a
+  compile error.
+- Cargo unifies features across a workspace build, so workspace commands run as
+  `--workspace --exclude marin-shell` plus `-p marin-shell` until F2 removes the legacy host.
 
-## Tooling
+## Tooling (from P1, still current)
 
 - `marin-plugin-next` (`crates/marin-plugins`, feature `tooling`) has two commands:
   - `build <src> <out> [--release]` bundles each entry with `nsh-bundler` as a library (rolldown
-    plus nsh's JSX compiler; no Node). It builds against `nsh` and `@marin/host`.
-  - `types <dir>` writes `nsh_js::type_definitions` for the same UI sets, plus a
+    and nsh's JSX compiler; no Node).
+  - `types <dir>` writes the declarations of `nsh` and `@marin/host`, plus a
     `tsconfig.base.json`.
-- `tooling` switches on `nsh-core/declarations` and nsh-bundler. Hosts that only run plugins
-  (marin-shell) leave it off.
-- A plugin author imports from `nsh` (View, Text, signal, mount, host, fetch, timers) and from
-  `@marin/host` (Marin, PlayerState). Any TypeScript 5.x checks against `sdk-next/generated`:
-  `plugins-next/tsconfig.json`, where `tsc -p plugins-next` passes.
-- The SDK lives in `sdk-next/` (README, generated declarations) and the samples in
-  `plugins-next/`. The `nsh` CLI itself is not used: `nsh build` and `nsh publish` don't know the
-  `@marin/host` specifier unless the host's crate is built into the CLI.
+- Hosts that only run plugins (marin-shell) leave `tooling` off.
 - `Cargo.lock` pins rolldown, oxc_resolver and oxc_index to nsh-cli 0.8.1's lock. Newer patch
   releases break nsh-bundler 0.8.1.
-
-## Ported plugin
-
-`plugins-next/syobocal-enricher` is today's syobocal-enricher on `@marin/host`:
-- `match.js` is copied unchanged;
-- the cache is in memory;
-- `capabilities.network` allows only `GET https://cal.syoboi.jp`.
-
-`plugins-next/hello` covers every surface: commands, hooks, enricher, frame processor, panel and
-overlay.
-
-## Open questions
-
-1. **Settings.** Do plugins get a schema-driven form drawn by the shell, as today, or do they
-   render their own settings in a panel? Per-plugin data could use nsh `Storage`, which needs an
-   `AppOptions::storage` / `EngineConfig::storage` per plugin.
-2. **Typed events.** `on(event, listener)` passes `unknown`. Typed overloads per event name, or
-   `#[derive(JsObject)]` payloads, would give TSX types.
-3. **Memory.** One VM per surface: what does an idle engine cost, and how many plugins are
-   enabled at once? This was not measured.
-4. **Windows.** `nsh-platform-windows` `AppView` is a child HWND. Does a transparent overlay
-   above a D3D or Metal video child composite correctly there (W1)?
-5. **Hot reload.** nsh's dev server (`AppSource::DevServer`, feature `dev`) for plugin authors.
-6. **Packages.** Who runs the root key, whether third-party plugins need marin's signature (a
-   re-sign through `nsh_package::resign`), and how revocation lists are distributed.
-7. **Sinks and capture bytes.** Should sinks get a file path, bytes, or both? A 4 MB PNG copy into
-   JS is cheap compared with an upload.
-8. **Time budget.** A plugin that blocks for longer than the call budget stalls only its own
-   engine thread. Shared state goes through mutexes held briefly, so the player never waits on JS.
-   Should the default limits for plugins be tighter (for example 500 ms per call)?
+- The `nsh` CLI is not used, because `nsh build` doesn't know the `@marin/host` specifier.

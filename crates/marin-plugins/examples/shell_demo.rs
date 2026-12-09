@@ -79,13 +79,23 @@ fn main() {
 
     let video_view = AppView::new(mtm, AppOptions::default());
 
-    let surface_view = |surface: Surface, transparent: bool| {
-        let view = AppView::new(mtm, AppOptions { transparent, host: plugin.view_channel(), limits: plugin.limits, ..AppOptions::default() });
-        view.load(plugin.bundle(surface).expect("bundle").into());
-        view
+    let surface_view = |surface: Surface| {
+        let mount = plugin.open_view(surface).expect("view");
+        let view = AppView::new(
+            mtm,
+            AppOptions {
+                transparent: mount.transparent,
+                host: mount.host.clone(),
+                limits: mount.limits,
+                data_dir: mount.data_dir.clone(),
+                ..AppOptions::default()
+            },
+        );
+        view.load(mount.bundle.clone().into());
+        (view, mount)
     };
-    let overlay_view = surface_view(Surface::Overlay, true);
-    let panel_view = surface_view(Surface::Panel, false);
+    let (overlay_view, _overlay_mount) = surface_view(Surface::Overlay("title".into()));
+    let (panel_view, _panel_mount) = surface_view(Surface::Panel("main".into()));
 
     let stage = NSView::initWithFrame(NSView::alloc(mtm), frame(0.0, 0.0, w, h));
     stage.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
@@ -125,7 +135,7 @@ fn main() {
             });
             for out in feed.take_outgoing() {
                 if let Outgoing::Notify { plugin, text, level } = out {
-                    println!("notify [{plugin}] {level}: {text}");
+                    println!("notify [{plugin}] {level:?}: {text}");
                 }
             }
             std::thread::sleep(Duration::from_millis(500));

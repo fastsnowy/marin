@@ -32,6 +32,7 @@ export function asInt(val) {
   return null;
 }
 
+/** @returns {import("@marin/host").Enrichment} */
 export function buildEnrichmentFromEntry(entry, program, enabledTags) {
   const episode =
     entry.count ?? (program.name ? fallbackFromProgramName(program.name).episode : null);
@@ -243,6 +244,7 @@ export function channelsMatch(a, b) {
   return a === b || a.startsWith(b) || b.startsWith(a);
 }
 
+/** @returns {import("@marin/host").Enrichment} */
 export function fallbackEnrichment(program) {
   return program.name
     ? fallbackFromProgramName(program.name)

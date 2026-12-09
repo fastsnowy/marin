@@ -1,17 +1,21 @@
 //! TSX plugins on Native Shell's JS runtime: the `@marin/host` module, plugin bundles and their
-//! engines (headless logic, panels and overlays).
+//! engines (headless logic, panels and overlays), and the native filters plugins configure.
 
+pub mod api;
 mod bridge;
 #[cfg(feature = "tooling")]
 pub mod build;
+pub mod filter;
 mod host_module;
 pub mod manifest;
 mod runtime;
+pub mod settings;
 
-pub use bridge::Outgoing;
-pub use host_module::{Marin, PlayerState};
-pub use manifest::{Manifest, Surface};
-pub use runtime::Plugin;
+pub use api::{Event, PlayerState};
+pub use bridge::{Outgoing, Provides};
+pub use host_module::{MAX_NOTIFY_CHARS, MAX_REGION_PIXELS, Marin};
+pub use manifest::{API_VERSION, Manifest, Surface};
+pub use runtime::{DEFAULT_QUEUE, Headless, Plugin, View, default_limits};
 
 #[nsh_core::element::native_module("@marin/host")]
 fn native(registry: &mut nsh_core::element::Registry) {

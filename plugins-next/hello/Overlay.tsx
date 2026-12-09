@@ -1,9 +1,9 @@
 import { host, mount, signal, View, Text } from "nsh";
-import { Marin, type PlayerState } from "@marin/host";
+import { Marin } from "@marin/host";
 
 Marin.attach(host.params.marin as string);
 const player = signal(Marin.player());
-Marin.on("player", (state) => player.set(state as PlayerState));
+Marin.on("player", (state) => player.set(state));
 
 function Overlay() {
   return (
