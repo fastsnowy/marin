@@ -330,6 +330,7 @@ fn run(mut core: PlayerCore<YuvFrame>, rx: mpsc::Receiver<Msg>, this: &CoreHandl
                     band = None;
                     logos.refetch(&core);
                 }
+                #[cfg_attr(not(feature = "js"), allow(unused_mut))]
                 CoreEvent::CaptureReady(mut ready) => {
                     #[cfg(feature = "js")]
                     if let Some(plugins) = crate::plugins::host() {

@@ -374,7 +374,7 @@ fn control(field: &SettingField, value: JsonValue, save: Rc<dyn Fn(JsonValue)>) 
             let integer = field.kind == SettingType::Integer;
             let submit = move || {
                 let raw = text_value.get_untracked();
-                let parsed = raw.trim().parse::<f64>().ok().and_then(|n| if integer { Some(JsonValue::from(n as i64)).filter(|_| n.fract() == 0.0) } else { serde_json::Number::from_f64(n).map(JsonValue::Number) });
+                let parsed = raw.trim().parse::<f64>().ok().and_then(|n| if integer { (n.fract() == 0.0).then_some(JsonValue::from(n as i64)) } else { serde_json::Number::from_f64(n).map(JsonValue::Number) });
                 save(parsed.unwrap_or(JsonValue::String(raw)));
             };
             text_input(text_value, "", submit).into_element()

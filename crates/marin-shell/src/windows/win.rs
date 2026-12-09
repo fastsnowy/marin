@@ -139,11 +139,13 @@ fn window_of(kind: &str) -> Option<HWND> {
 }
 
 /// The view of the window of `kind`, if one is open. UI thread only.
+#[cfg_attr(not(feature = "js"), allow(dead_code))]
 pub fn view_of(kind: &str) -> Option<Rc<AppView>> {
     WINDOWS.with_borrow(|w| w.iter().find(|e| e.kind == kind).map(|e| e.view.clone()))
 }
 
 /// The window of `kind`, if one is open. UI thread only.
+#[cfg_attr(not(feature = "js"), allow(dead_code))]
 pub fn hwnd_of(kind: &str) -> Option<HWND> {
     window_of(kind)
 }
