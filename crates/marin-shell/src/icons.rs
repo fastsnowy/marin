@@ -48,6 +48,10 @@ icons! {
     FilePlus => "file-plus",
     ChevronDown => "chevron-down",
     Search => "search",
+    Copy => "copy",
+    Save => "save",
+    ChevronLeft => "chevron-left",
+    ChevronRight => "chevron-right",
 }
 
 /// `icon` at `size` points in `color`.

@@ -4555,6 +4555,7 @@ name = "marin-shell"
 version = "0.1.0"
 dependencies = [
  "dispatch2",
+ "marin-buffer",
  "marin-capture",
  "marin-core",
  "marin-guide",
@@ -4562,6 +4563,7 @@ dependencies = [
  "marin-player-core",
  "marin-plugin-host",
  "marin-source",
+ "marin-ts",
  "nsh-base",
  "nsh-core",
  "nsh-engine",

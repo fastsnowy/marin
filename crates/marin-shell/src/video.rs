@@ -80,6 +80,22 @@ impl Screen {
         true
     }
 
+    /// Changes the picture with `f` and draws it: a still frame's way in.
+    #[allow(dead_code, reason = "marin-plugins' shell_demo compiles this file without the capture preview")]
+    pub fn update(&self, f: impl FnOnce(&mut Renderer)) {
+        let mut renderer = self.renderer.lock().unwrap();
+        f(&mut renderer);
+        self.draw(&renderer, false);
+    }
+
+    /// The picture's size in pixels in the current drawable.
+    #[allow(dead_code, reason = "marin-plugins' shell_demo compiles this file without the capture preview")]
+    pub fn picture_size(&self) -> Option<(u32, u32)> {
+        let size = self.layer.drawableSize();
+        let rect = self.renderer.lock().unwrap().picture_rect(size.width, size.height)?;
+        Some((rect.2 as u32, rect.3 as u32))
+    }
+
     fn resize(&self, size: CGSize, scale: f64) {
         let pixels = CGSize::new((size.width * scale).round().max(1.0), (size.height * scale).round().max(1.0));
         let renderer = self.renderer.lock().unwrap();
@@ -320,7 +336,7 @@ impl Drop for DisplayLink {
     }
 }
 
-fn screen() -> Result<Arc<Screen>, String> {
+pub fn screen() -> Result<Arc<Screen>, String> {
     let renderer = Renderer::new()?;
     let layer = CAMetalLayer::new();
     layer.setDevice(Some(&renderer.device));

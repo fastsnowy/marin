@@ -200,7 +200,8 @@ pub fn spawn(origin: Origin, settings: Settings, launched: Instant) -> CoreHandl
     let feed = Arc::new(Feed::default());
     feed.set_captions(&settings);
     let shared = Arc::new(Shared { snapshot: Mutex::default(), settings: Mutex::default(), guide: Default::default(), listeners: Mutex::default(), feed });
-    let thread_shared = shared.clone();
+    let handle = CoreHandle { tx, shared };
+    let thread_handle = handle.clone();
     std::thread::Builder::new()
         .name("marin-core".into())
         .spawn(move || {
@@ -213,13 +214,14 @@ pub fn spawn(origin: Origin, settings: Settings, launched: Instant) -> CoreHandl
                 Some(path) => core.command(Command::OpenFile(path)),
                 None => core.command(Command::Tune),
             }
-            run(core, rx, &thread_shared);
+            run(core, rx, &thread_handle);
         })
         .expect("spawn core thread");
-    CoreHandle { tx, shared }
+    handle
 }
 
-fn run(mut core: PlayerCore<YuvFrame>, rx: mpsc::Receiver<Msg>, shared: &Shared) {
+fn run(mut core: PlayerCore<YuvFrame>, rx: mpsc::Receiver<Msg>, this: &CoreHandle) {
+    let shared = &*this.shared;
     let mut band = None;
     let mut next = Instant::now();
     loop {
@@ -237,7 +239,7 @@ fn run(mut core: PlayerCore<YuvFrame>, rx: mpsc::Receiver<Msg>, shared: &Shared)
             match event {
                 CoreEvent::FrameSourceChanged => shared.feed.set_source(core.frame_source()),
                 CoreEvent::ServiceChanged(_) | CoreEvent::Connected => band = None,
-                CoreEvent::CaptureReady(_) => println!("capture: ready (the capture window is not ported yet)"),
+                CoreEvent::CaptureReady(ready) => crate::capture::open(this, *ready),
                 CoreEvent::RecordingStarted { path } => println!("record: started {}", path.display()),
                 CoreEvent::RecordingFinished { path, duration_ms } => println!("record: finished {} {duration_ms} ms", path.display()),
                 _ => {}
