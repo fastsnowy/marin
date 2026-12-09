@@ -4,13 +4,12 @@
 use std::rc::Rc;
 
 use nsh_core::prelude::*;
-use nsh_engine::HostChannel;
-use nsh_platform_macos::{AppView, Root};
+use nsh_engine::{HostChannel, Root};
 
 use crate::icons::Icon;
 use crate::kit::{Action, button, choice_row, drawer, icon_button, popup_menu, section_label, segmented, slider, switch, text_input};
 use crate::theme::{BODY, CONTENT_BG, TEXT, TEXT_2, c};
-use crate::windows::{Screen, WindowSpec};
+use crate::windows::{AppView, Screen, WindowSpec};
 
 pub struct KitScreen;
 

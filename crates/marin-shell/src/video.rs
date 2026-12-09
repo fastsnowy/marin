@@ -23,6 +23,29 @@ use objc2_metal::{MTLCommandBuffer, MTLDrawable, MTLPixelFormat};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 
 use crate::core::{CoreHandle, Msg, YuvFrame};
+use crate::windows::AppView;
+
+/// The component name screens put the video under (`native(NAME)`).
+pub const NAME: &str = "marin-video";
+
+/// What the core hands this component: the decoded planes, converted on the GPU.
+pub type Frame = marin_media::VideoFrame;
+
+pub fn present(frame: marin_media::VideoFrame) -> Frame {
+    frame
+}
+
+/// Keeps the video drawing while the window shows it.
+pub type VideoLink = DisplayLink;
+
+/// Registers the component in `view` and starts drawing `core`'s frames into it.
+pub fn attach(view: &AppView, core: &CoreHandle) -> VideoLink {
+    let mtm = MainThreadMarker::new().expect("main thread");
+    let screen = screen().expect("Metal");
+    let component = screen.clone();
+    view.register_component(NAME, std::rc::Rc::new(move |_| Box::new(VideoComponent::new(mtm, component.clone()))));
+    start(core.clone(), screen)
+}
 use crate::render::Renderer;
 
 /// What the display link thread and the main thread share.
@@ -127,7 +150,7 @@ impl VideoView {
 
 /// Starts the display link that draws the core's frame source into `screen`, with captions over
 /// it while they are on, and reports each frame drawn back to the core.
-pub fn start(core: CoreHandle, screen: Arc<Screen>) -> DisplayLink {
+fn start(core: CoreHandle, screen: Arc<Screen>) -> DisplayLink {
     struct Feed {
         core: CoreHandle,
         feed: Arc<crate::core::Feed>,
@@ -297,7 +320,7 @@ impl Drop for DisplayLink {
     }
 }
 
-pub fn screen() -> Result<Arc<Screen>, String> {
+fn screen() -> Result<Arc<Screen>, String> {
     let renderer = Renderer::new()?;
     let layer = CAMetalLayer::new();
     layer.setDevice(Some(&renderer.device));

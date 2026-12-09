@@ -7,14 +7,13 @@ use std::time::Instant;
 use marin_player_core::player::Live;
 use marin_player_core::state;
 use nsh_core::prelude::*;
-use nsh_engine::HostChannel;
-use nsh_platform_macos::{AppView, Root};
+use nsh_engine::{HostChannel, Root};
 
 use crate::core::{self, Origin};
 use crate::kit::{button, text_input};
 use crate::player::PlayerScreen;
 use crate::theme::{BODY, CONTENT_BG, SMALL, TEXT, TEXT_2, TITLE, WARN, c};
-use crate::windows::{self, Screen, WindowSpec};
+use crate::windows::{self, AppView, Screen, WindowSpec};
 
 const KIND: &str = "setup";
 
@@ -53,13 +52,13 @@ fn connect(url: String) {
     let context = CONTEXT.get().expect("set on load");
     let (launched, host) = (context.launched, context.host.clone());
     std::thread::spawn(move || match Live::connect(&url, None, launched) {
-        Ok(live) => windows::on_main(move |mtm| {
+        Ok(live) => windows::on_main(move || {
             let mut settings = state::load_settings();
             settings.mirakurun = Some(url);
             state::save_settings(&settings);
             let title = format!("{} - marin", live.service.name);
             let core = core::spawn(Origin::Mirakurun(Box::new(live)), settings, launched);
-            windows::open(mtm, PlayerScreen::new(core, title));
+            windows::open(PlayerScreen::new(core, title));
             windows::close(KIND);
         }),
         Err(e) => {

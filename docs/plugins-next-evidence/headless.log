@@ -1,0 +1,9 @@
+$ cargo run -p marin-plugins --example headless -- target/plugins-next/hello
+hook: Command { plugin: "dev.marin.hello", id: "hello.greet", label: "あいさつする" }
+hook: Notify { plugin: "dev.marin.hello", text: "hello: TOKYO MX1 を選局しました", level: "info" }
+hook: Notify { plugin: "dev.marin.hello", text: "こんにちは", level: "info" }
+enrich (1.261834ms): {"work":"ぼっち・ざ・ろっく！ #1「転がるぼっち」","tags":["hello"]}
+
+$ RUST_LOG=js=debug cargo run -p marin-plugins --example headless -- target/plugins-next/syobocal-enricher   (live cal.syoboi.jp)
+[2026-12-09T01:24:17Z DEBUG js] no Syoboi Calendar match for "【新】ぼっち・ざ・ろっく！ #1「転がるぼっち」" (checked 0 entries)
+enrich (481.979125ms): {"work":"ぼっち・ざ・ろっく!","episode":"1","tags":[]}

@@ -346,9 +346,7 @@ fn right_controls(ui: Ui) -> View {
         .child(icon_button(32., || Icon::Settings, || false, || not_ported("設定")))
         .child(icon_button(32., || Icon::Pin, move || on_top.get(), move || ui.run(Key::ToggleAlwaysOnTop)))
         .child(icon_button(32., || Icon::Maximize, || false, || {
-            windows::on_main(|_| {
-                windows::with(super::KIND, |w| w.toggleFullScreen(None));
-            });
+            windows::toggle_fullscreen(super::KIND);
         }))
 }
 

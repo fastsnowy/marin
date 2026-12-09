@@ -72,8 +72,10 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2.9.3
 
+      # marin-shell (macOS and Windows only) must not share a cargo invocation with marin-app: the
+      # unified `legacy-plugins` feature would link a second QuickJS, which marin-shell refuses.
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --exclude marin-shell --all-targets -- -D warnings
 
       - name: Generate test fixtures
         run: |
@@ -82,7 +84,7 @@ jobs:
           scripts/make-tracks-fixture.sh fixtures/tracks.ts
 
       - name: Run tests
-        run: cargo test -- --test-threads=2
+        run: cargo test --workspace --exclude marin-shell -- --test-threads=2
 
   rust-macos:
     name: Rust (macOS)
@@ -142,7 +144,13 @@ jobs:
         uses: Swatinem/rust-cache@v2.9.3
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --exclude marin-shell --all-targets -- -D warnings
+
+      - name: Clippy marin-shell
+        run: cargo clippy -p marin-shell --all-targets -- -D warnings
+
+      - name: Test marin-shell
+        run: cargo test -p marin-shell
 
   ffmpeg-windows:
     name: FFmpeg (Windows)
@@ -197,10 +205,19 @@ jobs:
         uses: Swatinem/rust-cache@v2.9.3
 
       - name: Cargo check
-        run: cargo check --all-targets
+        run: cargo check --workspace --exclude marin-shell --all-targets
+
+      - name: Cargo check marin-shell
+        run: cargo check -p marin-shell --all-targets
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --exclude marin-shell --all-targets -- -D warnings
+
+      - name: Clippy marin-shell
+        run: cargo clippy -p marin-shell --all-targets -- -D warnings
+
+      - name: Test marin-shell
+        run: cargo test -p marin-shell -- --nocapture
 
   plugins-js:
     name: Plugins (JavaScript)

@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+#[cfg(feature = "legacy-plugins")]
 use marin_plugin_host::{Host, StepRef, World};
 
 pub use crate::command::Command;
@@ -180,6 +181,7 @@ impl Keystroke {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BindingTarget {
     Command(Command),
+    #[cfg(feature = "legacy-plugins")]
     Plugin(StepRef),
 }
 
@@ -192,6 +194,7 @@ pub struct Spec {
 }
 
 /// A rebindable shortcut derived from an installed plugin extension.
+#[cfg(feature = "legacy-plugins")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginCommand {
     pub step: StepRef,
@@ -249,6 +252,7 @@ pub fn spec(command: Command) -> &'static Spec {
 }
 
 /// Shortcut-capable commands for every extension the running plugins registered.
+#[cfg(feature = "legacy-plugins")]
 pub fn plugin_commands(host: Option<&Host>) -> Vec<PluginCommand> {
     let Some(host) = host else { return Vec::new() };
     let mut out = Vec::new();
@@ -276,6 +280,7 @@ pub fn plugin_commands(host: Option<&Host>) -> Vec<PluginCommand> {
     out
 }
 
+#[cfg(feature = "legacy-plugins")]
 fn plugin_context(world: World) -> (&'static str, &'static str) {
     match world {
         World::Sink | World::Processor | World::Enricher => ("Capture && !Search", "キャプチャ"),
@@ -292,11 +297,13 @@ pub fn effective_keys(settings: &Settings, command: Command) -> Vec<String> {
 }
 
 /// The active key strings for a plugin extension: the user's, else the `defaults` it registered.
+#[cfg(feature = "legacy-plugins")]
 pub fn effective_plugin_keys(settings: &Settings, step: &StepRef, defaults: &[String]) -> Vec<String> {
     settings.plugin_keys.get(step).cloned().unwrap_or_else(|| defaults.to_vec())
 }
 
 /// The shortcuts `step`'s plugin registered it with, if it runs.
+#[cfg(feature = "legacy-plugins")]
 pub fn plugin_defaults(host: Option<&Host>, step: &StepRef) -> Vec<String> {
     host.and_then(|h| h.extension(step)).map(|e| e.hotkeys).unwrap_or_default()
 }
@@ -322,6 +329,7 @@ pub fn set_keys(settings: &mut Settings, command: Command, keys: Vec<String>) {
 
 /// Sets a plugin extension's keys, removing the entry when they match its `defaults` (an
 /// empty list unbinds a command that has defaults).
+#[cfg(feature = "legacy-plugins")]
 pub fn set_plugin_keys(settings: &mut Settings, step: StepRef, keys: Vec<String>, defaults: &[String]) {
     if keys == defaults {
         settings.plugin_keys.remove(&step);
@@ -344,13 +352,16 @@ pub fn normalize_key(raw: &str, os: Os) -> Option<String> {
 }
 
 type ConflictEntry = (BindingTarget, String, String);
+#[cfg(feature = "legacy-plugins")]
 pub type KeymapSnapshot = (Vec<(Command, Vec<String>)>, Vec<(StepRef, World, Vec<String>)>);
+#[cfg(not(feature = "legacy-plugins"))]
+pub type KeymapSnapshot = Vec<(Command, Vec<String>)>;
 
 /// Returns built-in and plugin commands conflicting with each other on the same key in the same
 /// context. Keyed by `BindingTarget`, value is `(raw_key, other_target_labels)`.
 pub fn conflicts(
     settings: &Settings,
-    host: Option<&Host>,
+    #[cfg(feature = "legacy-plugins")] host: Option<&Host>,
     os: Os,
 ) -> HashMap<BindingTarget, Vec<(String, Vec<String>)>> {
     let mut by_ctx_key: BTreeMap<(&'static str, String), Vec<ConflictEntry>> = BTreeMap::new();
@@ -365,6 +376,7 @@ pub fn conflicts(
             }
         }
     }
+    #[cfg(feature = "legacy-plugins")]
     for pc in plugin_commands(host) {
         let target = BindingTarget::Plugin(pc.step.clone());
         for raw in effective_plugin_keys(settings, &pc.step, &pc.defaults) {
@@ -395,16 +407,21 @@ pub fn conflicts(
 }
 
 /// Snapshot of the effective user keymap used to avoid rebinding on unrelated `Prefs` changes.
-pub fn snapshot(settings: &Settings, host: Option<&Host>) -> KeymapSnapshot {
+pub fn snapshot(settings: &Settings, #[cfg(feature = "legacy-plugins")] host: Option<&Host>) -> KeymapSnapshot {
     let cmds = COMMANDS.iter().map(|s| (s.command, effective_keys(settings, s.command))).collect();
-    let plugs = plugin_commands(host)
-        .into_iter()
-        .map(|pc| {
-            let keys = effective_plugin_keys(settings, &pc.step, &pc.defaults);
-            (pc.step, pc.world, keys)
-        })
-        .collect();
-    (cmds, plugs)
+    #[cfg(feature = "legacy-plugins")]
+    {
+        let plugs = plugin_commands(host)
+            .into_iter()
+            .map(|pc| {
+                let keys = effective_plugin_keys(settings, &pc.step, &pc.defaults);
+                (pc.step, pc.world, keys)
+            })
+            .collect();
+        (cmds, plugs)
+    }
+    #[cfg(not(feature = "legacy-plugins"))]
+    cmds
 }
 
 #[cfg(test)]
@@ -427,6 +444,13 @@ mod tests {
         assert_eq!(format_key("a-b", Os::Mac), "a-b");
     }
 
+    fn builtin_conflicts(settings: &Settings, os: Os) -> HashMap<BindingTarget, Vec<(String, Vec<String>)>> {
+        #[cfg(feature = "legacy-plugins")]
+        return conflicts(settings, None, os);
+        #[cfg(not(feature = "legacy-plugins"))]
+        conflicts(settings, os)
+    }
+
     fn valid_entries(settings: &Settings, os: Os) -> Vec<(Command, &'static str, String)> {
         let mut out = Vec::new();
         for s in COMMANDS {
@@ -445,7 +469,7 @@ mod tests {
         let os = Os::Mac;
         let entries = valid_entries(&settings, os);
         assert_eq!(entries.len(), COMMANDS.iter().map(|s| s.defaults.len()).sum::<usize>());
-        assert!(conflicts(&settings, None, os).is_empty());
+        assert!(builtin_conflicts(&settings, os).is_empty());
         assert_eq!(effective_keys(&settings, Command::Capture), vec!["c"]);
         assert_eq!(effective_keys(&settings, Command::ToggleRecording), vec!["r"]);
         assert_eq!(effective_keys(&settings, Command::CloseGuide), vec!["g", "escape"]);
@@ -457,7 +481,7 @@ mod tests {
     fn player_defaults_for_files_library_info_and_chapters_do_not_conflict() {
         let settings = Settings::default();
         for os in [Os::Mac, Os::Windows, Os::Linux] {
-            assert!(conflicts(&settings, None, os).is_empty(), "{os:?}");
+            assert!(builtin_conflicts(&settings, os).is_empty(), "{os:?}");
             let player: Vec<_> = valid_entries(&settings, os).into_iter().filter(|(_, ctx, _)| *ctx == "Player && !Search").collect();
             for command in [Command::OpenFile, Command::OpenLibrary, Command::ToggleProgramInfo, Command::PrevChapter, Command::NextChapter] {
                 assert!(player.iter().any(|(c, _, _)| *c == command), "{command:?} has a valid Player binding on {os:?}");
@@ -490,6 +514,7 @@ mod tests {
         assert!(!is_overridden(&settings, Command::Capture));
     }
 
+    #[cfg(feature = "legacy-plugins")]
     #[test]
     fn plugin_keys_round_trip_and_clear_when_empty() {
         let mut settings = Settings::default();
@@ -519,7 +544,7 @@ mod tests {
         let mut settings = Settings::default();
         // Bind Capture to "g" in Player, which conflicts with OpenGuide in Player.
         set_keys(&mut settings, Command::Capture, vec!["g".into()]);
-        let c = conflicts(&settings, None, Os::Mac);
+        let c = builtin_conflicts(&settings, Os::Mac);
         assert!(c.contains_key(&BindingTarget::Command(Command::Capture)));
         assert!(c.contains_key(&BindingTarget::Command(Command::OpenGuide)));
         // CloseGuide also uses "g" but in "Guide && !Search", so it must NOT conflict.
@@ -539,10 +564,12 @@ mod tests {
     fn settings_json_without_keys_loads_with_empty_overrides() {
         let loaded: Settings = serde_json::from_str(r#"{"format":"png"}"#).unwrap();
         assert!(loaded.keys.is_empty());
+        #[cfg(feature = "legacy-plugins")]
         assert!(loaded.plugin_keys.is_empty());
         assert_eq!(effective_keys(&loaded, Command::TogglePause), vec!["space"]);
     }
 
+    #[cfg(feature = "legacy-plugins")]
     #[test]
     fn plugin_shortcuts_detect_conflicts_against_builtins_in_matching_context() {
         let root = std::env::temp_dir().join(format!("marin-keymap-plugin-test-{}", std::process::id()));

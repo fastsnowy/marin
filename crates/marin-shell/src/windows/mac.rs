@@ -1,8 +1,7 @@
-//! The app's windows: each an AppKit window holding one nsh `AppView` that runs a [`Screen`].
-//! A screen lives in its own module and opens with [`open`]; the run ends when the last window
-//! that keeps the app ([`WindowSpec::keeps_app`]) closes.
+//! The macOS windows: AppKit windows with full-size content under a transparent title bar.
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use nsh_engine::HostChannel;
@@ -10,37 +9,13 @@ use nsh_platform_macos::{AppOptions, AppView};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
-use objc2_app_kit::{NSApplication, NSBackingStoreType, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSCursor, NSFloatingWindowLevel, NSNormalWindowLevel,
+    NSOpenPanel, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility,
+};
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 
-/// How a screen's window opens.
-pub struct WindowSpec {
-    /// Names the screen, so it can be found again ([`with`]).
-    pub kind: &'static str,
-    pub title: String,
-    pub size: (f64, f64),
-    pub min_size: (f64, f64),
-    /// The run ends when the last such window closes.
-    pub keeps_app: bool,
-    /// The title is not drawn: the screen shows what plays there itself, as the player does.
-    pub hidden_title: bool,
-}
-
-/// The height of the transparent title bar every screen's content runs under (nsh lays out and
-/// hit-tests the view as filling the whole window). Screens keep their controls below it.
-pub const TITLE_BAR: f32 = 28.;
-
-/// What a window shows.
-pub trait Screen {
-    fn spec(&self) -> WindowSpec;
-
-    /// Registers native components and loads the root into `view`. `host` is the view's channel
-    /// to its engine: events sent on it reach the root's `on_host_event` listeners.
-    fn load(&self, view: &AppView, host: &HostChannel);
-
-    /// The window closed.
-    fn closed(&self) {}
-}
+use super::Screen;
 
 struct Entry {
     kind: &'static str,
@@ -55,8 +30,20 @@ thread_local! {
     static WINDOWS: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Opens `screen` in a new window and brings it forward.
-pub fn open(mtm: MainThreadMarker, screen: impl Screen + 'static) {
+/// Prepares the app before its first window.
+pub fn init() {
+    let mtm = MainThreadMarker::new().expect("main thread");
+    NSApplication::sharedApplication(mtm).setActivationPolicy(NSApplicationActivationPolicy::Regular);
+}
+
+/// Runs the app until the last window that keeps it closes.
+pub fn run() {
+    NSApplication::sharedApplication(MainThreadMarker::new().expect("main thread")).run();
+}
+
+/// Opens `screen` in a new window and brings it forward. Main thread only.
+pub fn open(screen: impl Screen + 'static) {
+    let mtm = MainThreadMarker::new().expect("windows open on the main thread");
     let spec = screen.spec();
     let host = HostChannel::new();
     let view = AppView::new(mtm, AppOptions { host: host.clone(), size: (spec.size.0 as i32, spec.size.1 as i32), ..AppOptions::default() });
@@ -90,19 +77,61 @@ pub fn open(mtm: MainThreadMarker, screen: impl Screen + 'static) {
 }
 
 /// Runs `f` with the window of `kind`, if one is open.
-pub fn with<R>(kind: &str, f: impl FnOnce(&NSWindow) -> R) -> Option<R> {
+fn with<R>(kind: &str, f: impl FnOnce(&NSWindow) -> R) -> Option<R> {
     let window = WINDOWS.with_borrow(|w| w.iter().find(|e| e.kind == kind).map(|e| e.window.clone()))?;
     Some(f(&window))
 }
 
 /// Closes the window of `kind`, if one is open.
-pub fn close(kind: &str) {
-    with(kind, |w| w.close());
+pub fn close(kind: &'static str) {
+    on_main(move || {
+        with(kind, |w| w.close());
+    });
 }
 
 /// Runs `f` on the main thread, from any thread.
-pub fn on_main(f: impl FnOnce(MainThreadMarker) + Send + 'static) {
-    dispatch2::DispatchQueue::main().exec_async(move || f(MainThreadMarker::new().expect("main queue")));
+pub fn on_main(f: impl FnOnce() + Send + 'static) {
+    dispatch2::DispatchQueue::main().exec_async(f);
+}
+
+pub fn set_title(kind: &'static str, title: String) {
+    on_main(move || {
+        with(kind, |w| w.setTitle(&NSString::from_str(&title)));
+    });
+}
+
+pub fn set_on_top(kind: &'static str, on_top: bool) {
+    on_main(move || {
+        with(kind, |w| w.setLevel(if on_top { NSFloatingWindowLevel } else { NSNormalWindowLevel }));
+    });
+}
+
+pub fn toggle_fullscreen(kind: &'static str) {
+    on_main(move || {
+        with(kind, |w| w.toggleFullScreen(None));
+    });
+}
+
+pub fn hide_cursor_until_moved() {
+    on_main(|| NSCursor::setHiddenUntilMouseMoves(true));
+}
+
+/// Asks for a `.ts` file; `picked` hears it (on the main thread) unless the user cancels.
+pub fn pick_ts_file(picked: impl FnOnce(PathBuf) + Send + 'static) {
+    on_main(move || {
+        let mtm = MainThreadMarker::new().expect("main queue");
+        let panel = NSOpenPanel::openPanel(mtm);
+        panel.setCanChooseFiles(true);
+        panel.setCanChooseDirectories(false);
+        panel.setAllowsMultipleSelection(false);
+        panel.setMessage(Some(&NSString::from_str("MPEG-TS ファイルを選択")));
+        if panel.runModal() != 1 {
+            return;
+        }
+        if let Some(path) = panel.URLs().firstObject().and_then(|u| u.path()) {
+            picked(path.to_string().into());
+        }
+    });
 }
 
 fn closing(window: &NSWindow) {

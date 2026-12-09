@@ -4,7 +4,7 @@
 //! Every call into plugin JavaScript runs off the caller's thread. Hooks cost nothing while no
 //! hook extension is enabled: the player context is not even built for them.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
@@ -24,12 +24,7 @@ pub const HOOK_POLL_EVERY: Duration = Duration::from_millis(250);
 /// The guide snapshot is rebuilt at most this often while SSE events keep changing the guide.
 pub const GUIDE_SYNC_EVERY: Duration = Duration::from_secs(10);
 
-static GUIDE_GENERATION: AtomicU64 = AtomicU64::new(1);
-
-/// A number no other guide state had, for telling the plugin host's snapshot is stale.
-pub fn next_guide_generation() -> u64 {
-    GUIDE_GENERATION.fetch_add(1, Ordering::Relaxed)
-}
+pub use crate::player::next_guide_generation;
 
 /// Set while some hook extension is enabled, so events raised elsewhere are queued only then.
 static HOOKS_ON: AtomicBool = AtomicBool::new(false);

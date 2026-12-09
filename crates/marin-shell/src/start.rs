@@ -10,6 +10,9 @@ pub enum Mode {
     Kit,
     /// Checks the video shader's colours on the file's first frame.
     Bars(String),
+    /// Enables the plugins in a directory with the rquickjs host (`legacy-plugins` builds).
+    #[cfg(feature = "legacy-plugins")]
+    Plugins(String),
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -33,6 +36,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--file" => out.file = Some(value()?.into()),
             "--kit" => out.mode = Mode::Kit,
             "--bars" => out.mode = Mode::Bars(value()?),
+            #[cfg(feature = "legacy-plugins")]
+            "--plugins" => out.mode = Mode::Plugins(value()?),
             _ if arg.starts_with("--") => return Err(format!("unknown option {arg}")),
             _ => out.file = Some(arg.into()),
         }
@@ -40,10 +45,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     Ok(out)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub use decide::*;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod decide {
     use std::time::Instant;
 

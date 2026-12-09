@@ -14,7 +14,7 @@ addr=127.0.0.1:40799
 url="http://$addr"
 mkdir -p "$out"
 [ -f fixtures/sample.ts ] || scripts/make-fixture.sh fixtures/sample.ts
-cargo build -q --release -p marin-shell -p fake-mirakurun
+cargo build -q --release -p marin-shell && cargo build -q --release -p fake-mirakurun
 bin=target/release/marin-shell
 . scripts/drive.sh
 window_id() { "$winid_bin" marin-shell | awk '$5==1 && $3>100 {print $1; exit}'; }

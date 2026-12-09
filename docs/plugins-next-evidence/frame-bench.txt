@@ -1,0 +1,4 @@
+native invert (Rust)     0.136 ms/frame
+js copy    mean    0.812 ms  p50    0.814  p95    0.899  max    0.935  (budget at 59.94 fps: 16.68 ms)
+js delogo  mean    3.769 ms  p50    3.706  p95    4.329  max    4.641  (budget at 59.94 fps: 16.68 ms)
+js invert  mean   69.715 ms  p50   70.021  p95   71.062  max   71.321  (budget at 59.94 fps: 16.68 ms)

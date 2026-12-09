@@ -1,0 +1,49 @@
+//! The app's windows: each a native window holding one nsh `AppView` that runs a [`Screen`]. A
+//! screen lives in its own module and opens with [`open`]; the run ends when the last window that
+//! keeps the app ([`WindowSpec::keeps_app`]) closes. The window operations a screen needs
+//! (title, always-on-top, full screen, a file to open) are here too, from any thread.
+
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(windows)]
+mod win;
+
+#[cfg(target_os = "macos")]
+pub use mac::*;
+#[cfg(target_os = "macos")]
+pub use nsh_platform_macos::AppView;
+#[cfg(windows)]
+pub use nsh_platform_windows::AppView;
+#[cfg(windows)]
+pub use win::*;
+
+use nsh_engine::HostChannel;
+
+/// How a screen's window opens.
+pub struct WindowSpec {
+    /// Names the screen, so the window operations can find its window.
+    pub kind: &'static str,
+    pub title: String,
+    pub size: (f64, f64),
+    pub min_size: (f64, f64),
+    /// The run ends when the last such window closes.
+    pub keeps_app: bool,
+    /// The title is not drawn: the screen shows what plays there itself, as the player does.
+    pub hidden_title: bool,
+}
+
+/// The height of the transparent title bar every screen's content runs under on macOS (nsh lays
+/// out and hit-tests the view as filling the whole window). Screens keep their controls below it.
+pub const TITLE_BAR: f32 = if cfg!(target_os = "macos") { 28. } else { 0. };
+
+/// What a window shows.
+pub trait Screen {
+    fn spec(&self) -> WindowSpec;
+
+    /// Registers native components and loads the root into `view`. `host` is the view's channel
+    /// to its engine: events sent on it reach the root's `on_host_event` listeners.
+    fn load(&self, view: &AppView, host: &HostChannel);
+
+    /// The window closed.
+    fn closed(&self) {}
+}

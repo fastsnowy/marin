@@ -1,0 +1,7 @@
+{
+  "id": "dev.marin.test-sandboxed",
+  "name": "sandboxed",
+  "version": "0.1.0",
+  "main": "main.ts",
+  "capabilities": { "network": { "hosts": ["cal.syoboi.jp"] } }
+}

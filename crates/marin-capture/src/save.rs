@@ -12,7 +12,11 @@ use jiff::tz::{Offset, TimeZone};
 use marin_caption::Screen;
 use marin_core::{Pts90k, VideoFrame};
 use marin_image::{RenderOptions, RgbImage};
+#[cfg(not(feature = "legacy-plugins"))]
+use crate::no_plugins::{Capture, CaptureMeta, Failure, Pipeline, ProgramInfo};
+#[cfg(feature = "legacy-plugins")]
 use marin_plugin_host::types::{Capture, CaptureMeta, ProgramInfo};
+#[cfg(feature = "legacy-plugins")]
 use marin_plugin_host::{Failure, Pipeline};
 use serde_json::json;
 

@@ -15,7 +15,7 @@ mkdir -p "$out"
   -f lavfi -i "smptehdbars=size=1440x1080:rate=30000/1001,format=yuv420p" -f lavfi -i "sine=frequency=440:sample_rate=48000" \
   -t 3 -vf setfield=tff -c:v mpeg2video -flags +ilme+ildct -b:v 15M -g 15 -aspect 16:9 \
   -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv -c:a aac -ac 2 -f mpegts fixtures/bars.ts
-cargo build -q --release -p marin-shell -p marin-app
+cargo build -q --release -p marin-shell && cargo build -q --release -p marin-app
 shell=target/release/marin-shell; app=target/release/marin
 mouse=target/tools/mouse
 [ -x "$mouse" ] || { mkdir -p target/tools && swiftc -O scripts/tools/mouse.swift -o "$mouse"; }

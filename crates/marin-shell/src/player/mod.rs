@@ -4,7 +4,6 @@
 mod chrome;
 mod panels;
 
-use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -12,19 +11,14 @@ use marin_player_core::keymap::Command as Key;
 use marin_player_core::model::{Chrome, HoverZones};
 use marin_player_core::player::Command;
 use nsh_core::prelude::*;
-use nsh_engine::HostChannel;
-use nsh_platform_macos::{AppView, Root};
-use objc2::MainThreadMarker;
-use objc2_app_kit::{NSCursor, NSFloatingWindowLevel, NSNormalWindowLevel, NSOpenPanel};
-use objc2_foundation::NSString;
+use nsh_engine::{HostChannel, Root};
 
 use crate::core::CoreHandle;
 use crate::present::Snapshot;
-use crate::video::{self, DisplayLink, VideoComponent};
-use crate::windows::{self, Screen, WindowSpec};
+use crate::video::{self, VideoLink};
+use crate::windows::{self, AppView, Screen, WindowSpec};
 
 const KIND: &str = "player";
-const VIDEO: &str = "marin-video";
 
 static CORE: OnceLock<CoreHandle> = OnceLock::new();
 
@@ -35,7 +29,7 @@ fn core() -> &'static CoreHandle {
 pub struct PlayerScreen {
     core: CoreHandle,
     title: String,
-    link: Mutex<Option<DisplayLink>>,
+    link: Mutex<Option<VideoLink>>,
 }
 
 impl PlayerScreen {
@@ -51,11 +45,7 @@ impl Screen for PlayerScreen {
 
     fn load(&self, view: &AppView, host: &HostChannel) {
         let _ = CORE.set(self.core.clone());
-        let mtm = MainThreadMarker::new().expect("main thread");
-        let screen = video::screen().expect("Metal");
-        let component = screen.clone();
-        view.register_component(VIDEO, Rc::new(move |_| Box::new(VideoComponent::new(mtm, component.clone()))));
-        *self.link.lock().unwrap() = Some(video::start(self.core.clone(), screen));
+        *self.link.lock().unwrap() = Some(video::attach(view, &self.core));
         let host = host.clone();
         self.core.subscribe(move || {
             let _ = host.send("core", nsh_core::JsonValue::Null);
@@ -118,7 +108,7 @@ impl Ui {
         let unhovered = self.unhovered_since.get();
         let hid = self.chrome.with(|c| !c.tick_leave(now, unhovered, modal) && c.tick(now, held));
         if hid && unhovered.is_none() {
-            windows::on_main(|_| NSCursor::setHiddenUntilMouseMoves(true));
+            windows::hide_cursor_until_moved();
         }
         let shown = self.chrome.with(|c| c.shown());
         if !shown {
@@ -161,20 +151,7 @@ pub fn not_ported(name: &str) {
 
 /// Asks for a `.ts` file and plays it.
 pub fn open_file() {
-    windows::on_main(|mtm| {
-        let panel = NSOpenPanel::openPanel(mtm);
-        panel.setCanChooseFiles(true);
-        panel.setCanChooseDirectories(false);
-        panel.setAllowsMultipleSelection(false);
-        panel.setMessage(Some(&NSString::from_str("MPEG-TS ファイルを選択")));
-        if panel.runModal() != 1 {
-            return;
-        }
-        let path = panel.URLs().firstObject().and_then(|u| u.path()).map(|p| p.to_string());
-        if let Some(path) = path {
-            core().command(Command::OpenFile(path.into()));
-        }
-    });
+    windows::pick_ts_file(|path| core().command(Command::OpenFile(path)));
 }
 
 #[component]
@@ -199,18 +176,13 @@ pub fn Player() -> impl IntoElement {
     });
     let title = ui.read(|s| s.window_title.clone());
     effect(move || {
-        let title = title.get();
-        windows::on_main(move |_| {
-            windows::with(KIND, |w| w.setTitle(&NSString::from_str(&title)));
-        });
+        windows::set_title(KIND, title.get());
     });
     let on_top = ui.read(|s| s.prefs.always_on_top);
     effect(move || {
         let on_top = on_top.get();
         println!("window: always_on_top={on_top}");
-        windows::on_main(move |_| {
-            windows::with(KIND, |w| w.setLevel(if on_top { NSFloatingWindowLevel } else { NSNormalWindowLevel }));
-        });
+        windows::set_on_top(KIND, on_top);
     });
     let keys = ui.read(|s| s.prefs.keys.clone());
 
@@ -226,13 +198,11 @@ pub fn Player() -> impl IntoElement {
             keys.with(|k| crate::keys::bind(k, move |key| ui.run(key)));
             view()
         }))
-        .child(native(VIDEO).absolute().inset_0())
+        .child(native(video::NAME).absolute().inset_0())
         .child(
             view().absolute().inset_0().on_press_down(move |e: &PressEvent| {
                 if e.clicks >= 2 {
-                    windows::on_main(|_| {
-                        windows::with(KIND, |w| w.toggleFullScreen(None));
-                    });
+                    windows::toggle_fullscreen(KIND);
                 } else {
                     ui.panel.set(Panel::None);
                 }

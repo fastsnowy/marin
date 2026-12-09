@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use marin_guide::Band;
-use marin_media::{Due, FrameTap, VideoFrame};
+use marin_media::{Due, FrameTap};
 use marin_player_core::player::{Command, CoreEvent, Live, PlayerCore};
 use marin_player_core::prefs::effective_caption_font;
 use marin_player_core::state::{self, Settings};
@@ -17,8 +17,8 @@ use marin_source::ServiceItemId;
 
 use crate::present::{self, Pick, Snapshot};
 
-/// What the video component draws.
-pub type YuvFrame = VideoFrame;
+/// What the video component draws, made on the video thread by `video::present`.
+pub type YuvFrame = crate::video::Frame;
 
 const TICK: Duration = Duration::from_micros(16_667);
 
@@ -141,7 +141,7 @@ pub fn spawn(origin: Origin, settings: Settings, launched: Instant) -> CoreHandl
                 Origin::Mirakurun(live) => (Some(live), None),
                 Origin::File(path) => (None, Some(path)),
             };
-            let mut core = PlayerCore::new(Arc::new(|frame| frame), settings, mirakurun, launched);
+            let mut core = PlayerCore::new(Arc::new(crate::video::present), settings, mirakurun, launched);
             match file {
                 Some(path) => core.command(Command::OpenFile(path)),
                 None => core.command(Command::Tune),
