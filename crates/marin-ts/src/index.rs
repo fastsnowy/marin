@@ -23,6 +23,9 @@ const MAX_STEP_TICKS: i64 = Pts90k::HZ as i64;
 const JUMP_TICKS: i64 = 3003;
 /// A field's PTS is at most one coded frame (25 fps, the longest in use) after its picture's.
 const MAX_FRAME_TICKS: i64 = 3600;
+/// How many frames a decoder may hold back to put them in display order (H.264's limit; MPEG-2
+/// holds one): frames this far apart in stream order are in display order.
+const MAX_REORDER: usize = 16;
 /// How far back from a read position [`StreamIndex::locate`] looks: ten seconds of frames.
 const LOCATE_REACH: usize = 600;
 
@@ -118,9 +121,14 @@ impl StreamIndex {
             .copied()
     }
 
-    /// `elapsed` of the oldest and newest frames: the stretch of stream the index covers.
+    /// `elapsed` of the oldest and newest frames: the stretch of stream the index covers. Frames
+    /// are in stream order, which is not display order with B-frames, so the ends are the least
+    /// and greatest `elapsed` near each end.
     pub fn elapsed_span(&self) -> Option<(i64, i64)> {
-        Some((self.frames.front()?.elapsed, self.frames.back()?.elapsed))
+        let reach = MAX_REORDER + 1;
+        let oldest = self.frames.iter().take(reach).map(|f| f.elapsed).min()?;
+        let newest = self.frames.iter().rev().take(reach).map(|f| f.elapsed).max()?;
+        Some((oldest, newest))
     }
 
     /// The latest keyframe at or before `elapsed`, else the oldest keyframe: where playback that
@@ -194,6 +202,14 @@ mod tests {
             dts: None,
             random_access: keyframe,
         })
+    }
+
+    #[test]
+    fn the_span_covers_b_frames_that_follow_their_keyframe_in_decode_order() {
+        let i = Pts90k::new(900_000);
+        let b = |back: i64| Pts90k::new((900_000 - back) as u64);
+        let index = index_with(&[frame(0, i, true), frame(188, b(6006), false), frame(376, b(3003), false)]);
+        assert_eq!(index.elapsed_span(), Some((-6006, 0)));
     }
 
     fn tot(offset: u64, stc: Pts90k, time: &str) -> TsEvent {
