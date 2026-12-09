@@ -132,6 +132,7 @@ fn seek_bar(ui: Ui) -> AnyElement {
                 .justify_center()
                 .cursor(Cursor::Pointer)
                 .on_layout(move |b: &Bounds<Points>| width.set(b.size.width.0))
+                .pointer_events(PointerEvents::BoxOnly)
                 .claim_touches(TouchClaim::on_start())
                 .keep_touches(true)
                 .on_responder_grant(move |e: &ResponderEvent| {

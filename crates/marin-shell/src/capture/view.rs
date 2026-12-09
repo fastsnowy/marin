@@ -417,6 +417,7 @@ fn timeshift_bar(cap: Cap) -> View {
             cap.bar_w.replace(b.size.width.0);
             println!("capture: timeshift bar x={} y={} w={} h={}", b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0);
         })
+        .pointer_events(PointerEvents::BoxOnly)
         .claim_touches(TouchClaim::on_start())
         .keep_touches(true)
         .on_responder_grant(move |e: &ResponderEvent| cap.scrub_to(at_fraction(e.location.x.0)))
@@ -542,6 +543,7 @@ fn filmstrip(cap: Cap) -> View {
         .on_layout(move |b: &Bounds<Points>| {
             cap.track_w.replace(b.size.width.0);
         })
+        .pointer_events(PointerEvents::BoxOnly)
         .claim_touches(TouchClaim::on_start())
         .keep_touches(true)
         .on_responder_grant(move |e: &ResponderEvent| cap.scrub_track(e.location.x.0))
