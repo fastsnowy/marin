@@ -21,7 +21,8 @@ In this repository:
   or in the app (developer mode) with
   `cargo run --release -p marin-shell -- --install-plugin target/plugins/hello fixtures/sample.ts`.
   `scripts/check-plugins.sh` drives install, trust, settings and delogo through the UI.
-- `marin-plugin new`, `check`, `dev`, `package` and the npm SDK are specified in `docs/plugins.md`
-  but not built yet (P2d).
+- The npm SDK is `sdk/` (`marin-plugin-sdk`: declarations, `tsconfig.base.json`, CLI launcher).
+  `marin-plugin new`, `check`, `dev` and `package` are specified in `docs/plugins.md` but not
+  built yet (P2d).
 - The host API is `crates/marin-plugins/src/host_module.rs` (types in `api.rs`); the shell side is
   `crates/marin-shell/src/plugins/`.

@@ -1,1 +1,6 @@
 generated/
+node_modules/
+*.tgz
+npm/*/bin/
+npm/*/LICENSE
+npm/*/THIRD-PARTY-NOTICES.txt

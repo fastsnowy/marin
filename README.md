@@ -103,9 +103,15 @@ marin path/to/recording.ts                    # ローカルの MPEG-TS を再�
 プラグインは TSX で書き、Native Shell の QuickJS で動きます。設定の **プラグイン** の「プラグインを追加」から署名付きパッケージ（`.nshpkg`）を選んでインストールし、スイッチで有効にします。インストール前に、プラグインの ID と要求する権限（ネットワーク、クリップボード、ファイル）が表示されます。ビルド済みの未署名フォルダは開発者モードでのみ読み込めます。
 
 > [!NOTE]
-> 以前の JavaScript プラグイン（`syobocal-enricher`、`lgd-delogo`、`eagle-sink`）は新しい API で作り直す予定です。プラグイン用 CLI と SDK の配布も準備中です。
+> 以前の JavaScript プラグイン（`syobocal-enricher`、`lgd-delogo`、`eagle-sink`）は新しい API で作り直す予定です。SDK は npm の [marin-plugin-sdk](https://www.npmjs.com/package/marin-plugin-sdk) で配布しています。
 
-いまはリポジトリから試せます。サンプルは [plugins/](plugins) にあります（`hello`、`delogo`、しょぼいカレンダーの試作）。
+```bash
+pnpm add -D marin-plugin-sdk typescript   # tsconfig.json は marin-plugin-sdk/tsconfig.base.json を extends する
+pnpm tsc -p .                             # 型チェック
+pnpm marin-plugin build . dist            # バンドル
+```
+
+リポジトリからも試せます。サンプルは [plugins/](plugins) にあります（`hello`、`delogo`、しょぼいカレンダーの試作）。
 
 ```bash
 cargo run -p marin-plugins --bin marin-plugin -- types sdk/generated            # 型定義を生成

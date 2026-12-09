@@ -1,11 +1,12 @@
 # Plugins: TSX on Native Shell's JS runtime
 
-Status: API v1 fixed in P2a, 2026-12-09; the shell host landed in P2c. The packaged CLI and SDK
-(P2d) are not built yet.
+Status: API v1 fixed in P2a, 2026-12-09; the shell host landed in P2c. The npm SDK
+(`marin-plugin-sdk` 0.3.0) ships the declarations and the `build` / `types` CLI; the rest of the
+CLI (P2d) is not built yet.
 Code: `crates/marin-plugins`, `plugins/` (samples), `sdk/`. Evidence: `docs/plugins-next-evidence/`
 (the folder keeps its P1/P2 name).
 
-Plugins are written in TSX and run on nsh 0.8.1's QuickJS runtime, with no other JS engine.
+Plugins are written in TSX and run on nsh 0.9.0's QuickJS runtime, with no other JS engine.
 They are not compatible with the earlier rquickjs plugin API (`manifest.json` and a `Plugin`
 class), which F2 removed together with its SDK and plugins. Those plugins (syobocal-enricher,
 lgd-delogo, eagle-sink) will be rebuilt on this API separately. The samples in `plugins/` are
@@ -13,7 +14,16 @@ lgd-delogo, eagle-sink) will be rebuilt on this API separately. The samples in `
 
 ## Writing a plugin today
 
-Until P2d packages the CLI, run it from the repo:
+With the npm SDK, in a plugin's folder:
+
+```sh
+pnpm add -D marin-plugin-sdk typescript
+# tsconfig.json: { "extends": "marin-plugin-sdk/tsconfig.base.json", "include": ["**/*.ts", "**/*.tsx"] }
+pnpm tsc -p .
+pnpm marin-plugin build . dist
+```
+
+From the repo:
 
 ```sh
 # Declarations of nsh and @marin/host, and a tsconfig.base.json that resolves them
@@ -594,8 +604,19 @@ check script: its `.lgd` set in the form turns delogo on in the video path.
   plugin list. Capabilities still apply. Only folders the user placed are loaded; nothing is
   downloaded unsigned.
 
+**npm SDK** (`marin-plugin-sdk`, `sdk/`). The package holds the generated declarations
+(`generated/`), a `tsconfig.base.json` for a plugin's `tsconfig.json` to extend, and a
+`marin-plugin` launcher. The launcher runs the native binary from the optional dependency for the
+platform: `@fastsnowy/marin-plugin-darwin-arm64`, `-linux-x64` (musl) or `-win32-x64`.
+`MARIN_PLUGIN_BINARY` overrides it, for other platforms or a local build. The SDK version is
+independent of marin's. Its declarations are those of the marin API it was built from.
+`.github/workflows/publish-sdk.yml` builds the binaries, generates the declarations and publishes
+all four packages on an `sdk-v<version>` tag. A manual run defaults to `--dry-run`. To release:
+bump `version` in `sdk/package.json`, its `optionalDependencies` and `sdk/npm/*/package.json`
+together (`node sdk/scripts/stage-cli.mjs --check` and CI verify they match), then push the tag.
+
 **CLI** (`marin-plugin`). Today the bin in `crates/marin-plugins` has `build` and `types`; P2d
-adds the rest and distributes it through an npm package:
+adds the rest:
 
 | Command | Does |
 | --- | --- |
@@ -658,7 +679,7 @@ JS; whole frames don't, so the API offers them only through native filters.
 | Overlay input on macOS. nsh's root view takes every click, so overlays are display-only. | Open, with the next nsh |
 | Rebinding plugin commands on the ホットキー page. The storage and the conflict check exist (`keymap::plugin_command_conflicts`). | Open |
 | marin's offline root key compiled into `MARIN_ROOTS`, so certified packages install without a prompt | F1 |
-| The rest of the `marin-plugin` CLI and `sdk/` becoming the npm SDK, with its publish workflow | P2d |
+| The rest of the `marin-plugin` CLI (`new`, `check`, `dev`, `keygen`, `certify`, `package`, `verify`) | P2d |
 | Rebuilding the earlier plugins (syobocal-enricher with its missing-`Title` bug, lgd-delogo, eagle-sink) | Separate, later |
 | Hot reload through nsh's dev server (`AppSource::DevServer`). `marin-plugin dev` uses build-and-copy until then. | P2d |
 | Bytecode in packages (`Contents::bytecode`); packages ship source until then | P2d |

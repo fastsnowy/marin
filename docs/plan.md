@@ -29,6 +29,6 @@ Samples of plugins are in `plugins/`, and the generated declarations go to `sdk/
 
 ## Open
 
-- P2d: the rest of the `marin-plugin` CLI (`new`, `check`, `dev`, `package`, `verify`) and the npm SDK with its publish workflow.
+- P2d: the rest of the `marin-plugin` CLI (`new`, `check`, `dev`, `package`, `verify`). The npm SDK (`marin-plugin-sdk`) and its publish workflow ship `build` and `types` today.
 - Rebuilding the earlier plugins (syobocal-enricher, lgd-delogo, eagle-sink) on the TSX API.
 - Windows checks on hardware; today Windows compiles and runs its unit tests in CI only.
