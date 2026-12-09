@@ -6,6 +6,7 @@ mod fonts;
 mod keyboard;
 pub mod model;
 mod pages;
+mod plugins;
 pub mod rows;
 
 use std::rc::Rc;
@@ -67,6 +68,9 @@ impl Screen for SettingsScreen {
 
     fn load(&self, view: &AppView, host: &HostChannel) {
         *CONTEXT.lock().unwrap() = Some(Context { core: self.core.clone(), host: host.clone(), page: self.page });
+        if let Some(plugins) = crate::plugins::host() {
+            plugins.subscribe(host.clone());
+        }
         let events = host.clone();
         self.core.subscribe(move || {
             let _ = events.send("core", JsonValue::Null);
@@ -129,6 +133,7 @@ pub struct State {
     font_picker: Signal<Option<FontTarget>>,
     font_search: Signal<String>,
     recording: Signal<Option<Key>>,
+    plugins: plugins::PageState,
 }
 
 impl State {
@@ -180,7 +185,9 @@ fn SettingsRoot() -> impl IntoElement {
         font_picker: signal(None),
         font_search: signal(String::new()),
         recording: signal(None),
+        plugins: plugins::PageState::new(),
     };
+    on_host_event("plugins", move |_| state.plugins.refresh());
     on_host_event("core", move |_| {
         let next = core.settings();
         if !state.view.with_untracked(|v| Arc::ptr_eq(v, &next)) {
@@ -237,7 +244,7 @@ fn SettingsRoot() -> impl IntoElement {
                 Category::Capture => pages::capture(state),
                 Category::FileName => pages::file_name(state),
                 Category::Keyboard => keyboard::page(state),
-                Category::Plugins => pages::plugins(),
+                Category::Plugins => plugins::page(state),
             })),
     );
 

@@ -4,7 +4,8 @@
 //! Usage: `marin-shell [--out DIR] [--file] FILE.ts`, or
 //! `marin-shell [--out DIR] --mirakurun http://host:40772 [--service NAME_OR_ID]`. With neither, it
 //! plays the saved Mirakurun, or opens the setup window when there is none or it does not answer.
-//! `--settings PAGE` opens a settings page over the player; `--kit` opens the component kit;
+//! `--settings PAGE` opens a settings page over the player; `--install-plugin DIR` installs a built
+//! plugin folder (developer mode); `--kit` opens the component kit;
 //! `--bars FILE.ts` checks the video shader's colours (macOS).
 //! Built with `legacy-plugins` (and without `js`), `--plugins DIR` enables the plugins in `DIR`
 //! with marin-plugin-host's QuickJS.
@@ -42,6 +43,8 @@ mod kit_demo;
 mod library;
 #[cfg(any(target_os = "macos", windows))]
 mod player;
+#[cfg(any(target_os = "macos", windows))]
+mod plugins;
 #[cfg(any(target_os = "macos", windows))]
 mod present;
 #[cfg(target_os = "macos")]
@@ -99,6 +102,7 @@ fn main() -> std::process::ExitCode {
     theme::set_ui_font(settings.ui_font.as_deref());
     capture::set_out(args.out.clone());
     windows::init();
+    plugins::init_views();
     match args.mode {
         Mode::Kit => windows::open(kit_demo::KitScreen),
         _ => match start::start(&args, &settings, launched) {
@@ -109,7 +113,9 @@ fn main() -> std::process::ExitCode {
                     core::Origin::Mirakurun(_) => "marin".into(),
                 };
                 let core = core::spawn(origin, settings, launched);
-                if let Some(page) = args.settings.as_deref().and_then(crate::settings::model::Category::parse) {
+                plugins::init(core.clone(), args.install_plugin.as_deref());
+                let package = args.install_plugin.as_deref().is_some_and(plugins::is_package).then_some(crate::settings::model::Category::Plugins);
+                if let Some(page) = args.settings.as_deref().and_then(crate::settings::model::Category::parse).or(package) {
                     crate::settings::open(core.clone(), page);
                 }
                 windows::open(player::PlayerScreen::new(core, title));

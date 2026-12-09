@@ -24,6 +24,8 @@ pub struct Args {
     pub file: Option<PathBuf>,
     /// A settings page to open over the player (`--settings keyboard`).
     pub settings: Option<String>,
+    /// A built plugin folder to install as an unsigned plugin on start (developer mode).
+    pub install_plugin: Option<PathBuf>,
 }
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
@@ -38,6 +40,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--file" => out.file = Some(value()?.into()),
             "--kit" => out.mode = Mode::Kit,
             "--settings" => out.settings = Some(value()?),
+            "--install-plugin" => out.install_plugin = Some(value()?.into()),
             "--bars" => out.mode = Mode::Bars(value()?),
             #[cfg(feature = "legacy-plugins")]
             "--plugins" => out.mode = Mode::Plugins(value()?),

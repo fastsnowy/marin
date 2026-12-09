@@ -334,6 +334,10 @@ fn right_controls(ui: Ui) -> View {
         .child(icon_button(32., || Icon::FolderOpen, || false, open_file))
         .child(icon_button(32., || Icon::Info, move || panel.get() == Panel::Info, move || ui.toggle(Panel::Info)))
         .child(when(
+            move || ui.plugins.with(|l| !l.panels().is_empty()),
+            move || icon_button(32., || Icon::Plugin, move || panel.get() == Panel::Plugins, move || ui.toggle(Panel::Plugins)),
+        ))
+        .child(when(
             move || live.get(),
             move || {
                 icon_button(

@@ -33,6 +33,10 @@ name = "shell_demo"
 name = "vm_memory"
 required-features = ["tooling"]
 
+[[example]]
+name = "self_signed"
+required-features = ["tooling"]
+
 [dependencies]
 log = "0.4"
 nsh-base = { version = "=0.8.1", default-features = false }

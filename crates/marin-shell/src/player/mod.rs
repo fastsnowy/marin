@@ -22,7 +22,7 @@ pub const KIND: &str = "player";
 
 static CORE: OnceLock<CoreHandle> = OnceLock::new();
 
-fn core() -> &'static CoreHandle {
+pub(crate) fn core() -> &'static CoreHandle {
     CORE.get().expect("the player screen sets the core")
 }
 
@@ -46,6 +46,9 @@ impl Screen for PlayerScreen {
     fn load(&self, view: &AppView, host: &HostChannel) {
         let _ = CORE.set(self.core.clone());
         *self.link.lock().unwrap() = Some(video::attach(view, self.core.clone()));
+        if let Some(plugins) = crate::plugins::host() {
+            plugins.subscribe(host.clone());
+        }
         let host = host.clone();
         self.core.subscribe(move || {
             let _ = host.send("core", nsh_core::JsonValue::Null);
@@ -65,6 +68,7 @@ pub enum Panel {
     Tracks,
     Channels,
     Info,
+    Plugins,
 }
 
 /// The player window's state on the engine thread.
@@ -75,6 +79,7 @@ pub struct Ui {
     pub panel: Signal<Panel>,
     pub scrub: Signal<Option<f32>>,
     pub dragging: Signal<bool>,
+    pub plugins: Signal<Arc<crate::plugins::Listing>>,
     chrome: Stored<Chrome>,
     hover: Stored<HoverZones>,
     unhovered_since: Stored<Option<Instant>>,
@@ -157,11 +162,13 @@ pub fn Player() -> impl IntoElement {
         panel: signal(Panel::None),
         scrub: signal(None),
         dragging: signal(false),
+        plugins: signal(crate::plugins::drawer::listing()),
         chrome: stored(Chrome::hidden_with(Instant::now(), Duration::from_millis(2500))),
         hover: stored(HoverZones::default()),
         unhovered_since: stored(None),
     };
     on_host_event("core", move |_| ui.snap.set(core().snapshot()));
+    on_host_event("plugins", move |_| ui.plugins.set(crate::plugins::drawer::listing()));
     set_interval(Duration::from_millis(16), move || ui.tick());
 
     let hide_ms = ui.read(|s| s.prefs.hide_ms);
@@ -193,6 +200,7 @@ pub fn Player() -> impl IntoElement {
             keys.with(|k| crate::keys::bind(k, move |key| ui.run(key)));
             view()
         }))
+        .child(crate::plugins::drawer::bind(ui))
         .child(native(video::NAME).absolute().inset_0())
         .child(
             view().absolute().inset_0().on_press_down(move |e: &PressEvent| {
@@ -209,4 +217,5 @@ pub fn Player() -> impl IntoElement {
         .child(panels::track_menu(ui))
         .child(panels::channel_drawer(ui))
         .child(panels::program_info(ui))
+        .child(crate::plugins::drawer::drawer(ui))
 }
