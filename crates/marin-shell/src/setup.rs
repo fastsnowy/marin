@@ -39,7 +39,7 @@ impl SetupScreen {
 
 impl Screen for SetupScreen {
     fn spec(&self) -> WindowSpec {
-        WindowSpec { kind: KIND, title: "marin のセットアップ".into(), size: (560., 320.), min_size: (420., 260.), keeps_app: true, full_size_content: false }
+        WindowSpec { kind: KIND, title: "marin のセットアップ".into(), size: (560., 320.), min_size: (420., 260.), keeps_app: true, hidden_title: false }
     }
 
     fn load(&self, view: &AppView, host: &HostChannel) {
@@ -87,6 +87,7 @@ fn Setup() -> impl IntoElement {
         .size_full()
         .bg(c(CONTENT_BG))
         .p(px(24.))
+        .pt(px(crate::windows::TITLE_BAR + 16.))
         .gap(px(14.))
         .child(text("Mirakurun に接続").text_size(px(TITLE)).font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)))
         .child(text("視聴に使う Mirakurun の URL を入力してください。").text_size(px(BODY)).text_color(c(TEXT_2)))

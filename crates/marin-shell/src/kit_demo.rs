@@ -16,7 +16,7 @@ pub struct KitScreen;
 
 impl Screen for KitScreen {
     fn spec(&self) -> WindowSpec {
-        WindowSpec { kind: "kit", title: "marin kit".into(), size: (900., 560.), min_size: (600., 400.), keeps_app: true, full_size_content: false }
+        WindowSpec { kind: "kit", title: "marin kit".into(), size: (900., 560.), min_size: (600., 400.), keeps_app: true, hidden_title: false }
     }
 
     fn load(&self, view: &AppView, _: &HostChannel) {
@@ -47,6 +47,7 @@ fn Kit() -> impl IntoElement {
         .size_full()
         .bg(c(CONTENT_BG))
         .p(px(24.))
+        .pt(px(crate::windows::TITLE_BAR + 16.))
         .gap(px(14.))
         .child(section_label("ボタン"))
         .child(

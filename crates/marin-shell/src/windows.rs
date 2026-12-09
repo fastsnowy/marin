@@ -22,9 +22,13 @@ pub struct WindowSpec {
     pub min_size: (f64, f64),
     /// The run ends when the last such window closes.
     pub keeps_app: bool,
-    /// The content runs under a transparent title bar, as the player's video does.
-    pub full_size_content: bool,
+    /// The title is not drawn: the screen shows what plays there itself, as the player does.
+    pub hidden_title: bool,
 }
+
+/// The height of the transparent title bar every screen's content runs under (nsh lays out and
+/// hit-tests the view as filling the whole window). Screens keep their controls below it.
+pub const TITLE_BAR: f32 = 28.;
 
 /// What a window shows.
 pub trait Screen {
@@ -58,17 +62,17 @@ pub fn open(mtm: MainThreadMarker, screen: impl Screen + 'static) {
     let view = AppView::new(mtm, AppOptions { host: host.clone(), size: (spec.size.0 as i32, spec.size.1 as i32), ..AppOptions::default() });
     screen.load(&view, &host);
     let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(spec.size.0, spec.size.1));
-    let mut style =
-        NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Miniaturizable | NSWindowStyleMask::Resizable;
-    if spec.full_size_content {
-        style |= NSWindowStyleMask::FullSizeContentView;
-    }
+    let style = NSWindowStyleMask::Titled
+        | NSWindowStyleMask::Closable
+        | NSWindowStyleMask::Miniaturizable
+        | NSWindowStyleMask::Resizable
+        | NSWindowStyleMask::FullSizeContentView;
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(NSWindow::alloc(mtm), rect, style, NSBackingStoreType::Buffered, false)
     };
     unsafe { window.setReleasedWhenClosed(false) };
-    if spec.full_size_content {
-        window.setTitlebarAppearsTransparent(true);
+    window.setTitlebarAppearsTransparent(true);
+    if spec.hidden_title {
         window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
     }
     window.setTitle(&NSString::from_str(&spec.title));
