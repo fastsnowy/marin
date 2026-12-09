@@ -256,5 +256,5 @@ fn SettingsRoot() -> impl IntoElement {
             })),
     );
 
-    crate::theme::with_ui_font(view()).size_full().flex_row().bg(c(CONTENT_BG)).child(sidebar).child(pane)
+    crate::theme::with_ui_font(view()).size_full().flex_row().bg(c(CONTENT_BG)).child(sidebar).child(pane).child(windows::title_bar_strip())
 }

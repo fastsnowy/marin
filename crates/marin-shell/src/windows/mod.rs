@@ -17,6 +17,7 @@ pub use nsh_platform_windows::AppView;
 #[cfg(windows)]
 pub use win::*;
 
+use nsh_core::prelude::*;
 use nsh_engine::HostChannel;
 
 /// How a screen's window opens.
@@ -37,6 +38,19 @@ pub struct WindowSpec {
 /// The height of the transparent title bar every screen's content runs under on macOS (nsh lays
 /// out and hit-tests the view as filling the whole window). Screens keep their controls below it.
 pub const TITLE_BAR: f32 = if cfg!(target_os = "macos") { 28. } else { 0. };
+
+/// Marks `header` as where a press moves the window on macOS, where nsh's view takes every press
+/// under the title bar. Its buttons and fields stay interactive. On Windows the caption strip
+/// above the view moves the window.
+pub fn moves_window(header: View) -> View {
+    header.window_drag(cfg!(target_os = "macos"))
+}
+
+/// A strip over the top edge of a screen that keeps its content below [`TITLE_BAR`]: it moves the
+/// window as the title bar would.
+pub fn title_bar_strip() -> View {
+    view().absolute().top(px(0.)).left(px(0.)).right(px(0.)).h(px(TITLE_BAR)).window_drag(true)
+}
 
 /// What a window shows.
 pub trait Screen {

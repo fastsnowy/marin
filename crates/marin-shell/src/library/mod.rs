@@ -447,7 +447,7 @@ fn title_bar(st: State) -> View {
         let (line, warn) = model::status(loading, st.note.get().as_deref(), tab, st.errors.get().as_deref())?;
         Some(text(line).truncate().text_size(px(CAPTION)).text_color(c(if warn { WARN } else { TEXT_3 })))
     });
-    view()
+    crate::windows::moves_window(view())
         .flex_none()
         .flex_row()
         .h(px(BAR_H))

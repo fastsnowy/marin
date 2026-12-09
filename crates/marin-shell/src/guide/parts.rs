@@ -64,7 +64,7 @@ pub fn title_row(g: G) -> impl IntoElement {
         }
     };
     let status = computed(status);
-    view()
+    crate::windows::moves_window(view())
         .flex_none()
         .flex_row()
         .h(px(TITLE_BAR_H))

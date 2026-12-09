@@ -42,7 +42,7 @@ fn top_bar(ui: Ui) -> View {
     let status = ui.read(|s| s.status.clone());
     let hover = ui.hover(|h| &mut h.top);
     let leave = hover.clone();
-    view()
+    windows::moves_window(view())
         .flex_none()
         .flex_row()
         .h(px(56.))

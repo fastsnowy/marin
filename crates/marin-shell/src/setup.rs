@@ -140,7 +140,7 @@ fn Setup() -> impl IntoElement {
     });
     let dimmed = move || if running.get() { 0.5_f32 } else { 1.0 };
 
-    let title_bar = view()
+    let title_bar = windows::moves_window(view())
         .flex_row()
         .h(px(TITLE_BAR.max(16.) + 16.))
         .pl(px(if cfg!(target_os = "macos") { 84. } else { 16. }))
