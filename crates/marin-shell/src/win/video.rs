@@ -1,18 +1,19 @@
 //! The `marin-video` native component on Windows. Frames are converted to BGRA on the video thread;
 //! a pacing thread takes the due one from the core's frame source, reports it to the core and asks
 //! the window to draw again, and the component draws it with Direct2D in its view's bounds,
-//! aspect-fitted. Captions are not drawn on Windows yet.
+//! aspect-fitted. Captions are rasterized on a worker at the picture's pixel size and drawn over
+//! it as a second, premultiplied bitmap.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use marin_core::{ColorMatrix, ColorRange, VideoFrame};
-use marin_media::Due;
+use marin_media::{Due, Screen as CaptionScreen};
 use nsh_platform_windows::windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
 };
 use nsh_platform_windows::windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_OPTIONS, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_INTERPOLATION_MODE_LINEAR,
@@ -47,7 +48,8 @@ pub fn attach(view: &AppView, core: CoreHandle) -> VideoLink {
     start(core, screen)
 }
 
-/// A frame ready to draw: BGRA pixels and the display aspect ratio.
+/// A frame ready to draw: BGRA pixels and the display aspect ratio. A caption is one too, with
+/// premultiplied alpha.
 pub struct Picture {
     pub bgra: Vec<u8>,
     pub width: u32,
@@ -82,10 +84,22 @@ pub fn picture_of(frame: VideoFrame) -> Picture {
     Picture { bgra, width: w, height: h, aspect: frame.display_width() as f32 / h as f32 }
 }
 
-/// The picture on show, and the components showing it.
+/// A caption rasterized by `marin_capture::render_caption` (premultiplied RGBA, `w` x `h`) as a
+/// premultiplied BGRA picture.
+pub fn caption_picture(mut rgba: Vec<u8>, w: u32, h: u32) -> Picture {
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    Picture { bgra: rgba, width: w, height: h, aspect: w as f32 / h as f32 }
+}
+
+/// The picture on show, the caption over it, and the components showing them.
 #[derive(Default)]
 pub struct Screen {
     picture: Mutex<Option<Arc<Picture>>>,
+    caption: Mutex<Option<Arc<Picture>>>,
+    /// The picture's size in pixels where it was last drawn.
+    drawn: Mutex<Option<(u32, u32)>>,
     views: Mutex<Vec<(usize, ComponentContext)>>,
     next_view: AtomicUsize,
 }
@@ -93,17 +107,28 @@ pub struct Screen {
 impl Screen {
     fn show(&self, picture: Option<Arc<Picture>>) {
         *self.picture.lock().unwrap() = picture;
+        self.redraw();
+    }
+
+    fn set_caption(&self, caption: Option<Arc<Picture>>) {
+        *self.caption.lock().unwrap() = caption;
+        self.redraw();
+    }
+
+    fn redraw(&self) {
         for (_, view) in self.views.lock().unwrap().iter() {
             view.redraw();
         }
     }
 
-    fn current(&self) -> Option<Arc<Picture>> {
-        self.picture.lock().unwrap().clone()
+    fn current(&self) -> Option<(Arc<Picture>, Option<Arc<Picture>>)> {
+        let picture = self.picture.lock().unwrap().clone()?;
+        Some((picture, self.caption.lock().unwrap().clone()))
     }
 }
 
-/// Polls the core's frame source for due frames on its own thread until dropped.
+/// Polls the core's frame source for due frames on its own thread until dropped, and keeps the
+/// caption over them while captions are on.
 fn start(core: CoreHandle, screen: Arc<Screen>) -> Pacer {
     let stop = Arc::new(AtomicBool::new(false));
     let thread = std::thread::Builder::new()
@@ -113,6 +138,7 @@ fn start(core: CoreHandle, screen: Arc<Screen>) -> Pacer {
             move || {
                 let feed = core.feed();
                 let (mut generation, mut tap) = (u64::MAX, None);
+                let mut captions = Captions::new();
                 while !stop.load(Ordering::Relaxed) {
                     if feed.generation() != generation {
                         (generation, tap) = feed.source();
@@ -127,6 +153,11 @@ fn start(core: CoreHandle, screen: Arc<Screen>) -> Pacer {
                             due: Due { pts: due.pts, clock: due.clock, epoch: due.epoch, frame: (), dropped: due.dropped },
                             upload: start.elapsed(),
                         });
+                    }
+                    let wanted = feed.captions().and_then(|font| Some((tap.as_ref()?.caption()?, font)));
+                    let size = *screen.drawn.lock().unwrap();
+                    if let Some(caption) = captions.update(wanted, size) {
+                        screen.set_caption(caption);
                     }
                     std::thread::sleep(Duration::from_millis(2));
                 }
@@ -150,8 +181,77 @@ impl Drop for Pacer {
     }
 }
 
+/// A caption screen to draw: the screen, its size in pixels and the font.
+type CaptionJob = (Arc<CaptionScreen>, (u32, u32), Option<String>);
+
+/// A drawn caption: the screen it shows (by address), its size and its picture.
+type Drawn = (usize, (u32, u32), Option<Arc<Picture>>);
+
+/// The captions over the picture: screens go to a worker thread that rasterizes them at the
+/// picture's pixel size.
+struct Captions {
+    shown: Option<(usize, (u32, u32))>,
+    jobs: mpsc::Sender<CaptionJob>,
+    done: Arc<Mutex<Option<Drawn>>>,
+    pending: bool,
+}
+
+impl Captions {
+    fn new() -> Self {
+        let (jobs, rx) = mpsc::channel::<CaptionJob>();
+        let done = Arc::new(Mutex::new(None));
+        let out = done.clone();
+        std::thread::Builder::new()
+            .name("marin-captions".into())
+            .spawn(move || {
+                while let Ok(mut job) = rx.recv() {
+                    while let Ok(newer) = rx.try_recv() {
+                        job = newer;
+                    }
+                    let (screen, (w, h), font) = job;
+                    let pixels = marin_capture::render_caption(&screen, w, h, font.as_deref());
+                    if pixels.is_some() {
+                        println!("caption: drawn {w}x{h} \"{}\"", screen.text().replace('\n', " / "));
+                    }
+                    let picture = pixels.map(|p| Arc::new(caption_picture(p, w, h)));
+                    *out.lock().unwrap() = Some((Arc::as_ptr(&screen) as usize, (w, h), picture));
+                }
+            })
+            .expect("spawn caption thread");
+        Self { shown: None, jobs, done, pending: false }
+    }
+
+    /// Follows `wanted` at `size`. Returns the caption to show when it changed.
+    fn update(&mut self, wanted: Option<(Arc<CaptionScreen>, Option<String>)>, size: Option<(u32, u32)>) -> Option<Option<Arc<Picture>>> {
+        let target = match (wanted, size) {
+            (Some((screen, font)), Some(size)) if size.0 > 0 && size.1 > 0 => Some((screen, size, font)),
+            _ => None,
+        };
+        let Some((screen, size, font)) = target else {
+            let had = self.shown.take().is_some() || self.pending;
+            self.pending = false;
+            return had.then_some(None);
+        };
+        let key = (Arc::as_ptr(&screen) as usize, size);
+        if self.shown != Some(key) {
+            self.shown = Some(key);
+            self.pending = true;
+            let _ = self.jobs.send((screen, size, font));
+        }
+        if !self.pending {
+            return None;
+        }
+        let (ptr, size, picture) = self.done.lock().unwrap().take()?;
+        if Some((ptr, size)) != self.shown {
+            return None;
+        }
+        self.pending = false;
+        Some(picture)
+    }
+}
+
 /// The bitmap a picture was last uploaded into, on the device that made it.
-pub struct Bitmap {
+struct Bitmap {
     bitmap: ID2D1Bitmap1,
     device: ID2D1Device,
     width: u32,
@@ -159,9 +259,16 @@ pub struct Bitmap {
     uploaded: Option<Arc<Picture>>,
 }
 
-pub fn bitmap_properties(options: D2D1_BITMAP_OPTIONS) -> D2D1_BITMAP_PROPERTIES1 {
+/// The bitmaps a component draws: the frame and the caption over it.
+#[derive(Default)]
+pub struct Layers {
+    frame: Option<Bitmap>,
+    caption: Option<Bitmap>,
+}
+
+pub fn bitmap_properties(options: D2D1_BITMAP_OPTIONS, alpha: D2D1_ALPHA_MODE) -> D2D1_BITMAP_PROPERTIES1 {
     D2D1_BITMAP_PROPERTIES1 {
-        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: alpha },
         dpiX: 96.0,
         dpiY: 96.0,
         bitmapOptions: options,
@@ -169,34 +276,74 @@ pub fn bitmap_properties(options: D2D1_BITMAP_OPTIONS) -> D2D1_BITMAP_PROPERTIES
     }
 }
 
-/// Draws `picture` aspect-fitted in a `size` box at the context's origin, uploading it into the
-/// cached bitmap when it is not the one uploaded last.
-pub fn draw(cache: &mut Option<Bitmap>, dc: &ID2D1DeviceContext, size: (f32, f32), picture: &Arc<Picture>) -> Result<()> {
+/// `picture` in `slot`'s bitmap, uploading it when it is not the one uploaded last.
+fn upload<'a>(
+    slot: &'a mut Option<Bitmap>,
+    dc: &ID2D1DeviceContext,
+    device: &ID2D1Device,
+    picture: &Arc<Picture>,
+    alpha: D2D1_ALPHA_MODE,
+) -> Result<&'a ID2D1Bitmap1> {
     unsafe {
-        let device = dc.GetDevice()?;
-        let fresh = cache
+        let fresh = slot
             .as_ref()
-            .is_some_and(|b| b.device == device && b.width == picture.width && b.height == picture.height);
+            .is_some_and(|b| b.device == *device && b.width == picture.width && b.height == picture.height);
         if !fresh {
             let bitmap = dc.CreateBitmap(
                 D2D_SIZE_U { width: picture.width, height: picture.height },
                 None,
                 0,
-                &bitmap_properties(D2D1_BITMAP_OPTIONS_NONE),
+                &bitmap_properties(D2D1_BITMAP_OPTIONS_NONE, alpha),
             )?;
-            *cache = Some(Bitmap { bitmap, device, width: picture.width, height: picture.height, uploaded: None });
+            *slot = Some(Bitmap { bitmap, device: device.clone(), width: picture.width, height: picture.height, uploaded: None });
         }
-        let cached = cache.as_mut().expect("bitmap made above");
+        let cached = slot.as_mut().expect("bitmap made above");
         if !cached.uploaded.as_ref().is_some_and(|p| Arc::ptr_eq(p, picture)) {
             cached.bitmap.CopyFromMemory(None, picture.bgra.as_ptr().cast(), picture.width * 4)?;
             cached.uploaded = Some(picture.clone());
         }
-        let (w, h) = fit(size.0, size.1, picture.aspect);
-        let (left, top) = ((size.0 - w) / 2.0, (size.1 - h) / 2.0);
-        let dest = D2D_RECT_F { left, top, right: left + w, bottom: top + h };
-        dc.DrawBitmap(&cached.bitmap, Some(&dest), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+        Ok(&cached.bitmap)
     }
-    Ok(())
+}
+
+/// Draws `picture` aspect-fitted in a `size` box at the context's origin and `caption` over the
+/// same rectangle, uploading each into its cached bitmap when it changed. Returns the picture's
+/// size in pixels, which is the size captions are rasterized at.
+pub fn draw(
+    cache: &mut Layers,
+    dc: &ID2D1DeviceContext,
+    size: (f32, f32),
+    picture: &Arc<Picture>,
+    caption: Option<&Arc<Picture>>,
+) -> Result<(u32, u32)> {
+    let dest = picture_rect(size, picture.aspect);
+    unsafe {
+        let device = dc.GetDevice()?;
+        let frame = upload(&mut cache.frame, dc, &device, picture, D2D1_ALPHA_MODE_IGNORE)?;
+        dc.DrawBitmap(frame, Some(&dest), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+        match caption {
+            Some(caption) => {
+                let bitmap = upload(&mut cache.caption, dc, &device, caption, D2D1_ALPHA_MODE_PREMULTIPLIED)?;
+                dc.DrawBitmap(bitmap, Some(&dest), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+            }
+            None => cache.caption = None,
+        }
+        let (mut dpi_x, mut dpi_y) = (96.0f32, 96.0f32);
+        dc.GetDpi(&mut dpi_x, &mut dpi_y);
+        Ok(pixel_size(&dest, dpi_x / 96.0, dpi_y / 96.0))
+    }
+}
+
+/// The picture's rectangle in a `size` box (DIPs), centred and aspect-fitted.
+fn picture_rect(size: (f32, f32), aspect: f32) -> D2D_RECT_F {
+    let (w, h) = fit(size.0, size.1, aspect);
+    let (left, top) = ((size.0 - w) / 2.0, (size.1 - h) / 2.0);
+    D2D_RECT_F { left, top, right: left + w, bottom: top + h }
+}
+
+/// The size in pixels of `rect` (DIPs) at `scale_x` x `scale_y` pixels per DIP.
+fn pixel_size(rect: &D2D_RECT_F, scale_x: f32, scale_y: f32) -> (u32, u32) {
+    (((rect.right - rect.left) * scale_x).round().max(0.0) as u32, ((rect.bottom - rect.top) * scale_y).round().max(0.0) as u32)
 }
 
 /// Width and height of the largest `aspect` rectangle inside `w` x `h`.
@@ -208,14 +355,14 @@ fn fit(w: f32, h: f32, aspect: f32) -> (f32, f32) {
 pub struct VideoComponent {
     screen: Arc<Screen>,
     id: usize,
-    cache: RefCell<Option<Bitmap>>,
+    cache: RefCell<Layers>,
 }
 
 impl VideoComponent {
     pub fn new(screen: Arc<Screen>, context: ComponentContext) -> Self {
         let id = screen.next_view.fetch_add(1, Ordering::Relaxed);
         screen.views.lock().unwrap().push((id, context));
-        Self { screen, id, cache: RefCell::new(None) }
+        Self { screen, id, cache: RefCell::new(Layers::default()) }
     }
 }
 
@@ -227,11 +374,14 @@ impl Drop for VideoComponent {
 
 impl NativeComponent for VideoComponent {
     fn draw(&self, dc: &ID2D1DeviceContext, size: (f32, f32)) {
-        let Some(picture) = self.screen.current() else { return };
+        let Some((picture, caption)) = self.screen.current() else { return };
         let mut cache = self.cache.borrow_mut();
-        if let Err(e) = draw(&mut cache, dc, size, &picture) {
-            eprintln!("marin-video: draw failed: {e}");
-            *cache = None;
+        match draw(&mut cache, dc, size, &picture, caption.as_ref()) {
+            Ok(pixels) => *self.screen.drawn.lock().unwrap() = Some(pixels),
+            Err(e) => {
+                eprintln!("marin-video: draw failed: {e}");
+                *cache = Layers::default();
+            }
         }
     }
 
@@ -335,7 +485,7 @@ mod tests {
                     D2D_SIZE_U { width: w, height: h },
                     None,
                     0,
-                    &bitmap_properties(D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW),
+                    &bitmap_properties(D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_ALPHA_MODE_IGNORE),
                 )
                 .unwrap();
             dc.SetTarget(&target);
@@ -343,12 +493,23 @@ mod tests {
         }
     }
 
-    fn frame_drawn(dc: &ID2D1DeviceContext, cache: &mut Option<Bitmap>, size: (f32, f32), picture: &Arc<Picture>) {
+    fn frame_drawn(dc: &ID2D1DeviceContext, cache: &mut Layers, size: (f32, f32), picture: &Arc<Picture>) {
+        drawn_with(dc, cache, size, picture, None);
+    }
+
+    fn drawn_with(
+        dc: &ID2D1DeviceContext,
+        cache: &mut Layers,
+        size: (f32, f32),
+        picture: &Arc<Picture>,
+        caption: Option<&Arc<Picture>>,
+    ) -> (u32, u32) {
         unsafe {
             dc.BeginDraw();
             dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }));
-            draw(cache, dc, size, picture).unwrap();
+            let pixels = draw(cache, dc, size, picture, caption).unwrap();
             dc.EndDraw(None, None).unwrap();
+            pixels
         }
     }
 
@@ -359,7 +520,7 @@ mod tests {
                     D2D_SIZE_U { width: w, height: h },
                     None,
                     0,
-                    &bitmap_properties(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW),
+                    &bitmap_properties(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_ALPHA_MODE_IGNORE),
                 )
                 .unwrap();
             cpu.CopyFromBitmap(None, target, None).unwrap();
@@ -384,7 +545,7 @@ mod tests {
                 let frame = bars(w, h, (1, 1), ColorInfo { matrix, range });
                 let expected = reference(&frame);
                 let picture = Arc::new(picture_of(frame));
-                let mut cache = None;
+                let mut cache = Layers::default();
                 frame_drawn(&dc, &mut cache, (w as f32, h as f32), &picture);
                 let shown = read_back(&dc, &target, w, h);
                 let mut max = 0u8;
@@ -408,7 +569,7 @@ mod tests {
         let (dc, _target) = context(w, h);
         let pictures = [ColorRange::Limited, ColorRange::Full]
             .map(|range| Arc::new(picture_of(bars(1440, 1080, (4, 3), ColorInfo { matrix: ColorMatrix::Bt709, range }))));
-        let mut cache = None;
+        let mut cache = Layers::default();
         for i in 0..5 {
             frame_drawn(&dc, &mut cache, (w as f32, h as f32), &pictures[i % 2]);
         }
@@ -425,5 +586,90 @@ mod tests {
         let mean = total / runs as u32;
         println!("draw 1440x1080 -> 1920x1080: mean={:.3}ms max={:.3}ms runs={runs}", mean.as_secs_f64() * 1e3, worst.as_secs_f64() * 1e3);
         assert!(mean < Duration::from_millis(4), "mean draw {mean:?}");
+    }
+
+    /// A caption plane of `w` x `h` (premultiplied RGBA, as `render_caption` makes it): its
+    /// top-left quarter is white at alpha `a`, its bottom-right quarter opaque red, the rest clear.
+    fn caption_rgba(w: u32, h: u32, a: u8) -> Vec<u8> {
+        let mut rgba = vec![0u8; w as usize * h as usize * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) as usize * 4;
+                if x < w / 2 && y < h / 2 {
+                    rgba[i..i + 4].copy_from_slice(&[a, a, a, a]);
+                } else if x >= w / 2 && y >= h / 2 {
+                    rgba[i..i + 4].copy_from_slice(&[255, 0, 0, 255]);
+                }
+            }
+        }
+        rgba
+    }
+
+    #[test]
+    fn caption_picture_swaps_to_bgra() {
+        let picture = caption_picture(vec![10, 20, 30, 40, 1, 2, 3, 4], 2, 1);
+        assert_eq!(picture.bgra, [30, 20, 10, 40, 3, 2, 1, 4]);
+        assert_eq!((picture.width, picture.height), (2, 1));
+    }
+
+    #[test]
+    fn pixel_size_scales_the_picture_rect() {
+        let rect = picture_rect((640.0, 480.0), 16.0 / 9.0);
+        assert_eq!((rect.left, rect.top, rect.right, rect.bottom), (0.0, 60.0, 640.0, 420.0));
+        assert_eq!(pixel_size(&rect, 1.0, 1.0), (640, 360));
+        assert_eq!(pixel_size(&rect, 1.5, 1.5), (960, 540));
+    }
+
+    /// The caption covers the picture's display rectangle (not its storage size, nor the letterbox)
+    /// and blends over it with premultiplied alpha.
+    #[test]
+    fn caption_lands_on_the_picture_and_blends() {
+        let (w, h) = (320u32, 240u32);
+        let (dc, target) = context(w, h);
+        // 1440x1080 stored, 16:9 displayed: the picture is 320x180 at y = 30.
+        let picture = Arc::new(picture_of(bars(1440, 1080, (4, 3), ColorInfo { matrix: ColorMatrix::Bt709, range: ColorRange::Limited })));
+        let size = (w as f32, h as f32);
+        let mut cache = Layers::default();
+        let pixels = drawn_with(&dc, &mut cache, size, &picture, None);
+        assert_eq!(pixels, (320, 180));
+        let plain = read_back(&dc, &target, w, h);
+
+        // Rasterized at half the picture's size: it must still cover the whole picture.
+        let alpha = 128u8;
+        let caption = Arc::new(caption_picture(caption_rgba(160, 90, alpha), 160, 90));
+        drawn_with(&dc, &mut cache, size, &picture, Some(&caption));
+        let shown = read_back(&dc, &target, w, h);
+
+        let at = |img: &[u8], x: u32, y: u32| {
+            let i = (y * w + x) as usize * 4;
+            [img[i], img[i + 1], img[i + 2]]
+        };
+        let (top, bottom) = (30u32, 210u32);
+        let mut worst = 0u8;
+        for y in (0..h).step_by(3) {
+            for x in (0..w).step_by(3) {
+                let (dst, got) = (at(&plain, x, y), at(&shown, x, y));
+                let near = |v: u32, edge: u32| v.abs_diff(edge) <= 3;
+                if near(y, top) || near(y, bottom) || near(y, (top + bottom) / 2) || near(x, w / 2) {
+                    continue;
+                }
+                let expected = match ((top..bottom).contains(&y), x < w / 2, y < (top + bottom) / 2) {
+                    (true, true, true) => {
+                        dst.map(|d| (u32::from(alpha) + (u32::from(d) * (255 - u32::from(alpha)) + 127) / 255).min(255) as u8)
+                    }
+                    (true, false, false) => [0, 0, 255],
+                    _ => dst,
+                };
+                for (g, e) in got.iter().zip(expected) {
+                    worst = worst.max(g.abs_diff(e));
+                }
+            }
+        }
+        println!("caption blend: max_diff={worst}");
+        assert!(worst <= 3, "caption blend max diff {worst}/255");
+        assert_eq!(at(&shown, 160, 10), [0, 0, 0], "the letterbox stays black");
+
+        drawn_with(&dc, &mut cache, size, &picture, None);
+        assert_eq!(read_back(&dc, &target, w, h), plain, "no caption: the plain picture");
     }
 }
