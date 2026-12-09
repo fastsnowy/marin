@@ -277,6 +277,8 @@ pub type Present<F> = Arc<dyn Fn(VideoFrame) -> F + Send + Sync>;
 
 pub struct PlayerCore<F> {
     present: Present<F>,
+    /// What captures run their frames through, so they match what playback showed.
+    capture_filter: Option<marin_capture::FrameFilter>,
     settings: Settings,
     launched: Instant,
     /// The connected Mirakurun. It stays while a recording plays, so the guide, the channel
@@ -317,6 +319,7 @@ impl<F: Send + 'static> PlayerCore<F> {
     pub fn new(present: Present<F>, settings: Settings, mirakurun: Option<Box<Live>>, launched: Instant) -> Self {
         let mut core = PlayerCore {
             present,
+            capture_filter: None,
             settings,
             launched,
             mirakurun,
@@ -344,6 +347,11 @@ impl<F: Send + 'static> PlayerCore<F> {
         core.title = core.window_title();
         core.refresh_view();
         core
+    }
+
+    /// Runs every frame of later captures through `filter`, as the presenter ran the frames shown.
+    pub fn set_capture_filter(&mut self, filter: marin_capture::FrameFilter) {
+        self.capture_filter = Some(filter);
     }
 
     pub fn command(&mut self, command: Command) {
@@ -1133,9 +1141,11 @@ impl<F: Send + 'static> PlayerCore<F> {
         let capture_window = Duration::from_millis(u64::from(self.settings.clamped_capture_window_ms()));
         let (caption_pid, caption_language) = self.capture_caption_track();
         let bg_buffer = buffer.clone();
+        let filter = self.capture_filter.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(marin_capture::open_preview_session_with_caption(&bg_buffer, target, capture_window, caption_pid, caption_language));
+            let session = marin_capture::open_preview_session_with_caption(&bg_buffer, target, capture_window, caption_pid, caption_language, filter.as_ref());
+            let _ = tx.send(session);
         });
         self.opening_capture = Some(PendingCapture { meta, buffer, caption_pid, caption_language, rx });
     }
