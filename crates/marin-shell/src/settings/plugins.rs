@@ -264,6 +264,9 @@ fn card(s: State, item: Item) -> AnyElement {
     if !item.filters.is_empty() {
         info.push(("フィルタ", item.filters.join("、")));
     }
+    if !item.filter_errors.is_empty() {
+        info.push(("使えないフィルタ", item.filter_errors.join("\n")));
+    }
     let commands: Vec<String> = s.view.with_untracked(|v| {
         let listing = Listing { plugins: vec![Item { enabled: true, ..item.clone() }], ..Listing::default() };
         listing

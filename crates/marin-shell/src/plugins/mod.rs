@@ -20,6 +20,7 @@ use marin_player_core::player::{Command, CoreEvent, PlayerCore};
 use marin_player_core::state::Settings;
 use marin_plugins::api::{self, CommandSpec, Enrichment, Event, FilterSpec, MediaInfo, PlayerState, Program, SinkFile, SinkKind};
 use marin_plugins::settings::SettingField;
+use marin_plugins::filter::YuvFrame;
 use marin_plugins::{Headless, Outgoing, Plugin};
 use nsh_core::JsonValue;
 use nsh_engine::HostChannel;
@@ -61,6 +62,8 @@ pub struct Item {
     pub commands: Vec<CommandSpec>,
     /// The native filters it asked for last.
     pub filters: Vec<String>,
+    /// Why some of them were left out (an unknown name, refused params).
+    pub filter_errors: Vec<String>,
 }
 
 /// What the windows show of the plugins.
@@ -100,6 +103,8 @@ struct Entry {
     /// What it provided when the pump last looked, to notice a new enricher or chapter provider.
     provided: (bool, bool),
     filters: Vec<FilterSpec>,
+    /// Why the video path left some of `filters` out.
+    filter_errors: Vec<String>,
 }
 
 #[derive(Default)]
@@ -127,6 +132,9 @@ pub struct Host {
     core: CoreHandle,
     /// Some plugin runs, so the core thread has events to deliver.
     active: AtomicBool,
+    /// The running plugins with a JS region processor, for the video thread.
+    regions: Mutex<Vec<Arc<Plugin>>>,
+    has_regions: AtomicBool,
 }
 
 static HOST: OnceLock<Host> = OnceLock::new();
@@ -162,6 +170,8 @@ pub fn init(core: CoreHandle, install: Option<&Path>) {
         listeners: Mutex::default(),
         core,
         active: AtomicBool::new(false),
+        regions: Mutex::default(),
+        has_regions: AtomicBool::new(false),
     };
     if HOST.set(host).is_err() {
         return;
@@ -231,7 +241,7 @@ impl Host {
                 (placeholder(&id), None, Some(e))
             }
         };
-        Entry { manifest, plugin, dev, headless: None, error, provided: (false, false), filters: Vec::new() }
+        Entry { manifest, plugin, dev, headless: None, error, provided: (false, false), filters: Vec::new(), filter_errors: Vec::new() }
     }
 
     fn start_if_enabled(&self, inner: &mut Inner, id: &str) {
@@ -273,7 +283,9 @@ impl Host {
         } else if let Some(entry) = inner.entries.iter_mut().find(|e| e.manifest.id == id) {
             entry.headless = None;
             entry.filters.clear();
+            entry.filter_errors.clear();
             println!("plugins: disabled {id}");
+            let _ = self.core.set_filters(id, Vec::new());
         }
         drop(inner);
         self.publish();
@@ -345,6 +357,7 @@ impl Host {
         inner.config.roots.retain(|(p, _)| p != id);
         inner.config.save(&self.layout)?;
         drop(inner);
+        let _ = self.core.set_filters(id, Vec::new());
         store::uninstall(&self.layout, id)?;
         println!("plugins: uninstalled {id}");
         self.publish();
@@ -553,6 +566,25 @@ impl Host {
         });
     }
 
+    /// Some running plugin processes a region of each frame in JS.
+    pub fn has_regions(&self) -> bool {
+        self.has_regions.load(Ordering::Relaxed)
+    }
+
+    /// Runs the JS region processors on `frame` within `budget` in all, on the video thread. One
+    /// that does not answer in time leaves its region as it was.
+    pub fn process_regions(&self, frame: &mut YuvFrame<'_>, budget: Duration) {
+        let deadline = Instant::now() + budget;
+        let plugins = self.regions.lock().unwrap().clone();
+        for plugin in plugins {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            let _ = plugin.process_region(frame, left);
+        }
+    }
+
     /// Takes what each plugin asked of the player, and notices extension points that appeared.
     fn drain(&self) {
         let mut changed = false;
@@ -571,6 +603,7 @@ impl Host {
                         }
                         Outgoing::Filters { plugin, filters } => {
                             println!("plugins: filters of {plugin}: {:?}", filters.iter().map(|f| f.name.as_str()).collect::<Vec<_>>());
+                            entry.filter_errors = self.core.set_filters(&plugin, filters.clone()).err().unwrap_or_default();
                             entry.filters = filters;
                             changed = true;
                         }
@@ -591,6 +624,9 @@ impl Host {
             }
             let active = inner.entries.iter().any(|e| e.headless.is_some());
             self.active.store(active, Ordering::Relaxed);
+            let regions: Vec<_> = inner.entries.iter().filter(|e| e.headless.is_some()).filter_map(|e| e.plugin.clone()).filter(|p| p.provides().region.is_some()).collect();
+            self.has_regions.store(!regions.is_empty(), Ordering::Relaxed);
+            *self.regions.lock().unwrap() = regions;
         }
         for (plugin, text, level) in notices {
             println!("plugins: notify {plugin} {level:?}: {text}");
@@ -654,6 +690,7 @@ fn item(e: &Entry, config: &Config) -> Item {
         values: e.plugin.as_ref().map(|p| p.settings()).unwrap_or_default(),
         commands: e.plugin.as_ref().map(|p| p.commands()).unwrap_or_default(),
         filters: e.filters.iter().map(|f| f.name.clone()).collect(),
+        filter_errors: e.filter_errors.clone(),
     }
 }
 

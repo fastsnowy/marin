@@ -276,10 +276,12 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
     match msg {
         WM_SIZE => {
             fill(window);
+            #[cfg(feature = "js")]
             crate::plugins::follow();
             LRESULT(0)
         }
         WM_MOVE => {
+            #[cfg(feature = "js")]
             crate::plugins::follow();
             LRESULT(0)
         }

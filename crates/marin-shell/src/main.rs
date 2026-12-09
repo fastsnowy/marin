@@ -46,7 +46,7 @@ mod kit_demo;
 mod library;
 #[cfg(any(target_os = "macos", windows))]
 mod player;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(all(any(target_os = "macos", windows), feature = "js"))]
 mod plugins;
 #[cfg(any(target_os = "macos", windows))]
 mod present;
@@ -105,6 +105,7 @@ fn main() -> std::process::ExitCode {
     theme::set_ui_font(settings.ui_font.as_deref());
     capture::set_out(args.out.clone());
     windows::init();
+    #[cfg(feature = "js")]
     plugins::init_views();
     match args.mode {
         Mode::Kit => windows::open(kit_demo::KitScreen),
@@ -123,8 +124,12 @@ fn main() -> std::process::ExitCode {
                     eprintln!("marin: --filters: {e}");
                     return std::process::ExitCode::FAILURE;
                 }
+                #[cfg(feature = "js")]
                 plugins::init(core.clone(), args.install_plugin.as_deref());
+                #[cfg(feature = "js")]
                 let package = args.install_plugin.as_deref().is_some_and(plugins::is_package).then_some(crate::settings::model::Category::Plugins);
+                #[cfg(not(feature = "js"))]
+                let package = None;
                 if let Some(page) = args.settings.as_deref().and_then(crate::settings::model::Category::parse).or(package) {
                     crate::settings::open(core.clone(), page);
                 }

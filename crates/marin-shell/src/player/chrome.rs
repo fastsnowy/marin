@@ -333,10 +333,7 @@ fn right_controls(ui: Ui) -> View {
         .child(icon_button(32., || Icon::Storage, || false, move || ui.run(Key::OpenLibrary)))
         .child(icon_button(32., || Icon::FolderOpen, || false, open_file))
         .child(icon_button(32., || Icon::Info, move || panel.get() == Panel::Info, move || ui.toggle(Panel::Info)))
-        .child(when(
-            move || ui.plugins.with(|l| !l.panels().is_empty()),
-            move || icon_button(32., || Icon::Plugin, move || panel.get() == Panel::Plugins, move || ui.toggle(Panel::Plugins)),
-        ))
+        .child(plugin_button(ui))
         .child(when(
             move || live.get(),
             move || {
@@ -356,3 +353,18 @@ fn right_controls(ui: Ui) -> View {
         }))
 }
 
+/// Opens the plugin panel drawer, while an enabled plugin has a panel.
+#[cfg(feature = "js")]
+fn plugin_button(ui: Ui) -> AnyElement {
+    let panel = ui.panel;
+    when(
+        move || ui.plugins.with(|l| !l.panels().is_empty()),
+        move || icon_button(32., || Icon::Plugin, move || panel.get() == Panel::Plugins, move || ui.toggle(Panel::Plugins)),
+    )
+    .into_element()
+}
+
+#[cfg(not(feature = "js"))]
+fn plugin_button(_: Ui) -> Option<AnyElement> {
+    None
+}

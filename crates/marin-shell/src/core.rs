@@ -318,6 +318,7 @@ fn run(mut core: PlayerCore<YuvFrame>, rx: mpsc::Receiver<Msg>, this: &CoreHandl
         }
         next = (next + TICK).max(now);
         let events = core.tick(now);
+        #[cfg(feature = "js")]
         if let Some(plugins) = crate::plugins::host() {
             plugins.observe(&core, &events);
         }
@@ -330,6 +331,7 @@ fn run(mut core: PlayerCore<YuvFrame>, rx: mpsc::Receiver<Msg>, this: &CoreHandl
                     logos.refetch(&core);
                 }
                 CoreEvent::CaptureReady(mut ready) => {
+                    #[cfg(feature = "js")]
                     if let Some(plugins) = crate::plugins::host() {
                         plugins.fill_meta(&mut ready.meta);
                     }
