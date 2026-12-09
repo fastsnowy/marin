@@ -6,10 +6,12 @@
 
 pub mod convert;
 pub mod drawer;
+pub mod remote;
 pub mod store;
 mod views;
 
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -27,7 +29,7 @@ use nsh_engine::HostChannel;
 use serde_json::Map;
 
 use crate::core::CoreHandle;
-use store::{Config, Found, Inspection, Layout};
+use store::{Config, Found, Layout, Source};
 
 #[cfg(windows)]
 pub use views::follow;
@@ -47,8 +49,12 @@ pub struct Item {
     pub name: String,
     pub version: String,
     pub description: Option<String>,
-    /// An unsigned folder loaded in developer mode.
+    /// A built folder loaded in developer mode.
     pub dev: bool,
+    /// The GitHub repository (`owner/name`) it was installed from.
+    pub repo: Option<String>,
+    /// A newer version in the repository's latest release.
+    pub update: Option<String>,
     pub enabled: bool,
     /// Its headless engine runs.
     pub running: bool,
@@ -73,6 +79,26 @@ pub struct Listing {
     pub dev_mode: bool,
     /// What the enrichers know of the programme playing.
     pub enrichment: Option<Enrichment>,
+    /// A release waiting for the user to install it.
+    pub preview: Option<Preview>,
+    /// A download or an update check is running.
+    pub busy: bool,
+    /// The outcome of the last background action, numbered so a page shows each once.
+    pub notice: Option<(u64, Result<String, String>)>,
+}
+
+/// What installing or updating a plugin from a repository brings, for the user to confirm.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Preview {
+    /// `owner/name` on GitHub.
+    pub repo: String,
+    pub release: remote::Release,
+    pub manifest: marin_plugins::Manifest,
+    pub capabilities: Vec<String>,
+    /// For an update: the installed version.
+    pub installed: Option<String>,
+    /// For an update: the capabilities the installed version does not have.
+    pub added: Vec<String>,
 }
 
 impl Listing {
@@ -98,6 +124,7 @@ struct Entry {
     /// `None` when it does not load (`error` says why); it stays listed so it can be removed.
     plugin: Option<Arc<Plugin>>,
     dev: bool,
+    source: Option<Source>,
     headless: Option<Headless>,
     /// Why it does not load or start.
     error: Option<String>,
@@ -125,6 +152,11 @@ struct Inner {
     observed: Observed,
     /// The programme the enrichment is of, and what the enrichers said.
     enrichment: Option<(Program, Enrichment)>,
+    /// Newer releases of installed plugins, by id.
+    updates: BTreeMap<String, Preview>,
+    preview: Option<Preview>,
+    busy: bool,
+    notice: Option<(u64, Result<String, String>)>,
 }
 
 pub struct Host {
@@ -147,28 +179,30 @@ pub fn host() -> Option<&'static Host> {
     HOST.get()
 }
 
-static PENDING_PACKAGE: Mutex<Option<PathBuf>> = Mutex::new(None);
-
-/// A package from `--install-plugin`, for the プラグイン page to install (asking for trust first
-/// when it needs to).
-pub fn take_pending_package() -> Option<PathBuf> {
-    PENDING_PACKAGE.lock().unwrap().take()
+/// Whether `--install-plugin` named a GitHub repository rather than a built folder.
+pub fn is_repo(arg: &Path) -> bool {
+    !arg.exists() && remote::parse_repo(&arg.to_string_lossy()).is_ok()
 }
 
-/// Whether `path` is a plugin package rather than a built folder.
-pub fn is_package(path: &Path) -> bool {
-    path.extension().is_some_and(|e| e == "nshpkg")
-}
-
-/// Loads the installed plugins, starts the enabled ones and the pump. `install` is a built folder
-/// to install first, or a package for the settings window to install (`--install-plugin`).
+/// Loads the installed plugins, starts the enabled ones and the pump, and checks for updates.
+/// `install` is a built folder to install, or a repository whose release the プラグイン page
+/// offers (`--install-plugin`).
 pub fn init(core: CoreHandle, install: Option<&Path>) {
     let Some(state) = marin_player_core::state::dir() else { return };
     let layout = Layout::new(&state);
     let config = Config::load(&layout);
     let host = Host {
         layout,
-        inner: Mutex::new(Inner { config, entries: Vec::new(), observed: Observed::default(), enrichment: None }),
+        inner: Mutex::new(Inner {
+            config,
+            entries: Vec::new(),
+            observed: Observed::default(),
+            enrichment: None,
+            updates: BTreeMap::new(),
+            preview: None,
+            busy: false,
+            notice: None,
+        }),
         listing: Mutex::default(),
         listeners: Mutex::default(),
         core,
@@ -181,13 +215,13 @@ pub fn init(core: CoreHandle, install: Option<&Path>) {
     }
     let host = HOST.get().expect("just set");
     host.reload_all();
-    if let Some(package) = install.filter(|p| is_package(p)) {
-        *PENDING_PACKAGE.lock().unwrap() = Some(package.to_path_buf());
-    } else if let Some(dir) = install {
-        match host.install_folder(dir) {
+    match install {
+        Some(repo) if is_repo(repo) => host.request_preview(repo.to_string_lossy().into_owned()),
+        Some(dir) => match host.install_folder(dir) {
             Ok(id) => println!("plugins: installed {id} from {}", dir.display()),
             Err(e) => println!("plugins: install {} failed: {e}", dir.display()),
-        }
+        },
+        None => host.check_updates(false),
     }
     std::thread::Builder::new().name("marin-plugins".into()).spawn(|| pump(HOST.get().expect("set"))).expect("spawn plugin pump");
 }
@@ -210,7 +244,7 @@ impl Host {
         let mut inner = self.inner.lock().unwrap();
         inner.entries.clear();
         for found in store::scan(&self.layout, inner.config.dev_mode) {
-            let entry = self.open(&inner.config, found);
+            let entry = self.open(found);
             inner.entries.push(entry);
         }
         let ids: Vec<String> = inner.entries.iter().map(|e| e.manifest.id.clone()).collect();
@@ -222,17 +256,13 @@ impl Host {
     }
 
     /// Reads one installed plugin; one that does not load stays in the list with its error.
-    fn open(&self, config: &Config, found: Found) -> Entry {
-        let (id, dev) = match &found {
-            Found::Package { id } => (id.clone(), false),
-            Found::Dev { id } => (id.clone(), true),
+    fn open(&self, found: Found) -> Entry {
+        let (id, dev, dir) = match found {
+            Found::Installed { id } => (id.clone(), false, self.layout.bundle(&id)),
+            Found::Dev { id } => (id.clone(), true, self.layout.dev_dir(&id)),
         };
-        let opened = match found {
-            Found::Package { id } => std::fs::read(self.layout.package(&id))
-                .map_err(|e| e.to_string())
-                .and_then(|bytes| Plugin::open_package(&bytes, &store::trust_for(&self.layout, config, &id, None)?, &self.layout.root)),
-            Found::Dev { id } => Plugin::open(&self.layout.dev_dir(&id)),
-        };
+        let source = if dev { None } else { Source::load(&self.layout, &id) };
+        let opened = Plugin::open(&dir);
         let (manifest, plugin, error) = match opened {
             Ok(mut plugin) => {
                 plugin.set_data_dir(self.layout.data(&plugin.manifest.id));
@@ -244,7 +274,7 @@ impl Host {
                 (placeholder(&id), None, Some(e))
             }
         };
-        Entry { manifest, plugin, dev, headless: None, error, runtime_error: None, provided: (false, false), filters: Vec::new(), filter_errors: Vec::new() }
+        Entry { manifest, plugin, dev, source, headless: None, error, runtime_error: None, provided: (false, false), filters: Vec::new(), filter_errors: Vec::new() }
     }
 
     fn start_if_enabled(&self, inner: &mut Inner, id: &str) {
@@ -294,7 +324,7 @@ impl Host {
         self.publish();
     }
 
-    /// Turns developer mode on or off: unsigned folders load only while it is on.
+    /// Turns developer mode on or off: built folders load only while it is on.
     pub fn set_dev_mode(&self, on: bool) {
         {
             let mut inner = self.inner.lock().unwrap();
@@ -307,42 +337,148 @@ impl Host {
         self.reload_all();
     }
 
-    /// Installs a built plugin folder as an unsigned plugin (developer mode only).
+    /// Installs a built plugin folder (developer mode only).
     pub fn install_folder(&self, src: &Path) -> Result<String, String> {
         if !self.inner.lock().unwrap().config.dev_mode {
-            return Err("未署名のフォルダを読み込むには開発者モードをオンにしてください".into());
+            return Err("フォルダから読み込むには開発者モードをオンにしてください".into());
         }
         let id = store::install_folder(&self.layout, src)?;
         self.replace(Found::Dev { id: id.clone() });
         Ok(id)
     }
 
-    /// Checks a package before installing it: whether the user must trust its root first.
-    pub fn inspect_package(&self, path: &Path) -> Result<Inspection, String> {
-        let config = self.inner.lock().unwrap().config.clone();
-        store::inspect(&self.layout, &config, path)
+    /// Fetches the latest release of `input` (a repository or its link) and holds it for the user
+    /// to confirm (`Listing::preview`).
+    pub fn request_preview(&'static self, input: String) {
+        self.background(move |h| {
+            let preview = h.fetch(&remote::parse_repo(&input)?)?;
+            println!("plugins: preview {} {} from {}", preview.manifest.id, preview.manifest.version, preview.repo);
+            h.inner.lock().unwrap().preview = Some(preview);
+            Ok(None)
+        });
     }
 
-    /// Installs a signed package; `root` is a root the user just accepted for it.
-    pub fn install_package(&self, path: &Path, root: Option<String>) -> Result<String, String> {
-        let config = self.inner.lock().unwrap().config.clone();
-        let id = store::install_package(&self.layout, &config, path, root.as_deref())?;
-        if let Some(root) = root {
-            let mut inner = self.inner.lock().unwrap();
-            if !inner.config.roots.iter().any(|(p, k)| *p == id && *k == root) {
-                inner.config.roots.push((id.clone(), root));
-            }
-            inner.config.save(&self.layout)?;
+    /// Installs the release the user confirmed.
+    pub fn confirm_preview(&'static self) {
+        let Some(preview) = self.inner.lock().unwrap().preview.take() else { return };
+        self.background(move |h| {
+            let id = h.install(&preview)?;
+            Ok(Some(if preview.installed.is_some() {
+                format!("{id} を {} に更新しました", preview.manifest.version)
+            } else {
+                format!("{id} をインストールしました。有効にすると動き始めます")
+            }))
+        });
+    }
+
+    pub fn cancel_preview(&self) {
+        self.inner.lock().unwrap().preview = None;
+        self.publish();
+    }
+
+    /// Looks for a newer release of every plugin installed from a repository. `manual` reports
+    /// the outcome on the page.
+    pub fn check_updates(&'static self, manual: bool) {
+        let sources: Vec<(String, Source)> = self.inner.lock().unwrap().entries.iter().filter_map(|e| Some((e.manifest.id.clone(), e.source.clone()?))).collect();
+        if sources.is_empty() && !manual {
+            return;
         }
-        self.replace(Found::Package { id: id.clone() });
-        println!("plugins: installed {id} from {}", path.display());
+        self.background(move |h| {
+            let mut errors = Vec::new();
+            for (id, source) in sources {
+                let found = remote::parse_repo(&source.repo).and_then(|repo| h.fetch(&repo));
+                let mut inner = h.inner.lock().unwrap();
+                match found {
+                    Ok(preview) if preview.installed.as_deref().is_some_and(|v| newer(v, &preview.manifest.version)) => {
+                        println!("plugins: update {id} {} -> {}", preview.installed.as_deref().unwrap_or_default(), preview.manifest.version);
+                        inner.updates.insert(id, preview);
+                    }
+                    Ok(_) => {
+                        inner.updates.remove(&id);
+                    }
+                    Err(e) => {
+                        println!("plugins: update check {id}: {e}");
+                        errors.push(format!("{id}: {e}"));
+                    }
+                }
+            }
+            let count = h.inner.lock().unwrap().updates.len();
+            if !manual {
+                return Ok(None);
+            }
+            match (errors.is_empty(), count) {
+                (false, _) => Err(errors.join("\n")),
+                (true, 0) => Ok(Some("すべて最新です".into())),
+                (true, n) => Ok(Some(format!("{n} 件の更新があります"))),
+            }
+        });
+    }
+
+    /// Updates plugin `id` to the newer release found, asking first when it wants more access.
+    pub fn update(&'static self, id: &str) {
+        let Some(preview) = self.inner.lock().unwrap().updates.get(id).cloned() else { return };
+        let ask = !preview.added.is_empty();
+        self.inner.lock().unwrap().preview = Some(preview);
+        if ask { self.publish() } else { self.confirm_preview() }
+    }
+
+    /// The latest release of `repo`, compared with what is installed under its id.
+    fn fetch(&self, repo: &remote::Repo) -> Result<Preview, String> {
+        let release = remote::latest(&remote::api_base(), repo)?;
+        let manifest = remote::manifest(&release)?;
+        let capabilities = store::capability_labels(&manifest.capabilities);
+        let inner = self.inner.lock().unwrap();
+        let installed = inner.entries.iter().find(|e| e.manifest.id == manifest.id);
+        if installed.is_some_and(|e| e.dev) {
+            return Err(format!("{} は開発者モードのフォルダとして読み込まれています。先に削除してください", manifest.id));
+        }
+        let old = installed.map(|e| store::capability_labels(&e.manifest.capabilities));
+        Ok(Preview {
+            repo: repo.to_string(),
+            installed: installed.map(|e| e.manifest.version.clone()),
+            added: old.map(|old| capabilities.iter().filter(|c| !old.contains(c)).cloned().collect()).unwrap_or_default(),
+            capabilities,
+            release,
+            manifest,
+        })
+    }
+
+    fn install(&self, preview: &Preview) -> Result<String, String> {
+        let staged = self.layout.staging(&preview.manifest.id);
+        let source = Source { repo: preview.repo.clone(), tag: preview.release.tag.clone() };
+        let result = remote::download(&preview.release, &preview.manifest, &staged).and_then(|()| store::install_release(&self.layout, &staged, &source));
+        let _ = std::fs::remove_dir_all(&staged);
+        let id = result?;
+        self.inner.lock().unwrap().updates.remove(&id);
+        self.replace(Found::Installed { id: id.clone() });
+        println!("plugins: installed {id} {} from {} {}", preview.manifest.version, preview.repo, preview.release.tag);
         Ok(id)
+    }
+
+    /// Runs `work` off the UI thread, marking the host busy meanwhile; its message, if any,
+    /// becomes the notice.
+    fn background(&'static self, work: impl FnOnce(&'static Host) -> Result<Option<String>, String> + Send + 'static) {
+        self.inner.lock().unwrap().busy = true;
+        self.publish();
+        std::thread::spawn(move || {
+            let result = work(self);
+            {
+                let mut inner = self.inner.lock().unwrap();
+                inner.busy = false;
+                if let Some(result) = result.transpose() {
+                    println!("plugins: {result:?}");
+                    let n = inner.notice.as_ref().map_or(0, |(n, _)| n + 1);
+                    inner.notice = Some((n, result));
+                }
+            }
+            self.publish();
+        });
     }
 
     /// Loads plugin `found` again in place of the one with its id (an update keeps it enabled).
     fn replace(&self, found: Found) {
         let mut inner = self.inner.lock().unwrap();
-        let entry = self.open(&inner.config, found);
+        let entry = self.open(found);
         let id = entry.manifest.id.clone();
         inner.entries.retain(|e| e.manifest.id != id);
         inner.entries.push(entry);
@@ -352,12 +488,12 @@ impl Host {
         self.publish();
     }
 
-    /// Stops plugin `id` and removes it with its data and the roots trusted for it.
+    /// Stops plugin `id` and removes it with its data.
     pub fn uninstall(&self, id: &str) -> Result<(), String> {
         let mut inner = self.inner.lock().unwrap();
         inner.entries.retain(|e| e.manifest.id != id);
         inner.config.enabled.remove(id);
-        inner.config.roots.retain(|(p, _)| p != id);
+        inner.updates.remove(id);
         inner.config.save(&self.layout)?;
         drop(inner);
         let _ = self.core.set_filters(id, Vec::new());
@@ -655,9 +791,12 @@ impl Host {
             let inner = self.inner.lock().unwrap();
             self.active.store(inner.entries.iter().any(|e| e.headless.is_some()), Ordering::Relaxed);
             Listing {
-                plugins: inner.entries.iter().map(|e| item(e, &inner.config)).collect(),
+                plugins: inner.entries.iter().map(|e| item(e, &inner)).collect(),
                 dev_mode: inner.config.dev_mode,
                 enrichment: inner.enrichment.as_ref().map(|(_, e)| e.clone()),
+                preview: inner.preview.clone(),
+                busy: inner.busy,
+                notice: inner.notice.clone(),
             }
         };
         {
@@ -674,7 +813,16 @@ impl Host {
     }
 }
 
-fn item(e: &Entry, config: &Config) -> Item {
+/// Whether version `latest` comes after `installed`.
+fn newer(installed: &str, latest: &str) -> bool {
+    match (semver::Version::parse(installed), semver::Version::parse(latest)) {
+        (Ok(a), Ok(b)) => b > a,
+        _ => false,
+    }
+}
+
+fn item(e: &Entry, inner: &Inner) -> Item {
+    let config = &inner.config;
     let m = &e.manifest;
     let views = |list: &[marin_plugins::manifest::ViewEntry]| list.iter().map(|v| (v.id.clone(), v.title.clone())).collect();
     Item {
@@ -683,6 +831,8 @@ fn item(e: &Entry, config: &Config) -> Item {
         version: m.version.clone(),
         description: m.description.clone(),
         dev: e.dev,
+        repo: e.source.as_ref().map(|s| s.repo.clone()),
+        update: inner.updates.get(&m.id).map(|p| p.manifest.version.clone()),
         enabled: config.enabled.contains(&m.id),
         running: e.headless.is_some(),
         error: e.error.clone().or_else(|| e.runtime_error.clone()),
@@ -733,4 +883,18 @@ pub fn player_bindings(listing: &Listing, settings: &Settings) -> Vec<(String, S
                 .map(move |k| (k, b.plugin.clone(), b.command.clone()))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::newer;
+
+    #[test]
+    fn only_a_higher_version_is_an_update() {
+        assert!(newer("1.0.0", "1.0.1"));
+        assert!(newer("1.0.0-beta.1", "1.0.0"));
+        assert!(!newer("1.0.0", "1.0.0"));
+        assert!(!newer("1.2.0", "1.1.9"));
+        assert!(!newer("1.0.0", "not a version"));
+    }
 }

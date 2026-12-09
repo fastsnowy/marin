@@ -355,34 +355,3 @@ impl nsh_engine::MountSink for Discard {
     fn submit(&self, _batch: nsh_core::MountBatch) {}
 }
 
-fn keys() -> (nsh_package::TrustStore, nsh_package::SecretKey, nsh_package::Certificate) {
-    let root = nsh_package::SecretKey::generate().unwrap();
-    let release = nsh_package::SecretKey::generate().unwrap();
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-    let cert = nsh_package::certify(&root, &release.public(), &["dev.marin.*".into()], now - 60, now + 3600);
-    let mut trust = nsh_package::TrustStore::new();
-    trust.add_root(root.public());
-    (trust, release, cert)
-}
-
-#[test]
-fn a_signed_package_runs_and_a_tampered_one_is_refused() {
-    let out = hello("hello-pkg");
-    let (trust, key, cert) = keys();
-    let bytes = marin_plugins::build::package(&out, 1, &key, &cert).unwrap();
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("packages");
-
-    let plugin = Plugin::open_package(&bytes, &trust, &dir).unwrap();
-    let _engine = plugin.start_headless().unwrap();
-    started(&plugin, "hello.greet");
-    let enriched = plugin.enrich(&Program { name: "作品".into(), ..Default::default() }, Duration::from_secs(5)).unwrap();
-    assert_eq!(enriched.and_then(|e| e.work).as_deref(), Some("作品"));
-    assert!(plugin.bundle(&Surface::Panel("main".into())).is_ok());
-    assert!(plugin.bundle(&Surface::Overlay("title".into())).is_ok());
-
-    let mut tampered = bytes.clone();
-    let at = tampered.windows(5).position(|w| w == b"hello").unwrap();
-    tampered[at] = b'j';
-    assert!(Plugin::open_package(&tampered, &trust, &dir).is_err());
-    assert!(Plugin::open_package(&bytes, &nsh_package::TrustStore::new(), &dir).is_err());
-}

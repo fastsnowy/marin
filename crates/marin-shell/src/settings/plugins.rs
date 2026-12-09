@@ -1,9 +1,8 @@
 //! The プラグイン page: the installed plugins with their switch, version, capabilities, commands
-//! and the settings form their manifest's schema declares; installing from a signed package (with
-//! the trust prompt for a root nobody trusted yet) or, in developer mode, from a built folder; and
-//! removing one.
+//! and the settings form their manifest's schema declares; installing from a GitHub repository's
+//! latest release (after showing what it may reach) or, in developer mode, from a built folder;
+//! updating to a newer release; and removing one.
 
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -17,32 +16,37 @@ use super::State;
 use super::rows::{self, block, group_heading, item, note, segmented};
 use crate::icons::{Icon, icon};
 use crate::kit::{Action, badge, button, switch, text_input};
-use crate::plugins::store::{Inspection, Prompt};
-use crate::plugins::{Item, Listing, host};
+use crate::plugins::{Item, Listing, Preview, host};
 use crate::theme::{ACCENT, ACCENT_SOFT, BODY, BORDER, CAPTION, FILL, R_MD, SMALL, TEXT, TEXT_2, TEXT_3, WARN, c};
 
-/// What the page shows besides the listing: the last action's result and a pending trust prompt.
+/// What the page shows besides the listing: the last action's result and the repository typed.
 #[derive(Clone, Copy)]
 pub struct PageState {
     pub listing: Signal<Arc<Listing>>,
     pub result: Signal<Option<Result<String, String>>>,
-    pub prompt: Signal<Option<Prompt>>,
     /// The plugin whose 削除 was pressed once; a second press removes it.
     pub removing: Signal<Option<String>>,
+    repo: Signal<String>,
+    /// The host's last notice shown, so each shows once.
+    seen: Signal<Option<u64>>,
 }
 
 impl PageState {
-    /// The page's state; a package given on the command line is checked at once.
     pub fn new() -> PageState {
-        let p = PageState { listing: signal(listing()), result: signal(None), prompt: signal(None), removing: signal(None) };
-        if let Some(path) = crate::plugins::take_pending_package() {
-            install_package(p, path);
-        }
-        p
+        let listing = listing();
+        let seen = listing.notice.as_ref().map(|(n, _)| *n);
+        PageState { listing: signal(listing), result: signal(None), removing: signal(None), repo: signal(String::new()), seen: signal(seen) }
     }
 
     pub fn refresh(self) {
-        self.listing.set(listing());
+        let listing = listing();
+        if let Some((n, result)) = &listing.notice
+            && self.seen.get_untracked() != Some(*n)
+        {
+            self.seen.set(Some(*n));
+            self.result.set(Some(result.clone()));
+        }
+        self.listing.set(listing);
     }
 
     fn done(self, what: &str, result: Result<String, String>) {
@@ -59,10 +63,22 @@ fn listing() -> Arc<Listing> {
 pub fn page(s: State) -> AnyElement {
     let p = s.plugins;
     let dev_mode = computed(move || p.listing.with(|l| l.dev_mode));
+    let add = move || {
+        let input = p.repo.get_untracked();
+        if input.trim().is_empty() {
+            return;
+        }
+        p.result.set(None);
+        if let Some(h) = host() {
+            println!("settings: plugin add {input}");
+            h.request_preview(input);
+        }
+    };
     let install = view()
         .flex_row()
         .gap(px(8.))
-        .child(button("パッケージを追加...", Some(Icon::FilePlus), true, move || pick_package(p)))
+        .child(view().flex_1().child(text_input(p.repo, "owner/repo または https://github.com/owner/repo", add)))
+        .child(button("追加", Some(Icon::FilePlus), true, add))
         .child(dynamic(move || {
             let on = dev_mode.get();
             button("フォルダを追加...", Some(Icon::FolderOpen), false, move || pick_folder(p)).opacity(if on { 1.0 } else { 0.5 })
@@ -71,12 +87,12 @@ pub fn page(s: State) -> AnyElement {
         .child(group_heading("インストール"))
         .child(block(
             "プラグインを追加",
-            Some(note("署名付きのパッケージ (.nshpkg) を追加します。ビルド済みの未署名フォルダは開発者モードでのみ読み込めます").into_element()),
-            view().gap(px(10.)).child(install).child(result_note(p)).child(trust_prompt(p)),
+            Some(note("GitHub リポジトリの最新リリースからインストールします。ビルド済みのフォルダは開発者モードでのみ読み込めます").into_element()),
+            view().gap(px(10.)).child(install).child(busy_note(p)).child(result_note(p)).child(preview_prompt(p)),
         ))
         .child(item(
             "開発者モード",
-            Some("未署名のプラグインフォルダ（plugins-dev）を読み込みます"),
+            Some("ビルド済みのプラグインフォルダ（plugins-dev）を読み込みます"),
             dynamic(move || {
                 let on = dev_mode.get();
                 switch(on, move || {
@@ -88,6 +104,12 @@ pub fn page(s: State) -> AnyElement {
             }),
         ))
         .child(group_heading("インストール済み"))
+        .child(view().flex_row().child(button("更新を確認", None, false, move || {
+            p.result.set(None);
+            if let Some(h) = host() {
+                h.check_updates(true);
+            }
+        })))
         .child(dynamic(move || {
             let listing = p.listing.get();
             if listing.plugins.is_empty() {
@@ -108,45 +130,59 @@ fn result_note(p: PageState) -> AnyElement {
     })
 }
 
-/// The prompt the doc specifies for a package signed under a root nobody trusted yet: the root's
-/// fingerprint, the plugin id and what it may reach.
-fn trust_prompt(p: PageState) -> AnyElement {
+fn busy_note(p: PageState) -> AnyElement {
+    dynamic(move || p.listing.with(|l| l.busy).then(|| note("GitHub に問い合わせています...")))
+}
+
+/// What a release brings, before it is installed: the plugin, where it comes from and what it may
+/// reach (for an update, what it may newly reach).
+fn preview_prompt(p: PageState) -> AnyElement {
     dynamic(move || {
-        let prompt = p.prompt.get()?;
-        let accept = prompt.clone();
-        let caps = if prompt.capabilities.is_empty() { vec!["なし（自分のデータフォルダのみ）".to_owned()] } else { prompt.capabilities.clone() };
+        let preview: Preview = p.listing.with(|l| l.preview.clone())?;
+        let none = || vec!["なし（自分のデータフォルダのみ）".to_owned()];
+        let (title, rows, action) = match &preview.installed {
+            Some(old) => (
+                format!("{} を {old} から {} に更新します", preview.manifest.name, preview.manifest.version),
+                vec![("ID", preview.manifest.id.clone()), ("リポジトリ", format!("{} ({})", preview.repo, preview.release.tag)), ("新しい権限", preview.added.join("\n"))],
+                "更新",
+            ),
+            None => (
+                format!("{} {} をインストールします", preview.manifest.name, preview.manifest.version),
+                vec![
+                    ("ID", preview.manifest.id.clone()),
+                    ("リポジトリ", format!("{} ({})", preview.repo, preview.release.tag)),
+                    ("権限", if preview.capabilities.is_empty() { none() } else { preview.capabilities.clone() }.join("\n")),
+                ],
+                "インストール",
+            ),
+        };
         Some(
             view()
                 .p(px(14.))
                 .gap(px(8.))
                 .rounded(px(R_MD))
-                .bg(c(0xFFB34014))
+                .bg(c(FILL))
                 .border_1()
-                .border_color(c(WARN))
-                .child(view().flex_row().items_center().gap(px(8.)).child(icon(Icon::Alert, 15., WARN)).child(
-                    text("このパッケージは marin が認証していない鍵で署名されています").text_size(px(BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)),
-                ))
-                .child(note("ルート鍵を信頼すると、この ID のプラグインとその更新をインストールできるようになります。作者を確認できる場合だけ信頼してください。"))
-                .child(fields(vec![
-                    ("プラグイン", format!("{} {}", prompt.name, prompt.version)),
-                    ("ID", prompt.id.clone()),
-                    ("ルート鍵", prompt.fingerprint.clone()),
-                    ("権限", caps.join("\n")),
-                ]))
+                .border_color(c(BORDER))
+                .child(text(title).text_size(px(BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)))
+                .child(note("marin はプラグインの中身を確認していません。信頼できるリポジトリのものだけをインストールしてください。"))
+                .child(fields(rows))
                 .child(
                     view()
                         .flex_row()
                         .gap(px(8.))
                         .pt(px(4.))
-                        .child(button("信頼してインストール", Some(Icon::Check), true, move || {
-                            let prompt = accept.clone();
-                            p.prompt.set(None);
-                            let result = host().ok_or("no plugin host".to_owned()).and_then(|h| h.install_package(&prompt.path, Some(prompt.root.clone())));
-                            p.done("install", result.map(|id| format!("{id} をインストールしました。有効にすると動き始めます")));
+                        .child(button(action, Some(Icon::Check), true, move || {
+                            if let Some(h) = host() {
+                                println!("settings: plugin install confirmed");
+                                h.confirm_preview();
+                            }
                         }))
                         .child(button("キャンセル", None, false, move || {
-                            println!("settings: plugin trust declined");
-                            p.prompt.set(None);
+                            println!("settings: plugin install declined");
+                            if let Some(h) = host() {
+                                h.cancel_preview();
+                            }
                         })),
                 ),
         )
@@ -167,36 +203,9 @@ fn fields(rows: Vec<(&'static str, String)>) -> View {
     )
 }
 
-fn pick_package(p: PageState) {
-    spawn(async move {
-        let dialog = nsh_core::file_dialog::OpenDialog::files()
-            .title("プラグインのパッケージを選択")
-            .filter(nsh_core::file_dialog::FileFilter::new("marin プラグイン", ["nshpkg"]));
-        if let Ok(Some(paths)) = nsh_core::element::pick_paths(dialog).await
-            && let Some(path) = paths.into_iter().next()
-        {
-            install_package(p, path);
-        }
-    });
-}
-
-/// Installs the package at `path`, or asks first when its root is not trusted yet.
-pub fn install_package(p: PageState, path: PathBuf) {
-    let Some(h) = host() else { return };
-    match h.inspect_package(&path) {
-        Ok(Inspection::Trusted) => p.done("install", h.install_package(&path, None).map(|id| format!("{id} をインストールしました"))),
-        Ok(Inspection::NeedsTrust(prompt)) => {
-            println!("settings: plugin trust prompt {} root={}", prompt.id, prompt.fingerprint);
-            p.result.set(None);
-            p.prompt.set(Some(prompt));
-        }
-        Err(e) => p.done("install", Err(e)),
-    }
-}
-
 fn pick_folder(p: PageState) {
     if !p.listing.with_untracked(|l| l.dev_mode) {
-        p.done("install", Err("未署名のフォルダを読み込むには開発者モードをオンにしてください".into()));
+        p.done("install", Err("フォルダから読み込むには開発者モードをオンにしてください".into()));
         return;
     }
     rows::browse_folder("ビルド済みのプラグインフォルダを選択", move |path| {
@@ -218,7 +227,7 @@ fn card(s: State, item: Item) -> AnyElement {
     });
     let mut badges = vec![badge(&format!("v{}", item.version), TEXT_2, FILL).into_element()];
     if item.dev {
-        badges.push(badge("未署名", WARN, 0xFFB34022).into_element());
+        badges.push(badge("開発", WARN, 0xFFB34022).into_element());
     }
     if item.running {
         badges.push(badge("実行中", ACCENT, ACCENT_SOFT).into_element());
@@ -234,6 +243,17 @@ fn card(s: State, item: Item) -> AnyElement {
                 .child(view().flex_row().items_center().gap(px(8.)).child(text(item.name.clone()).text_size(px(BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT))).child(badges))
                 .child(text(item.id.clone()).text_size(px(CAPTION)).text_color(c(TEXT_3))),
         )
+        .child(item.update.clone().map(|version| {
+            let id = id.clone();
+            button(&format!("更新 ({version})"), Some(Icon::Check), true, move || {
+                p.result.set(None);
+                if let Some(h) = host() {
+                    println!("settings: plugin update {id}");
+                    h.update(&id);
+                }
+            })
+            .h(px(28.))
+        }))
         .child(switch(enabled, move || {
             if let Some(h) = host() {
                 println!("settings: plugin {toggle_id} enabled={}", !enabled);
@@ -257,6 +277,9 @@ fn card(s: State, item: Item) -> AnyElement {
         }));
     let caps = if item.capabilities.is_empty() { "なし（自分のデータフォルダのみ）".to_owned() } else { item.capabilities.join("、") };
     let mut info = vec![("権限", caps)];
+    if let Some(repo) = &item.repo {
+        info.push(("リポジトリ", repo.clone()));
+    }
     if !item.panels.is_empty() || !item.overlays.is_empty() {
         let views: Vec<String> = item.panels.iter().map(|(_, t)| format!("パネル「{t}」")).chain(item.overlays.iter().map(|(_, t)| format!("オーバーレイ「{t}」"))).collect();
         info.push(("表示", views.join("、")));

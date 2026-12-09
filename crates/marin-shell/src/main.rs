@@ -113,10 +113,10 @@ fn main() -> std::process::ExitCode {
                 #[cfg(feature = "js")]
                 plugins::init(core.clone(), args.install_plugin.as_deref());
                 #[cfg(feature = "js")]
-                let package = args.install_plugin.as_deref().is_some_and(plugins::is_package).then_some(crate::settings::model::Category::Plugins);
+                let repo = args.install_plugin.as_deref().is_some_and(plugins::is_repo).then_some(crate::settings::model::Category::Plugins);
                 #[cfg(not(feature = "js"))]
-                let package = None;
-                if let Some(page) = args.settings.as_deref().and_then(crate::settings::model::Category::parse).or(package) {
+                let repo = None;
+                if let Some(page) = args.settings.as_deref().and_then(crate::settings::model::Category::parse).or(repo) {
                     crate::settings::open(core.clone(), page);
                 }
                 windows::open(player::PlayerScreen::new(core, title));

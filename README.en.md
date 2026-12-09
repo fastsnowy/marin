@@ -32,7 +32,7 @@ A desktop DTV app for watching terrestrial, BS and CS broadcasts from a [Mirakur
 | Guide | GR / BS / CS in its own window. Presets, genre filter, search. Recording reservations on EPGStation / KonomiTV |
 | Library | Recordings (local / EPGStation / KonomiTV) and captures, grouped by series |
 | Chapters | From KonomiTV's CM sections or a chapter file next to a local `.ts` (OGM, `.edl`, and others). CM skip |
-| Plugins | Add features in TSX (panels, overlays on the video, commands, program data, native filters). Installed as signed packages (`.nshpkg`) |
+| Plugins | Add features in TSX (panels, overlays on the video, commands, program data, native filters). Installed and updated from a GitHub repository |
 
 | Guide | Capture |
 |---|---|
@@ -100,7 +100,7 @@ Everything works with the mouse; moving it over the video shows the controls. Ke
 
 ## Plugins
 
-Plugins are written in TSX and run on Native Shell's QuickJS. Install a signed package (`.nshpkg`) from settings → **プラグイン** → プラグインを追加 (Add plugin) and turn it on with its switch. Before installing, marin shows the plugin's id and the capabilities it asks for (network, clipboard, files). Unsigned built folders load only in developer mode.
+Plugins are written in TSX and run on Native Shell's QuickJS. Enter a plugin's GitHub repository (`owner/repo` or its URL) in settings → **プラグイン** → プラグインを追加 (Add plugin) and turn it on with its switch. marin installs the latest release, and first shows the plugin's id and the capabilities it asks for (network, clipboard, files). A newer release shows an Update button. Plugins are not signed and marin does not review them; install only from repositories you trust. Built folders load only in developer mode.
 
 > [!NOTE]
 > The earlier JavaScript plugins (`syobocal-enricher`, `lgd-delogo`, `eagle-sink`) will be rebuilt on the new API. The SDK is on npm as [marin-plugin-sdk](https://www.npmjs.com/package/marin-plugin-sdk).
@@ -140,7 +140,7 @@ cargo test --workspace                # tests read the fixtures above
 
 | Guide | Covers |
 |---|---|
-| [Plugins](docs/plugins.md) | TSX plugin API, manifest and capabilities, native filters, signing and trust |
+| [Plugins](docs/plugins.md) | TSX plugin API, manifest and capabilities, native filters, distribution and updates |
 | [Plan](docs/plan.md) | What each slice set out to prove and how it is checked |
 | [Decisions](docs/decisions.tsv) | Dated log of design decisions with their evidence |
 | [Evidence](docs/evidence/) | Measurements and screenshots behind the decisions |

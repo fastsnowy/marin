@@ -4,7 +4,7 @@ use std::path::Path;
 
 use nsh_core::element::description::SetDescription;
 
-use crate::manifest::{Manifest, Surface};
+use crate::manifest::Manifest;
 
 /// Bundles every entry of the plugin in `src` into `out` (`main.js`, `panel.<id>.js`,
 /// `overlay.<id>.js`) and copies its manifest there.
@@ -25,35 +25,6 @@ pub fn build(src: &Path, out: &Path, minify: bool) -> Result<Manifest, String> {
     let json = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
     std::fs::write(out.join("plugin.json"), json).map_err(|e| e.to_string())?;
     Ok(manifest)
-}
-
-/// Signs the plugin built in `out` into a `.nshpkg`: `main.js` is the package's source, and
-/// `plugin.json` and the view bundles are its assets.
-pub fn package(
-    out: &Path,
-    build: u64,
-    key: &nsh_package::SecretKey,
-    certificate: &nsh_package::Certificate,
-) -> Result<Vec<u8>, String> {
-    let manifest = Manifest::read(&out.join("plugin.json"))?;
-    let read = |name: &str| std::fs::read(out.join(name)).map_err(|e| format!("{name}: {e}"));
-    let source = String::from_utf8(read(&Surface::Main.file_name()).unwrap_or_default()).map_err(|e| e.to_string())?;
-    let mut assets = vec![("plugin.json".to_owned(), read("plugin.json")?)];
-    for (surface, _) in manifest.surfaces() {
-        if surface != Surface::Main {
-            assets.push((surface.file_name(), read(&surface.file_name())?));
-        }
-    }
-    let contents = nsh_package::Contents {
-        app: nsh_package::App { id: manifest.id.clone(), name: manifest.name.clone(), version: manifest.version.clone(), build },
-        capabilities: Some(manifest.capabilities.to_nsh()),
-        source,
-        bytecode: None,
-        source_map: None,
-        assets,
-        min_runtime: None,
-    };
-    nsh_package::build(&contents, key, certificate).map_err(|e| e.to_string())
 }
 
 /// What a plugin is type-checked against: the declarations of `nsh`, `nsh/*` and `@marin/host`
