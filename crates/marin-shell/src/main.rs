@@ -25,6 +25,8 @@ mod start;
 #[cfg(target_os = "macos")]
 mod bars;
 #[cfg(any(target_os = "macos", windows))]
+mod capture;
+#[cfg(any(target_os = "macos", windows))]
 mod core;
 #[cfg(any(target_os = "macos", windows))]
 mod guide;
@@ -92,6 +94,7 @@ fn main() -> std::process::ExitCode {
     }
     marin_capture::cleanup_stale_sink_files(marin_capture::DEFAULT_SINK_TEMP_TTL);
     let settings = state::load_settings();
+    capture::set_out(args.out.clone());
     windows::init();
     match args.mode {
         Mode::Kit => windows::open(kit_demo::KitScreen),
