@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Drives marin-shell's programme guide window against a fake Mirakurun with 40 terrestrial
+# Drives marin's programme guide window against a fake Mirakurun with 40 terrestrial
 # services (the bundled three first, so the fake's schedule and ids stay as check-guide.sh knows
 # them) and checks:
 #   1. G opens the guide on GR beside the player,
@@ -15,7 +15,7 @@
 #      over the 2 ms/frame target.
 # Screenshots and logs go to the out dir. Mouse and keys go through CGEvent and System Events
 # (see scripts/drive.sh), so the terminal needs Accessibility access. macOS only.
-# Usage: scripts/check-shell-guide.sh [out_dir]   (default target/shell-evidence)
+# Usage: scripts/check-guide.sh [out_dir]   (default target/shell-evidence)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out="${1:-target/shell-evidence}"
@@ -24,14 +24,14 @@ recorder=127.0.0.1:40796
 mkdir -p "$out"
 [ -f fixtures/sample.ts ] || scripts/make-fixture.sh fixtures/sample.ts
 cargo build -q --release -p marin-shell && cargo build -q --release -p fake-mirakurun
-bin=target/release/marin-shell
+bin=target/release/marin
 . scripts/drive.sh
 wheel_bin=target/tools/wheel
 if [ ! -x "$wheel_bin" ] || [ scripts/tools/wheel.swift -nt "$wheel_bin" ]; then
   mkdir -p target/tools && swiftc -O scripts/tools/wheel.swift -o "$wheel_bin"
 fi
 # The guide window is 1200 points wide; the player 1120.
-window_id() { "$winid_bin" marin-shell | awk '$5==1 && $3>=1200 {print $1; exit}'; }
+window_id() { "$winid_bin" marin | awk '$5==1 && $3>=1200 {print $1; exit}'; }
 
 config="$out/guide-fake.toml"
 {
@@ -95,7 +95,7 @@ content_h=$(field 'guide: open' viewport | cut -dx -f2)
 top0=$(field 'guide: open' top)
 body_y=$(field 'guide: open' body_y); gutter=$(field 'guide: open' gutter)
 col_w=$(field 'guide: open' col_w); ppm=$(field 'guide: open' px_per_min)
-pointer() { "$mouse_bin" marin-shell "$content_h" "$@"; }
+pointer() { "$mouse_bin" marin "$content_h" "$@"; }
 sleep 1.5
 shot "$out/shell-guide-open.png"
 
@@ -110,12 +110,12 @@ sleep 1.2
 
 # A trackpad-like burst: 90 events 16 ms apart down, then 60 to the right, then back up. The
 # mid-scroll screenshot is taken while the first burst runs.
-"$wheel_bin" marin-shell "$content_h" 600 450 -12 0 90 16 & burst=$!
+"$wheel_bin" marin "$content_h" 600 450 -12 0 90 16 & burst=$!
 sleep 0.8
 shot "$out/shell-guide-scrolling.png"
 wait $burst
-"$wheel_bin" marin-shell "$content_h" 600 450 0 -12 60 16
-"$wheel_bin" marin-shell "$content_h" 600 450 12 0 90 16
+"$wheel_bin" marin "$content_h" 600 450 0 -12 60 16
+"$wheel_bin" marin "$content_h" 600 450 12 0 90 16
 sleep 1.2
 grep -q "guide: frames .*by=wheel" "$log" || fail "the wheel did not scroll"
 wheel_top=$(field 'guide: frames .*by=wheel' top); wheel_left=$(field 'guide: frames .*by=wheel' left)

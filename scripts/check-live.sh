@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# scripts/check-live.sh for marin-shell (Native Shell), against the same fake Mirakurun:
+# Live playback in marin against a fake Mirakurun:
 #   1. a 60 s run crosses the fake's 10 s loop point at least 5 times without stalling, and keeps
 #      the A/V offset within +-40 ms on every per-second line except the line where the epoch
 #      changes (the loop jump),
 #   2. the channel drawer switches to the next channel: the log shows the new stream opening and
 #      frames shown after it; window screenshots before and after (drawer open) go to the out dir.
-# Usage: scripts/check-shell-live.sh [out_dir]   (default target/shell-evidence)
+# Usage: scripts/check-live.sh [out_dir]   (default target/shell-evidence)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out="${1:-target/shell-evidence}"
@@ -15,11 +15,11 @@ url="http://$addr"
 mkdir -p "$out"
 [ -f fixtures/sample.ts ] || scripts/make-fixture.sh fixtures/sample.ts
 cargo build -q --release -p marin-shell && cargo build -q --release -p fake-mirakurun
-bin=target/release/marin-shell
+bin=target/release/marin
 . scripts/drive.sh
-window_id() { "$winid_bin" marin-shell | awk '$5==1 && $3>100 {print $1; exit}'; }
+window_id() { "$winid_bin" marin | awk '$5==1 && $3>100 {print $1; exit}'; }
 # The player window is 1120x630 points with the content under the title bar.
-pointer() { "$mouse_bin" marin-shell 630 "$@"; }
+pointer() { "$mouse_bin" marin 630 "$@"; }
 
 app_pid=
 cleanup() { kill $app_pid $fake_pid 2>/dev/null || true; }

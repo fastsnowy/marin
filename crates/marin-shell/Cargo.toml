@@ -6,6 +6,10 @@ license.workspace = true
 publish.workspace = true
 build = "build.rs"
 
+[[bin]]
+name = "marin"
+path = "src/main.rs"
+
 [build-dependencies]
 embed-resource = "3.0"
 

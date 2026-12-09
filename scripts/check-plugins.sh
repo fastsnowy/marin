@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# TSX plugins in marin-shell (Native Shell), driven through its UI. Each step is proven by a log
+# TSX plugins in marin, driven through its UI. Each step is proven by a log
 # line of the shell:
 #   1. developer mode turned on with its switch on the プラグイン page,
-#   2. plugins-next/hello installed from its built folder (--install-plugin) and enabled with its
+#   2. plugins/hello installed from its built folder (--install-plugin) and enabled with its
 #      switch; it starts and registers its command,
 #   3. two settings changed in the schema-rendered form (あいさつ, 左上を反転する); the plugin
 #      receives each (its `settings` listener sets its filters again),
@@ -10,11 +10,11 @@
 #      the playing video,
 #   5. its command run by its shortcut (⌘⇧H): the notice carries the new greeting,
 #   6. hello disabled with its switch: its engine stops and its overlay closes,
-#   7. plugins-next/delogo installed and enabled, its .lgd set in the form: the delogo filter goes
+#   7. plugins/delogo installed and enabled, its .lgd set in the form: the delogo filter goes
 #      on in the video path,
 #   8. a self-signed package (hello.nshpkg) opens the trust prompt; accepting installs it, and it
 #      verifies and loads again on the next start.
-# Usage: scripts/check-shell-plugins.sh [out_dir]   (default target/shell-evidence/plugins)
+# Usage: scripts/check-plugins.sh [out_dir]   (default target/shell-evidence/plugins)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out="${1:-target/shell-evidence/plugins}"
@@ -22,13 +22,13 @@ mkdir -p "$out"
 [ -f fixtures/sample.ts ] || scripts/make-fixture.sh fixtures/sample.ts
 [ -f fixtures/logo.ts ] || scripts/make-logo-fixture.sh fixtures/logo.ts
 cargo build -q --release -p marin-shell
-built=target/plugins-next
-for p in hello delogo; do cargo run -q -p marin-plugins --bin marin-plugin-next -- build "plugins-next/$p" "$built/$p" > /dev/null; done
+built=target/plugins
+for p in hello delogo; do cargo run -q -p marin-plugins --bin marin-plugin -- build "plugins/$p" "$built/$p" > /dev/null; done
 cargo run -q -p marin-plugins --example self_signed -- "$built/hello" "$built/hello.nshpkg" > /dev/null
 . scripts/drive.sh
-# A name of its own, so other marin-shell windows on the machine are never captured or clicked.
-bin=target/tools/marin-shell-plugins
-cp target/release/marin-shell "$bin"
+# A name of its own, so other marin windows on the machine are never captured or clicked.
+bin=target/tools/marin-plugins
+cp target/release/marin "$bin"
 name=$(basename "$bin")
 window_of() { "$winid_bin" "$name" | awk -v w="$1" '$5==1 && $3==w {print $1; exit}'; }
 capture() { screencapture -x -o -l "$(window_of "$1")" "$2"; }
@@ -110,7 +110,7 @@ settings_click 727 369
 step "$log" "plugins: started dev.marin.delogo-sample"
 sleep 1
 settings_click 654 504; sleep 0.3
-type_text "plugins-next/delogo/test-logo.lgd"; sleep 0.3; keys 36
+type_text "plugins/delogo/test-logo.lgd"; sleep 0.3; keys 36
 step "$log" 'plugins: filters of dev.marin.delogo-sample: \["delogo"\]'
 step "$log" "filters: set dev.marin.delogo-sample active=\[dev.marin.delogo-sample/delogo\] errors=\[\]"
 sleep 1; capture 880 "$out/settings-plugins-filter.png"

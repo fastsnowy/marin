@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# scripts/check-player.sh for marin-shell (Native Shell), on the same fixtures and limits:
+# File playback in marin:
 #   1. two window screenshots 1 s apart in playback time (the burned-in counters must differ),
 #   2. a 60 s run whose per-second log keeps the A/V offset within +-40 ms on every line,
 #      and whose resident memory grows by no more than 100 MB between 10 s and 58 s,
 #   3. Space (the keymap's TogglePause) pauses and resumes: the log shows the key and paused
 #      meter lines in between.
-# With FILTERS=file.json, every run plays with those native filters on (marin-shell --filters), and
+# With FILTERS=file.json, every run plays with those native filters on (marin --filters), and
 # the summary adds the per-second "filters:" numbers.
-# Usage: [FILTERS=file.json] scripts/check-shell-player.sh [out_dir]   (default target/shell-evidence)
+# Usage: [FILTERS=file.json] scripts/check-player.sh [out_dir]   (default target/shell-evidence)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out="${1:-target/shell-evidence}"
@@ -16,7 +16,7 @@ mkdir -p "$out"
 [ -f fixtures/sample.ts ] || scripts/make-fixture.sh fixtures/sample.ts
 [ -f fixtures/long.ts ] || scripts/make-fixture.sh fixtures/long.ts "$secs"
 cargo build -q --release -p marin-shell
-bin=target/release/marin-shell
+bin=target/release/marin
 args=()
 [ -z "${FILTERS:-}" ] || args=(--filters "$FILTERS")
 . scripts/drive.sh

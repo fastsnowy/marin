@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The settings and setup windows of marin-shell (Native Shell):
+# The settings and setup windows of marin:
 #   1. the player's 設定 button opens the settings window,
 #   2. a setting changed through the UI (自動 CM スキップ, 再生・タイムシフト page) is in
 #      settings.json, and still on after the shell restarts,
@@ -7,7 +7,7 @@
 #      player plays it; the URL is saved,
 #   4. screenshots of every settings page and of the setup window (empty, and with the error of a
 #      saved Mirakurun that does not answer).
-# Usage: scripts/check-shell-settings.sh [out_dir]   (default target/shell-evidence)
+# Usage: scripts/check-settings.sh [out_dir]   (default target/shell-evidence)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out="${1:-target/shell-evidence}"
@@ -17,9 +17,9 @@ mkdir -p "$out"
 [ -f fixtures/sample.ts ] || scripts/make-fixture.sh fixtures/sample.ts
 cargo build -q --release -p marin-shell && cargo build -q --release -p fake-mirakurun
 . scripts/drive.sh
-# A name of its own, so other marin-shell windows on the machine are never captured or clicked.
-bin=target/tools/marin-shell-settings
-cp target/release/marin-shell "$bin"
+# A name of its own, so other marin windows on the machine are never captured or clicked.
+bin=target/tools/marin-settings
+cp target/release/marin "$bin"
 name=$(basename "$bin")
 window_of() { "$winid_bin" "$name" | awk -v w="$1" '$5==1 && $3==w {print $1; exit}'; }
 capture() { screencapture -x -o -l "$(window_of "$1")" "$2"; }

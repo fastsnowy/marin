@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Native filters in marin-shell, on fixtures/logo.ts (scripts/make-logo-fixture.sh: a synthetic
+# Native filters in marin, on fixtures/logo.ts (scripts/make-logo-fixture.sh: a synthetic
 # logo at 55 % opacity over static colour bars) with delogo on (--filters) and off:
 #   1. a window screenshot of each, side by side,
 #   2. C then Enter saves the frame on screen; in the PNG the logo box is compared with the same box
@@ -7,19 +7,19 @@
 #      it scores PSNR >= 28 dB and at least 10 dB above the save without it. MPEG-2 rings around
 #      the logo's hard edges, and those faint edges are what keeps it from scoring higher,
 #   3. the per-second "filters:" lines next to the player's meter while delogo is on.
-# Usage: scripts/check-shell-filters.sh [out_dir]   (default target/shell-evidence)
+# Usage: scripts/check-filters.sh [out_dir]   (default target/shell-evidence)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out="${1:-target/shell-evidence}"
-work=target/check-shell-filters
+work=target/check-filters
 mkdir -p "$out" "$work"
 [ -f fixtures/sample.ts ] || scripts/make-fixture.sh fixtures/sample.ts
 [ -f fixtures/logo.ts ] && [ -f fixtures/logo-filters.json ] || scripts/make-logo-fixture.sh fixtures/logo.ts
 cargo build -q --release -p marin-shell
-bin=target/release/marin-shell
+bin=target/release/marin
 . scripts/drive.sh
 # The player window is 1120 points wide; the capture window 1140.
-window_id() { "$winid_bin" marin-shell | awk -v lo="$min_w" -v hi="$max_w" '$5==1 && $3>=lo && $3<hi {print $1; exit}'; }
+window_id() { "$winid_bin" marin | awk -v lo="$min_w" -v hi="$max_w" '$5==1 && $3>=lo && $3<hi {print $1; exit}'; }
 min_w=1100; max_w=1130
 
 app_pid=

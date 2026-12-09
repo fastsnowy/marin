@@ -10,7 +10,7 @@ cd "$(dirname "$0")/.."
 url="$1"; runs="$2"; out="$3"; shift 3
 mkdir -p "$out"
 cargo build -q --release -p marin-shell
-bin=target/release/marin-shell
+bin=target/release/marin
 . scripts/drive.sh
 
 marks="response_headers first_bytes opened first_video_packet first_keyframe first_decoded first_deinterlaced first_audio audio_device clock_started first_shown first_due"

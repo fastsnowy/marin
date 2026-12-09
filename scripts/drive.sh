@@ -5,8 +5,8 @@
 # first service plays.
 MARIN_STATE_DIR=$(mktemp -d -t marin-state); export MARIN_STATE_DIR
 
-# Window owner name matches the running binary's basename (marin-shell now, marin after F2).
-MARIN_BIN_NAME="${MARIN_BIN_NAME:-$(basename "${bin:-marin-shell}")}"
+# Window owner name matches the running binary's basename.
+MARIN_BIN_NAME="${MARIN_BIN_NAME:-$(basename "${bin:-marin}")}"
 
 winid_bin=target/tools/winid
 if [ ! -x "$winid_bin" ] || [ scripts/tools/winid.swift -nt "$winid_bin" ]; then

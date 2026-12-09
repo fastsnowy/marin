@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# scripts/check-capture.sh for marin-shell (Native Shell): drives its capture window from the
-# fixture file and from a fake Mirakurun looping it, and checks the saved frame is the right one
-# against the same references and limits:
+# Drives marin's capture window from the fixture file and from a fake Mirakurun looping it, and
+# checks the saved frame is the right one:
 #   1. C opens a session whose selected field has the PTS that was on screen. Live presses C 13 s in,
 #      past the fake's 10 s loop point, so the buffer holds that PTS twice,
 #   2. PgDn, PgUp, Right, Right, Left net one field forward; Enter saves and copies; Esc resumes,
@@ -20,21 +19,21 @@
 #   7. dragging the timeshift bar shows keyframe previews before the release jumps there.
 # Screenshots: the window as it opens, mid-navigation, with the caption burn on, and mid-drag.
 # Enter puts the capture on your clipboard. Keys go through System Events (see scripts/drive.sh).
-# Usage: scripts/check-shell-capture.sh [out_dir]   (default target/shell-evidence)
+# Usage: scripts/check-capture.sh [out_dir]   (default target/shell-evidence)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out="${1:-target/shell-evidence}"
-work=target/check-shell-capture
+work=target/check-capture
 addr=127.0.0.1:40798
 ts=fixtures/sample.ts
 mkdir -p "$out" "$work"
 [ -f "$ts" ] || scripts/make-fixture.sh "$ts"
 [ -f fixtures/tracks.ts ] || scripts/make-tracks-fixture.sh fixtures/tracks.ts
 cargo build -q --release -p marin-shell && cargo build -q --release -p fake-mirakurun
-bin=target/release/marin-shell
+bin=target/release/marin
 . scripts/drive.sh
 # The capture window is 1140 points wide; the player 1120.
-window_id() { "$winid_bin" marin-shell | awk '$5==1 && $3>=1130 && $3<1190 {print $1; exit}'; }
+window_id() { "$winid_bin" marin | awk '$5==1 && $3>=1130 && $3<1190 {print $1; exit}'; }
 
 app_pid=; fake_pid=
 cleanup() { kill $app_pid $fake_pid 2>/dev/null || true; }
@@ -185,7 +184,7 @@ check_scrub() {
   local content_h y x0 x1
   content_h=$(echo "$cy + $ch" | bc); y=$(echo "$cy + 8 + $by + $bh / 2" | bc)
   x0=$(echo "16 + $bx + $bw * 0.95" | bc); x1=$(echo "16 + $bx + $bw * 0.4" | bc)
-  "$mouse_bin" marin-shell "$content_h" drag "$x0" "$y" "$x1" "$y" 1500 & local drag=$!
+  "$mouse_bin" marin "$content_h" drag "$x0" "$y" "$x1" "$y" 1500 & local drag=$!
   sleep 1.3
   shot "$out/shell-capture-scrub.png"
   wait "$drag"

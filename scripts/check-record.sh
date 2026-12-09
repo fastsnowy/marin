@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/check-record.sh for marin-shell (Native Shell), against a fake Mirakurun:
+# Recording in marin, against a fake Mirakurun:
 #   1. R about a second after the first frame starts a recording, R 5 s later stops it with
 #      ended=stopped. The file has a video and an audio stream, at least 4 s of video (packets at
 #      29.97 fps, since the fake's loop makes PTS jump back), and decodes from a keyframe,
@@ -13,23 +13,23 @@
 # end. The log and screenshots (the pill in the top bar, the bottom bar while recording, the saved
 # notice) go to the out dir. Keys go through System Events (see scripts/drive.sh), so the terminal
 # needs Accessibility access.
-# Usage: scripts/check-shell-record.sh [out_dir]   (default target/shell-evidence)
+# Usage: scripts/check-record.sh [out_dir]   (default target/shell-evidence)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out="${1:-target/shell-evidence}"
-work=target/check-shell-record
+work=target/check-record
 addr=127.0.0.1:40799
 ts=fixtures/sample.ts
 mkdir -p "$out" "$work" target/tools
 [ -f "$ts" ] || scripts/make-fixture.sh "$ts"
 cargo build -q --release -p marin-shell && cargo build -q --release -p fake-mirakurun
-# A name of its own, so other marin-shell windows on the machine are never captured or clicked.
-bin=target/tools/marin-shell-record
-cp target/release/marin-shell "$bin"
+# A name of its own, so other marin windows on the machine are never captured or clicked.
+bin=target/tools/marin-record
+cp target/release/marin "$bin"
 . scripts/drive.sh
 pointer() { "$mouse_bin" "$MARIN_BIN_NAME" 630 "$@"; }
 
-# Relative, so the log holds no home folder path; marin-shell runs from the repo root.
+# Relative, so the log holds no home folder path; marin runs from the repo root.
 rec_dir="$work/recordings"
 rm -rf "$rec_dir"
 printf '{"record_dir": "%s"}\n' "$rec_dir" > "$MARIN_STATE_DIR/settings.json"

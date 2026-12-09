@@ -1,20 +1,19 @@
 #!/usr/bin/env bash
-# scripts/check-image.sh for marin-shell (Native Shell): the colours of the capture window's
-# preview and of what it saves, against the same references and limits:
-#   1. the preview draws with the player's Metal shader; `marin-shell --bars` renders fixtures/bars.ts's
-#      first frame (as scripts/check-shell.sh does) with it under every matrix and range and must match yuvutils within 2/255,
+# The colours of marin's capture window preview and of what it saves:
+#   1. the preview draws with the player's Metal shader; `marin --bars` renders fixtures/bars.ts's
+#      first frame with it under every matrix and range and must match yuvutils within 2/255,
 #   2. a capture saved through the window (default size) is 1920x1080 (sips), carries the iTXt
-#      "marin" chunk with its pts90k, and scores PSNR >= 45 dB (check-image.sh's resized gate)
+#      "marin" chunk with its pts90k, and scores PSNR >= 45 dB
 #      against ffmpeg's conversion of the same field with the stream's chroma siting. (The app's
-#      "source" size is the display size, 1920x1080 for this 1440x1080 SAR 4:3 stream, so
-#      check-image.sh's native 1440 gate has no app setting to reach it.)
+#      "source" size is the display size, 1920x1080 for this 1440x1080 SAR 4:3 stream, so a
+#      native 1440 gate has no app setting to reach it.)
 #   3. the BT.601 wrong-matrix control: the same reference converted with BT.601 must score lower.
 # Keys go through System Events (see scripts/drive.sh). macOS only.
-# Usage: scripts/check-shell-image.sh [out_dir]   (default target/shell-evidence)
+# Usage: scripts/check-image.sh [out_dir]   (default target/shell-evidence)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out="${1:-target/shell-evidence}"
-work=target/check-shell-image
+work=target/check-image
 ts=fixtures/sample.ts
 mkdir -p "$out" "$work"
 [ -f "$ts" ] || scripts/make-fixture.sh "$ts"
@@ -23,7 +22,7 @@ mkdir -p "$out" "$work"
   -t 3 -vf setfield=tff -c:v mpeg2video -flags +ilme+ildct -b:v 15M -g 15 -aspect 16:9 \
   -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv -c:a aac -ac 2 -f mpegts fixtures/bars.ts
 cargo build -q --release -p marin-shell
-bin=target/release/marin-shell
+bin=target/release/marin
 . scripts/drive.sh
 
 app_pid=

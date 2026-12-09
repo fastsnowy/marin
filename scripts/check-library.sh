@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The library window of marin-shell (Native Shell), on a temp library of generated fixtures:
+# The library window of marin, on a temp library of generated fixtures:
 #   1. the L key (OpenLibrary) opens it and Escape closes it,
 #   2. the player's ライブラリ button opens it on local recordings (series folders, 300 files in
 #      one series) and a fake EPGStation's; thumbnails decode only for rows on screen, also after
@@ -9,7 +9,7 @@
 #   4. the EPGStation filter lists the remote recordings only; 再生 plays one over HTTP,
 #   5. the キャプチャ tab shows the captures; a card opens the preview, Escape closes it.
 # Screenshots of each step.
-# Usage: scripts/check-shell-library.sh [out_dir]   (default target/shell-evidence)
+# Usage: scripts/check-library.sh [out_dir]   (default target/shell-evidence)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out="${1:-target/shell-evidence}"
@@ -19,9 +19,9 @@ mkdir -p "$out"
 cargo build -q --release -p marin-shell
 . scripts/drive.sh
 K_L=37
-# A name of its own, so other marin-shell windows on the machine are never captured or clicked.
-bin=target/tools/marin-shell-library
-cp target/release/marin-shell "$bin"
+# A name of its own, so other marin windows on the machine are never captured or clicked.
+bin=target/tools/marin-library
+cp target/release/marin "$bin"
 name=$(basename "$bin")
 # The library window (1120x700) by its size; the player is as wide.
 capture() { screencapture -x -o -l "$("$winid_bin" "$name" | awk '$5==1 && $3==1120 && $4==700 {print $1; exit}')" "$1"; }
