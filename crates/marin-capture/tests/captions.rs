@@ -80,7 +80,7 @@ fn sessions_carry_the_caption_on_screen_in_each_language_until_the_clear() {
     assert_eq!(caption_text(&s, 0), None);
     assert!(s.caption_at(s.frames.len()).is_none(), "out of range");
 
-    let eng = open_preview_session_with_caption(&buf, at_1s, WINDOW, None, 1).unwrap();
+    let eng = open_preview_session_with_caption(&buf, at_1s, WINDOW, None, 1, None).unwrap();
     assert_eq!(caption_text(&eng, eng.selected).as_deref(), Some(ENGLISH));
     let eng = open_preview_session_immediate_with_caption(
         &buf,
@@ -89,6 +89,7 @@ fn sessions_carry_the_caption_on_screen_in_each_language_until_the_clear() {
         Arc::new(AtomicBool::new(false)),
         Some(Pid::new(0x130)),
         1,
+        None,
     )
     .unwrap();
     assert_eq!(caption_text(&eng, eng.selected).as_deref(), Some(ENGLISH));

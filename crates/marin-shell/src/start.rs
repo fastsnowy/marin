@@ -24,6 +24,8 @@ pub struct Args {
     pub file: Option<PathBuf>,
     /// A settings page to open over the player (`--settings keyboard`).
     pub settings: Option<String>,
+    /// Native filters to turn on, as `FilterSpec[]` JSON (`--filters delogo.json`).
+    pub filters: Option<PathBuf>,
     /// A built plugin folder to install as an unsigned plugin on start (developer mode).
     pub install_plugin: Option<PathBuf>,
 }
@@ -40,6 +42,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--file" => out.file = Some(value()?.into()),
             "--kit" => out.mode = Mode::Kit,
             "--settings" => out.settings = Some(value()?),
+            "--filters" => out.filters = Some(value()?.into()),
             "--install-plugin" => out.install_plugin = Some(value()?.into()),
             "--bars" => out.mode = Mode::Bars(value()?),
             #[cfg(feature = "legacy-plugins")]
@@ -132,5 +135,6 @@ mod tests {
         assert_eq!(a.service.as_deref(), Some("NHK"));
         assert_eq!(a.mode, Mode::Kit);
         assert_eq!(args(&["--settings", "keyboard"]).unwrap().settings.as_deref(), Some("keyboard"));
+        assert_eq!(args(&["--filters", "f.json", "a.ts"]).unwrap().filters, Some("f.json".into()));
     }
 }

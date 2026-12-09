@@ -5,7 +5,7 @@ use marin_plugins::api::{
     Chapter, ChapterKind, CommandSpec, Enrichment, MediaInfo, NotifyLevel, Program, Recording, RecordingState, Region,
     SinkFile, SinkKind, Tune,
 };
-use marin_plugins::filter::{FilterChain, StubFilters, YuvFrame};
+use marin_plugins::filter::{FilterChain, NativeFilters, StubFilters, YuvFrame};
 use marin_plugins::{Event, Outgoing, PlayerState, Plugin, Surface};
 use nsh_engine::{Engine, EngineConfig, Limits};
 use serde_json::json;
@@ -199,6 +199,40 @@ fn a_plugin_selects_native_filters_and_processes_a_small_region_in_js() {
     // Native invert over the logo box, then the JS processor's region (16,16 64x32) back again.
     assert_eq!((y[0], y[319], y[320], y[120 * w]), (245, 245, 10, 10));
     assert_eq!((y[16 * w + 16], y[47 * w + 79], y[48 * w + 16]), (10, 10, 245));
+}
+
+fn filters_out(plugin: &Plugin) -> Vec<marin_plugins::api::FilterSpec> {
+    for _ in 0..300 {
+        if let Some(Outgoing::Filters { filters, .. }) = plugin.take_outgoing().into_iter().rfind(|o| matches!(o, Outgoing::Filters { .. })) {
+            return filters;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("no filters; errors: {:?}", plugin.errors());
+}
+
+#[test]
+fn the_delogo_sample_enables_and_updates_native_delogo_from_its_settings() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins-next/delogo");
+    let plugin = Plugin::open(&built("delogo-sample", &src)).unwrap();
+    let _engine = plugin.start_headless().unwrap();
+    assert_eq!(filters_out(&plugin), [], "no .lgd picked: no filter");
+
+    let delogo = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/delogo");
+    let settings = json!({ "lgd": delogo.join("test.lgd"), "strength": 80, "offset_x": -2, "offset_y": 3 });
+    plugin.set_settings(settings.as_object().unwrap().clone()).unwrap();
+    let filters = filters_out(&plugin);
+    let mut chain = FilterChain::default();
+    chain.set("dev.marin.delogo-sample", &filters, &NativeFilters).unwrap();
+    let (w, h) = (256, 144);
+    let mut planes = std::fs::read(delogo.join("input.yuv")).unwrap();
+    let (y, chroma) = planes.split_at_mut(w * h);
+    let (u, v) = chroma.split_at_mut(w * h / 4);
+    chain.apply(&mut YuvFrame { width: w as u32, height: h as u32, y, u, v, y_stride: w, uv_stride: w / 2 });
+    assert!(planes == std::fs::read(delogo.join("expected.yuv")).unwrap(), "the frame plugins/lgd-delogo made");
+
+    plugin.set_settings(json!({ "lgd": "" }).as_object().unwrap().clone()).unwrap();
+    assert_eq!(filters_out(&plugin), [], "clearing the file turns it off");
 }
 
 #[test]

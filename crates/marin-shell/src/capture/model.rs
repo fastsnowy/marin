@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use marin_buffer::RingBuffer;
-use marin_capture::{Meta, Pipeline, Screen as Caption, Session, Target};
+use marin_capture::{FrameFilter, Meta, Pipeline, Screen as Caption, Session, Target};
 use marin_core::{Plane, VideoFrame};
 use marin_player_core::keymap::{self, COMMANDS, Command as Key};
 use marin_player_core::picker::{SECOND_TICKS, build_burn_options, burns_caption, copy_note, save_note};
@@ -85,10 +85,12 @@ impl Scene {
         }
     }
 
-    /// What a save or copy of frame `index` needs, with `settings` as they are now.
-    pub fn job(&self, index: usize, settings: &Settings, out: Option<PathBuf>) -> Job {
+    /// What a save or copy of frame `index` needs, with `settings` as they are now and the
+    /// player's `filter`.
+    pub fn job(&self, index: usize, settings: &Settings, out: Option<PathBuf>, filter: Option<FrameFilter>) -> Job {
         Job {
             frame: self.session.frames[index].clone(),
+            filter,
             buffer: self.buffer.clone(),
             read_before: self.read_before,
             caption: self.caption(index),
@@ -137,6 +139,7 @@ pub fn bindings(settings: &Settings) -> Vec<(String, Key)> {
 /// A save or copy, taken off the engine thread.
 pub struct Job {
     frame: VideoFrame,
+    filter: Option<FrameFilter>,
     buffer: RingBuffer,
     read_before: u64,
     caption: Option<Arc<Caption>>,
@@ -146,9 +149,10 @@ pub struct Job {
 }
 
 impl Job {
-    /// The frame at full resolution; the session holds what the preview decoded.
+    /// The frame at full resolution, filtered as it was shown; the session holds what the preview
+    /// decoded.
     fn full_frame(&self) -> VideoFrame {
-        match marin_capture::decode_frame(&self.buffer, Target { pts: self.frame.pts, read_before: self.read_before }) {
+        match marin_capture::decode_frame_with(&self.buffer, Target { pts: self.frame.pts, read_before: self.read_before }, self.filter.as_ref()) {
             Ok(frame) => frame,
             Err(e) => {
                 eprintln!("marin: capture: full-res re-decode failed ({e}); falling back to preview frame");
