@@ -18,7 +18,7 @@ use crate::present::Snapshot;
 use crate::video::{self, VideoLink};
 use crate::windows::{self, AppView, Screen, WindowSpec};
 
-const KIND: &str = "player";
+pub const KIND: &str = "player";
 
 static CORE: OnceLock<CoreHandle> = OnceLock::new();
 
@@ -138,15 +138,10 @@ impl Ui {
             Key::NextChapter => core.command(Command::JumpChapter { forward: true }),
             Key::ClosePanel => self.panel.set(Panel::None),
             Key::OpenGuide => crate::guide::open(core),
-            Key::OpenLibrary => not_ported("ライブラリ"),
+            Key::OpenLibrary => crate::library::open(core.clone()),
             _ => {}
         }
     }
-}
-
-/// A screen another task ports: says so over the video.
-pub fn not_ported(name: &str) {
-    core().command(Command::Notify { text: format!("{name}はまだ移植されていません"), level: marin_player_core::player::NotifyLevel::Info });
 }
 
 /// Asks for a `.ts` file and plays it.
