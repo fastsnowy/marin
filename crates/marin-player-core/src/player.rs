@@ -1206,12 +1206,16 @@ mod tests {
         }
     }
 
-    fn no_audio(core: &PlayerCore<()>) -> bool {
-        let skip = core.status().is_some_and(|s| s.contains("audio output:"));
-        if skip {
-            eprintln!("skipping player test (no audio device: {:?})", core.status());
+    /// Ticks until the open settles, returning `None` (and skipping) when it failed for want of an audio device.
+    fn run_until_opened(core: &mut PlayerCore<()>) -> Option<Vec<CoreEvent>> {
+        let events = run_until(core, |_, e| matches!(e, CoreEvent::Opened { .. } | CoreEvent::TuneFailed(_)));
+        if let Some(CoreEvent::TuneFailed(e)) = events.last()
+            && e.contains("audio output:")
+        {
+            eprintln!("skipping player test (no audio device: {e})");
+            return None;
         }
-        skip
+        Some(events)
     }
 
     #[test]
@@ -1232,10 +1236,7 @@ mod tests {
         std::fs::copy(fixture_path(), &path).unwrap();
         core.command(Command::Retry);
         assert!(core.view().busy_tuning);
-        let events = run_until(&mut core, |core, e| matches!(e, CoreEvent::Opened { .. } | CoreEvent::TuneFailed(_)) && !no_audio(core));
-        if no_audio(&core) {
-            return;
-        }
+        let Some(events) = run_until_opened(&mut core) else { return };
         assert!(matches!(events.last(), Some(CoreEvent::Opened { live: false })), "{:?}", core.status());
         assert!(events.iter().any(|e| matches!(e, CoreEvent::FrameSourceChanged)));
         let view = core.view();
@@ -1250,8 +1251,7 @@ mod tests {
         let scratch = Scratch::new("seek");
         let mut core = player(&scratch);
         core.command(Command::OpenFile(fixture_path()));
-        run_until(&mut core, |core, e| matches!(e, CoreEvent::Opened { .. } | CoreEvent::TuneFailed(_)) && !no_audio(core));
-        if no_audio(&core) {
+        if run_until_opened(&mut core).is_none() {
             return;
         }
         run_until(&mut core, |_, e| matches!(e, CoreEvent::FirstFrame));
