@@ -1,0 +1,56 @@
+tune: start http://127.0.0.1:40733/api/services/3273601024/stream at 521 ms after launch, 1 ms after the request
+guide: loaded 138 programs for 6 services: fetch+parse 13 ms, build 0.2 ms, at 530 ms after launch
+plugins: loaded dev.marin.hello 0.2.0 dev=true
+logos: fetched 6
+plugins: loaded dev.marin.syobocal-enricher 0.4.0 dev=true
+plugins: started dev.marin.hello
+plugins: started dev.marin.syobocal-enricher
+plugins: program Some("灯台守のマリン #7「霧の夜に」")
+plugins: commands of dev.marin.hello: ["hello.greet"]
+plugins: filters of dev.marin.hello: []
+filters: set dev.marin.hello active=[] errors=[]
+plugins: enrich "灯台守のマリン #7「霧の夜に」" work=Some("灯台守のマリン #7「霧の夜に」") episode=Some("7") tags=["hello"]
+window: always_on_top=false
+tune: http://127.0.0.1:40733/api/services/3273601024/stream opened in 660 ms
+plugins: notify dev.marin.hello Info: hello: マリンテレビ を選局しました
+frame: first shown 1236 ms after launch
+plugins: overlay dev.marin.hello title over the video
+resize: 0x0 pt scale=1 drawable=1x1 drawn=true
+resize: 0x0 pt scale=2 drawable=1x1 drawn=true
+resize: 1120x630 pt scale=2 drawable=2240x1260 drawn=true
+[mpegts @ 0x888d6c280] Packet corrupt (stream = 0, dts = 1023897).
+key: ToggleProgramInfo
+ui: panel Info
+settings: open Appearance
+settings: 284 fonts
+settings: page Plugins
+[mpegts @ 0x888d6c280] Packet corrupt (stream = 0, dts = 1023897).
+[mpegts @ 0x888d6c280] Packet corrupt (stream = 0, dts = 1023897).
+[mpegts @ 0x888d6c280] Packet corrupt (stream = 0, dts = 1023897).
+[mpegts @ 0x888d6c280] Packet corrupt (stream = 0, dts = 1023897).
+key: ToggleProgramInfo
+ui: panel Info
+[mpegts @ 0x888d6c280] Packet corrupt (stream = 0, dts = 1023897).
+[mpegts @ 0x888d6c280] Packet corrupt (stream = 0, dts = 1023897).
+--- restart with --settings filename
+guide: loaded 138 programs for 6 services: fetch+parse 3 ms, build 0.2 ms, at 270 ms after launch
+tune: start http://127.0.0.1:40733/api/services/3273601024/stream at 271 ms after launch, 0 ms after the request
+logos: fetched 6
+plugins: loaded dev.marin.hello 0.2.0 dev=true
+plugins: loaded dev.marin.syobocal-enricher 0.4.0 dev=true
+plugins: started dev.marin.hello
+plugins: started dev.marin.syobocal-enricher
+plugins: program Some("灯台守のマリン #7「霧の夜に」")
+plugins: commands of dev.marin.hello: ["hello.greet"]
+plugins: filters of dev.marin.hello: []
+filters: set dev.marin.hello active=[] errors=[]
+window: always_on_top=false
+plugins: enrich "灯台守のマリン #7「霧の夜に」" work=Some("灯台守のマリン #7「霧の夜に」") episode=Some("7") tags=["hello"]
+tune: http://127.0.0.1:40733/api/services/3273601024/stream opened in 724 ms
+plugins: notify dev.marin.hello Info: hello: マリンテレビ を選局しました
+frame: first shown 1078 ms after launch
+plugins: overlay dev.marin.hello title over the video
+settings: open FileName
+resize: 0x0 pt scale=1 drawable=1x1 drawn=true
+resize: 0x0 pt scale=2 drawable=1x1 drawn=true
+resize: 1120x630 pt scale=2 drawable=2240x1260 drawn=true

@@ -233,7 +233,7 @@ pub fn program_info(ui: Ui) -> AnyElement {
         move || open.get(),
         move || ui.panel.set(Panel::None),
         ui.hover(|h| &mut h.program_info),
-        move || dynamic(move || blocks.with(|b| b.iter().map(block).collect::<Vec<_>>())),
+        move || view().gap(px(10.)).child(dynamic(move || blocks.with(|b| b.iter().map(block).collect::<Vec<_>>()))).child(enrichment(ui)).into_element(),
     )
 }
 
@@ -306,4 +306,12 @@ fn block(b: &Block) -> AnyElement {
                 .into_element()
         }
     }
+}
+
+#[cfg(feature = "js")]
+use crate::plugins::drawer::enrichment;
+
+#[cfg(not(feature = "js"))]
+fn enrichment(_: Ui) -> Option<AnyElement> {
+    None
 }

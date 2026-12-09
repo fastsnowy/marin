@@ -201,6 +201,9 @@ pub struct Settings {
     pub pipeline: PipelineConfig,
     /// Keyboard shortcut overrides; absent commands use defaults, an empty list unbinds.
     pub keys: BTreeMap<Command, Vec<String>>,
+    /// Shortcuts the user gave TSX plugin commands, keyed `plugin-id/command-id`; absent commands
+    /// use the shortcuts the plugin registered, an empty list unbinds.
+    pub plugin_command_keys: BTreeMap<String, Vec<String>>,
     /// Keyboard shortcuts assigned to installed plugin extensions (`plugin-id/extension-id`).
     #[cfg(feature = "legacy-plugins")]
     pub plugin_keys: BTreeMap<StepRef, Vec<String>>,
@@ -346,6 +349,7 @@ impl Default for Settings {
             #[cfg(feature = "legacy-plugins")]
             pipeline: PipelineConfig::default(),
             keys: BTreeMap::new(),
+            plugin_command_keys: BTreeMap::new(),
             #[cfg(feature = "legacy-plugins")]
             plugin_keys: BTreeMap::new(),
             #[cfg(feature = "legacy-plugins")]

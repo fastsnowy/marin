@@ -45,13 +45,20 @@ impl Filters {
 
     /// Runs the filters on a frame about to be shown, leaving out those that would overrun
     /// [`BUDGET`]. With no filter on, the frame is not touched.
+    /// The plugins' JS region processors run after them, with what is left of the budget.
     pub fn play(&self, frame: &mut VideoFrame) {
-        if !self.on.load(Ordering::Acquire) {
+        let regions = crate::plugins::host().filter(|h| h.has_regions());
+        if !self.on.load(Ordering::Acquire) && regions.is_none() {
             return;
         }
         let start = Instant::now();
-        let skipped = self.playing.lock().unwrap().apply_within(&mut yuv(frame), BUDGET);
-        self.meter.lock().unwrap().add(start.elapsed(), &skipped);
+        if self.on.load(Ordering::Acquire) {
+            let skipped = self.playing.lock().unwrap().apply_within(&mut yuv(frame), BUDGET);
+            self.meter.lock().unwrap().add(start.elapsed(), &skipped);
+        }
+        if let Some(host) = regions {
+            host.process_regions(&mut yuv(frame), BUDGET.saturating_sub(start.elapsed()));
+        }
     }
 
     /// What captures run their frames through: the same filters, with no deadline, in a chain of

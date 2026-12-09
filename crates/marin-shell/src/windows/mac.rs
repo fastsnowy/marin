@@ -84,6 +84,12 @@ fn with<R>(kind: &str, f: impl FnOnce(&NSWindow) -> R) -> Option<R> {
     Some(f(&window))
 }
 
+/// The view of the window of `kind`, if one is open. Main thread only.
+#[cfg_attr(not(feature = "js"), allow(dead_code))]
+pub fn view_of(kind: &str) -> Option<Rc<AppView>> {
+    WINDOWS.with_borrow(|w| w.iter().find(|e| e.kind == kind).map(|e| e.view.clone()))
+}
+
 /// Brings the window of `kind` forward; false when none is open. Main thread only.
 pub fn raise(kind: &str) -> bool {
     with(kind, |w| w.makeKeyAndOrderFront(None)).is_some()

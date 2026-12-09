@@ -364,6 +364,152 @@ and close. `examples/shell_demo.rs` mounts hello's panel and overlay in real `Ap
 nsh 0.8.1 can't mount a TSX subtree inside a Rust root, so each view is its own `AppView` and VM,
 a sibling `NSView` (or child HWND) that the shell window places. P2c owns that layout.
 
+## In the shell (P2c)
+
+Code: `crates/marin-shell/src/plugins/` (host, store, views, drawer, conversions),
+`crates/marin-shell/src/settings/plugins.rs` (the プラグイン page). Check:
+`scripts/check-shell-plugins.sh`. Evidence: `docs/evidence/shell-p2c/`.
+
+**Where plugins live.** The old host's rule is kept: everything is under marin's state folder
+(`MARIN_STATE_DIR`, else the OS data folder), as the doc above already said for data.
+
+| Path | What |
+| --- | --- |
+| `plugins/<id>/package.nshpkg` | The signed package as installed. It is verified again on every start (`Plugin::open_package`), so a revocation or a tampered file stops it. |
+| `plugins/<id>/<sha256>/` | Where that package is unpacked. |
+| `plugins/<id>/settings.json`, `plugins/<id>/data/` | The plugin's saved settings and its own storage (`Plugin::set_data_dir`). |
+| `plugins-dev/<id>/` | Unsigned built folders, loaded only in developer mode. |
+| `plugins/host.json` | The plugins turned on, developer mode, and the roots the user trusted, each for one plugin id. |
+| `plugins/nsh-trust.json` | nsh's accepted builds (rollback protection). |
+
+A folder under `plugins/` without a `package.nshpkg` (a legacy plugin) is not loaded. A newly
+installed plugin is off until the user turns it on, as before.
+
+**Host.** `plugins::Host` is a process-wide object that the core thread, the windows and a pump
+thread share:
+
+- On start it loads every plugin and starts the enabled ones' `main` engines. A plugin that does
+  not load stays in the list with its error, so it can still be removed.
+- The core thread calls `Host::observe` after each tick. It sends `player` when anything but the
+  position changed, or the position moved by a second or more. It looks for a new programme every
+  500 ms and after a tune, an open or a reconnect. It also sends `tune` (a live tune finished) and
+  `recording` (started, stopped). With no plugin running, `observe` reads one atomic and returns.
+- A capture save sends `captureSaved`. Sinks get every saved capture with its bytes, and every
+  finished recording by path, each call on its own thread.
+- Enrichers are asked about each new programme, off the core thread, and their answers are merged:
+  the first plugin to name a field wins, and tags are joined. The merged enrichment:
+  - fills the capture metadata (`Meta`) when a capture opens;
+  - fills the file name preview on the ファイル名 page (it replaces the D4 placeholder that
+    repeated the programme name as the work);
+  - shows under the programme details as 「プラグインによる情報」.
+- Chapter providers are asked when a file or recording opens. The first non-empty answer goes on
+  the timeline (`Command::SetChapters`).
+- A plugin that starts its enricher or chapter provider after the programme or file arrived is
+  asked again as soon as the pump sees the new provider.
+- The pump drains `take_outgoing()` every 50 ms:
+  - `Notify` goes to the player's notice (`Command::Notify`), so plugin notices use the same
+    corner pill and the same 6 s timeout as marin's own.
+  - `Filters` goes to `CoreHandle::set_filters`. The specs left out (an unknown name, refused
+    params) are shown on the plugin's card as 「使えないフィルタ」.
+  - `Commands` rebinds the keymap.
+- **JS regions.** `Filters::play` (P2b) runs the native filters, then each running plugin's
+  region processor with what is left of the 8.3 ms budget (`Host::process_regions`). A plugin that
+  does not answer in time leaves its region unchanged for that frame.
+- Disabling a plugin drops its engine, turns its filters off and closes its views. Removing it
+  also deletes its folder, its data and the roots trusted for it.
+
+**Keymap.** `BindingTarget::PluginCommand { plugin, command }` (in builds without the legacy host)
+and `PluginBinding` in `marin-player-core::keymap`:
+
+- The user's shortcuts are stored in `Settings::plugin_command_keys` under `plugin-id/command-id`.
+  Until then, the shortcuts the plugin registered apply.
+- `plugin_command_conflicts` reports clashes with the player's own shortcuts and between plugins.
+- The player window binds the enabled plugins' commands in its `Player && !Search` context, next
+  to its own (`plugins::drawer::bind`).
+- The プラグイン page lists each command with its keys. Rebinding them in the ホットキー page is
+  not built yet (Deferred).
+
+**Panel drawer.** The bottom bar shows a puzzle button while an enabled plugin has a panel. It
+opens a drawer at the right, the same size and place as the programme details drawer. Its frame
+is a Rust component: one tab per panel, reload (runs the bundle again from disk, which is what
+`marin-plugin dev` copies), and close. Its body is the panel's own `AppView` (`Plugin::open_view`):
+
+- One panel runs at a time. Switching tabs closes the old view (VM, token, commands) and opens the
+  new one.
+- macOS: the view's `NSView` is a subview of the player's view, over the drawer's body, and follows
+  window resizes with autoresizing.
+- Windows: a child window of the player's, placed again on `WM_SIZE`.
+- The view gets marin's theme as shadcn `cssVars`, so `bg-background`, `text-foreground` and
+  `bg-primary` match the player's panels.
+
+**Overlays.** Each enabled plugin's overlays are mounted over the whole video as soon as the plugin
+runs. They close when it is disabled, removed or replaced. An overlay is above the player's own
+view, so it draws over the player's bars and drawers too. Plugins keep their overlay content away
+from the top bar and the right edge (hello's sits at the top right, under the title bar).
+
+- macOS: the overlay's `AppView` is transparent and sits in a holder `NSView` whose `hitTest:`
+  returns nil, above the player's view and below an open panel. nsh's root view takes every mouse
+  event inside it, so without the holder an overlay would block the player's chrome. So overlays
+  show but get no input on macOS. hello's overlay has no controls, and the `pointerEvents:
+  "box-none"` contract is kept for a later nsh that hit-tests through.
+- **Windows (how it composes; checked only on Windows CI and by the user).**
+  - nsh 0.8.1 composes transparency only for top-level windows (`AppOptions::transparent`:
+    "top-level windows only"). The video is not a separate window either: `marin-video` draws
+    with Direct2D inside the player's own nsh surface. So a transparent child `HWND` over the
+    video would draw opaque.
+  - Instead the overlay is a top-level, frameless, transparent nsh window (DirectComposition,
+    premultiplied alpha). The player's window owns it (`GWLP_HWNDPARENT`), so it stays above the
+    player and minimizes with it, and it has `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE |
+    WS_EX_TOOLWINDOW`: clicks go through to the player, it never takes focus, and it has no
+    taskbar button.
+  - It covers the player's client area. It is moved on the owner's `WM_MOVE` and `WM_SIZE`
+    (`windows/win.rs` calls `plugins::follow`).
+  - The desktop compositor (DWM) blends it over the player's surface. Whether its alpha blends
+    over the D2D video without flicker has not been checked: `cargo check` cannot run here, and
+    only CI compiles the code path. Also, `nsh-platform-windows` 0.8.1 does not yet pass
+    `nsh_engine::with_inline_root` in `AppView::load` (unlike `nsh-platform-macos` 0.8.1), so
+    `mount(...)` in an embedded view opens an implicit `"main"` window on Windows until the next
+    nsh release.
+
+**プラグイン page.**
+
+- **List.** Each installed plugin, with:
+  - its switch and version;
+  - 未署名 for a developer folder, 実行中 while its engine runs;
+  - its capabilities in words (「なし（自分のデータフォルダのみ）」 for `{}`);
+  - its views, commands with shortcuts, and active filters;
+  - its last error;
+  - 削除, which takes a second press to confirm.
+- **Settings form.** Rendered from the schema:
+  - `string`: a text field (`multiline`: a text area);
+  - `secret`: a masked field;
+  - `number` and `integer`: a field parsed on Enter;
+  - `boolean`: a switch;
+  - `select`: segmented buttons;
+  - `file`: a field and 参照..., which offers the field's `extensions`.
+
+  Each change goes through `Plugin::set_settings`, so a value the schema refuses shows its error
+  under the form and is not saved.
+- **Install.**
+  - パッケージを追加... picks a `.nshpkg`. A package signed under a root nobody trusts yet opens
+    the trust prompt the Packaging section specifies: the plugin's name, version and id, the root
+    key's fingerprint (nsh's key id), and its capabilities, with 信頼してインストール and
+    キャンセル.
+  - The root comes from next to the package, in `<name>.root.pub` or `root.pub` (base64, as
+    `nsh keygen` and `marin-plugin keygen` print it). Accepting stores the root scoped to that
+    plugin id. A package from a root trusted for another id is refused.
+  - `MARIN_ROOTS` (marin's compiled-in roots) is empty until F1 creates the release key, so for
+    now every package goes through the prompt.
+  - フォルダを追加... picks a built folder and copies it to `plugins-dev/<id>/` (developer mode
+    only).
+  - `marin-shell --install-plugin <dir | file.nshpkg>` does the same from the command line. A
+    package opens the プラグイン page with its prompt.
+- **Developer mode.** A switch. Turning it on or off loads or unloads the developer folders.
+
+**Frame filters (P2b).** P2b landed before this phase ended, so the page shows each plugin's active
+filters (「フィルタ」) and the ones the video path refused. `plugins-next/delogo` is driven by the
+check script: its `.lgd` set in the form turns delogo on in the video path.
+
 ## Limits
 
 `marin_plugins::default_limits()`, applied to every VM unless the host overrides
@@ -486,10 +632,11 @@ JS; whole frames don't, so the API offers them only through native filters.
 
 | Item | Owner |
 | --- | --- |
-| Shell layout of the panel drawer and overlay views; settings page rendering the schema; install and trust dialogs; developer-mode toggle; non-legacy keymap `BindingTarget` for plugin commands | P2c |
-| Windows: a transparent overlay `AppView` (child HWND) composited over the D3D video child. Unverified, because Windows can't be built locally. | P2c, checked on Windows CI and hardware in G1 |
-| Secrets (`secret` fields) in the OS keychain instead of `settings.json` | P2c |
-| Calling `process_region` from the shell's video thread with the rest of the frame budget. It needs plugins hosted in the shell, which P2b doesn't do; `Filters::play` is where it goes. | P2c |
+| Windows plugin views and overlay (an owned, transparent top-level nsh window over the player, see In the shell). Compiles in CI only; blending over the D2D video is unchecked, and `nsh-platform-windows` 0.8.1 lacks `with_inline_root` on `AppView::load`. | Windows CI, then hardware in G1 / next nsh |
+| Secrets (`secret` fields) in the OS keychain instead of `settings.json`. The form masks them; they are still saved in plain text. | Open. Keychain access needs a crate and a Windows Credential Manager path. |
+| Overlay input on macOS. nsh's root view takes every click, so overlays are display-only. | Open, with the next nsh |
+| Rebinding plugin commands on the ホットキー page. The storage and the conflict check exist (`keymap::plugin_command_conflicts`). | Open |
+| marin's offline root key compiled into `MARIN_ROOTS`, so certified packages install without a prompt | F1 |
 | `marin-plugin` CLI, the four ports (syobocal's missing-`Title` bug included), sdk-next becoming the npm SDK | P2d |
 | Hot reload through nsh's dev server (`AppSource::DevServer`). `marin-plugin dev` uses build-and-copy until then. | P2d |
 | Bytecode in packages (`Contents::bytecode`); packages ship source until then | P2d |

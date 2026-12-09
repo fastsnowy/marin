@@ -82,7 +82,6 @@ pub const TEMPLATE_CHIPS: &[(&str, &str)] = &[
     ("/", "フォルダ"),
 ];
 pub const BOTH_SERVERS_NOTE: &str = "両方接続中: 録画予約は EPGStation、録画一覧とチャプター取得は KonomiTV を優先します（ライブラリで切替可能）。";
-pub const PLUGINS_MOVING: &str = "プラグインは新しい仕組みに移行中です";
 
 pub fn caption_mode_label(mode: CaptureCaptionMode) -> &'static str {
     CAPTION_MODE_CHOICES.iter().find(|(m, _)| *m == mode).map_or("なし", |(_, label)| label)

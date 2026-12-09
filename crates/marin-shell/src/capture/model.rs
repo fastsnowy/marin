@@ -172,6 +172,11 @@ impl Job {
             .map_err(|e| e.to_string())?;
         for file in &saved {
             println!("capture: saved path={} pts={}", file.path.display(), frame.pts.ticks());
+            #[cfg(feature = "js")]
+            if let Some(plugins) = crate::plugins::host() {
+                let mime = if matches!(s.format, marin_player_core::state::Format::Jpeg) { "image/jpeg" } else { "image/png" };
+                plugins.capture_saved(&file.path, mime, (file.image.width, file.image.height), std::fs::read(&file.path).ok());
+            }
         }
         if s.copy_on_save
             && let Some(last) = saved.last()

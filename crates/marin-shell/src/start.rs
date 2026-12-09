@@ -26,6 +26,10 @@ pub struct Args {
     pub settings: Option<String>,
     /// Native filters to turn on, as `FilterSpec[]` JSON (`--filters delogo.json`).
     pub filters: Option<PathBuf>,
+    /// A built plugin folder to install as an unsigned plugin on start (developer mode), or a
+    /// signed package for the プラグイン page to install.
+    #[cfg_attr(not(feature = "js"), allow(dead_code))]
+    pub install_plugin: Option<PathBuf>,
 }
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
@@ -41,6 +45,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--kit" => out.mode = Mode::Kit,
             "--settings" => out.settings = Some(value()?),
             "--filters" => out.filters = Some(value()?.into()),
+            "--install-plugin" => out.install_plugin = Some(value()?.into()),
             "--bars" => out.mode = Mode::Bars(value()?),
             #[cfg(feature = "legacy-plugins")]
             "--plugins" => out.mode = Mode::Plugins(value()?),

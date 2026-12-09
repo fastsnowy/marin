@@ -317,7 +317,12 @@ fn run(mut core: PlayerCore<YuvFrame>, rx: mpsc::Receiver<Msg>, this: &CoreHandl
             continue;
         }
         next = (next + TICK).max(now);
-        for event in core.tick(now) {
+        let events = core.tick(now);
+        #[cfg(feature = "js")]
+        if let Some(plugins) = crate::plugins::host() {
+            plugins.observe(&core, &events);
+        }
+        for event in events {
             match event {
                 CoreEvent::FrameSourceChanged => shared.feed.set_source(core.frame_source()),
                 CoreEvent::ServiceChanged(_) => band = None,
@@ -325,7 +330,14 @@ fn run(mut core: PlayerCore<YuvFrame>, rx: mpsc::Receiver<Msg>, this: &CoreHandl
                     band = None;
                     logos.refetch(&core);
                 }
-                CoreEvent::CaptureReady(ready) => crate::capture::open(this, *ready),
+                #[cfg_attr(not(feature = "js"), allow(unused_mut))]
+                CoreEvent::CaptureReady(mut ready) => {
+                    #[cfg(feature = "js")]
+                    if let Some(plugins) = crate::plugins::host() {
+                        plugins.fill_meta(&mut ready.meta);
+                    }
+                    crate::capture::open(this, *ready)
+                }
                 CoreEvent::RecordingStarted { path } => println!("record: started {}", path.display()),
                 CoreEvent::RecordingFinished { path, duration_ms } => println!("record: finished {} {duration_ms} ms", path.display()),
                 _ => {}

@@ -23,7 +23,7 @@ use nsh_platform_windows::windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IsChild, LoadCursorW, MINMAXINFO, MSG, MoveWindow,
     PostQuitMessage, PostThreadMessageW, RegisterClassW, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_APP,
-    WINDOW_STYLE, WM_DESTROY, WM_DPICHANGED, WM_GETMINMAXINFO, WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    WINDOW_STYLE, WM_DESTROY, WM_DPICHANGED, WM_GETMINMAXINFO, WM_MOVE, WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
     WindowFromPoint,
 };
 use nsh_platform_windows::windows::core::{HSTRING, PCWSTR, w};
@@ -141,6 +141,18 @@ pub fn open(screen: impl Screen + 'static) {
 
 fn window_of(kind: &str) -> Option<HWND> {
     WINDOWS.with_borrow(|w| w.iter().find(|e| e.kind == kind).map(|e| e.window))
+}
+
+/// The view of the window of `kind`, if one is open. UI thread only.
+#[cfg_attr(not(feature = "js"), allow(dead_code))]
+pub fn view_of(kind: &str) -> Option<Rc<AppView>> {
+    WINDOWS.with_borrow(|w| w.iter().find(|e| e.kind == kind).map(|e| e.view.clone()))
+}
+
+/// The window of `kind`, if one is open. UI thread only.
+#[cfg_attr(not(feature = "js"), allow(dead_code))]
+pub fn hwnd_of(kind: &str) -> Option<HWND> {
+    window_of(kind)
 }
 
 /// Brings the window of `kind` forward; false when none is open. Main thread only.
@@ -296,6 +308,13 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
     match msg {
         WM_SIZE => {
             fill(window);
+            #[cfg(feature = "js")]
+            crate::plugins::follow();
+            LRESULT(0)
+        }
+        WM_MOVE => {
+            #[cfg(feature = "js")]
+            crate::plugins::follow();
             LRESULT(0)
         }
         WM_DESTROY => {

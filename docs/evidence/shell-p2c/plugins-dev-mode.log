@@ -1,0 +1,9 @@
+open: file fixtures/sample.ts
+window: always_on_top=false
+tune: fixtures/sample.ts opened in 154 ms
+frame: first shown 277 ms after launch
+settings: open Plugins
+resize: 0x0 pt scale=1 drawable=1x1 drawn=true
+resize: 0x0 pt scale=2 drawable=1x1 drawn=true
+resize: 1120x630 pt scale=2 drawable=2240x1260 drawn=true
+plugins: dev mode on

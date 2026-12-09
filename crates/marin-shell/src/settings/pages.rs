@@ -469,14 +469,15 @@ fn jpeg_quality(s: State) -> View {
 fn preview_meta(s: State) -> Meta {
     let (service, program, time) = s.view.with(|v| v.meta.clone());
     if program.is_some() || service.is_some() {
-        return Meta {
-            work: program.clone(),
-            episode: Some("1".into()),
-            program,
-            service,
-            broadcast_time: time.or_else(|| Some(Timestamp::now())),
-            ..Meta::default()
-        };
+        let mut meta = Meta { program: program.clone(), service, broadcast_time: time.or_else(|| Some(Timestamp::now())), ..Meta::default() };
+        #[cfg(feature = "js")]
+        if let Some(enrichment) = s.plugins.listing.with(|l| l.enrichment.clone()) {
+            crate::plugins::convert::fill_meta(&mut meta, &enrichment);
+            return meta;
+        }
+        meta.work = program;
+        meta.episode = Some("1".into());
+        return meta;
     }
     Meta {
         work: Some("灯台守のマリン".into()),
@@ -561,18 +562,5 @@ pub fn file_name(s: State) -> AnyElement {
             Some(note("クリックするとテンプレートの末尾に追加します").into_element()),
             view().flex_row().flex_wrap().gap(px(6.)).child(chips.collect::<Vec<_>>()),
         ))
-        .into_element()
-}
-
-// --- プラグイン --------------------------------------------------------------
-
-pub fn plugins() -> AnyElement {
-    page()
-        .pt(px(16.))
-        .flex_row()
-        .items_center()
-        .gap(px(8.))
-        .child(icon(Icon::Plugin, 15., TEXT_2))
-        .child(text(model::PLUGINS_MOVING).text_size(px(BODY)).text_color(c(TEXT_2)))
         .into_element()
 }
