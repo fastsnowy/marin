@@ -29,6 +29,10 @@ required-features = ["tooling"]
 [[example]]
 name = "shell_demo"
 
+[[example]]
+name = "vm_memory"
+required-features = ["tooling"]
+
 [dependencies]
 log = "0.4"
 nsh-base = { version = "=0.8.1", default-features = false }

@@ -2,33 +2,52 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use nsh_core::JsonValue;
-use nsh_core::element::{CallCx, Callback, JsObject, Stop, engine_context, module};
+use nsh_core::element::{CallCx, Callback, Stop, engine_context, module};
 
-use crate::bridge::{Bridge, OutgoingKind, ToPlugin};
+use crate::api::{
+    Chapter, CommandSpec, Enrichment, FilterSpec, MaybeAsync, MediaInfo, NotifyLevel, PlayerState, Program, Region,
+    SettingValues, Settles, SinkFile,
+};
+use crate::bridge::{Bridge, Outgoing, ToPlugin};
 
 /// The engine's link to its plugin, given in its `EngineContext`.
 #[derive(Clone)]
 pub struct Bound(pub Arc<Bridge>);
 
-static PENDING: Mutex<Option<HashMap<String, Arc<Bridge>>>> = Mutex::new(None);
+static VIEWS: Mutex<Option<HashMap<String, Arc<Bridge>>>> = Mutex::new(None);
 
-/// Lets a view's engine bind itself to `bridge` with `token` (`Marin.attach`).
+/// Lets a view's engine bind itself to `bridge` with `token` (`Marin.attach`) until withdrawn.
 pub(crate) fn offer(token: String, bridge: Arc<Bridge>) {
-    PENDING.lock().unwrap().get_or_insert_with(HashMap::new).insert(token, bridge);
+    VIEWS.lock().unwrap().get_or_insert_with(HashMap::new).insert(token, bridge);
 }
 
-type FrameProcessor = Callback<(Vec<u8>, f64, f64), Vec<u8>>;
+pub(crate) fn withdraw(token: &str) {
+    if let Some(map) = VIEWS.lock().unwrap().as_mut() {
+        map.remove(token);
+    }
+}
+
+/// The most pixels a JS region processor gets per frame.
+pub const MAX_REGION_PIXELS: u32 = 512 * 512;
+/// The longest notification text, in characters.
+pub const MAX_NOTIFY_CHARS: usize = 512;
+
+type RegionProcessor = Callback<(Vec<u8>, u32, u32), Vec<u8>>;
 
 #[derive(Default)]
 struct Local {
     bridge: Option<Arc<Bridge>>,
     listeners: Vec<(u64, String, Callback<JsonValue>)>,
     next: u64,
-    enricher: Option<Callback<JsonValue, JsonValue>>,
-    processor: Option<FrameProcessor>,
+    commands: HashMap<String, Callback>,
+    enricher: Option<Callback<Program, MaybeAsync<Option<Enrichment>>>>,
+    chapters: Option<Callback<MediaInfo, MaybeAsync<Vec<Chapter>>>>,
+    sink: Option<Callback<SinkFile, Settles>>,
+    region: Option<RegionProcessor>,
     pumping: bool,
 }
 
@@ -45,9 +64,14 @@ fn start_pump(cx: &CallCx<'_>) {
     if LOCAL.with(|l| std::mem::replace(&mut l.borrow_mut().pumping, true)) {
         return;
     }
-    let Some(mut rx) = bridge.take_inbox() else { return };
+    let generation = bridge.generation.load(Ordering::SeqCst);
     cx.start(async move {
-        while let Some(message) = rx.recv().await {
+        loop {
+            let message = bridge.inbox.next().await;
+            if bridge.generation.load(Ordering::SeqCst) != generation {
+                bridge.inbox.unshift(message);
+                return;
+            }
             deliver(message).await;
         }
     });
@@ -55,62 +79,123 @@ fn start_pump(cx: &CallCx<'_>) {
 
 async fn deliver(message: ToPlugin) {
     match message {
-        ToPlugin::Event { name, data } => {
+        ToPlugin::Event(event) => {
+            let name = event.name();
             let listeners: Vec<_> = LOCAL.with(|l| {
-                l.borrow().listeners.iter().filter(|(_, n, _)| *n == name).map(|(_, _, c)| c.clone()).collect()
+                l.borrow().listeners.iter().filter(|(_, n, _)| n == name).map(|(_, _, c)| c.clone()).collect()
             });
+            let data = event.data();
             for listener in listeners {
                 if let Err(e) = listener.call_async(data.clone()).await {
                     log::warn!("listener of {name}: {e}");
                 }
             }
         }
+        ToPlugin::Command { id } => {
+            if let Some(run) = LOCAL.with(|l| l.borrow().commands.get(&id).cloned())
+                && let Err(e) = run.call_async(()).await
+            {
+                log::warn!("command {id}: {e}");
+            }
+        }
         ToPlugin::Enrich { program, reply } => {
-            let enricher = LOCAL.with(|l| l.borrow().enricher.clone());
-            let result = match enricher {
-                Some(enricher) => enricher.call_async(program).await,
+            let result = match LOCAL.with(|l| l.borrow().enricher.clone()) {
+                Some(f) => f.call_async(program).await.map(|r| r.0),
                 None => Err("no enricher".into()),
             };
             let _ = reply.send(result);
         }
-        ToPlugin::Frame { data, width, height, reply } => {
-            let processor = LOCAL.with(|l| l.borrow().processor.clone());
-            let result = match processor {
-                Some(processor) => processor.call_async((data, width as f64, height as f64)).await,
-                None => Err("no frame processor".into()),
+        ToPlugin::Chapters { media, reply } => {
+            let result = match LOCAL.with(|l| l.borrow().chapters.clone()) {
+                Some(f) => f.call_async(media).await.map(|r| r.0),
+                None => Err("no chapter provider".into()),
+            };
+            let _ = reply.send(result);
+        }
+        ToPlugin::Sink { file, reply } => {
+            let result = match LOCAL.with(|l| l.borrow().sink.clone()) {
+                Some(f) => f.call_async(file).await.map(|_| ()),
+                None => Err("no sink".into()),
+            };
+            let _ = reply.send(result);
+        }
+        ToPlugin::Region { data, width, height, reply } => {
+            let result = match LOCAL.with(|l| l.borrow().region.clone()) {
+                Some(f) => f.call_async((data, width, height)).await,
+                None => Err("no region processor".into()),
             };
             let _ = reply.send(result);
         }
     }
 }
 
-/// What the player shows now.
-#[derive(Debug, Clone, Default, PartialEq, JsObject, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PlayerState {
-    /// The service (channel) name, empty when nothing is tuned.
-    pub service: String,
-    /// The title of the programme on air.
-    pub title: String,
-    /// Whether playback is paused.
-    pub paused: bool,
-    /// The playback position in milliseconds.
-    pub position_ms: f64,
-    /// Whether a recording is running.
-    pub recording: bool,
+fn valid_command_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// The player: its state, notifications, commands and events.
+/// Whether `shortcut` is `[modifier-]*key` in marin's keymap syntax.
+fn valid_shortcut(shortcut: &str) -> bool {
+    const MODIFIERS: [&str; 8] = ["ctrl", "alt", "shift", "fn", "secondary", "cmd", "super", "win"];
+    let parts: Vec<_> = shortcut.split('-').collect();
+    let (key, modifiers) = match parts.as_slice() {
+        [.., "", ""] if shortcut.ends_with("--") => ("-", &parts[..parts.len() - 2]),
+        [modifiers @ .., key] => (*key, modifiers),
+        [] => return false,
+    };
+    !key.is_empty() && modifiers.iter().all(|m| MODIFIERS.contains(&m.to_ascii_lowercase().as_str()))
+}
+
+mod lit {
+    //! String literal types for the overloads of `Marin.on`.
+    use nsh_core::element::{JsHost, JsIn, JsOwned, JsValue, PropError, TsTypes};
+
+    macro_rules! literals {
+        ($($ty:ident = $lit:literal),* $(,)?) => {$(
+            pub struct $ty;
+            impl JsValue for $ty {
+                fn ts_type(_types: &mut TsTypes) -> String {
+                    format!("{:?}", $lit)
+                }
+                fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+                    match String::from_js(value)?.as_str() {
+                        $lit => Ok($ty),
+                        other => Err(PropError(format!("expected {:?}, got {other:?}", $lit))),
+                    }
+                }
+                fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+                    $lit.to_owned().to_js(host)
+                }
+            }
+        )*};
+    }
+
+    literals!(
+        Player = "player",
+        Program = "program",
+        Recording = "recording",
+        CaptureSaved = "captureSaved",
+        Tune = "tune",
+        Settings = "settings",
+    );
+}
+
+/// The player: its state, settings, notifications, commands, events and extension points.
 #[module]
 pub struct Marin;
 
 #[module]
 impl Marin {
-    /// Binds this view to its plugin with the token the host passed in `host.params.marin`.
+    /// Binds this view to its plugin with the token the host passed in `host.params.marin`. Call it
+    /// first, before anything else of `Marin`.
     pub fn attach(token: String) -> bool {
-        let found = PENDING.lock().unwrap().as_mut().and_then(|m| m.remove(&token));
+        let found = VIEWS.lock().unwrap().as_ref().and_then(|m| m.get(&token).cloned());
+        if let Some(bridge) = &found {
+            bridge.generation.fetch_add(1, Ordering::SeqCst);
+            bridge.reset();
+        }
         let ok = found.is_some();
-        LOCAL.with(|l| l.borrow_mut().bridge = found);
+        LOCAL.with(|l| *l.borrow_mut() = Local { bridge: found, ..Local::default() });
         ok
     }
 
@@ -125,49 +210,145 @@ impl Marin {
     }
 
     /// The programme on air, as the guide has it; `null` when none is known.
-    pub fn program() -> Option<JsonValue> {
+    pub fn program() -> Option<Program> {
         bridge().and_then(|b| b.shared.program.lock().unwrap().clone())
     }
 
-    /// Shows `text` over the player; `level` is `"info"`, `"warn"` or `"error"`.
-    pub fn notify(text: String, level: Option<String>) {
+    /// The plugin's settings: what the user saved, over the manifest's defaults. The `settings`
+    /// event brings new ones.
+    pub fn settings() -> SettingValues {
+        SettingValues(bridge().map(|b| b.shared.settings.lock().unwrap().clone()).unwrap_or_default())
+    }
+
+    /// Shows `text` over the player (cut at 512 characters).
+    pub fn notify(text: String, level: Option<NotifyLevel>) {
         if let Some(b) = bridge() {
-            b.send_out(OutgoingKind::Notify { text, level: level.unwrap_or_else(|| "info".into()) });
+            let text: String = text.chars().take(MAX_NOTIFY_CHARS).collect();
+            b.send_out(|plugin| Outgoing::Notify { plugin, text, level: level.unwrap_or_default() });
         }
     }
 
-    /// Adds a command the user can run from the palette or a shortcut; running it emits `command`
-    /// with `{ id }`.
-    pub fn register_command(id: String, label: String) {
-        if let Some(b) = bridge() {
-            b.send_out(OutgoingKind::Command { id, label });
+    /// Adds a command to the palette and the keymap, with its default shortcuts; `run` runs when
+    /// the user picks it or presses one. Registering an id again replaces it.
+    pub fn register_command(spec: CommandSpec, run: Callback, cx: CallCx<'_>) -> Result<(), String> {
+        if !valid_command_id(&spec.id) {
+            return Err(format!("command id `{}` is not 1-64 of a-z 0-9 . _ -", spec.id));
         }
+        if let Some(bad) = spec.shortcuts.iter().find(|s| !valid_shortcut(s)) {
+            return Err(format!("shortcut `{bad}` is not [modifier-]*key"));
+        }
+        let Some(b) = bridge() else { return Err("not attached to a plugin".into()) };
+        LOCAL.with(|l| l.borrow_mut().commands.insert(spec.id.clone(), run));
+        {
+            let mut commands = b.commands.lock().unwrap();
+            commands.retain(|c| c.id != spec.id);
+            commands.push(spec);
+        }
+        b.send_out(|plugin| Outgoing::Commands { plugin });
+        start_pump(&cx);
+        Ok(())
     }
 
-    /// Calls `listener` with every `event` the player emits (`player`, `tune`, `command`,
-    /// `recording`); returns a function that stops it.
-    pub fn on(event: String, #[args(data)] listener: Callback<JsonValue>, cx: CallCx<'_>) -> Stop {
+    /// Calls `listener` with every event of that name the player emits; returns a function that
+    /// stops it.
+    #[overload(fn(event: lit::Player, #[args(state)] listener: Callback<PlayerState>) -> Stop)]
+    #[overload(fn(event: lit::Program, #[args(program)] listener: Callback<Option<Program>>) -> Stop)]
+    #[overload(fn(event: lit::Recording, #[args(recording)] listener: Callback<crate::api::Recording>) -> Stop)]
+    #[overload(fn(event: lit::CaptureSaved, #[args(capture)] listener: Callback<crate::api::CaptureSaved>) -> Stop)]
+    #[overload(fn(event: lit::Tune, #[args(tune)] listener: Callback<crate::api::Tune>) -> Stop)]
+    #[overload(fn(event: lit::Settings, #[args(settings)] listener: Callback<SettingValues>) -> Stop)]
+    pub fn on(event: String, listener: Callback<JsonValue>, cx: CallCx<'_>) -> Stop {
+        let bound = bridge();
+        if let Some(b) = &bound {
+            *b.listening.lock().unwrap().entry(event.clone()).or_default() += 1;
+        }
         let id = LOCAL.with(|l| {
             let mut l = l.borrow_mut();
             l.next += 1;
             let id = l.next;
-            l.listeners.push((id, event, listener));
+            l.listeners.push((id, event.clone(), listener));
             id
         });
         start_pump(&cx);
-        Stop::new(move || LOCAL.with(|l| l.borrow_mut().listeners.retain(|(i, _, _)| *i != id)))
+        Stop::new(move || {
+            let removed = LOCAL.with(|l| {
+                let mut l = l.borrow_mut();
+                let before = l.listeners.len();
+                l.listeners.retain(|(i, _, _)| *i != id);
+                before != l.listeners.len()
+            });
+            if removed && let Some(b) = bound {
+                b.unlisten(&event);
+            }
+        })
     }
 
-    /// Makes `enrich` the plugin's enricher: given a programme, it returns metadata to merge.
-    pub fn provide_enricher(#[args(program)] enrich: Callback<JsonValue, JsonValue>, cx: CallCx<'_>) {
+    /// Makes `enrich` the plugin's enricher: given a programme, it returns metadata to merge, or
+    /// `null` when it knows nothing.
+    pub fn provide_enricher(#[args(program)] enrich: Callback<Program, MaybeAsync<Option<Enrichment>>>, cx: CallCx<'_>) {
         LOCAL.with(|l| l.borrow_mut().enricher = Some(enrich));
+        provided(|p| p.enricher = true);
         start_pump(&cx);
     }
 
-    /// Makes `process` the plugin's frame processor: given a yuv420p frame (the Y, U and V planes in
-    /// turn), its width and height, it returns the frame to show.
-    pub fn provide_frame_processor(#[args(frame, width, height)] process: FrameProcessor, cx: CallCx<'_>) {
-        LOCAL.with(|l| l.borrow_mut().processor = Some(process));
+    /// Makes `provide` the plugin's chapter provider: given a file, it returns chapters for the
+    /// player's timeline.
+    pub fn provide_chapters(#[args(media)] provide: Callback<MediaInfo, MaybeAsync<Vec<Chapter>>>, cx: CallCx<'_>) {
+        LOCAL.with(|l| l.borrow_mut().chapters = Some(provide));
+        provided(|p| p.chapters = true);
         start_pump(&cx);
+    }
+
+    /// Makes `send` the plugin's sink: it gets each capture or recording the user sends to it.
+    pub fn provide_sink(#[args(file)] send: Callback<SinkFile, Settles>, cx: CallCx<'_>) {
+        LOCAL.with(|l| l.borrow_mut().sink = Some(send));
+        provided(|p| p.sink = true);
+        start_pump(&cx);
+    }
+
+    /// Makes `process` the processor of `region` of each frame (at most 512×512 pixels): it gets
+    /// the region as yuv420p (the Y, U and V planes in turn), its width and height, and returns
+    /// the bytes to show. Whole-frame work belongs in a native filter (`setFilters`).
+    pub fn provide_region_processor(
+        region: Region,
+        #[args(frame, width, height)] process: RegionProcessor,
+        cx: CallCx<'_>,
+    ) -> Result<(), String> {
+        if region.width == 0 || region.height == 0 || region.width.saturating_mul(region.height) > MAX_REGION_PIXELS {
+            return Err(format!("a region is 1 to {MAX_REGION_PIXELS} pixels"));
+        }
+        LOCAL.with(|l| l.borrow_mut().region = Some(process));
+        provided(|p| p.region = Some(region));
+        start_pump(&cx);
+        Ok(())
+    }
+
+    /// Replaces the plugin's native filters with `filters`, applied in order to every frame; `[]`
+    /// turns them off.
+    pub fn set_filters(filters: Vec<FilterSpec>) {
+        if let Some(b) = bridge() {
+            b.send_out(|plugin| Outgoing::Filters { plugin, filters });
+        }
+    }
+}
+
+fn provided(set: impl FnOnce(&mut crate::bridge::Provides)) {
+    if let Some(b) = bridge() {
+        set(&mut b.provides.lock().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcuts_follow_the_keymap_syntax() {
+        for ok in ["h", "secondary-shift-h", "ctrl--", "alt-f4", "cmd-k"] {
+            assert!(valid_shortcut(ok), "{ok}");
+        }
+        for bad in ["", "mod-k", "ctrl-", "shift-ctrl-"] {
+            assert!(!valid_shortcut(bad), "{bad}");
+        }
     }
 }

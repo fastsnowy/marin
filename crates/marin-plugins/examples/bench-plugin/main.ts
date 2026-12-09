@@ -1,28 +1,17 @@
 import { Marin } from "@marin/host";
 
-let mode = "copy";
-Marin.on("mode", (m) => (mode = String(m)));
+// A delogo-like blend over a 320x120 logo box at the top right of a 1440x1080 frame: the region
+// is the box plus one column on each side, and each pixel is mixed from those two edge columns.
+const box = { x: 1440 - 362, y: 40, width: 322, height: 120 };
 
-// A delogo-like blend: a 320x120 logo box at the top right of the luma plane, each pixel mixed
-// with the mean of the box's left and right edges.
-function delogo(y: Uint8Array, w: number) {
-  const x0 = w - 360, y0 = 40, bw = 320, bh = 120;
-  for (let j = y0; j < y0 + bh; j++) {
-    const row = j * w;
-    const l = y[row + x0 - 1], r = y[row + x0 + bw];
-    for (let i = 0; i < bw; i++) {
-      const t = i / bw;
-      y[row + x0 + i] = (l * (1 - t) + r * t) | 0;
+Marin.provideRegionProcessor(box, (frame, width, height) => {
+  for (let j = 0; j < height; j++) {
+    const row = j * width;
+    const l = frame[row], r = frame[row + width - 1];
+    for (let i = 1; i < width - 1; i++) {
+      const t = i / (width - 1);
+      frame[row + i] = (l * (1 - t) + r * t) | 0;
     }
-  }
-}
-
-Marin.provideFrameProcessor((frame, width, height) => {
-  if (mode === "invert") {
-    const n = width * height;
-    for (let i = 0; i < n; i++) frame[i] = 255 - frame[i];
-  } else if (mode === "delogo") {
-    delogo(frame, width);
   }
   return frame;
 });
