@@ -26,6 +26,8 @@ mod bars;
 #[cfg(any(target_os = "macos", windows))]
 mod core;
 #[cfg(any(target_os = "macos", windows))]
+mod guide;
+#[cfg(any(target_os = "macos", windows))]
 mod icons;
 #[cfg(any(target_os = "macos", windows))]
 mod keys;

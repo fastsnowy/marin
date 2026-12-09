@@ -42,6 +42,7 @@ icons! {
     ChevronsLeft => "chevrons-left",
     ChevronsRight => "chevrons-right",
     Storage => "hard-drive",
+    Search => "search",
 }
 
 /// `icon` at `size` points in `color`.

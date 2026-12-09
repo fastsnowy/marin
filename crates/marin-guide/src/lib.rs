@@ -19,6 +19,7 @@ pub use filter::{Band, Filter, Genre, GenreSet, Preset};
 /// Unix time in milliseconds, as Mirakurun sends it.
 pub type Millis = i64;
 
+#[derive(Clone)]
 pub struct Guide {
     services: Vec<Service>,
     /// One list per service, same order as `services`: sorted by start, never overlapping.
