@@ -1,0 +1,23 @@
+setup: open
+setup: connected http://127.0.0.1:40712
+tune: start http://127.0.0.1:40712/api/services/3273601024/stream at 2798 ms after launch, 0 ms after the request
+startup: response_headers 0 ms 
+guide: loaded 138 programs for 6 services: fetch+parse 1 ms, build 0.1 ms, at 2800 ms after launch
+startup: first_bytes 1 ms len=8186
+startup: opened 3 ms bytes=8186
+window: always_on_top=false
+resize: 0x0 pt scale=1 drawable=1x1 drawn=false
+resize: 0x0 pt scale=2 drawable=1x1 drawn=false
+resize: 1120x630 pt scale=2 drawable=2240x1260 drawn=false
+tune: http://127.0.0.1:40712/api/services/3273601024/stream opened in 88 ms
+startup: audio_device 98 ms 
+startup: first_video_packet 232 ms pts=129003
+startup: first_keyframe 232 ms pts=129003
+startup: first_decoded 237 ms 
+startup: first_audio 309 ms pts=127083
+startup: first_deinterlaced 310 ms pts=129003
+startup: first_shown 320 ms pts=129003
+startup: clock_started 321 ms pts=127083
+frame: first shown 3124 ms after launch
+startup: first_due 387 ms pts=130505 clock=131751
+t=   1.0s pts=2.051 clock=2.078 epoch=0 av_ms=-13.4 av_min=-13.8 av_max=-12.7 shown=37 dropped=0 dropped_total=0 decoded=46 decode_ms=2.64 convert_ms=0.00 upload_ms=2.04 vq=8 aq_ms=298 out_latency_ms=13.7

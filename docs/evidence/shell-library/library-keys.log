@@ -1,0 +1,49 @@
+open: file fixtures/sample.ts
+startup: opened 1 ms bytes=32768
+window: always_on_top=false
+tune: fixtures/sample.ts opened in 74 ms
+startup: first_video_packet 74 ms pts=129003
+startup: first_keyframe 74 ms pts=129003
+startup: first_audio 74 ms pts=127083
+startup: first_decoded 77 ms 
+startup: first_deinterlaced 78 ms pts=129003
+startup: audio_device 83 ms 
+startup: first_shown 98 ms pts=129003
+frame: first shown 155 ms after launch
+startup: clock_started 104 ms pts=127083
+startup: first_due 164 ms pts=130505 clock=131234
+resize: 0x0 pt scale=1 drawable=1x1 drawn=true
+resize: 0x0 pt scale=2 drawable=1x1 drawn=true
+resize: 1120x630 pt scale=2 drawable=2240x1260 drawn=true
+t=   1.0s pts=2.268 clock=2.294 epoch=0 av_ms=-9.4 av_min=-58.0 av_max=-7.1 shown=40 dropped=10 dropped_total=10 decoded=60 decode_ms=1.56 convert_ms=0.00 upload_ms=5.64 vq=8 aq_ms=1152 out_latency_ms=13.7
+key: OpenLibrary
+library: open
+library: shown tab=Recordings query="" series=None groups=0 items=0
+library: captures=8
+library: EPGStation recordings=4
+library: shown tab=Recordings query="" series=None groups=1 items=4
+library: thumb ok=true ready=1
+library: thumb ok=true ready=2
+library: thumb ok=true ready=3
+library: thumb ok=true ready=4
+library: local recordings=306
+library: shown tab=Recordings query="" series=None groups=5 items=310
+library: thumb ok=true ready=5
+library: thumb ok=true ready=6
+library: thumb ok=true ready=7
+library: thumb ok=true ready=8
+library: thumb ok=true ready=9
+library: thumb ok=true ready=10
+library: thumb ok=true ready=11
+library: thumb ok=true ready=12
+t=   2.0s pts=3.269 clock=3.294 epoch=0 av_ms=-7.3 av_min=-8.0 av_max=-6.0 shown=57 dropped=3 dropped_total=13 decoded=60 decode_ms=2.13 convert_ms=0.00 upload_ms=4.47 vq=8 aq_ms=1216 out_latency_ms=13.7
+library: thumb ok=true ready=13
+library: thumb ok=true ready=14
+library: thumb ok=true ready=15
+library: thumb ok=true ready=16
+library: thumb ok=true ready=17
+library: thumb ok=true ready=18
+library: thumb ok=true ready=19
+library: thumb ok=true ready=20
+t=   3.0s pts=4.270 clock=4.294 epoch=0 av_ms=-6.1 av_min=-6.7 av_max=-5.1 shown=60 dropped=0 dropped_total=13 decoded=60 decode_ms=2.18 convert_ms=0.00 upload_ms=9.44 vq=8 aq_ms=1173 out_latency_ms=13.7
+library: closed
