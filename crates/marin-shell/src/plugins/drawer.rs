@@ -98,7 +98,6 @@ fn tab(title: String, selected: bool, on_press: impl Fn() + 'static) -> View {
 pub fn bind(ui: Ui) -> AnyElement {
     dynamic(move || {
         let listing = ui.plugins.get();
-        let _keys = ui.read(|s| s.prefs.keys.clone()).get();
         let settings = crate::player::core().settings().settings.clone();
         let options = KeyOptions { when: When::NotEditing, over_focused: OverFocused::Pointer, ..KeyOptions::default() };
         for (keystroke, plugin, command) in super::player_bindings(&listing, &settings) {

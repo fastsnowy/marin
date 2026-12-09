@@ -248,7 +248,8 @@ pub fn uninstall(layout: &Layout, id: &str) -> Result<(), String> {
 pub fn capability_labels(c: &Capabilities) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(network) = &c.network {
-        let hosts: Vec<String> = network["hosts"].as_array().map(|h| h.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+        let mut hosts: Vec<String> = network["hosts"].as_array().map(|h| h.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+        hosts.extend(network["http"].as_array().into_iter().flatten().filter_map(|rule| rule["host"].as_str().map(str::to_owned)));
         out.push(if hosts.is_empty() { "ネットワーク".to_owned() } else { format!("ネットワーク: {}", hosts.join(", ")) });
     }
     if c.clipboard {
@@ -311,6 +312,8 @@ mod tests {
         let Inspection::NeedsTrust(prompt) = inspect(&layout, &config, &path).unwrap() else { panic!("trusted without a prompt") };
         assert_eq!((prompt.id.as_str(), prompt.name.as_str(), prompt.fingerprint.clone()), ("dev.example.hi", "Hi", root.id()));
         assert_eq!(prompt.capabilities, vec!["ネットワーク: api.example.com"]);
+        let http = Capabilities::from_nsh(&json!({ "network": { "http": [{ "host": "cal.syoboi.jp", "methods": ["GET"] }] } })).unwrap();
+        assert_eq!(capability_labels(&http), vec!["ネットワーク: cal.syoboi.jp"]);
         assert!(install_package(&layout, &config, &path, None).is_err());
         let id = install_package(&layout, &config, &path, Some(&prompt.root)).unwrap();
         config.roots.push((id.clone(), prompt.root.clone()));

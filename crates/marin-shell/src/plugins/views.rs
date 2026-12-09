@@ -23,6 +23,7 @@ struct Mount {
     plugin: Arc<Plugin>,
     view: View,
     app: Rc<AppView>,
+    #[cfg_attr(windows, allow(dead_code))]
     frame: platform::Frame,
 }
 
@@ -49,8 +50,8 @@ impl Mount {
     }
 
     fn close(self) {
-        platform::remove(&self);
         self.app.stop();
+        platform::remove(&self);
         println!("plugins: closed {} {:?}", self.id(), self.view.surface);
     }
 }
@@ -130,7 +131,7 @@ pub fn sync() {
         (panel, stale)
     });
     stale_panel.into_iter().chain(stale_overlays).for_each(Mount::close);
-    for item in listing.plugins.iter().filter(|p| p.enabled && p.error.is_none()) {
+    for item in listing.plugins.iter().filter(|p| p.enabled) {
         let Some(plugin) = host.plugin(&item.id) else { continue };
         for (id, _) in &item.overlays {
             let surface = Surface::Overlay(id.clone());

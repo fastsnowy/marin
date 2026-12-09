@@ -99,7 +99,10 @@ struct Entry {
     plugin: Option<Arc<Plugin>>,
     dev: bool,
     headless: Option<Headless>,
+    /// Why it does not load or start.
     error: Option<String>,
+    /// The last error its engines reported while running.
+    runtime_error: Option<String>,
     /// What it provided when the pump last looked, to notice a new enricher or chapter provider.
     provided: (bool, bool),
     filters: Vec<FilterSpec>,
@@ -241,7 +244,7 @@ impl Host {
                 (placeholder(&id), None, Some(e))
             }
         };
-        Entry { manifest, plugin, dev, headless: None, error, provided: (false, false), filters: Vec::new(), filter_errors: Vec::new() }
+        Entry { manifest, plugin, dev, headless: None, error, runtime_error: None, provided: (false, false), filters: Vec::new(), filter_errors: Vec::new() }
     }
 
     fn start_if_enabled(&self, inner: &mut Inner, id: &str) {
@@ -617,8 +620,8 @@ impl Host {
                     entry.provided = now;
                 }
                 let error = plugin.errors().last().cloned();
-                if error.is_some() && entry.error != error {
-                    entry.error = error;
+                if error.is_some() && entry.runtime_error != error {
+                    entry.runtime_error = error;
                     changed = true;
                 }
             }
@@ -682,10 +685,10 @@ fn item(e: &Entry, config: &Config) -> Item {
         dev: e.dev,
         enabled: config.enabled.contains(&m.id),
         running: e.headless.is_some(),
-        error: e.error.clone(),
+        error: e.error.clone().or_else(|| e.runtime_error.clone()),
         capabilities: store::capability_labels(&m.capabilities),
-        panels: if e.error.is_some() { Vec::new() } else { views(&m.panels) },
-        overlays: if e.error.is_some() { Vec::new() } else { views(&m.overlays) },
+        panels: if e.plugin.is_some() { views(&m.panels) } else { Vec::new() },
+        overlays: if e.plugin.is_some() { views(&m.overlays) } else { Vec::new() },
         settings: m.settings.clone(),
         values: e.plugin.as_ref().map(|p| p.settings()).unwrap_or_default(),
         commands: e.plugin.as_ref().map(|p| p.commands()).unwrap_or_default(),

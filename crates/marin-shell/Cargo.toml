@@ -23,7 +23,7 @@ yuvutils-rs = "0.8"
 [features]
 default = ["js"]
 # nsh's QuickJS (quickjs-jit), which TSX plugins run on, and the native filters they turn on.
-js = ["nsh-platform-macos/js", "nsh-platform-windows/js", "dep:marin-plugins", "dep:nsh-package"]
+js = ["nsh-platform-macos/js", "nsh-platform-windows/js", "nsh-platform-windows/net", "dep:marin-plugins", "dep:nsh-package"]
 # The rquickjs plugin host for `--plugins`. Its unprefixed `JS_*` symbols collide with nsh's
 # QuickJS, so it cannot be combined with `js` (main.rs refuses to compile the two together).
 legacy-plugins = ["dep:marin-plugin-host"]

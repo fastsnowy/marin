@@ -5044,6 +5044,7 @@ dependencies = [
  "tokio",
  "unicode-linebreak",
  "unicode-properties",
+ "ureq",
  "url",
  "windows-sys 0.61.2",
  "wuff",
