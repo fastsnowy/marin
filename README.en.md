@@ -103,9 +103,15 @@ Everything works with the mouse; moving it over the video shows the controls. Ke
 Plugins are written in TSX and run on Native Shell's QuickJS. Install a signed package (`.nshpkg`) from settings → **プラグイン** → プラグインを追加 (Add plugin) and turn it on with its switch. Before installing, marin shows the plugin's id and the capabilities it asks for (network, clipboard, files). Unsigned built folders load only in developer mode.
 
 > [!NOTE]
-> The earlier JavaScript plugins (`syobocal-enricher`, `lgd-delogo`, `eagle-sink`) will be rebuilt on the new API. The plugin CLI and SDK are not distributed yet.
+> The earlier JavaScript plugins (`syobocal-enricher`, `lgd-delogo`, `eagle-sink`) will be rebuilt on the new API. The SDK is on npm as [marin-plugin-sdk](https://www.npmjs.com/package/marin-plugin-sdk).
 
-For now, try them from the repository. The samples are in [plugins/](plugins) (`hello`, `delogo`, and a しょぼいカレンダー spike).
+```bash
+pnpm add -D marin-plugin-sdk typescript   # tsconfig.json extends marin-plugin-sdk/tsconfig.base.json
+pnpm tsc -p .                             # type check
+pnpm marin-plugin build . dist            # bundle
+```
+
+You can also try them from the repository. The samples are in [plugins/](plugins) (`hello`, `delogo`, and a しょぼいカレンダー spike).
 
 ```bash
 cargo run -p marin-plugins --bin marin-plugin -- types sdk/generated            # declarations

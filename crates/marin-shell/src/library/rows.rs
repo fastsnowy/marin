@@ -62,7 +62,7 @@ pub fn series_pane(st: State, listing: Memo<Listing>) -> View {
         let (total, on) = listing.with(|l| (l.total, l.selected.is_none()));
         series_row("すべて".into(), total, None, on, move || st.select(None))
     });
-    let list = virtual_list(
+    let list = list(
         move || listing.with(|l| l.groups.len()),
         move |at| {
             let row = computed(move || {
@@ -178,7 +178,7 @@ fn recording_row(st: State, entry: RecordingEntry) -> View {
 /// The listed recordings, newest first. Only the rows on screen are made, so only their
 /// thumbnails are asked for.
 pub fn recordings(st: State, listing: Memo<Listing>) -> AnyElement {
-    virtual_list(
+    list(
         move || listing.with(|l| l.indices.len()),
         move |at| {
             let entry = computed(move || {
@@ -241,7 +241,7 @@ fn capture_card(st: State, entry: CaptureEntry) -> View {
 /// The listed captures as a grid of cards, as many columns as fit.
 pub fn captures(st: State, listing: Memo<Listing>) -> AnyElement {
     let columns = computed(move || (((st.width.get() - 2. * CONTENT_PAD + CARD_GAP) / (CARD_W + CARD_GAP)).floor() as u32).max(1));
-    virtual_list(
+    list(
         move || listing.with(|l| l.indices.len()),
         move |at| {
             let entry = computed(move || {

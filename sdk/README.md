@@ -1,7 +1,34 @@
-# sdk: TSX plugins for marin
+# marin-plugin-sdk
 
-Plugins written in TSX that run on Native Shell's QuickJS runtime. The API and its rules are in
-[docs/plugins.md](../docs/plugins.md); the samples are in [plugins/](../plugins).
+The SDK for marin's TSX plugins, which run on Native Shell's QuickJS runtime: the declarations of
+`nsh` and `@marin/host`, a `tsconfig.base.json` that resolves them, and the `marin-plugin` CLI.
+The API and its rules are in
+[docs/plugins.md](https://github.com/fastsnowy/marin/blob/main/docs/plugins.md); the samples are
+in [plugins/](https://github.com/fastsnowy/marin/tree/main/plugins).
+
+## Install
+
+```sh
+pnpm add -D marin-plugin-sdk typescript
+```
+
+`tsconfig.json`:
+
+```json
+{
+  "extends": "marin-plugin-sdk/tsconfig.base.json",
+  "include": ["**/*.ts", "**/*.tsx"],
+  "exclude": ["node_modules", "dist"]
+}
+```
+
+```sh
+pnpm tsc -p .                   # type check
+pnpm marin-plugin build . dist  # writes main.js, panel.<id>.js, overlay.<id>.js and plugin.json
+```
+
+The CLI ships for macOS arm64, Linux x64 and Windows x64. On other platforms, build it with
+`cargo build --release -p marin-plugins --bin marin-plugin` and set `MARIN_PLUGIN_BINARY` to it.
 
 ## Layout of a plugin
 
@@ -40,9 +67,7 @@ Marin.registerCommand({ id: "greet", label: "あいさつ", shortcuts: ["seconda
 Marin.provideEnricher(async (program) => ({ work: program.name, tags: [] }));
 ```
 
-## Commands
-
-The `marin-plugin` CLI that authors will use is specified in the doc and built in P2d. Until then:
+## From this repository
 
 ```sh
 # Declarations of nsh and @marin/host, and a tsconfig.base.json that resolves them

@@ -89,6 +89,37 @@ jobs:
           cargo run -q -p marin-plugins --bin marin-plugin -- types sdk/generated
           npx -y -p typescript@5.9.3 tsc -p plugins
 
+  sdk:
+    name: Plugin SDK (npm)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6.1.1
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: sdk/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm --dir sdk install --frozen-lockfile
+
+      - name: Lint
+        run: pnpm --dir sdk run lint
+
+      - name: Test
+        run: pnpm --dir sdk run test
+
+      - name: Check CLI platform package metadata
+        run: node sdk/scripts/stage-cli.mjs --check
+
   rust-macos:
     name: Rust (macOS)
     runs-on: macos-15

@@ -33,17 +33,17 @@ default = ["js"]
 js = ["nsh-platform-macos/js", "nsh-platform-windows/js", "nsh-platform-windows/net", "dep:marin-plugins", "dep:nsh-package"]
 
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
-nsh-core = { version = "=0.8.1", default-features = false }
-nsh-base = { version = "=0.8.1", default-features = false }
-nsh-engine = { version = "=0.8.1", default-features = false }
+nsh-core = { version = "=0.9.0", default-features = false }
+nsh-base = { version = "=0.9.0", default-features = false }
+nsh-engine = { version = "=0.9.0", default-features = false }
 marin-plugins = { path = "../marin-plugins", default-features = false, optional = true }
-nsh-package = { version = "=0.8.1", optional = true }
+nsh-package = { version = "=0.9.0", optional = true }
 
 [target.'cfg(windows)'.dependencies]
-nsh-platform-windows = { version = "=0.8.1", default-features = false, features = ["svg"] }
+nsh-platform-windows = { version = "=0.9.0", default-features = false, features = ["svg"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-nsh-platform-macos = { version = "=0.8.1", default-features = false, features = ["svg"] }
+nsh-platform-macos = { version = "=0.9.0", default-features = false, features = ["svg"] }
 dispatch2 = "0.3.1"
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", features = ["NSOpenPanel", "NSSavePanel", "NSWindow", "NSApplication", "NSCursor", "NSResponder", "NSView", "NSScreen", "NSGraphics", "NSRunningApplication"] }

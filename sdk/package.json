@@ -1,0 +1,52 @@
+{
+  "name": "marin-plugin-sdk",
+  "version": "0.3.0",
+  "description": "TypeScript declarations of nsh and @marin/host, and the marin-plugin CLI, for marin's TSX plugins.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "marin-plugin": "./bin/marin-plugin.mjs"
+  },
+  "files": [
+    "bin",
+    "generated",
+    "tsconfig.base.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fastsnowy/marin.git",
+    "directory": "sdk"
+  },
+  "homepage": "https://github.com/fastsnowy/marin/blob/main/docs/plugins.md",
+  "bugs": {
+    "url": "https://github.com/fastsnowy/marin/issues"
+  },
+  "keywords": [
+    "marin",
+    "plugin",
+    "sdk",
+    "nsh",
+    "tsx",
+    "typescript"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "lint": "biome check .",
+    "test": "node --test test/*.test.mjs"
+  },
+  "optionalDependencies": {
+    "@fastsnowy/marin-plugin-darwin-arm64": "0.3.0",
+    "@fastsnowy/marin-plugin-linux-x64": "0.3.0",
+    "@fastsnowy/marin-plugin-win32-x64": "0.3.0"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.8"
+  }
+}
