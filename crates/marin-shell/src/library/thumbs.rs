@@ -341,6 +341,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "reads fixtures/sample.ts, which marin-shell's CI jobs cannot generate; run with --ignored"]
     fn a_local_recording_thumbnail_is_a_small_keyframe_at_the_display_aspect() {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sample.ts");
         assert!(path.exists(), "{}: missing. Run scripts/make-fixture.sh first.", path.display());
