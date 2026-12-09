@@ -714,7 +714,7 @@ impl<F: Send + 'static> PlayerCore<F> {
             failed: !busy_tuning && tuned.is_none(),
             paused: self.is_paused(),
             live_source: tuned.is_some_and(|t| t.live),
-            at_live: tuned.is_none_or(|t| t.head.mode == Playback::Live),
+            at_live: tuned.is_none_or(|t| t.live && t.head.mode == Playback::Live),
             timeline: self.current_timeline(),
             position_ms: self.playback_position_ms(),
             chapters: self.playback.chapters().to_vec(),
