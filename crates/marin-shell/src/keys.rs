@@ -21,8 +21,9 @@ pub fn translate(marin: &str) -> Option<String> {
         }
     }
     out.push_str(&k.key);
-    let parsed = nsh_core::keymap::Keystroke::parse_with(&out, true).ok()?;
-    parsed.reserved(nsh_core::platform::Os::MacOs).is_none().then_some(out)
+    let os = if cfg!(target_os = "macos") { nsh_core::platform::Os::MacOs } else { nsh_core::platform::Os::Windows };
+    let parsed = nsh_core::keymap::Keystroke::parse_with(&out, cfg!(target_os = "macos")).ok()?;
+    parsed.reserved(os).is_none().then_some(out)
 }
 
 /// The player window's bindings from `settings`: nsh keystrokes and the commands they run.
@@ -52,10 +53,12 @@ mod tests {
     fn marin_keystrokes_become_nsh_ones() {
         assert_eq!(translate("space").as_deref(), Some("space"));
         assert_eq!(translate("up").as_deref(), Some("up"));
-        assert_eq!(translate("secondary-o").as_deref(), Some("cmd+o"));
+        let secondary = if cfg!(target_os = "macos") { "cmd+o" } else { "ctrl+o" };
+        assert_eq!(translate("secondary-o").as_deref(), Some(secondary));
         assert_eq!(translate("[").as_deref(), Some("["));
         assert_eq!(translate("shift-escape").as_deref(), Some("shift+escape"));
-        assert_eq!(translate("cmd-q"), None);
+        let quit = if cfg!(target_os = "macos") { "cmd-q" } else { "alt-f4" };
+        assert_eq!(translate(quit), None);
     }
 
     #[test]

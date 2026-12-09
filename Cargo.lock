@@ -4531,6 +4531,7 @@ dependencies = [
  "dispatch2",
  "env_logger",
  "log",
+ "marin-capture",
  "marin-core",
  "marin-media",
  "nsh-base",
