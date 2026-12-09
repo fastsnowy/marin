@@ -45,6 +45,7 @@ icons! {
     Network => "globe",
     Plugin => "puzzle",
     Image => "image",
+    RadioTower => "radio-tower",
     FilePlus => "file-plus",
     ChevronDown => "chevron-down",
     Search => "search",

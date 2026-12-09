@@ -39,6 +39,8 @@ mod kit;
 #[cfg(any(target_os = "macos", windows))]
 mod kit_demo;
 #[cfg(any(target_os = "macos", windows))]
+mod library;
+#[cfg(any(target_os = "macos", windows))]
 mod player;
 #[cfg(any(target_os = "macos", windows))]
 mod present;
