@@ -15,10 +15,10 @@ gpui.workspace = true
 gpui_platform.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 marin-buffer = { path = "../marin-buffer" }
-marin-capture = { path = "../marin-capture" }
+marin-capture = { path = "../marin-capture", features = ["legacy-plugins"] }
 marin-core = { path = "../marin-core" }
 marin-guide = { path = "../marin-guide" }
-marin-player-core = { path = "../marin-player-core" }
+marin-player-core = { path = "../marin-player-core", features = ["legacy-plugins"] }
 marin-media = { path = "../marin-media" }
 marin-plugin-host = { path = "../marin-plugin-host" }
 marin-source = { path = "../marin-source" }

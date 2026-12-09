@@ -4,9 +4,12 @@
 //! `MARIN_STATE_DIR` overrides the folder, so check scripts start from a known channel and
 //! default settings, and find plugins in `$MARIN_STATE_DIR/plugins`.
 
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "legacy-plugins")]
+use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+#[cfg(feature = "legacy-plugins")]
 use marin_plugin_host::{PipelineConfig, PluginId, StepRef};
 use marin_source::{BaseUrl, RecorderClient, RecorderKind, ServiceItemId};
 use serde::{Deserialize, Serialize};
@@ -194,13 +197,20 @@ pub struct Settings {
     /// Half-width of the capture decode window in milliseconds (clamped to `250..=5000`).
     pub capture_window_ms: u32,
     /// The plugin extensions that run on a capture, in order per stage.
+    #[cfg(feature = "legacy-plugins")]
     pub pipeline: PipelineConfig,
     /// Keyboard shortcut overrides; absent commands use defaults, an empty list unbinds.
     pub keys: BTreeMap<Command, Vec<String>>,
     /// Keyboard shortcuts assigned to installed plugin extensions (`plugin-id/extension-id`).
+    #[cfg(feature = "legacy-plugins")]
     pub plugin_keys: BTreeMap<StepRef, Vec<String>>,
     /// The plugins started at launch. A newly installed plugin is off until turned on.
+    #[cfg(feature = "legacy-plugins")]
     pub enabled_plugins: BTreeSet<PluginId>,
+    /// The legacy plugin settings, kept as they are when the legacy host is not built in.
+    #[cfg(not(feature = "legacy-plugins"))]
+    #[serde(flatten)]
+    pub legacy_plugins: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Settings {
@@ -333,10 +343,15 @@ impl Default for Settings {
             seek_step_secs: DEFAULT_SEEK_STEP_SECS,
             controls_hide_ms: DEFAULT_CONTROLS_HIDE_MS,
             capture_window_ms: DEFAULT_CAPTURE_WINDOW_MS,
+            #[cfg(feature = "legacy-plugins")]
             pipeline: PipelineConfig::default(),
             keys: BTreeMap::new(),
+            #[cfg(feature = "legacy-plugins")]
             plugin_keys: BTreeMap::new(),
+            #[cfg(feature = "legacy-plugins")]
             enabled_plugins: BTreeSet::new(),
+            #[cfg(not(feature = "legacy-plugins"))]
+            legacy_plugins: serde_json::Map::new(),
         }
     }
 }
@@ -389,8 +404,19 @@ pub fn save_last_service(base: &BaseUrl, id: ServiceItemId) {
 mod tests {
     use super::*;
 
+    #[cfg(not(feature = "legacy-plugins"))]
+    #[test]
+    fn legacy_plugin_settings_survive_a_save_without_the_legacy_host() {
+        let json = r#"{"enabled_plugins":["dev.marin.eagle-sink"],"plugin_keys":{"dev.marin.eagle-sink/send":["e"]}}"#;
+        let loaded: Settings = serde_json::from_str(json).unwrap();
+        let saved: serde_json::Value = serde_json::to_value(&loaded).unwrap();
+        assert_eq!(saved["enabled_plugins"], serde_json::json!(["dev.marin.eagle-sink"]));
+        assert_eq!(saved["plugin_keys"]["dev.marin.eagle-sink/send"], serde_json::json!(["e"]));
+    }
+
     #[test]
     fn settings_round_trip_and_missing_fields_take_defaults() {
+        #[cfg_attr(not(feature = "legacy-plugins"), allow(unused_mut))]
         let mut s = Settings {
             format: Format::Jpeg,
             volume: 0.4,
@@ -399,6 +425,7 @@ mod tests {
             capture_window_ms: 2000,
             ..Settings::default()
         };
+        #[cfg(feature = "legacy-plugins")]
         s.pipeline.processors.push("dev.example.filters/invert".parse().unwrap());
         let text = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<Settings>(&text).unwrap(), s);
