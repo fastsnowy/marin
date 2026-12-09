@@ -146,8 +146,8 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2.9.3
 
-      - name: Build marin-app
-        run: cargo build --release -p marin-app
+      - name: Build marin-shell
+        run: cargo build --release -p marin-shell
 
       - name: Package and ad-hoc sign marin.app
         env:
@@ -158,8 +158,8 @@ jobs:
 
           APP_DIR="dist/marin.app"
           mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$APP_DIR/Contents/Frameworks"
-          cp target/release/marin "$APP_DIR/Contents/MacOS/marin"
-          cp crates/marin-app/assets/marin.icns "$APP_DIR/Contents/Resources/marin.icns"
+          cp target/release/marin-shell "$APP_DIR/Contents/MacOS/marin"
+          cp crates/marin-shell/assets/marin.icns "$APP_DIR/Contents/Resources/marin.icns"
           chmod +x "$APP_DIR/Contents/MacOS/marin"
 
           cat > "$APP_DIR/Contents/Info.plist" <<EOF
@@ -275,8 +275,8 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2.9.3
 
-      - name: Build marin-app
-        run: cargo build --release -p marin-app
+      - name: Build marin-shell
+        run: cargo build --release -p marin-shell
 
       - name: Package Windows bundle
         shell: pwsh
@@ -284,7 +284,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           $bundleDir = "dist\marin-windows-x86_64"
           New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
-          Copy-Item -Path "target\release\marin.exe" -Destination $bundleDir
+          Copy-Item -Path "target\release\marin-shell.exe" -Destination "$bundleDir\marin.exe"
           Copy-Item -Path "C:\ffmpeg\bin\*.dll" -Destination $bundleDir
 
       - name: Stage licenses
@@ -309,33 +309,6 @@ jobs:
           path: dist/marin-${{ needs.meta.outputs.tag }}-windows-x86_64.zip
           if-no-files-found: error
 
-  build-plugins:
-    name: Package Plugins
-    runs-on: ubuntu-latest
-    needs: meta
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7.0.1
-
-      - name: Package plugins
-        run: scripts/build-plugins.sh
-
-      - name: Zip plugins
-        env:
-          TAG: ${{ needs.meta.outputs.tag }}
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          cp LICENSE plugins/dist/
-          (cd plugins/dist && zip -r "../../dist/marin-${TAG}-plugins.zip" .)
-
-      - name: Upload plugins artifact
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: marin-plugins
-          path: dist/marin-${{ needs.meta.outputs.tag }}-plugins.zip
-          if-no-files-found: error
-
   release:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
@@ -347,7 +320,6 @@ jobs:
       - meta
       - build-macos
       - build-windows
-      - build-plugins
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
@@ -367,14 +339,13 @@ jobs:
           # macOS .dmg is mounted and verified with check-release-licenses.sh in build-macos.
           test -s "release-assets/marin-${TAG}-macos-arm64.dmg"
           scripts/check-release-licenses.sh app "release-assets/marin-${TAG}-windows-x86_64.zip"
-          scripts/check-release-licenses.sh plugins "release-assets/marin-${TAG}-plugins.zip"
 
       - name: Generate SHA256 checksums
         env:
           TAG: ${{ needs.meta.outputs.tag }}
         run: |
           set -euo pipefail
-          (cd release-assets && sha256sum "marin-${TAG}-macos-arm64.dmg" "marin-${TAG}-windows-x86_64.zip" "marin-${TAG}-plugins.zip" > SHA256SUMS.txt)
+          (cd release-assets && sha256sum "marin-${TAG}-macos-arm64.dmg" "marin-${TAG}-windows-x86_64.zip" > SHA256SUMS.txt)
 
       # Artifact attestations on private repositories require GitHub Enterprise Cloud.
       - name: Attest build provenance
@@ -384,7 +355,6 @@ jobs:
           subject-path: |
             release-assets/marin-${{ needs.meta.outputs.tag }}-macos-arm64.dmg
             release-assets/marin-${{ needs.meta.outputs.tag }}-windows-x86_64.zip
-            release-assets/marin-${{ needs.meta.outputs.tag }}-plugins.zip
 
       - name: Create GitHub Release
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
@@ -395,5 +365,4 @@ jobs:
           files: |
             release-assets/marin-${{ needs.meta.outputs.tag }}-macos-arm64.dmg
             release-assets/marin-${{ needs.meta.outputs.tag }}-windows-x86_64.zip
-            release-assets/marin-${{ needs.meta.outputs.tag }}-plugins.zip
             release-assets/SHA256SUMS.txt
