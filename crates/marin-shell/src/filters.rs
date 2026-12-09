@@ -1,0 +1,213 @@
+//! The native filters plugins turn on (`Marin.setFilters`): run on each frame on the video thread
+//! before it is shown, within a per-frame deadline, and on the frames captures decode.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use marin_media::VideoFrame;
+use marin_plugins::api::FilterSpec;
+use marin_plugins::filter::{FilterChain, NativeFilters, Skipped, YuvFrame};
+
+/// What the filters may take of one frame on the video thread. Half a field period at 59.94 fps,
+/// so decoding and drawing keep the other half.
+pub const BUDGET: Duration = Duration::from_micros(8_300);
+
+/// Every plugin's filters, in the order the plugins set them.
+#[derive(Default)]
+pub struct Filters {
+    on: AtomicBool,
+    generation: AtomicU64,
+    specs: Mutex<Vec<(String, Vec<FilterSpec>)>>,
+    playing: Mutex<FilterChain>,
+    meter: Mutex<Meter>,
+}
+
+impl Filters {
+    /// Replaces `plugin`'s filters with `specs`. Specs naming no filter, or whose parameters their
+    /// filter refuses, are left out and returned as errors.
+    pub fn set(&self, plugin: &str, specs: Vec<FilterSpec>) -> Result<(), Vec<String>> {
+        let mut all = self.specs.lock().unwrap();
+        all.retain(|(p, _)| p != plugin);
+        if !specs.is_empty() {
+            all.push((plugin.to_owned(), specs));
+        }
+        let (chain, errors) = build(&all, plugin);
+        let on = !chain.is_empty();
+        *self.playing.lock().unwrap() = chain;
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.on.store(on, Ordering::Release);
+        let names: Vec<_> = all.iter().flat_map(|(p, s)| s.iter().map(move |s| format!("{p}/{}", s.name))).collect();
+        println!("filters: set {plugin} active=[{}] errors={errors:?}", names.join(","));
+        if errors.is_empty() { Ok(()) } else { Err(errors) }
+    }
+
+    /// Runs the filters on a frame about to be shown, leaving out those that would overrun
+    /// [`BUDGET`]. With no filter on, the frame is not touched.
+    pub fn play(&self, frame: &mut VideoFrame) {
+        if !self.on.load(Ordering::Acquire) {
+            return;
+        }
+        let start = Instant::now();
+        let skipped = self.playing.lock().unwrap().apply_within(&mut yuv(frame), BUDGET);
+        self.meter.lock().unwrap().add(start.elapsed(), &skipped);
+    }
+
+    /// What captures run their frames through: the same filters, with no deadline, in a chain of
+    /// their own so a capture never holds up playback.
+    pub fn capture_filter(self: &Arc<Self>) -> marin_capture::FrameFilter {
+        let filters = self.clone();
+        let chain = Mutex::new((u64::MAX, FilterChain::default()));
+        Arc::new(move |frame: &mut VideoFrame| {
+            if !filters.on.load(Ordering::Acquire) {
+                return;
+            }
+            let mut chain = chain.lock().unwrap();
+            let generation = filters.generation.load(Ordering::Acquire);
+            if chain.0 != generation {
+                *chain = (generation, build(&filters.specs.lock().unwrap(), "").0);
+            }
+            chain.1.apply(&mut yuv(frame));
+        })
+    }
+}
+
+/// Reads `FilterSpec[]` as JSON from `path`: `--filters`, which turns filters on without a plugin.
+pub fn load(path: &Path) -> Result<Vec<FilterSpec>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The chain of `all`, and the errors of `plugin`'s specs.
+fn build(all: &[(String, Vec<FilterSpec>)], plugin: &str) -> (FilterChain, Vec<String>) {
+    let mut chain = FilterChain::default();
+    let mut errors = Vec::new();
+    for (p, specs) in all {
+        if let Err(e) = chain.set(p, specs, &NativeFilters)
+            && p == plugin
+        {
+            errors = e;
+        }
+    }
+    (chain, errors)
+}
+
+fn yuv(frame: &mut VideoFrame) -> YuvFrame<'_> {
+    let [y, u, v] = &mut frame.planes;
+    YuvFrame {
+        width: frame.width,
+        height: frame.height,
+        y: &mut y.data,
+        u: &mut u.data,
+        v: &mut v.data,
+        y_stride: y.stride,
+        uv_stride: u.stride,
+    }
+}
+
+/// One line a second of what the filters took on the video thread, next to the player's meter.
+#[derive(Default)]
+struct Meter {
+    since: Option<Instant>,
+    frames: u32,
+    total: Duration,
+    max: Duration,
+    skipped: u32,
+    over: Vec<String>,
+}
+
+impl Meter {
+    fn add(&mut self, took: Duration, skipped: &[Skipped]) {
+        let since = *self.since.get_or_insert_with(Instant::now);
+        self.frames += 1;
+        self.total += took;
+        self.max = self.max.max(took);
+        self.skipped += skipped.len() as u32;
+        for s in skipped {
+            let name = format!("{}/{}({:.1}ms)", s.plugin, s.name, s.cost.as_secs_f64() * 1e3);
+            if !self.over.contains(&name) {
+                self.over.push(name);
+            }
+        }
+        if since.elapsed() >= Duration::from_secs(1) {
+            println!(
+                "filters: frames={} mean_ms={:.3} max_ms={:.3} skipped={} over_deadline=[{}]",
+                self.frames,
+                self.total.as_secs_f64() * 1e3 / f64::from(self.frames),
+                self.max.as_secs_f64() * 1e3,
+                self.skipped,
+                self.over.join(",")
+            );
+            *self = Meter { since: Some(Instant::now()), ..Meter::default() };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use marin_core::{ColorInfo, Plane, Pts90k};
+
+    use super::*;
+
+    const W: usize = 256;
+    const H: usize = 144;
+
+    fn delogo_fixture(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../marin-plugins/tests/fixtures/delogo").join(name)
+    }
+
+    fn frame_of(packed: &[u8]) -> VideoFrame {
+        let (y, chroma) = packed.split_at(W * H);
+        let (u, v) = chroma.split_at(W * H / 4);
+        let plane = |data: &[u8], stride| Plane { data: data.to_vec(), stride };
+        VideoFrame {
+            pts: Pts90k::new(0),
+            width: W as u32,
+            height: H as u32,
+            sar: (1, 1),
+            color: ColorInfo::BROADCAST_HD,
+            planes: [plane(y, W), plane(u, W / 2), plane(v, W / 2)],
+        }
+    }
+
+    fn delogo() -> FilterSpec {
+        let params = serde_json::json!({ "lgd": delogo_fixture("test.lgd"), "strength": 80, "offsetX": -2, "offsetY": 3 });
+        FilterSpec { name: "delogo".into(), params, region: None }
+    }
+
+    #[test]
+    fn playback_and_captures_apply_the_same_filters_and_leave_frames_alone_when_none_are_on() {
+        let input = std::fs::read(delogo_fixture("input.yuv")).unwrap();
+        let expected = frame_of(&std::fs::read(delogo_fixture("expected.yuv")).unwrap());
+        let filters = Arc::new(Filters::default());
+        let capture = filters.capture_filter();
+        let run = |f: &dyn Fn(&mut VideoFrame)| {
+            let mut frame = frame_of(&input);
+            f(&mut frame);
+            frame
+        };
+        assert!(run(&|f| filters.play(f)) == frame_of(&input));
+        assert!(run(&*capture) == frame_of(&input));
+
+        filters.set("dev.marin.delogo-sample", vec![delogo()]).unwrap();
+        assert!(run(&|f| filters.play(f)) == expected, "on screen");
+        assert!(run(&*capture) == expected, "in a capture taken after the plugin turned it on");
+
+        filters.set("dev.marin.delogo-sample", Vec::new()).unwrap();
+        assert!(run(&*capture) == frame_of(&input), "turned off again");
+    }
+
+    #[test]
+    fn a_plugin_gets_back_only_its_own_refused_specs() {
+        let filters = Filters::default();
+        filters.set("a", vec![delogo()]).unwrap();
+        let errors = filters.set("b", vec![FilterSpec { name: "invert".into(), ..Default::default() }]).unwrap_err();
+        assert_eq!(errors, ["b: no filter `invert`"]);
+        let mut frame = frame_of(&std::fs::read(delogo_fixture("input.yuv")).unwrap());
+        filters.play(&mut frame);
+        assert!(frame == frame_of(&std::fs::read(delogo_fixture("expected.yuv")).unwrap()), "a's filter still runs");
+    }
+}

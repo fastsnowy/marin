@@ -5,7 +5,8 @@
 //! `marin-shell [--out DIR] --mirakurun http://host:40772 [--service NAME_OR_ID]`. With neither, it
 //! plays the saved Mirakurun, or opens the setup window when there is none or it does not answer.
 //! `--settings PAGE` opens a settings page over the player; `--kit` opens the component kit;
-//! `--bars FILE.ts` checks the video shader's colours (macOS).
+//! `--bars FILE.ts` checks the video shader's colours (macOS). `--filters FILE.json` turns on
+//! native filters (`FilterSpec[]`) without a plugin.
 //! Built with `legacy-plugins` (and without `js`), `--plugins DIR` enables the plugins in `DIR`
 //! with marin-plugin-host's QuickJS.
 
@@ -28,6 +29,8 @@ mod bars;
 mod capture;
 #[cfg(any(target_os = "macos", windows))]
 mod core;
+#[cfg(all(any(target_os = "macos", windows), feature = "js"))]
+mod filters;
 #[cfg(any(target_os = "macos", windows))]
 mod guide;
 #[cfg(any(target_os = "macos", windows))]
@@ -109,6 +112,13 @@ fn main() -> std::process::ExitCode {
                     core::Origin::Mirakurun(_) => "marin".into(),
                 };
                 let core = core::spawn(origin, settings, launched);
+                #[cfg(feature = "js")]
+                if let Some(path) = &args.filters
+                    && let Err(e) = filters::load(path).and_then(|specs| core.set_filters("cli", specs).map_err(|e| e.join("; ")))
+                {
+                    eprintln!("marin: --filters: {e}");
+                    return std::process::ExitCode::FAILURE;
+                }
                 if let Some(page) = args.settings.as_deref().and_then(crate::settings::model::Category::parse) {
                     crate::settings::open(core.clone(), page);
                 }

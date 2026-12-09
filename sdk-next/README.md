@@ -54,6 +54,10 @@ npx -p typescript@5.9.3 tsc -p plugins-next
 # Bundle: writes main.js, panel.<id>.js, overlay.<id>.js and plugin.json to the output folder
 cargo run -p marin-plugins --bin marin-plugin-next -- build plugins-next/hello target/plugins-next/hello
 
+# Native filters: plugins-next/delogo turns on delogo with the .lgd its `lgd` setting names.
+# Without a plugin host, marin-shell takes the same FilterSpec[] from a file:
+scripts/make-logo-fixture.sh && cargo run --release -p marin-shell -- --filters fixtures/logo-filters.json fixtures/logo.ts
+
 # Run main headless, or see the panel and overlay over a video
 cargo run -p marin-plugins --example headless -- target/plugins-next/hello
 cargo run -p marin-plugins --example shell_demo -- fixtures/sample.ts target/plugins-next/hello

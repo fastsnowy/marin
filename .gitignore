@@ -1,3 +1,5 @@
 target/
 fixtures/*.ts
 plugins/dist/
+fixtures/logo.png
+fixtures/logo-filters.json

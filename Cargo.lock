@@ -4564,6 +4564,7 @@ dependencies = [
  "marin-media",
  "marin-player-core",
  "marin-plugin-host",
+ "marin-plugins",
  "marin-source",
  "marin-ts",
  "nsh-base",

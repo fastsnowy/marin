@@ -689,6 +689,7 @@ impl CaptureWindow {
                 bg_cancel.clone(),
                 caption_pid,
                 caption_language,
+                None,
             )
             .map(|session| {
                 let preview = picture_of(&session.frames[session.selected]);

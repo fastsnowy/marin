@@ -1,7 +1,14 @@
 //! Native frame filters: whole-frame work in Rust that plugins select and configure
-//! (`Marin.setFilters`), and the crop and paste around a JS region processor.
+//! (`Marin.setFilters`), the chain the video thread runs them in under a per-frame deadline, and the
+//! crop and paste around a JS region processor.
+
+mod delogo;
+
+use std::time::{Duration, Instant};
 
 use nsh_core::JsonValue;
+
+pub use delogo::{Delogo, Logo, parse_lgd};
 
 use crate::api::{FilterSpec, Region};
 
@@ -30,10 +37,36 @@ pub trait FilterFactory: Send + Sync {
     fn create(&self, name: &str) -> Option<Box<dyn NativeFilter>>;
 }
 
+/// The filters marin ships to plugins: `delogo`.
+#[derive(Default)]
+pub struct NativeFilters;
+
+impl FilterFactory for NativeFilters {
+    fn create(&self, name: &str) -> Option<Box<dyn NativeFilter>> {
+        match name {
+            "delogo" => Some(Box::new(Delogo::default())),
+            _ => None,
+        }
+    }
+}
+
 struct Active {
     plugin: String,
+    name: String,
     filter: Box<dyn NativeFilter>,
     region: Option<Region>,
+    /// What its last run took; it decides whether the filter fits a frame's deadline.
+    cost: Duration,
+}
+
+/// A filter [`FilterChain::apply_within`] left out of a frame because it would not have finished
+/// before the deadline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    pub plugin: String,
+    pub name: String,
+    /// What its last run took.
+    pub cost: Duration,
 }
 
 /// The filters every plugin turned on, applied in the order the plugins set them.
@@ -57,7 +90,7 @@ impl FilterChain {
                 errors.push(format!("{plugin}: {}: {e}", spec.name));
                 continue;
             }
-            self.active.push(Active { plugin: plugin.to_owned(), filter, region: spec.region });
+            self.active.push(Active { plugin: plugin.to_owned(), name: spec.name.clone(), filter, region: spec.region, cost: Duration::ZERO });
         }
         if errors.is_empty() { Ok(()) } else { Err(errors) }
     }
@@ -68,12 +101,36 @@ impl FilterChain {
 
     /// Runs every filter on `frame`.
     pub fn apply(&mut self, frame: &mut YuvFrame<'_>) {
-        let whole = Region { x: 0, y: 0, width: frame.width, height: frame.height };
         for active in &mut self.active {
-            if let Some(region) = clip(active.region.unwrap_or(whole), frame.width, frame.height) {
-                active.filter.apply(frame, region);
-            }
+            active.run(frame);
         }
+    }
+
+    /// Runs the filters that fit in `budget`, and returns the ones left out. A filter is left out
+    /// when its last run took longer than what remains of the budget; each time it is left out
+    /// that cost halves, so a filter that overran once is tried again a few frames later.
+    pub fn apply_within(&mut self, frame: &mut YuvFrame<'_>, budget: Duration) -> Vec<Skipped> {
+        let start = Instant::now();
+        let mut skipped = Vec::new();
+        for active in &mut self.active {
+            if active.cost > budget.saturating_sub(start.elapsed()) {
+                skipped.push(Skipped { plugin: active.plugin.clone(), name: active.name.clone(), cost: active.cost });
+                active.cost /= 2;
+                continue;
+            }
+            active.run(frame);
+        }
+        skipped
+    }
+}
+
+impl Active {
+    fn run(&mut self, frame: &mut YuvFrame<'_>) {
+        let whole = Region { x: 0, y: 0, width: frame.width, height: frame.height };
+        let Some(region) = clip(self.region.unwrap_or(whole), frame.width, frame.height) else { return };
+        let start = Instant::now();
+        self.filter.apply(frame, region);
+        self.cost = start.elapsed();
     }
 }
 
@@ -124,7 +181,7 @@ pub fn paste(frame: &mut YuvFrame<'_>, region: Region, data: &[u8]) -> Result<()
     Ok(())
 }
 
-/// The filters of this phase: `invert` (the luma of its region), a stand-in until P2b's.
+/// Test filters: `invert` (the luma of its region).
 #[derive(Default)]
 pub struct StubFilters;
 
@@ -215,6 +272,54 @@ mod tests {
         let errors = chain.set("p", &specs, &StubFilters).unwrap_err();
         assert_eq!(errors, vec!["p: no filter `nope`", "p: invert: takes no parameters"]);
         assert!(chain.is_empty());
+    }
+
+    struct Slow;
+
+    impl FilterFactory for Slow {
+        fn create(&self, name: &str) -> Option<Box<dyn NativeFilter>> {
+            match name {
+                "slow" => Some(Box::new(Sleep)),
+                other => StubFilters.create(other),
+            }
+        }
+    }
+
+    struct Sleep;
+
+    impl NativeFilter for Sleep {
+        fn configure(&mut self, _: &JsonValue) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn apply(&mut self, _: &mut YuvFrame<'_>, _: Region) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_filter_over_the_deadline_is_skipped_and_reported_while_the_others_run() {
+        let mut owned = Owned::new(8, 8);
+        let mut chain = FilterChain::default();
+        let specs = [FilterSpec { name: "slow".into(), ..Default::default() }, FilterSpec { name: "invert".into(), ..Default::default() }];
+        chain.set("p", &specs, &Slow).unwrap();
+        let budget = Duration::from_millis(8);
+        let mut skipped = Vec::new();
+        let mut inverted = Vec::new();
+        for i in 0..4 {
+            let before = owned.y[0];
+            let start = Instant::now();
+            let out = chain.apply_within(&mut owned.frame(8, 8), budget);
+            if i == 1 || i == 2 {
+                assert!(start.elapsed() < budget, "frame {i} took {:?}", start.elapsed());
+            }
+            inverted.push(owned.y[0] != before);
+            skipped.push(out.into_iter().map(|s| s.name).collect::<Vec<_>>());
+        }
+        // Frame 0 learns slow's cost (20 ms). Frames 1 and 2 leave it out while that halves.
+        // Frame 3 runs it again, and it uses up the budget, so invert is left out instead.
+        assert_eq!(skipped, [vec![], vec!["slow"], vec!["slow"], vec!["invert"]]);
+        assert_eq!(inverted, [true, true, true, false]);
     }
 
     #[test]
