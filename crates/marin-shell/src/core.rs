@@ -66,7 +66,7 @@ impl Feed {
         self.generation.load(Ordering::Acquire)
     }
 
-    #[cfg(target_os = "macos")]
+    /// The caption font while captions show (`Some(None)`: the default font).
     pub fn captions(&self) -> Option<Option<String>> {
         self.captions.load(Ordering::Relaxed).then(|| self.caption_font.lock().unwrap().clone())
     }

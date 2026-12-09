@@ -1,5 +1,6 @@
 //! The capture preview on Windows: a still frame converted as the player converts it and drawn
-//! with the player's Direct2D path, with the caption blended in by a worker thread.
+//! with the player's Direct2D path, with the caption laid over it at the picture's pixel size by a
+//! worker thread.
 
 use std::cell::RefCell;
 use std::sync::mpsc::{self, Sender};
@@ -10,7 +11,7 @@ use marin_core::VideoFrame;
 use nsh_platform_windows::windows::Win32::Graphics::Direct2D::ID2D1DeviceContext;
 use nsh_platform_windows::{ComponentContext, NativeComponent};
 
-use crate::video::{Bitmap, Picture, draw, picture_of};
+use crate::video::{Layers, Picture, caption_picture, draw, picture_of};
 use crate::windows::AppView;
 
 /// The component name the capture window puts the preview under.
@@ -21,20 +22,30 @@ pub type Overlay = (Arc<Caption>, Option<String>);
 
 struct Job {
     generation: u64,
-    picture: Arc<Picture>,
-    overlay: Overlay,
+    caption: Arc<Caption>,
+    size: (u32, u32),
+    font: Option<String>,
 }
 
 #[derive(Default)]
-struct Shared {
+struct State {
     generation: u64,
+    overlay: Option<Overlay>,
+    /// The size the caption was last drawn at.
+    drawn: Option<(u32, u32)>,
+}
+
+/// What the components draw, and the picture's size in pixels where it was last drawn.
+#[derive(Default)]
+struct Shared {
     picture: Option<Arc<Picture>>,
+    caption: Option<Arc<Picture>>,
+    size: Option<(u32, u32)>,
     views: Vec<ComponentContext>,
 }
 
 impl Shared {
-    fn set(&mut self, picture: Arc<Picture>) {
-        self.picture = Some(picture);
+    fn redraw(&self) {
         for view in &self.views {
             view.redraw();
         }
@@ -43,6 +54,7 @@ impl Shared {
 
 pub struct Preview {
     shared: Arc<Mutex<Shared>>,
+    state: Arc<Mutex<State>>,
     jobs: Sender<Job>,
 }
 
@@ -55,11 +67,12 @@ impl Preview {
             NAME,
             std::rc::Rc::new(move |context: ComponentContext| {
                 component.lock().unwrap().views.push(context);
-                Box::new(PreviewComponent { shared: component.clone(), cache: RefCell::new(None) })
+                Box::new(PreviewComponent { shared: component.clone(), cache: RefCell::new(Layers::default()) })
             }),
         );
+        let state = Arc::new(Mutex::new(State::default()));
         let (jobs, rx) = mpsc::channel::<Job>();
-        let worker = shared.clone();
+        let (worker_shared, worker_state) = (shared.clone(), state.clone());
         std::thread::Builder::new()
             .name("marin-capture-caption".into())
             .spawn(move || {
@@ -67,58 +80,73 @@ impl Preview {
                     while let Ok(newer) = rx.try_recv() {
                         job = newer;
                     }
-                    let Some(captioned) = with_caption(&job.picture, &job.overlay) else { continue };
-                    let mut shared = worker.lock().unwrap();
-                    if shared.generation == job.generation {
-                        shared.set(Arc::new(captioned));
+                    let (w, h) = job.size;
+                    let pixels = marin_capture::render_caption(&job.caption, w, h, job.font.as_deref());
+                    if pixels.is_some() {
+                        println!("capture: caption drawn {w}x{h} \"{}\"", job.caption.text().replace('\n', " / "));
                     }
+                    let state = worker_state.lock().unwrap();
+                    if state.generation != job.generation {
+                        continue;
+                    }
+                    let mut shared = worker_shared.lock().unwrap();
+                    shared.caption = pixels.map(|p| Arc::new(caption_picture(p, w, h)));
+                    shared.redraw();
                 }
             })
             .expect("spawn capture caption thread");
-        Arc::new(Preview { shared, jobs })
+        Arc::new(Preview { shared, state, jobs })
     }
 
     /// Shows `frame`, with `overlay` over it.
     pub fn show(&self, frame: &VideoFrame, overlay: Option<Overlay>) {
         let picture = Arc::new(picture_of(frame.clone()));
-        let mut shared = self.shared.lock().unwrap();
-        shared.generation += 1;
-        shared.set(picture.clone());
-        if let Some(overlay) = overlay {
-            let _ = self.jobs.send(Job { generation: shared.generation, picture, overlay });
+        let mut state = self.state.lock().unwrap();
+        state.generation += 1;
+        state.overlay = overlay;
+        state.drawn = None;
+        {
+            let mut shared = self.shared.lock().unwrap();
+            shared.picture = Some(picture);
+            shared.caption = None;
+            shared.redraw();
         }
+        drop(state);
+        self.refresh();
     }
 
-    /// The caption is drawn into the picture once, at its own size.
-    pub fn refresh(&self) {}
-}
-
-/// `picture` with the caption blended over it, or `None` when the caption shows nothing.
-fn with_caption(picture: &Picture, (caption, font): &Overlay) -> Option<Picture> {
-    let rgba = marin_capture::render_caption(caption, picture.width, picture.height, font.as_deref())?;
-    println!("capture: caption drawn {}x{} \"{}\"", picture.width, picture.height, caption.text().replace('\n', " / "));
-    let mut bgra = picture.bgra.clone();
-    for (dst, src) in bgra.as_chunks_mut::<4>().0.iter_mut().zip(rgba.as_chunks::<4>().0) {
-        let keep = 255 - u32::from(src[3]);
-        for (d, s) in [(0, 2), (1, 1), (2, 0)] {
-            dst[d] = (u32::from(src[s]) + (u32::from(dst[d]) * keep + 127) / 255).min(255) as u8;
+    /// Draws the caption again when the picture's size changed since it was drawn.
+    pub fn refresh(&self) {
+        let Some(size) = self.shared.lock().unwrap().size.filter(|s| s.0 > 0 && s.1 > 0) else { return };
+        let mut state = self.state.lock().unwrap();
+        if state.drawn == Some(size) {
+            return;
         }
+        let Some((caption, font)) = state.overlay.clone() else { return };
+        state.drawn = Some(size);
+        let _ = self.jobs.send(Job { generation: state.generation, caption, size, font });
     }
-    Some(Picture { bgra, width: picture.width, height: picture.height, aspect: picture.aspect })
 }
 
 struct PreviewComponent {
     shared: Arc<Mutex<Shared>>,
-    cache: RefCell<Option<Bitmap>>,
+    cache: RefCell<Layers>,
 }
 
 impl NativeComponent for PreviewComponent {
     fn draw(&self, dc: &ID2D1DeviceContext, size: (f32, f32)) {
-        let Some(picture) = self.shared.lock().unwrap().picture.clone() else { return };
+        let (picture, caption) = {
+            let shared = self.shared.lock().unwrap();
+            let Some(picture) = shared.picture.clone() else { return };
+            (picture, shared.caption.clone())
+        };
         let mut cache = self.cache.borrow_mut();
-        if let Err(e) = draw(&mut cache, dc, size, &picture) {
-            eprintln!("marin-capture-preview: draw failed: {e}");
-            *cache = None;
+        match draw(&mut cache, dc, size, &picture, caption.as_ref()) {
+            Ok(pixels) => self.shared.lock().unwrap().size = Some(pixels),
+            Err(e) => {
+                eprintln!("marin-capture-preview: draw failed: {e}");
+                *cache = Layers::default();
+            }
         }
     }
 

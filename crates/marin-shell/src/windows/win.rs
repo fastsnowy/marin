@@ -7,21 +7,24 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use nsh_engine::HostChannel;
-use nsh_platform_windows::windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use nsh_platform_windows::windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use nsh_platform_windows::windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
 use nsh_platform_windows::windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use nsh_platform_windows::windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use nsh_platform_windows::windows::Win32::System::Ole::OleInitialize;
 use nsh_platform_windows::windows::Win32::System::Threading::GetCurrentThreadId;
-use nsh_platform_windows::windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext};
+use nsh_platform_windows::windows::Win32::UI::HiDpi::{
+    AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
+};
 use nsh_platform_windows::windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use nsh_platform_windows::windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
 use nsh_platform_windows::windows::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_STYLE, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MINMAXINFO, MSG, MoveWindow,
+    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_STYLE, GetClientRect, GetCursorPos, GetMessageW,
+    GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IsChild, LoadCursorW, MINMAXINFO, MSG, MoveWindow,
     PostQuitMessage, PostThreadMessageW, RegisterClassW, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_APP,
-    WM_DESTROY, WM_GETMINMAXINFO, WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    SWP_NOZORDER, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_APP,
+    WINDOW_STYLE, WM_DESTROY, WM_DPICHANGED, WM_GETMINMAXINFO, WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    WindowFromPoint,
 };
 use nsh_platform_windows::windows::core::{HSTRING, PCWSTR, w};
 use nsh_platform_windows::{AppOptions, AppView};
@@ -130,6 +133,8 @@ pub fn open(screen: impl Screen + 'static) {
             restore: None,
         })
     });
+    let (w, h) = frame_size(window, spec.size);
+    let _ = unsafe { SetWindowPos(window, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) };
     fill(window);
     let _ = unsafe { ShowWindow(window, SW_SHOW) };
 }
@@ -211,8 +216,21 @@ pub fn toggle_fullscreen(kind: &'static str) {
     });
 }
 
-/// Windows has no "until the mouse moves" cursor hiding; the cursor stays.
-pub fn hide_cursor_until_moved() {}
+/// Hides the cursor while it rests over one of the app's windows. The next move asks the window
+/// for its cursor again (`WM_SETCURSOR`), which shows it.
+pub fn hide_cursor_until_moved() {
+    on_main(|| unsafe {
+        let mut at = POINT::default();
+        if GetCursorPos(&mut at).is_err() {
+            return;
+        }
+        let under = WindowFromPoint(at);
+        let ours = WINDOWS.with_borrow(|w| w.iter().any(|e| e.window == under || IsChild(e.window, under).as_bool()));
+        if ours {
+            let _ = SetCursor(None);
+        }
+    });
+}
 
 /// Asks for a `.ts` file; `picked` hears it (on the UI thread) unless the user cancels.
 pub fn pick_ts_file(picked: impl FnOnce(PathBuf) + Send + 'static) {
@@ -233,6 +251,18 @@ pub fn pick_ts_file(picked: impl FnOnce(PathBuf) + Send + 'static) {
             picked(path.into());
         }
     });
+}
+
+/// The outer size of `window` with a client area of `size` points, at its DPI and in its style.
+fn frame_size(window: HWND, size: (f64, f64)) -> (i32, i32) {
+    unsafe {
+        let dpi = GetDpiForWindow(window);
+        let scale = f64::from(dpi) / 96.0;
+        let mut rect = RECT { left: 0, top: 0, right: (size.0 * scale).round() as i32, bottom: (size.1 * scale).round() as i32 };
+        let style = WINDOW_STYLE(GetWindowLongPtrW(window, GWL_STYLE) as u32);
+        let _ = AdjustWindowRectExForDpi(&mut rect, style, false, WINDOW_EX_STYLE::default(), dpi);
+        (rect.right - rect.left, rect.bottom - rect.top)
+    }
 }
 
 /// Sizes the nsh view to the window's client area.
@@ -274,12 +304,17 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
         }
         WM_GETMINMAXINFO => {
             let min = WINDOWS.with_borrow(|w| w.iter().find(|e| e.window == window).map(|e| e.min_size));
-            if let Some((w, h)) = min {
-                let scale = f64::from(unsafe { GetDpiForWindow(window) }) / 96.0;
+            if let Some(min) = min {
+                let (w, h) = frame_size(window, min);
                 let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
-                info.ptMinTrackSize.x = (w * scale) as i32;
-                info.ptMinTrackSize.y = (h * scale) as i32;
+                info.ptMinTrackSize.x = w;
+                info.ptMinTrackSize.y = h;
             }
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let r = unsafe { &*(lparam.0 as *const RECT) };
+            let _ = unsafe { SetWindowPos(window, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE) };
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(window, msg, wparam, lparam) },
