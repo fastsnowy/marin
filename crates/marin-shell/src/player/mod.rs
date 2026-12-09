@@ -45,7 +45,7 @@ impl Screen for PlayerScreen {
 
     fn load(&self, view: &AppView, host: &HostChannel) {
         let _ = CORE.set(self.core.clone());
-        *self.link.lock().unwrap() = Some(video::attach(view, &self.core));
+        *self.link.lock().unwrap() = Some(video::attach(view, self.core.clone()));
         let host = host.clone();
         self.core.subscribe(move || {
             let _ = host.send("core", nsh_core::JsonValue::Null);

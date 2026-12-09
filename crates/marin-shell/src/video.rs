@@ -22,30 +22,35 @@ use objc2_core_video::{CVDisplayLink, CVOptionFlags, CVReturn, CVTimeStamp};
 use objc2_metal::{MTLCommandBuffer, MTLDrawable, MTLPixelFormat};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 
-use crate::core::{CoreHandle, Msg, YuvFrame};
-use crate::windows::AppView;
-
 /// The component name screens put the video under (`native(NAME)`).
 pub const NAME: &str = "marin-video";
 
 /// What the core hands this component: the decoded planes, converted on the GPU.
 pub type Frame = marin_media::VideoFrame;
 
-pub fn present(frame: marin_media::VideoFrame) -> Frame {
-    frame
-}
-
 /// Keeps the video drawing while the window shows it.
 pub type VideoLink = DisplayLink;
 
-/// Registers the component in `view` and starts drawing `core`'s frames into it.
-pub fn attach(view: &AppView, core: &CoreHandle) -> VideoLink {
+/// Where the frames come from, and where drawn frames are reported.
+pub trait VideoFeed: Send + 'static {
+    /// The current frame source and a number that changes whenever it does.
+    fn source(&self) -> (u64, Option<FrameTap<Frame>>);
+    fn generation(&self) -> u64;
+    /// The caption font while captions show (`Some(None)`: the default font).
+    fn captions(&self) -> Option<Option<String>>;
+    /// A frame from the current source was drawn; `upload` is what drawing it took.
+    fn presented(&self, due: Due<()>, upload: std::time::Duration);
+}
+
+/// Registers the component in `view` and starts drawing `feed`'s frames into it.
+pub fn attach(view: &nsh_platform_macos::AppView, feed: impl VideoFeed) -> VideoLink {
     let mtm = MainThreadMarker::new().expect("main thread");
     let screen = screen().expect("Metal");
     let component = screen.clone();
     view.register_component(NAME, std::rc::Rc::new(move |_| Box::new(VideoComponent::new(mtm, component.clone()))));
-    start(core.clone(), screen)
+    start(feed, screen)
 }
+
 use crate::render::Renderer;
 
 /// What the display link thread and the main thread share.
@@ -148,19 +153,18 @@ impl VideoView {
     }
 }
 
-/// Starts the display link that draws the core's frame source into `screen`, with captions over
-/// it while they are on, and reports each frame drawn back to the core.
-fn start(core: CoreHandle, screen: Arc<Screen>) -> DisplayLink {
-    struct Feed {
-        core: CoreHandle,
-        feed: Arc<crate::core::Feed>,
+/// Starts the display link that draws `source`'s frames into `screen`, with captions over them
+/// while they are on, and reports each frame drawn back to it.
+fn start<S: VideoFeed>(source: S, screen: Arc<Screen>) -> DisplayLink {
+    struct Feed<S> {
+        feed: S,
         screen: Arc<Screen>,
         generation: u64,
-        tap: Option<FrameTap<YuvFrame>>,
+        tap: Option<FrameTap<Frame>>,
         captions: Captions,
     }
 
-    unsafe extern "C-unwind" fn tick(
+    unsafe extern "C-unwind" fn tick<S: VideoFeed>(
         _: NonNull<CVDisplayLink>,
         _: NonNull<CVTimeStamp>,
         _: NonNull<CVTimeStamp>,
@@ -168,7 +172,7 @@ fn start(core: CoreHandle, screen: Arc<Screen>) -> DisplayLink {
         _: NonNull<CVOptionFlags>,
         context: *mut c_void,
     ) -> CVReturn {
-        let feed = unsafe { &mut *(context as *mut Feed) };
+        let feed = unsafe { &mut *(context as *mut Feed<S>) };
         let mut redraw = false;
         if feed.feed.generation() != feed.generation {
             (feed.generation, feed.tap) = feed.feed.source();
@@ -204,17 +208,13 @@ fn start(core: CoreHandle, screen: Arc<Screen>) -> DisplayLink {
         drop(renderer);
         if let Some(due) = due {
             let upload = start.elapsed();
-            feed.core.send(Msg::Presented {
-                due: Due { pts: due.pts, clock: due.clock, epoch: due.epoch, frame: (), dropped: due.dropped },
-                upload,
-            });
+            feed.feed.presented(Due { pts: due.pts, clock: due.clock, epoch: due.epoch, frame: (), dropped: due.dropped }, upload);
         }
         0
     }
 
     let feed = Box::into_raw(Box::new(Feed {
-        feed: core.feed(),
-        core,
+        feed: source,
         screen,
         generation: u64::MAX,
         tap: None,
@@ -225,7 +225,7 @@ fn start(core: CoreHandle, screen: Arc<Screen>) -> DisplayLink {
     let link = unsafe {
         assert_eq!(CVDisplayLink::create_with_active_cg_displays(NonNull::from(&mut link)), 0, "CVDisplayLink");
         let link = CFRetained::from_raw(NonNull::new(link).expect("CVDisplayLink"));
-        link.set_output_callback(Some(tick), feed.cast());
+        link.set_output_callback(Some(tick::<S>), feed.cast());
         link.start();
         link
     };

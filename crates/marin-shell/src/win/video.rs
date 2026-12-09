@@ -40,11 +40,11 @@ pub fn present(frame: VideoFrame) -> Frame {
 pub type VideoLink = Pacer;
 
 /// Registers the component in `view` and starts drawing `core`'s frames into it.
-pub fn attach(view: &AppView, core: &CoreHandle) -> VideoLink {
+pub fn attach(view: &AppView, core: CoreHandle) -> VideoLink {
     let screen = Arc::new(Screen::default());
     let component = screen.clone();
     view.register_component(NAME, std::rc::Rc::new(move |context| Box::new(VideoComponent::new(component.clone(), context))));
-    start(core.clone(), screen)
+    start(core, screen)
 }
 
 /// A frame ready to draw: BGRA pixels and the display aspect ratio.

@@ -28,7 +28,9 @@ pub struct WindowSpec {
     pub min_size: (f64, f64),
     /// The run ends when the last such window closes.
     pub keeps_app: bool,
-    /// The title is not drawn: the screen shows what plays there itself, as the player does.
+    /// The title is not drawn: the screen shows what plays there itself, as the player does. On
+    /// Windows the caption bar always shows it.
+    #[cfg_attr(windows, allow(dead_code))]
     pub hidden_title: bool,
 }
 

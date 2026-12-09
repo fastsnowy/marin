@@ -13,15 +13,15 @@ use nsh_platform_windows::windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, Co
 use nsh_platform_windows::windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use nsh_platform_windows::windows::Win32::System::Ole::OleInitialize;
 use nsh_platform_windows::windows::Win32::System::Threading::GetCurrentThreadId;
-use nsh_platform_windows::windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+use nsh_platform_windows::windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext};
 use nsh_platform_windows::windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use nsh_platform_windows::windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
 use nsh_platform_windows::windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_STYLE, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MSG, MoveWindow,
+    GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MINMAXINFO, MSG, MoveWindow,
     PostQuitMessage, PostThreadMessageW, RegisterClassW, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_APP,
-    WM_DESTROY, WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    WM_DESTROY, WM_GETMINMAXINFO, WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
 };
 use nsh_platform_windows::windows::core::{HSTRING, PCWSTR, w};
 use nsh_platform_windows::{AppOptions, AppView};
@@ -39,6 +39,8 @@ struct Entry {
     window: HWND,
     view: Rc<AppView>,
     screen: Box<dyn Screen>,
+    /// The smallest client area, in points.
+    min_size: (f64, f64),
     /// The style and frame to go back to when full screen ends.
     restore: Option<(isize, RECT)>,
 }
@@ -115,7 +117,15 @@ pub fn open(screen: impl Screen + 'static) {
     let view = AppView::new(Some(window), options).expect("AppView");
     screen.load(&view, &host);
     WINDOWS.with_borrow_mut(|w| {
-        w.push(Entry { kind: spec.kind, keeps_app: spec.keeps_app, window, view, screen: Box::new(screen), restore: None })
+        w.push(Entry {
+            kind: spec.kind,
+            keeps_app: spec.keeps_app,
+            window,
+            view,
+            screen: Box::new(screen),
+            min_size: spec.min_size,
+            restore: None,
+        })
     });
     fill(window);
     let _ = unsafe { ShowWindow(window, SW_SHOW) };
@@ -249,6 +259,16 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
         }
         WM_DESTROY => {
             closing(window);
+            LRESULT(0)
+        }
+        WM_GETMINMAXINFO => {
+            let min = WINDOWS.with_borrow(|w| w.iter().find(|e| e.window == window).map(|e| e.min_size));
+            if let Some((w, h)) = min {
+                let scale = f64::from(unsafe { GetDpiForWindow(window) }) / 96.0;
+                let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+                info.ptMinTrackSize.x = (w * scale) as i32;
+                info.ptMinTrackSize.y = (h * scale) as i32;
+            }
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(window, msg, wparam, lparam) },

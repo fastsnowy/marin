@@ -17,8 +17,16 @@ use marin_source::ServiceItemId;
 
 use crate::present::{self, Pick, Snapshot};
 
-/// What the video component draws, made on the video thread by `video::present`.
+/// What the video component draws, made on the video thread by [`present`].
 pub type YuvFrame = crate::video::Frame;
+
+#[cfg(target_os = "macos")]
+fn present(frame: marin_media::VideoFrame) -> YuvFrame {
+    frame
+}
+
+#[cfg(windows)]
+use crate::video::present;
 
 const TICK: Duration = Duration::from_micros(16_667);
 
@@ -57,6 +65,7 @@ impl Feed {
         self.generation.load(Ordering::Acquire)
     }
 
+    #[cfg(target_os = "macos")]
     pub fn captions(&self) -> Option<Option<String>> {
         self.captions.load(Ordering::Relaxed).then(|| self.caption_font.lock().unwrap().clone())
     }
@@ -104,6 +113,7 @@ impl CoreHandle {
         self.shared.snapshot.lock().unwrap().clone()
     }
 
+    #[cfg(windows)]
     pub fn feed(&self) -> Arc<Feed> {
         self.shared.feed.clone()
     }
@@ -118,6 +128,25 @@ impl CoreHandle {
 fn listener_kick(shared: &Shared) {
     if let Some(last) = shared.listeners.lock().unwrap().last() {
         last();
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl crate::video::VideoFeed for CoreHandle {
+    fn source(&self) -> (u64, Option<FrameTap<YuvFrame>>) {
+        self.shared.feed.source()
+    }
+
+    fn generation(&self) -> u64 {
+        self.shared.feed.generation()
+    }
+
+    fn captions(&self) -> Option<Option<String>> {
+        self.shared.feed.captions()
+    }
+
+    fn presented(&self, due: Due<()>, upload: Duration) {
+        self.send(Msg::Presented { due, upload });
     }
 }
 
@@ -141,7 +170,7 @@ pub fn spawn(origin: Origin, settings: Settings, launched: Instant) -> CoreHandl
                 Origin::Mirakurun(live) => (Some(live), None),
                 Origin::File(path) => (None, Some(path)),
             };
-            let mut core = PlayerCore::new(Arc::new(crate::video::present), settings, mirakurun, launched);
+            let mut core = PlayerCore::new(Arc::new(present), settings, mirakurun, launched);
             match file {
                 Some(path) => core.command(Command::OpenFile(path)),
                 None => core.command(Command::Tune),

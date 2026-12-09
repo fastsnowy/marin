@@ -7,22 +7,38 @@
 fn main() {}
 
 #[cfg(target_os = "macos")]
-#[path = "../../marin-shell/src/meter.rs"]
-mod meter;
-#[cfg(target_os = "macos")]
 #[path = "../../marin-shell/src/render.rs"]
 mod render;
 #[cfg(target_os = "macos")]
 #[path = "../../marin-shell/src/video.rs"]
 mod video;
 
+/// One file's frames, as the shell's video component takes them.
+#[cfg(target_os = "macos")]
+struct Tap(marin_media::FrameTap<marin_media::VideoFrame>);
+
+#[cfg(target_os = "macos")]
+impl video::VideoFeed for Tap {
+    fn source(&self) -> (u64, Option<marin_media::FrameTap<marin_media::VideoFrame>>) {
+        (0, Some(self.0.clone()))
+    }
+
+    fn generation(&self) -> u64 {
+        0
+    }
+
+    fn captions(&self) -> Option<Option<String>> {
+        None
+    }
+
+    fn presented(&self, _: marin_media::Due<()>, _: std::time::Duration) {}
+}
+
 #[cfg(target_os = "macos")]
 fn main() {
     use std::fs::File;
     use std::io::BufReader;
-    use std::rc::Rc;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
 
     use marin_media::{Player, Selection, Startup, VideoFrame};
@@ -61,11 +77,7 @@ fn main() {
     let frame = |x: f64, y: f64, w: f64, h: f64| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
     let content = NSView::initWithFrame(NSView::alloc(mtm), frame(0.0, 0.0, w + panel_w, h));
 
-    let screen = video::screen().expect("Metal");
     let video_view = AppView::new(mtm, AppOptions::default());
-    let s = screen.clone();
-    video_view.register_component("marin-video", Rc::new(move |_| Box::new(video::VideoComponent::new(mtm, s.clone()))));
-    video_view.load(Root::of::<VideoRoot>().into());
 
     let surface_view = |surface: Surface, transparent: bool| {
         let view = AppView::new(mtm, AppOptions { transparent, host: plugin.view_channel(), limits: plugin.limits, ..AppOptions::default() });
@@ -98,7 +110,8 @@ fn main() {
 
     let input = BufReader::new(File::open(file).expect("open input"));
     let player: Player<VideoFrame> = Player::open(input, Startup::new(origin), Selection::default(), |f| f).expect("open player");
-    let _link = video::start(player.tap(), Arc::new(AtomicBool::new(false)), screen);
+    let _link = video::attach(&video_view, Tap(player.tap()));
+    video_view.load(Root::of::<VideoRoot>().into());
 
     let feed = plugin.clone();
     std::thread::spawn(move || {
