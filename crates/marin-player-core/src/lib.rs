@@ -1,6 +1,10 @@
 //! The UI-independent player: settings, playback state, tuning, timeshift, recording and the
 //! programme feed.
 
+/// Whether the rquickjs plugin host (`legacy-plugins`) is compiled in. A binary that links nsh's
+/// QuickJS must not have it: both export the same `JS_*` symbols.
+pub const LEGACY_PLUGINS: bool = cfg!(feature = "legacy-plugins");
+
 #[cfg(feature = "legacy-plugins")]
 pub mod app_state;
 pub mod command;

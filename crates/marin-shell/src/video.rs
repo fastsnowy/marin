@@ -1,15 +1,16 @@
 //! The `marin-video` native component: an NSView hosting a CAMetalLayer. A CVDisplayLink thread
-//! pulls the due frame from the player's tap each refresh and draws it; resizes and backing scale
+//! pulls the due frame from the core's frame source each refresh and draws it with the captions; resizes and backing scale
 //! changes redraw the last frame on the main thread at the new drawable size.
 
 use std::cell::OnceCell;
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use marin_media::{FrameTap, VideoFrame};
+use std::sync::mpsc;
+
+use marin_media::{Due, FrameTap, Screen as CaptionScreen};
 use nsh_platform_macos::objc2::rc::Retained;
 use nsh_platform_macos::objc2::runtime::ProtocolObject;
 use nsh_platform_macos::objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
@@ -21,7 +22,35 @@ use objc2_core_video::{CVDisplayLink, CVOptionFlags, CVReturn, CVTimeStamp};
 use objc2_metal::{MTLCommandBuffer, MTLDrawable, MTLPixelFormat};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 
-use crate::meter::Meter;
+/// The component name screens put the video under (`native(NAME)`).
+pub const NAME: &str = "marin-video";
+
+/// What the core hands this component: the decoded planes, converted on the GPU.
+pub type Frame = marin_media::VideoFrame;
+
+/// Keeps the video drawing while the window shows it.
+pub type VideoLink = DisplayLink;
+
+/// Where the frames come from, and where drawn frames are reported.
+pub trait VideoFeed: Send + 'static {
+    /// The current frame source and a number that changes whenever it does.
+    fn source(&self) -> (u64, Option<FrameTap<Frame>>);
+    fn generation(&self) -> u64;
+    /// The caption font while captions show (`Some(None)`: the default font).
+    fn captions(&self) -> Option<Option<String>>;
+    /// A frame from the current source was drawn; `upload` is what drawing it took.
+    fn presented(&self, due: Due<()>, upload: std::time::Duration);
+}
+
+/// Registers the component in `view` and starts drawing `feed`'s frames into it.
+pub fn attach(view: &nsh_platform_macos::AppView, feed: impl VideoFeed) -> VideoLink {
+    let mtm = MainThreadMarker::new().expect("main thread");
+    let screen = screen().expect("Metal");
+    let component = screen.clone();
+    view.register_component(NAME, std::rc::Rc::new(move |_| Box::new(VideoComponent::new(mtm, component.clone()))));
+    start(feed, screen)
+}
+
 use crate::render::Renderer;
 
 /// What the display link thread and the main thread share.
@@ -124,16 +153,18 @@ impl VideoView {
     }
 }
 
-/// Starts the display link that feeds `screen` from `tap`, logging meter lines every second.
-pub fn start(tap: FrameTap<VideoFrame>, paused: Arc<AtomicBool>, screen: Arc<Screen>) -> DisplayLink {
-    struct Feed {
-        tap: FrameTap<VideoFrame>,
-        paused: Arc<AtomicBool>,
+/// Starts the display link that draws `source`'s frames into `screen`, with captions over them
+/// while they are on, and reports each frame drawn back to it.
+fn start<S: VideoFeed>(source: S, screen: Arc<Screen>) -> DisplayLink {
+    struct Feed<S> {
+        feed: S,
         screen: Arc<Screen>,
-        meter: Meter,
+        generation: u64,
+        tap: Option<FrameTap<Frame>>,
+        captions: Captions,
     }
 
-    unsafe extern "C-unwind" fn tick(
+    unsafe extern "C-unwind" fn tick<S: VideoFeed>(
         _: NonNull<CVDisplayLink>,
         _: NonNull<CVTimeStamp>,
         _: NonNull<CVTimeStamp>,
@@ -141,33 +172,141 @@ pub fn start(tap: FrameTap<VideoFrame>, paused: Arc<AtomicBool>, screen: Arc<Scr
         _: NonNull<CVOptionFlags>,
         context: *mut c_void,
     ) -> CVReturn {
-        let feed = unsafe { &mut *(context as *mut Feed) };
-        if let Some(due) = feed.tap.frame_for_display() {
-            let start = Instant::now();
-            let mut renderer = feed.screen.renderer.lock().unwrap();
-            renderer.upload(&due.frame);
-            feed.screen.draw(&renderer, false);
-            drop(renderer);
-            feed.meter.upload += start.elapsed();
-            if let Some(clock) = due.clock {
-                feed.meter.frame(due.pts, clock, due.epoch, due.dropped);
+        let feed = unsafe { &mut *(context as *mut Feed<S>) };
+        let mut redraw = false;
+        if feed.feed.generation() != feed.generation {
+            (feed.generation, feed.tap) = feed.feed.source();
+            if feed.tap.is_none() {
+                feed.screen.renderer.lock().unwrap().clear();
+                feed.captions.clear();
+                redraw = true;
             }
         }
-        feed.meter.tick(&feed.tap, feed.paused.load(Ordering::Relaxed));
+        let Some(tap) = &feed.tap else {
+            if redraw {
+                let renderer = feed.screen.renderer.lock().unwrap();
+                feed.screen.draw(&renderer, false);
+            }
+            return 0;
+        };
+        let start = Instant::now();
+        let due = tap.frame_for_display();
+        let mut renderer = feed.screen.renderer.lock().unwrap();
+        if let Some(due) = &due {
+            renderer.upload(&due.frame);
+            redraw = true;
+        }
+        let wanted = feed.feed.captions().and_then(|font| Some((tap.caption()?, font)));
+        let size = feed.screen.layer.drawableSize();
+        let rect = renderer.picture_rect(size.width, size.height);
+        if feed.captions.update(wanted, rect.map(|r| (r.2 as u32, r.3 as u32)), &mut renderer) {
+            redraw = true;
+        }
+        if redraw {
+            feed.screen.draw(&renderer, false);
+        }
+        drop(renderer);
+        if let Some(due) = due {
+            let upload = start.elapsed();
+            feed.feed.presented(Due { pts: due.pts, clock: due.clock, epoch: due.epoch, frame: (), dropped: due.dropped }, upload);
+        }
         0
     }
 
-    let feed = Box::into_raw(Box::new(Feed { tap, paused, screen, meter: Meter::new() }));
+    let feed = Box::into_raw(Box::new(Feed {
+        feed: source,
+        screen,
+        generation: u64::MAX,
+        tap: None,
+        captions: Captions::new(),
+    }));
     let mut link: *mut CVDisplayLink = std::ptr::null_mut();
     #[allow(deprecated)]
     let link = unsafe {
         assert_eq!(CVDisplayLink::create_with_active_cg_displays(NonNull::from(&mut link)), 0, "CVDisplayLink");
         let link = CFRetained::from_raw(NonNull::new(link).expect("CVDisplayLink"));
-        link.set_output_callback(Some(tick), feed.cast());
+        link.set_output_callback(Some(tick::<S>), feed.cast());
         link.start();
         link
     };
     DisplayLink(link)
+}
+
+/// A caption screen to draw: the screen, its size in pixels and the font.
+type CaptionJob = (Arc<CaptionScreen>, (u32, u32), Option<String>);
+
+/// A drawn caption: the screen it shows (by address), its size and its pixels.
+type Drawn = (usize, (u32, u32), Option<Vec<u8>>);
+
+/// The captions over the picture: screens go to a worker thread that rasterizes them at the
+/// picture's pixel size, and finished images go into the renderer.
+struct Captions {
+    shown: Option<(usize, (u32, u32))>,
+    jobs: mpsc::Sender<CaptionJob>,
+    done: Arc<Mutex<Option<Drawn>>>,
+    pending: bool,
+}
+
+impl Captions {
+    fn new() -> Self {
+        let (jobs, rx) = mpsc::channel::<CaptionJob>();
+        let done = Arc::new(Mutex::new(None));
+        let out = done.clone();
+        std::thread::Builder::new()
+            .name("marin-captions".into())
+            .spawn(move || {
+                while let Ok(mut job) = rx.recv() {
+                    while let Ok(newer) = rx.try_recv() {
+                        job = newer;
+                    }
+                    let (screen, (w, h), font) = job;
+                    let pixels = marin_capture::render_caption(&screen, w, h, font.as_deref());
+                    if pixels.is_some() {
+                        println!("caption: drawn {w}x{h} \"{}\"", screen.text().replace('\n', " / "));
+                    }
+                    *out.lock().unwrap() = Some((Arc::as_ptr(&screen) as usize, (w, h), pixels));
+                }
+            })
+            .expect("spawn caption thread");
+        Self { shown: None, jobs, done, pending: false }
+    }
+
+    fn clear(&mut self) {
+        self.shown = None;
+        self.pending = false;
+    }
+
+    /// Follows `wanted` at `size`. Returns whether the renderer's overlay changed.
+    fn update(&mut self, wanted: Option<(Arc<CaptionScreen>, Option<String>)>, size: Option<(u32, u32)>, renderer: &mut Renderer) -> bool {
+        let target = match (wanted, size) {
+            (Some((screen, font)), Some(size)) if size.0 > 0 && size.1 > 0 => Some((screen, size, font)),
+            _ => None,
+        };
+        let Some((screen, size, font)) = target else {
+            let had = self.shown.take().is_some() || self.pending;
+            self.pending = false;
+            if had {
+                renderer.set_overlay(None);
+            }
+            return had;
+        };
+        let key = (Arc::as_ptr(&screen) as usize, size);
+        if self.shown != Some(key) {
+            self.shown = Some(key);
+            self.pending = true;
+            let _ = self.jobs.send((screen, size, font));
+        }
+        if !self.pending {
+            return false;
+        }
+        let Some((ptr, size, pixels)) = self.done.lock().unwrap().take() else { return false };
+        if Some((ptr, size)) != self.shown {
+            return false;
+        }
+        self.pending = false;
+        renderer.set_overlay(pixels.as_deref().map(|p| (size.0, size.1, p)));
+        true
+    }
 }
 
 /// Stops the link when dropped. The feed it calls back with stays allocated: the callback may
@@ -181,7 +320,7 @@ impl Drop for DisplayLink {
     }
 }
 
-pub fn screen() -> Result<Arc<Screen>, String> {
+fn screen() -> Result<Arc<Screen>, String> {
     let renderer = Renderer::new()?;
     let layer = CAMetalLayer::new();
     layer.setDevice(Some(&renderer.device));

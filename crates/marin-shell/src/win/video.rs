@@ -1,15 +1,16 @@
 //! The `marin-video` native component on Windows. Frames are converted to BGRA on the video thread;
-//! a pacing thread takes the due one from the player's tap and asks the window to draw again, and
-//! the component draws it with Direct2D in its view's bounds, aspect-fitted.
+//! a pacing thread takes the due one from the core's frame source, reports it to the core and asks
+//! the window to draw again, and the component draws it with Direct2D in its view's bounds,
+//! aspect-fitted. Captions are not drawn on Windows yet.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use marin_core::{ColorMatrix, ColorRange, VideoFrame};
-use marin_media::FrameTap;
+use marin_media::Due;
 use nsh_platform_windows::windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT,
 };
@@ -22,7 +23,29 @@ use nsh_platform_windows::windows::core::Result;
 use nsh_platform_windows::{ComponentContext, NativeComponent};
 use yuvutils_rs::{YuvPlanarImage, YuvRange, YuvStandardMatrix};
 
-use crate::meter::Meter;
+use crate::core::{CoreHandle, Msg};
+use crate::windows::AppView;
+
+/// The component name screens put the video under (`native(NAME)`).
+pub const NAME: &str = "marin-video";
+
+/// What the core hands this component.
+pub type Frame = Picture;
+
+pub fn present(frame: VideoFrame) -> Frame {
+    picture_of(frame)
+}
+
+/// Keeps the video drawing while the window shows it.
+pub type VideoLink = Pacer;
+
+/// Registers the component in `view` and starts drawing `core`'s frames into it.
+pub fn attach(view: &AppView, core: CoreHandle) -> VideoLink {
+    let screen = Arc::new(Screen::default());
+    let component = screen.clone();
+    view.register_component(NAME, std::rc::Rc::new(move |context| Box::new(VideoComponent::new(component.clone(), context))));
+    start(core, screen)
+}
 
 /// A frame ready to draw: BGRA pixels and the display aspect ratio.
 pub struct Picture {
@@ -68,8 +91,8 @@ pub struct Screen {
 }
 
 impl Screen {
-    fn show(&self, picture: Picture) {
-        *self.picture.lock().unwrap() = Some(Arc::new(picture));
+    fn show(&self, picture: Option<Arc<Picture>>) {
+        *self.picture.lock().unwrap() = picture;
         for (_, view) in self.views.lock().unwrap().iter() {
             view.redraw();
         }
@@ -80,23 +103,31 @@ impl Screen {
     }
 }
 
-/// Polls `tap` for due frames on its own thread until dropped, logging meter lines every second.
-pub fn start(tap: FrameTap<Picture>, paused: Arc<AtomicBool>, screen: Arc<Screen>) -> Pacer {
+/// Polls the core's frame source for due frames on its own thread until dropped.
+fn start(core: CoreHandle, screen: Arc<Screen>) -> Pacer {
     let stop = Arc::new(AtomicBool::new(false));
     let thread = std::thread::Builder::new()
         .name("marin-video-pacer".into())
         .spawn({
             let stop = stop.clone();
             move || {
-                let mut meter = Meter::new();
+                let feed = core.feed();
+                let (mut generation, mut tap) = (u64::MAX, None);
                 while !stop.load(Ordering::Relaxed) {
-                    if let Some(due) = tap.frame_for_display() {
-                        screen.show(due.frame);
-                        if let Some(clock) = due.clock {
-                            meter.frame(due.pts, clock, due.epoch, due.dropped);
+                    if feed.generation() != generation {
+                        (generation, tap) = feed.source();
+                        if tap.is_none() {
+                            screen.show(None);
                         }
                     }
-                    meter.tick(&tap, paused.load(Ordering::Relaxed));
+                    if let Some(due) = tap.as_ref().and_then(|t| t.frame_for_display()) {
+                        let start = Instant::now();
+                        screen.show(Some(Arc::new(due.frame)));
+                        core.send(Msg::Presented {
+                            due: Due { pts: due.pts, clock: due.clock, epoch: due.epoch, frame: (), dropped: due.dropped },
+                            upload: start.elapsed(),
+                        });
+                    }
                     std::thread::sleep(Duration::from_millis(2));
                 }
             }

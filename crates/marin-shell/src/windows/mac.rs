@@ -1,0 +1,175 @@
+//! The macOS windows: AppKit windows with full-size content under a transparent title bar.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use nsh_engine::HostChannel;
+use nsh_platform_macos::{AppOptions, AppView};
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSCursor, NSFloatingWindowLevel, NSNormalWindowLevel,
+    NSOpenPanel, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility,
+};
+use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
+
+use super::Screen;
+
+struct Entry {
+    kind: &'static str,
+    keeps_app: bool,
+    window: Retained<NSWindow>,
+    view: Rc<AppView>,
+    screen: Box<dyn Screen>,
+    _delegate: Retained<Delegate>,
+}
+
+thread_local! {
+    static WINDOWS: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Prepares the app before its first window.
+pub fn init() {
+    let mtm = MainThreadMarker::new().expect("main thread");
+    NSApplication::sharedApplication(mtm).setActivationPolicy(NSApplicationActivationPolicy::Regular);
+}
+
+/// Runs the app until the last window that keeps it closes.
+pub fn run() {
+    NSApplication::sharedApplication(MainThreadMarker::new().expect("main thread")).run();
+}
+
+/// Opens `screen` in a new window and brings it forward. Main thread only.
+pub fn open(screen: impl Screen + 'static) {
+    let mtm = MainThreadMarker::new().expect("windows open on the main thread");
+    let spec = screen.spec();
+    let host = HostChannel::new();
+    let view = AppView::new(mtm, AppOptions { host: host.clone(), size: (spec.size.0 as i32, spec.size.1 as i32), ..AppOptions::default() });
+    screen.load(&view, &host);
+    let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(spec.size.0, spec.size.1));
+    let style = NSWindowStyleMask::Titled
+        | NSWindowStyleMask::Closable
+        | NSWindowStyleMask::Miniaturizable
+        | NSWindowStyleMask::Resizable
+        | NSWindowStyleMask::FullSizeContentView;
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(NSWindow::alloc(mtm), rect, style, NSBackingStoreType::Buffered, false)
+    };
+    unsafe { window.setReleasedWhenClosed(false) };
+    window.setTitlebarAppearsTransparent(true);
+    if spec.hidden_title {
+        window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    }
+    window.setTitle(&NSString::from_str(&spec.title));
+    window.setContentMinSize(NSSize::new(spec.min_size.0, spec.min_size.1));
+    window.setContentView(Some(&view.view()));
+    window.center();
+    let delegate = Delegate::new(mtm);
+    window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    window.makeKeyAndOrderFront(None);
+    #[allow(deprecated)]
+    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+    WINDOWS.with_borrow_mut(|w| {
+        w.push(Entry { kind: spec.kind, keeps_app: spec.keeps_app, window, view, screen: Box::new(screen), _delegate: delegate })
+    });
+}
+
+/// Runs `f` with the window of `kind`, if one is open.
+fn with<R>(kind: &str, f: impl FnOnce(&NSWindow) -> R) -> Option<R> {
+    let window = WINDOWS.with_borrow(|w| w.iter().find(|e| e.kind == kind).map(|e| e.window.clone()))?;
+    Some(f(&window))
+}
+
+/// Closes the window of `kind`, if one is open.
+pub fn close(kind: &'static str) {
+    on_main(move || {
+        with(kind, |w| w.close());
+    });
+}
+
+/// Runs `f` on the main thread, from any thread.
+pub fn on_main(f: impl FnOnce() + Send + 'static) {
+    dispatch2::DispatchQueue::main().exec_async(f);
+}
+
+pub fn set_title(kind: &'static str, title: String) {
+    on_main(move || {
+        with(kind, |w| w.setTitle(&NSString::from_str(&title)));
+    });
+}
+
+pub fn set_on_top(kind: &'static str, on_top: bool) {
+    on_main(move || {
+        with(kind, |w| w.setLevel(if on_top { NSFloatingWindowLevel } else { NSNormalWindowLevel }));
+    });
+}
+
+pub fn toggle_fullscreen(kind: &'static str) {
+    on_main(move || {
+        with(kind, |w| w.toggleFullScreen(None));
+    });
+}
+
+pub fn hide_cursor_until_moved() {
+    on_main(|| NSCursor::setHiddenUntilMouseMoves(true));
+}
+
+/// Asks for a `.ts` file; `picked` hears it (on the main thread) unless the user cancels.
+pub fn pick_ts_file(picked: impl FnOnce(PathBuf) + Send + 'static) {
+    on_main(move || {
+        let mtm = MainThreadMarker::new().expect("main queue");
+        let panel = NSOpenPanel::openPanel(mtm);
+        panel.setCanChooseFiles(true);
+        panel.setCanChooseDirectories(false);
+        panel.setAllowsMultipleSelection(false);
+        panel.setMessage(Some(&NSString::from_str("MPEG-TS ファイルを選択")));
+        if panel.runModal() != 1 {
+            return;
+        }
+        if let Some(path) = panel.URLs().firstObject().and_then(|u| u.path()) {
+            picked(path.to_string().into());
+        }
+    });
+}
+
+fn closing(window: &NSWindow) {
+    let entry = WINDOWS.with_borrow_mut(|w| {
+        let i = w.iter().position(|e| std::ptr::eq(&*e.window, window))?;
+        Some(w.remove(i))
+    });
+    let Some(entry) = entry else { return };
+    entry.view.stop();
+    entry.screen.closed();
+    let running = WINDOWS.with_borrow(|w| w.iter().any(|e| e.keeps_app));
+    if entry.keeps_app && !running {
+        let mtm = MainThreadMarker::from(window);
+        NSApplication::sharedApplication(mtm).terminate(None);
+    }
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "MarinWindowDelegate"]
+    struct Delegate;
+
+    unsafe impl NSObjectProtocol for Delegate {}
+
+    unsafe impl NSWindowDelegate for Delegate {
+        #[unsafe(method(windowWillClose:))]
+        fn will_close(&self, notification: &NSNotification) {
+            if let Some(window) = notification.object().and_then(|o| o.downcast::<NSWindow>().ok()) {
+                closing(&window);
+            }
+        }
+    }
+);
+
+impl Delegate {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(());
+        unsafe { msg_send![super(this), init] }
+    }
+}

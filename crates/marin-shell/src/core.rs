@@ -1,0 +1,253 @@
+//! The core thread: it owns the `PlayerCore`, takes [`Msg`]s from the windows and the video
+//! thread, ticks at display rate, and publishes a [`Snapshot`] to every subscribed window after a
+//! tick that changed it. The video thread reads the current frame source from [`Feed`].
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use marin_guide::Band;
+use marin_media::{Due, FrameTap};
+use marin_player_core::player::{Command, CoreEvent, Live, PlayerCore};
+use marin_player_core::prefs::effective_caption_font;
+use marin_player_core::state::{self, Settings};
+use marin_source::ServiceItemId;
+
+use crate::present::{self, Pick, Snapshot};
+
+/// What the video component draws, made on the video thread by [`present`].
+pub type YuvFrame = crate::video::Frame;
+
+#[cfg(target_os = "macos")]
+fn present(frame: marin_media::VideoFrame) -> YuvFrame {
+    frame
+}
+
+#[cfg(windows)]
+use crate::video::present;
+
+const TICK: Duration = Duration::from_micros(16_667);
+
+/// What the core thread is asked to do.
+pub enum Msg {
+    Command(Command),
+    /// The video thread drew a frame from the current source; `upload` is what drawing it took.
+    Presented { due: Due<()>, upload: Duration },
+    Pick(Pick),
+    SelectService(ServiceItemId),
+    /// Shows another band in the channel drawer.
+    Band(Band),
+    SeekChapter(usize),
+    /// Changes the settings; `save` writes them to disk too.
+    Settings { edit: Box<dyn FnOnce(&mut Settings) + Send>, save: bool },
+    SaveSettings,
+}
+
+/// What the video thread reads: the frame source and how captions show.
+#[derive(Default)]
+pub struct Feed {
+    source: Mutex<Option<FrameTap<YuvFrame>>>,
+    generation: AtomicU64,
+    captions: AtomicBool,
+    caption_font: Mutex<Option<String>>,
+}
+
+impl Feed {
+    /// The current source and a number that changes whenever it does.
+    pub fn source(&self) -> (u64, Option<FrameTap<YuvFrame>>) {
+        let source = self.source.lock().unwrap().clone();
+        (self.generation.load(Ordering::Acquire), source)
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn captions(&self) -> Option<Option<String>> {
+        self.captions.load(Ordering::Relaxed).then(|| self.caption_font.lock().unwrap().clone())
+    }
+
+    fn set_source(&self, source: Option<FrameTap<YuvFrame>>) {
+        *self.source.lock().unwrap() = source;
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn set_captions(&self, settings: &Settings) {
+        *self.caption_font.lock().unwrap() = effective_caption_font(settings).map(str::to_owned);
+        self.captions.store(settings.captions, Ordering::Relaxed);
+    }
+}
+
+type Listener = Box<dyn Fn() + Send>;
+
+struct Shared {
+    snapshot: Mutex<Arc<Snapshot>>,
+    listeners: Mutex<Vec<Listener>>,
+    feed: Arc<Feed>,
+}
+
+/// The windows' side of the core thread. Cheap to clone; usable from any thread.
+#[derive(Clone)]
+pub struct CoreHandle {
+    tx: Sender<Msg>,
+    shared: Arc<Shared>,
+}
+
+impl CoreHandle {
+    pub fn send(&self, msg: Msg) {
+        let _ = self.tx.send(msg);
+    }
+
+    pub fn command(&self, command: Command) {
+        self.send(Msg::Command(command));
+    }
+
+    pub fn edit(&self, save: bool, edit: impl FnOnce(&mut Settings) + Send + 'static) {
+        self.send(Msg::Settings { edit: Box::new(edit), save });
+    }
+
+    pub fn snapshot(&self) -> Arc<Snapshot> {
+        self.shared.snapshot.lock().unwrap().clone()
+    }
+
+    #[cfg(windows)]
+    pub fn feed(&self) -> Arc<Feed> {
+        self.shared.feed.clone()
+    }
+
+    /// Calls `listener` on the core thread after every published snapshot.
+    pub fn subscribe(&self, listener: impl Fn() + Send + 'static) {
+        self.shared.listeners.lock().unwrap().push(Box::new(listener));
+        listener_kick(&self.shared);
+    }
+}
+
+fn listener_kick(shared: &Shared) {
+    if let Some(last) = shared.listeners.lock().unwrap().last() {
+        last();
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl crate::video::VideoFeed for CoreHandle {
+    fn source(&self) -> (u64, Option<FrameTap<YuvFrame>>) {
+        self.shared.feed.source()
+    }
+
+    fn generation(&self) -> u64 {
+        self.shared.feed.generation()
+    }
+
+    fn captions(&self) -> Option<Option<String>> {
+        self.shared.feed.captions()
+    }
+
+    fn presented(&self, due: Due<()>, upload: Duration) {
+        self.send(Msg::Presented { due, upload });
+    }
+}
+
+/// What the player opens on.
+pub enum Origin {
+    File(PathBuf),
+    Mirakurun(Box<Live>),
+}
+
+/// Starts the core thread on `origin`.
+pub fn spawn(origin: Origin, settings: Settings, launched: Instant) -> CoreHandle {
+    let (tx, rx) = mpsc::channel();
+    let feed = Arc::new(Feed::default());
+    feed.set_captions(&settings);
+    let shared = Arc::new(Shared { snapshot: Mutex::default(), listeners: Mutex::default(), feed });
+    let thread_shared = shared.clone();
+    std::thread::Builder::new()
+        .name("marin-core".into())
+        .spawn(move || {
+            let (mirakurun, file) = match origin {
+                Origin::Mirakurun(live) => (Some(live), None),
+                Origin::File(path) => (None, Some(path)),
+            };
+            let mut core = PlayerCore::new(Arc::new(present), settings, mirakurun, launched);
+            match file {
+                Some(path) => core.command(Command::OpenFile(path)),
+                None => core.command(Command::Tune),
+            }
+            run(core, rx, &thread_shared);
+        })
+        .expect("spawn core thread");
+    CoreHandle { tx, shared }
+}
+
+fn run(mut core: PlayerCore<YuvFrame>, rx: mpsc::Receiver<Msg>, shared: &Shared) {
+    let mut band = None;
+    let mut next = Instant::now();
+    loop {
+        match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
+            Ok(msg) => handle(&mut core, msg, &mut band, &shared.feed),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        let now = Instant::now();
+        if now < next {
+            continue;
+        }
+        next = (next + TICK).max(now);
+        for event in core.tick(now) {
+            match event {
+                CoreEvent::FrameSourceChanged => shared.feed.set_source(core.frame_source()),
+                CoreEvent::ServiceChanged(_) | CoreEvent::Connected => band = None,
+                CoreEvent::CaptureReady(_) => println!("capture: ready (the capture window is not ported yet)"),
+                CoreEvent::RecordingStarted { path } => println!("record: started {}", path.display()),
+                CoreEvent::RecordingFinished { path, duration_ms } => println!("record: finished {} {duration_ms} ms", path.display()),
+                _ => {}
+            }
+        }
+        let snapshot = present::snapshot(&core, band);
+        let mut current = shared.snapshot.lock().unwrap();
+        if **current != snapshot {
+            *current = Arc::new(snapshot);
+            drop(current);
+            for listener in shared.listeners.lock().unwrap().iter() {
+                listener();
+            }
+        }
+    }
+}
+
+fn handle(core: &mut PlayerCore<YuvFrame>, msg: Msg, band: &mut Option<Band>, feed: &Feed) {
+    match msg {
+        Msg::Command(command) => core.command(command),
+        Msg::Presented { due, upload } => {
+            core.presented(&due);
+            let cell = &core.meter().upload;
+            cell.set(cell.get() + upload);
+        }
+        Msg::Pick(pick) => core.command(Command::SelectTracks(pick.apply(core.selection()))),
+        Msg::SelectService(id) => {
+            if let Some(service) = core.live().and_then(|l| l.guide.services().iter().find(|s| s.id == id).cloned()) {
+                core.command(Command::SelectService(service));
+            }
+        }
+        Msg::Band(b) => *band = Some(b),
+        Msg::SeekChapter(index) => {
+            if let Some(chapter) = core.playback().chapters().get(index).cloned() {
+                core.command(Command::SeekChapter(chapter));
+            }
+        }
+        Msg::Settings { edit, save } => {
+            let mut settings = core.settings().clone();
+            edit(&mut settings);
+            if settings != *core.settings() {
+                feed.set_captions(&settings);
+                core.set_settings(settings);
+            }
+            if save {
+                state::save_settings(core.settings());
+            }
+        }
+        Msg::SaveSettings => state::save_settings(core.settings()),
+    }
+}

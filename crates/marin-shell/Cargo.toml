@@ -6,9 +6,13 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+marin-capture = { path = "../marin-capture" }
 marin-core = { path = "../marin-core" }
+marin-guide = { path = "../marin-guide" }
 marin-media = { path = "../marin-media" }
+marin-player-core = { path = "../marin-player-core" }
 marin-plugin-host = { path = "../marin-plugin-host", optional = true }
+marin-source = { path = "../marin-source" }
 yuvutils-rs = "0.8"
 
 [features]
@@ -16,19 +20,23 @@ default = ["js"]
 # nsh's QuickJS (quickjs-jit), which TSX plugins run on.
 js = ["nsh-platform-macos/js", "nsh-platform-windows/js"]
 # The rquickjs plugin host for `--plugins`. Its unprefixed `JS_*` symbols collide with nsh's
-# QuickJS, so it cannot be combined with `js`.
+# QuickJS, so it cannot be combined with `js` (main.rs refuses to compile the two together).
 legacy-plugins = ["dep:marin-plugin-host"]
 
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
 nsh-core = { version = "=0.8.1", default-features = false }
 nsh-base = { version = "=0.8.1", default-features = false }
+nsh-engine = { version = "=0.8.1", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-nsh-platform-windows = { version = "=0.8.1", default-features = false }
+nsh-platform-windows = { version = "=0.8.1", default-features = false, features = ["svg"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-nsh-platform-macos = { version = "=0.8.1", default-features = false }
+nsh-platform-macos = { version = "=0.8.1", default-features = false, features = ["svg"] }
 dispatch2 = "0.3.1"
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", features = ["NSOpenPanel", "NSSavePanel", "NSWindow", "NSApplication", "NSCursor", "NSResponder", "NSView", "NSScreen", "NSGraphics", "NSRunningApplication"] }
+objc2-foundation = { version = "0.3.2", features = ["NSString", "NSArray", "NSURL", "NSGeometry", "NSNotification"] }
 objc2-core-foundation = "0.3.2"
 objc2-core-video = { version = "0.3.2", features = ["CVDisplayLink", "CVReturn", "CVBase"] }
 objc2-metal = { version = "0.3.2", features = ["MTLDevice", "MTLLibrary", "MTLRenderPipeline", "MTLTexture", "MTLCommandQueue", "MTLCommandBuffer", "MTLRenderCommandEncoder", "MTLCommandEncoder", "MTLRenderPass", "MTLPixelFormat", "MTLTypes", "MTLDrawable", "MTLResource", "MTLSampler", "MTLBlitCommandEncoder"] }

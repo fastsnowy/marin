@@ -52,6 +52,7 @@ features = ["js"]
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 dispatch2 = "0.3.1"
+marin-capture = { path = "../marin-capture" }
 marin-core = { path = "../marin-core" }
 marin-media = { path = "../marin-media" }
 objc2-core-foundation = "0.3.2"

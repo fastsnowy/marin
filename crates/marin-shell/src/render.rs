@@ -9,7 +9,7 @@ use nsh_platform_macos::objc2::rc::Retained;
 use nsh_platform_macos::objc2::runtime::ProtocolObject;
 use nsh_platform_macos::objc2_foundation::NSString;
 use objc2_metal::{
-    MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice,
+    MTLBlendFactor, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice,
     MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
     MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLSize, MTLStorageMode,
     MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
@@ -39,6 +39,11 @@ fragment float4 fs(Out in [[stage_in]],
     constexpr sampler s(filter::linear, address::clamp_to_edge);
     float3 yuv = float3(y.sample(s, in.uv).r, u.sample(s, in.uv).r, v.sample(s, in.uv).r) - c.offset.xyz;
     return float4(saturate(float3(dot(c.r.xyz, yuv), dot(c.g.xyz, yuv), dot(c.b.xyz, yuv))), 1.0);
+}
+
+fragment float4 overlay(Out in [[stage_in]], texture2d<float> t [[texture(0)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    return t.sample(s, in.uv);
 }
 "#;
 
@@ -83,11 +88,20 @@ pub struct Planes {
     convert: Convert,
 }
 
+/// A premultiplied RGBA image drawn over the picture, covering the same rectangle.
+struct Overlay {
+    texture: Retained<Texture>,
+    width: u32,
+    height: u32,
+}
+
 pub struct Renderer {
     pub device: Retained<Device>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    overlay_pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     planes: Option<Planes>,
+    overlay: Option<Overlay>,
 }
 
 // Metal devices, queues, pipelines and textures may be used from any thread; the renderer is only
@@ -108,11 +122,51 @@ impl Renderer {
         desc.setFragmentFunction(Some(&fs));
         unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
         let pipeline = device.newRenderPipelineStateWithDescriptor_error(&desc).map_err(|e| format!("pipeline: {e}"))?;
-        Ok(Self { device, queue, pipeline, planes: None })
+        let overlay = library.newFunctionWithName(&NSString::from_str("overlay")).ok_or("no overlay")?;
+        desc.setFragmentFunction(Some(&overlay));
+        let color = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
+        color.setBlendingEnabled(true);
+        color.setSourceRGBBlendFactor(MTLBlendFactor::One);
+        color.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+        color.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+        color.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+        let overlay_pipeline =
+            device.newRenderPipelineStateWithDescriptor_error(&desc).map_err(|e| format!("overlay pipeline: {e}"))?;
+        Ok(Self { device, queue, pipeline, overlay_pipeline, planes: None, overlay: None })
     }
 
     pub fn has_frame(&self) -> bool {
         self.planes.is_some()
+    }
+
+    /// Forgets the picture and the overlay: the next draw is black.
+    pub fn clear(&mut self) {
+        self.planes = None;
+        self.overlay = None;
+    }
+
+    /// The picture's rectangle in a `w` x `h` target: origin and size in pixels.
+    pub fn picture_rect(&self, w: f64, h: f64) -> Option<(f64, f64, f64, f64)> {
+        let planes = self.planes.as_ref()?;
+        let (pw, ph) = fit(w, h, planes.aspect as f64);
+        Some((((w - pw) / 2.0).round(), ((h - ph) / 2.0).round(), pw.round(), ph.round()))
+    }
+
+    /// Sets the image drawn over the picture (premultiplied RGBA, `width` x `height`), or none.
+    pub fn set_overlay(&mut self, image: Option<(u32, u32, &[u8])>) {
+        let Some((w, h, pixels)) = image else {
+            self.overlay = None;
+            return;
+        };
+        if self.overlay.as_ref().is_none_or(|o| o.width != w || o.height != h) {
+            let texture = self.texture(MTLPixelFormat::RGBA8Unorm, w, h, MTLTextureUsage::ShaderRead);
+            self.overlay = Some(Overlay { texture, width: w, height: h });
+        }
+        let overlay = self.overlay.as_ref().expect("made above");
+        let region = MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: w as usize, height: h as usize, depth: 1 } };
+        assert!(pixels.len() >= w as usize * h as usize * 4, "overlay covers its size");
+        let bytes = NonNull::new(pixels.as_ptr() as *mut c_void).expect("pixels are non-null");
+        unsafe { overlay.texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, bytes, w as usize * 4) };
     }
 
     /// Copies the frame's planes into the textures, remaking them when the size changes.
@@ -178,6 +232,13 @@ impl Renderer {
                 let convert = NonNull::from(&planes.convert).cast::<c_void>();
                 encoder.setFragmentBytes_length_atIndex(convert, size_of::<Convert>(), 0);
                 encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+            }
+            if let Some(overlay) = &self.overlay {
+                encoder.setRenderPipelineState(&self.overlay_pipeline);
+                unsafe {
+                    encoder.setFragmentTexture_atIndex(Some(&overlay.texture), 0);
+                    encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+                }
             }
         }
         encoder.endEncoding();

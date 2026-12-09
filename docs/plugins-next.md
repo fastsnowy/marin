@@ -190,8 +190,9 @@ Output: `docs/plugins-next-evidence/linking.txt`.
   189 `_JS_` symbols. With `--features legacy-plugins` it has a second pair, which is the clash.
 - Caveat: Cargo unifies features across a workspace build. Once marin-shell depends on
   `marin-player-core`, `cargo build --workspace` turns `legacy-plugins` on there through
-  marin-app. Build the shell with `-p marin-shell`, which resolves only its own features, until
-  the legacy host is retired.
+  marin-app. marin-shell turns that into a compile error (`marin_player_core::LEGACY_PLUGINS`
+  under `js`), so workspace commands run as `--workspace --exclude marin-shell` plus
+  `-p marin-shell`, until the legacy host is retired.
 
 ## Tooling
 
