@@ -16,7 +16,9 @@
 # Then, on fixtures/tracks.ts with capture_caption_mode "both":
 #   6. the window draws the caption over the preview, and Enter saves a clean PNG and a captioned
 #      one whose iTXt says "caption": true and whose pixels differ where the caption is.
-# Screenshots: the window as it opens, mid-navigation, and with the caption burn on.
+# Then, live again:
+#   7. dragging the timeshift bar shows keyframe previews before the release jumps there.
+# Screenshots: the window as it opens, mid-navigation, with the caption burn on, and mid-drag.
 # Enter puts the capture on your clipboard. Keys go through System Events (see scripts/drive.sh).
 # Usage: scripts/check-shell-capture.sh [out_dir]   (default target/shell-evidence)
 set -euo pipefail
@@ -165,9 +167,47 @@ print(sys.stdin.buffer.read().count(255))')
   [ "$verdict" = PASS ]
 }
 
+# Drags the timeshift bar from near its live end to 40 % and holds it there for 1.5 s, taking the
+# mid-drag screenshot while it is held.
+check_scrub() {
+  local log="$out/shell-capture-scrub.log"
+  "$bin" --mirakurun "http://$addr" > "$log" 2>&1 & app_pid=$!
+  wait_for "$log" "opened in" 15
+  sleep 8
+  press "$app_pid" $K_C "$log" "capture: shown"
+  wait_for "$log" "capture: session" 15
+  wait_for "$log" "capture: timeshift bar" 5
+  sleep 0.5
+  local cy ch bx by bw bh
+  cy=$(log_value "$log" "capture: controls" y); ch=$(log_value "$log" "capture: controls" h)
+  bx=$(log_value "$log" "capture: timeshift bar" x); by=$(log_value "$log" "capture: timeshift bar" y)
+  bw=$(log_value "$log" "capture: timeshift bar" w); bh=$(log_value "$log" "capture: timeshift bar" h)
+  local content_h y x0 x1
+  content_h=$(echo "$cy + $ch" | bc); y=$(echo "$cy + 8 + $by + $bh / 2" | bc)
+  x0=$(echo "16 + $bx + $bw * 0.95" | bc); x1=$(echo "16 + $bx + $bw * 0.4" | bc)
+  "$mouse_bin" marin-shell "$content_h" drag "$x0" "$y" "$x1" "$y" 1500 & local drag=$!
+  sleep 1.3
+  shot "$out/shell-capture-scrub.png"
+  wait "$drag"
+  wait_for_count "$log" "capture: session" 2 15
+  sleep 0.5
+  press "$app_pid" $K_ESCAPE "$log" "capture: closed"
+  kill "$app_pid"; wait "$app_pid" 2>/dev/null || true; app_pid=
+  local previews first_preview jump verdict=PASS
+  previews=$(grep -c 'capture: scrub preview' "$log" || true)
+  first_preview=$(grep -n 'capture: scrub preview' "$log" | head -1 | cut -d: -f1)
+  jump=$(grep -n 'capture: jump' "$log" | head -1 | cut -d: -f1)
+  [ "$previews" -gt 0 ] && [ -n "$jump" ] && [ "${first_preview:-999999}" -lt "$jump" ] || verdict=FAIL
+  local summary="scrub: $verdict previews=$previews first_preview_line=${first_preview:-none} jump_line=${jump:-none} sessions=$(grep -c 'capture: session' "$log" || true)"
+  echo "# $summary" >> "$log"
+  echo "$summary"
+  [ "$verdict" = PASS ]
+}
+
 status=0
 check_source file 3 "$ts" || status=1
 check_caption || status=1
 start_fake "$addr" "$ts"
 check_source live 13 --mirakurun "http://$addr" || status=1
+check_scrub || status=1
 exit "$status"

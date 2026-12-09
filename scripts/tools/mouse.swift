@@ -1,7 +1,7 @@
 // Clicks or scrolls inside a window's content area, in points from its top-left corner.
 // Usage: mouse <owner> <content_height> click <x> <y>
 //        mouse <owner> <content_height> move <x> <y>
-//        mouse <owner> <content_height> drag <x> <y> <x2> <y2>
+//        mouse <owner> <content_height> drag <x> <y> <x2> <y2> [hold_ms]   (holds before releasing)
 //        mouse <owner> <content_height> scroll <x> <y> <dy> [dx]   (pixels; negative dy scrolls down)
 //        mouse type <text>   (to the focused window)
 // The title bar height is the window height minus the content height the app reports, so the
@@ -53,6 +53,7 @@ case "drag":
     usleep(16_000)
   }
   let end = CGPoint(x: wx + x2, y: wy + (wh - contentH) + y2)
+  if args.count >= 9, let hold = Double(args[8]) { usleep(UInt32(hold * 1000)) }
   CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left)?.post(tap: .cghidEventTap)
 case "scroll":
   let dy = Int32(args.count > 6 ? Double(args[6]) ?? 0 : 0)

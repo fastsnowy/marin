@@ -192,6 +192,29 @@ impl Cap {
         }
     }
 
+    /// Moves the timeshift bar's handle to `frac` while it is dragged, previewing the keyframe
+    /// there.
+    fn scrub_to(self, frac: f32) {
+        self.scrub.set(Some(frac));
+        let Some(t) = self.timeline.get_untracked() else { return };
+        let Some(buffer) = self.with_scene(|s| s.buffer.clone()) else { return };
+        if let Some((offset, _, _)) = timeshift::resolve_scrub_keyframe(&buffer, t.at_fraction(frac)) {
+            super::scrubber().request(buffer, offset);
+        }
+    }
+
+    /// The drag ended at `frac`: opens the scene there, or shows the selected frame again.
+    fn scrub_end(self, frac: f32) {
+        super::scrubber().stop();
+        self.scrub.set(None);
+        if let Some(t) = self.timeline.get_untracked() {
+            self.jump_to(t.at_fraction(frac));
+        }
+        if !self.loading.get_untracked() {
+            self.generation.update(|g| *g += 1);
+        }
+    }
+
     fn scrub_track(self, x: f32) {
         let frac = (x / self.track_w.get().max(1.)).clamp(0., 1.);
         if let Some(index) = self.with_scene(|s| fraction_to_index(frac, s.len())) {
@@ -233,7 +256,12 @@ pub fn Capture() -> impl IntoElement {
     };
     cap.take_scene();
     on_host_event("scene", move |_| cap.take_scene());
-    on_host_event("core", move |_| cap.settings.set(core().settings()));
+    on_host_event("core", move |_| {
+        let next = core().settings();
+        if !cap.settings.with_untracked(|v| std::sync::Arc::ptr_eq(v, &next)) {
+            cap.settings.set(next);
+        }
+    });
     on_host_event("note", move |e| {
         cap.note.set(e[0].as_str().map(str::to_owned));
         if e[1].as_bool() == Some(true) {
@@ -241,6 +269,7 @@ pub fn Capture() -> impl IntoElement {
         } else {
             cap.loading.set(false);
             cap.pending.set(None);
+            cap.generation.update(|g| *g += 1);
         }
     });
     set_interval(Duration::from_secs(1), move || {
@@ -273,7 +302,7 @@ pub fn Capture() -> impl IntoElement {
     });
     let keys = cap.read(bindings);
 
-    view()
+    crate::theme::with_ui_font(view())
         .size_full()
         .bg(c(BG))
         .child(dynamic(move || {
@@ -347,6 +376,7 @@ fn pill(label: impl Into<SharedString>, color: u32, bg: u32, medium: bool) -> Vi
 
 fn controls(cap: Cap, caption_mode: Memo<CaptureCaptionMode>) -> View {
     view()
+        .on_layout(|b: &Bounds<Points>| println!("capture: controls y={} h={}", b.origin.y.0, b.size.height.0))
         .flex_none()
         .px(px(16.))
         .pt(px(8.))
@@ -384,16 +414,20 @@ fn timeshift_bar(cap: Cap) -> View {
         .cursor(Cursor::Pointer)
         .on_layout(move |b: &Bounds<Points>| {
             cap.bar_w.replace(b.size.width.0);
+            println!("capture: timeshift bar x={} y={} w={} h={}", b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0);
         })
         .claim_touches(TouchClaim::on_start())
         .keep_touches(true)
-        .on_responder_grant(move |e: &ResponderEvent| cap.scrub.set(Some(at_fraction(e.location.x.0))))
-        .on_responder_move(move |e: &ResponderEvent| cap.scrub.set(Some(at_fraction(e.location.x.0))))
+        .on_responder_grant(move |e: &ResponderEvent| cap.scrub_to(at_fraction(e.location.x.0)))
+        .on_responder_move(move |e: &ResponderEvent| cap.scrub_to(at_fraction(e.location.x.0)))
         .on_responder_release(move |_: &ResponderEvent| {
-            let Some(frac) = cap.scrub.get_untracked() else { return };
-            cap.scrub.set(None);
-            if let Some(t) = cap.timeline.get_untracked() {
-                cap.jump_to(t.at_fraction(frac));
+            if let Some(frac) = cap.scrub.get_untracked() {
+                cap.scrub_end(frac);
+            }
+        })
+        .on_responder_terminate(move |_: &ResponderEvent| {
+            if let Some(frac) = cap.scrub.get_untracked() {
+                cap.scrub_end(frac);
             }
         })
         .child(

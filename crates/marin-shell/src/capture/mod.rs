@@ -8,12 +8,14 @@ mod preview;
 #[cfg(windows)]
 #[path = "preview_win.rs"]
 mod preview;
+mod scrub;
 mod view;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use marin_buffer::RingBuffer;
 use marin_player_core::player::CaptureReady;
 use nsh_core::JsonValue;
 use nsh_engine::{HostChannel, Root};
@@ -45,6 +47,21 @@ fn out() -> Option<PathBuf> {
 
 fn preview() -> Option<Arc<Preview>> {
     OPEN.lock().unwrap().as_ref().map(|(_, p)| p.clone())
+}
+
+/// The timeshift bar's keyframe preview, shown in the open window.
+fn scrubber() -> &'static scrub::Scrub<RingBuffer> {
+    static SCRUB: OnceLock<scrub::Scrub<RingBuffer>> = OnceLock::new();
+    SCRUB.get_or_init(|| {
+        scrub::Scrub::spawn(
+            |buffer: &RingBuffer, offset, stop| marin_capture::decode_keyframe_preview(buffer, offset, stop).ok().map(|f| (offset, f)),
+            |(offset, frame)| {
+                let Some(p) = preview() else { return };
+                println!("capture: scrub preview offset={offset} pts={}", frame.pts.ticks());
+                p.show(&frame, None);
+            },
+        )
+    })
 }
 
 /// Sends `name` to the open window's engine.
