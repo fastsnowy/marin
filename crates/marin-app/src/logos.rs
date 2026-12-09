@@ -1,65 +1,36 @@
-//! Service logos from Mirakurun, fetched once per logo on a background thread and kept as GPU
-//! images. Services of one network often share a logo id, so each id is fetched once.
+//! Service logos from marin-player-core's fetcher, decoded into GPU images as they arrive.
 
 use std::collections::HashMap;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 
 use gpui::RenderImage;
 use marin_source::{Client, Service, ServiceItemId};
 
 pub struct Logos {
+    fetch: marin_player_core::logos::Logos,
     images: HashMap<ServiceItemId, Arc<RenderImage>>,
-    rx: Option<mpsc::Receiver<(Vec<ServiceItemId>, Arc<RenderImage>)>>,
 }
 
 impl Logos {
     pub fn none() -> Self {
-        Logos { images: HashMap::new(), rx: None }
+        Logos { fetch: Default::default(), images: HashMap::new() }
     }
 
     pub fn fetch(client: Client, services: &[Service]) -> Self {
-        let mut by_logo: HashMap<(u16, i64), Vec<ServiceItemId>> = HashMap::new();
-        let mut order = Vec::new();
-        for s in services.iter().filter(|s| s.has_logo_data) {
-            let key = (s.network_id.0, s.logo_id.unwrap_or(-(s.id.0 as i64)));
-            let ids = by_logo.entry(key).or_default();
-            if ids.is_empty() {
-                order.push(key);
-            }
-            ids.push(s.id);
-        }
-        let (tx, rx) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("marin-logos".into())
-            .spawn(move || {
-                let runtime = crate::tokio_runtime();
-                let mut fetched = 0;
-                for key in order {
-                    let ids = by_logo.remove(&key).unwrap_or_default();
-                    let png = match runtime.block_on(client.logo(ids[0])) {
-                        Ok(png) => png,
-                        Err(e) => {
-                            eprintln!("marin: logo of {}: {e}", ids[0]);
-                            continue;
-                        }
-                    };
-                    let Some(image) = decode(&png) else { continue };
-                    fetched += 1;
-                    if tx.send((ids, image)).is_err() {
-                        return;
-                    }
-                }
-                println!("logos: fetched {fetched}");
-            })
-            .expect("spawn logo thread");
-        Logos { images: HashMap::new(), rx: Some(rx) }
+        Logos { fetch: marin_player_core::logos::Logos::fetch(client, services), images: HashMap::new() }
     }
 
     pub fn poll(&mut self) {
-        let Some(rx) = &self.rx else { return };
-        for (ids, image) in rx.try_iter() {
-            for id in ids {
-                self.images.insert(id, image.clone());
+        let mut decoded: HashMap<*const u8, Arc<RenderImage>> = HashMap::new();
+        for (id, png) in self.fetch.poll() {
+            let image = match decoded.get(&png.as_ptr()) {
+                Some(image) => Some(image.clone()),
+                None => decode(&png).inspect(|image| {
+                    decoded.insert(png.as_ptr(), image.clone());
+                }),
+            };
+            if let Some(image) = image {
+                self.images.insert(id, image);
             }
         }
     }

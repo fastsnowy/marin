@@ -15,6 +15,7 @@ pub mod guide_grid;
 pub mod jst;
 pub mod keymap;
 pub mod library;
+pub mod logos;
 pub mod meter;
 pub mod model;
 pub mod picker;

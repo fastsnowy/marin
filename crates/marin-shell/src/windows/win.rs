@@ -39,6 +39,8 @@ struct Entry {
     window: HWND,
     view: Rc<AppView>,
     screen: Box<dyn Screen>,
+    /// Its subscription to the UI font.
+    font: u64,
     /// The smallest client area, in points.
     min_size: (f64, f64),
     /// The style and frame to go back to when full screen ends.
@@ -123,6 +125,7 @@ pub fn open(screen: impl Screen + 'static) {
             window,
             view,
             screen: Box::new(screen),
+            font: crate::theme::follow_ui_font(&host),
             min_size: spec.min_size,
             restore: None,
         })
@@ -250,6 +253,7 @@ fn closing(window: HWND) {
         Some(w.remove(i))
     });
     let Some(entry) = entry else { return };
+    crate::theme::unfollow_ui_font(entry.font);
     entry.view.stop();
     entry.screen.closed();
     let running = WINDOWS.with_borrow(|w| w.iter().any(|e| e.keeps_app));

@@ -181,7 +181,7 @@ pub fn Player() -> impl IntoElement {
     });
     let keys = ui.read(|s| s.prefs.keys.clone());
 
-    view()
+    crate::theme::with_ui_font(view())
         .size_full()
         .bg(rgb(0x000000))
         .on_mouse_move(move |_: &MouseEvent| ui.pointer_moved())

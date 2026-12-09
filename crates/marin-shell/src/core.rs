@@ -10,12 +10,13 @@ use std::time::{Duration, Instant};
 
 use marin_guide::Band;
 use marin_media::{Due, FrameTap};
+use marin_player_core::logos::Logos;
 use marin_player_core::player::{Command, CoreEvent, Live, PlayerCore};
 use marin_player_core::prefs::effective_caption_font;
 use marin_player_core::state::{self, Settings};
 use marin_source::ServiceItemId;
 
-use crate::present::{self, Pick, Snapshot};
+use crate::present::{self, LogoUris, Pick, Snapshot};
 
 /// What the video component draws, made on the video thread by [`present`].
 pub type YuvFrame = crate::video::Frame;
@@ -93,19 +94,59 @@ pub struct SettingsView {
 }
 
 impl SettingsView {
-    fn of(core: &PlayerCore<YuvFrame>) -> Self {
+    /// The view of `core` when it differs from `current`; the settings are copied only when
+    /// `settings_changed`.
+    fn refresh(current: &SettingsView, core: &PlayerCore<YuvFrame>, settings_changed: bool) -> Option<Self> {
         let buffer = core.current_timeline().map(|t| {
             let retained = ((t.live - t.oldest).max(0) / marin_player_core::timeshift::SECOND) as u64;
             let mb = core.tuned().map_or(core.settings().clamped_timeshift_buffer_mb(), |t| (t.buffer.capacity() / (1 << 20)) as u32);
             (retained, mb)
         });
         let meta = core.capture_meta();
-        SettingsView {
-            settings: core.settings().clone(),
-            playing: core.live().map(|l| l.client.base().to_string()),
-            buffer,
-            meta: (meta.service, meta.program, meta.broadcast_time),
+        let meta = (meta.service, meta.program, meta.broadcast_time);
+        let playing = core.live().map(|l| l.client.base().to_string());
+        if !settings_changed && (&playing, &buffer, &meta) == (&current.playing, &current.buffer, &current.meta) {
+            return None;
         }
+        let settings = if settings_changed { core.settings().clone() } else { current.settings.clone() };
+        Some(SettingsView { settings, playing, buffer, meta })
+    }
+}
+
+/// The service logos fetched for the Mirakurun connected, as `data:` URIs.
+#[derive(Default)]
+struct LogoCache {
+    fetch: Logos,
+    uris: LogoUris,
+}
+
+impl LogoCache {
+    fn refetch(&mut self, core: &PlayerCore<YuvFrame>) {
+        if let Some(live) = core.live() {
+            self.fetch = Logos::fetch(live.client.clone(), live.guide.services());
+        }
+    }
+
+    fn poll(&mut self) {
+        use base64::Engine;
+        let arrived = self.fetch.poll();
+        if arrived.is_empty() {
+            return;
+        }
+        let mut uris = (*self.uris).clone();
+        let mut encoded: Vec<(*const u8, Arc<str>)> = Vec::new();
+        for (id, png) in arrived {
+            let uri = match encoded.iter().find(|(p, _)| *p == png.as_ptr()) {
+                Some((_, uri)) => uri.clone(),
+                None => {
+                    let uri: Arc<str> = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&png)).into();
+                    encoded.push((png.as_ptr(), uri.clone()));
+                    uri
+                }
+            };
+            uris.insert(id, uri);
+        }
+        self.uris = Arc::new(uris);
     }
 }
 
@@ -223,10 +264,13 @@ pub fn spawn(origin: Origin, settings: Settings, launched: Instant) -> CoreHandl
 fn run(mut core: PlayerCore<YuvFrame>, rx: mpsc::Receiver<Msg>, this: &CoreHandle) {
     let shared = &*this.shared;
     let mut band = None;
+    let mut logos = LogoCache::default();
+    logos.refetch(&core);
     let mut next = Instant::now();
+    let mut settings_changed = true;
     loop {
         match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
-            Ok(msg) => handle(&mut core, msg, &mut band, &shared.feed),
+            Ok(msg) => settings_changed |= handle(&mut core, msg, &mut band, &shared.feed),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -238,15 +282,20 @@ fn run(mut core: PlayerCore<YuvFrame>, rx: mpsc::Receiver<Msg>, this: &CoreHandl
         for event in core.tick(now) {
             match event {
                 CoreEvent::FrameSourceChanged => shared.feed.set_source(core.frame_source()),
-                CoreEvent::ServiceChanged(_) | CoreEvent::Connected => band = None,
+                CoreEvent::ServiceChanged(_) => band = None,
+                CoreEvent::Connected => {
+                    band = None;
+                    logos.refetch(&core);
+                }
                 CoreEvent::CaptureReady(ready) => crate::capture::open(this, *ready),
                 CoreEvent::RecordingStarted { path } => println!("record: started {}", path.display()),
                 CoreEvent::RecordingFinished { path, duration_ms } => println!("record: finished {} {duration_ms} ms", path.display()),
                 _ => {}
             }
         }
-        shared.guide.publish(&core);
-        let snapshot = present::snapshot(&core, band);
+        logos.poll();
+        shared.guide.publish(&core, &logos.uris);
+        let snapshot = present::snapshot(&core, band, &logos.uris);
         let mut changed = false;
         let mut current = shared.snapshot.lock().unwrap();
         if **current != snapshot {
@@ -254,9 +303,8 @@ fn run(mut core: PlayerCore<YuvFrame>, rx: mpsc::Receiver<Msg>, this: &CoreHandl
             changed = true;
         }
         drop(current);
-        let view = SettingsView::of(&core);
         let mut current = shared.settings.lock().unwrap();
-        if **current != view {
+        if let Some(view) = SettingsView::refresh(&current, &core, std::mem::take(&mut settings_changed)) {
             *current = Arc::new(view);
             changed = true;
         }
@@ -269,7 +317,8 @@ fn run(mut core: PlayerCore<YuvFrame>, rx: mpsc::Receiver<Msg>, this: &CoreHandl
     }
 }
 
-fn handle(core: &mut PlayerCore<YuvFrame>, msg: Msg, band: &mut Option<Band>, feed: &Feed) {
+/// Runs `msg`; true when it changed the settings.
+fn handle(core: &mut PlayerCore<YuvFrame>, msg: Msg, band: &mut Option<Band>, feed: &Feed) -> bool {
     match msg {
         Msg::Command(command) => core.command(command),
         Msg::Presented { due, upload } => {
@@ -292,14 +341,18 @@ fn handle(core: &mut PlayerCore<YuvFrame>, msg: Msg, band: &mut Option<Band>, fe
         Msg::Settings { edit, save } => {
             let mut settings = core.settings().clone();
             edit(&mut settings);
-            if settings != *core.settings() {
+            let changed = settings != *core.settings();
+            if changed {
                 feed.set_captions(&settings);
+                crate::theme::set_ui_font(settings.ui_font.as_deref());
                 core.set_settings(settings);
             }
             if save {
                 state::save_settings(core.settings());
             }
+            return changed;
         }
         Msg::SaveSettings => state::save_settings(core.settings()),
     }
+    false
 }

@@ -196,17 +196,12 @@ pub fn genre_bar(g: G) -> impl IntoElement {
         .into_iter()
         .map(|genre| chip(genre.label(), move || g.filter.with(|f| f.genres.contains(genre)), move || g.filter.update(|f| f.genres.toggle(genre))))
         .collect();
-    view()
-        .flex_none()
+    let row = view()
         .flex_row()
-        .h(px(GENRE_BAR_H))
+        .h_full()
         .px(px(14.))
         .gap(px(6.))
         .items_center()
-        .overflow_hidden()
-        .bg(c(GUTTER_BG))
-        .border_b_1()
-        .border_color(c(BORDER))
         .child(chips)
         .child(view().flex_none().w(px(8.)))
         .child(chip("一致局のみ", move || g.filter.with(|f| f.matching_only), move || g.filter.update(|f| f.matching_only = !f.matching_only)))
@@ -222,7 +217,14 @@ pub fn genre_bar(g: G) -> impl IntoElement {
                     },
                 )
             },
-        ))
+        ));
+    view()
+        .flex_none()
+        .h(px(GENRE_BAR_H))
+        .bg(c(GUTTER_BG))
+        .border_b_1()
+        .border_color(c(BORDER))
+        .child(nsh_core::element::scroll().horizontal().size_full().child(row))
 }
 
 /// The selected programme: its service, time, title, genre, 視聴する while it airs, the

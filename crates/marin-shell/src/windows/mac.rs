@@ -23,6 +23,8 @@ struct Entry {
     window: Retained<NSWindow>,
     view: Rc<AppView>,
     screen: Box<dyn Screen>,
+    /// Its subscription to the UI font.
+    font: u64,
     _delegate: Retained<Delegate>,
 }
 
@@ -72,7 +74,7 @@ pub fn open(screen: impl Screen + 'static) {
     #[allow(deprecated)]
     NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
     WINDOWS.with_borrow_mut(|w| {
-        w.push(Entry { kind: spec.kind, keeps_app: spec.keeps_app, window, view, screen: Box::new(screen), _delegate: delegate })
+        w.push(Entry { kind: spec.kind, keeps_app: spec.keeps_app, window, view, screen: Box::new(screen), font: crate::theme::follow_ui_font(&host), _delegate: delegate })
     });
 }
 
@@ -145,6 +147,7 @@ fn closing(window: &NSWindow) {
         Some(w.remove(i))
     });
     let Some(entry) = entry else { return };
+    crate::theme::unfollow_ui_font(entry.font);
     entry.view.stop();
     entry.screen.closed();
     let running = WINDOWS.with_borrow(|w| w.iter().any(|e| e.keeps_app));

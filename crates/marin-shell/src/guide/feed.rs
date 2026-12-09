@@ -11,6 +11,8 @@ use marin_player_core::player::{GuideState, PlayerCore};
 use marin_player_core::state::Settings;
 use marin_source::ServiceItemId;
 
+use crate::present::LogoUris;
+
 const COPY_EVERY: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -30,6 +32,7 @@ pub struct Published {
     pub status: Status,
     pub service: Option<ServiceItemId>,
     pub settings: Arc<Settings>,
+    pub logos: LogoUris,
 }
 
 impl PartialEq for Published {
@@ -54,7 +57,7 @@ struct State {
 
 impl GuideFeed {
     /// Called by the core thread after every tick.
-    pub fn publish<F: Send + 'static>(&self, core: &PlayerCore<F>) {
+    pub fn publish<F: Send + 'static>(&self, core: &PlayerCore<F>, logos: &LogoUris) {
         let mut s = self.state.lock().unwrap();
         let live = core.live();
         let status = match live.map(|l| &l.guide_state) {
@@ -73,7 +76,8 @@ impl GuideFeed {
         let copy_due = watched
             && generation != s.generation && (status != s.published.status || s.copied.is_none_or(|t| t.elapsed() >= COPY_EVERY));
         let settings_changed = *s.published.settings != *core.settings();
-        if !copy_due && !settings_changed && status == s.published.status && service == s.published.service {
+        let logos_changed = !Arc::ptr_eq(&s.published.logos, logos);
+        if !copy_due && !settings_changed && !logos_changed && status == s.published.status && service == s.published.service {
             return;
         }
         let first = s.copied.is_none();
@@ -89,6 +93,7 @@ impl GuideFeed {
         if settings_changed {
             p.settings = Arc::new(core.settings().clone());
         }
+        p.logos = logos.clone();
         p.status = status;
         p.service = service;
         p.version += 1;

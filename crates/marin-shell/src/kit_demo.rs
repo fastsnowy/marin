@@ -42,7 +42,7 @@ fn Kit() -> impl IntoElement {
         ("コピー", Rc::new(|| println!("kit: menu コピー"))),
         ("保存", Rc::new(|| println!("kit: menu 保存"))),
     ];
-    view()
+    crate::theme::with_ui_font(view())
         .size_full()
         .bg(c(CONTENT_BG))
         .p(px(24.))
