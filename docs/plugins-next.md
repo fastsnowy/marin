@@ -16,7 +16,7 @@ where they still hold.
 | Settings forms | A declarative schema in the manifest, rendered by marin's settings window (P2c). The host stores the values per plugin and delivers them. |
 | Events | Six typed events via `Marin.on` overloads, so `tsc` rejects unknown names and wrong payloads. Each engine has a bounded inbox. State events coalesce and are never dropped. Discrete events are dropped when the inbox is full. `emit` never blocks. |
 | Extension points | Commands with shortcuts, enricher, sink, chapter provider, notifications, native filters, region processor. Each has a host call path on `Plugin` and a test. |
-| Frames | Whole-frame work runs in native Rust filters that a plugin selects with `Marin.setFilters` (name, params, region). JS only gets regions of up to 512×512. P2b implements `FilterFactory`. |
+| Frames | Whole-frame work runs in native Rust filters that a plugin selects with `Marin.setFilters` (name, params, region). JS only gets regions of up to 512×512. marin ships `delogo`, which runs on the video thread under a per-frame deadline and on captures (P2b). |
 | Views | `Plugin::open_view` returns everything the shell needs for an `AppView`: host channel and params, bundle, transparency, limits, data dir. Lifecycle: open, reload and close. |
 | Limits | 64 MiB heap, 500 ms per call, 5 s to load and 20,000 nodes per VM. Measured cost: see Limits. |
 | Packaging | Signed `.nshpkg`. marin's offline root certifies author keys per id namespace. Users can also trust a third-party root on install. Unsigned folders load only in developer mode. P2d builds the `marin-plugin` CLI to this spec. |
@@ -242,7 +242,7 @@ How each extension point works:
 - **Notifications.** Notices are cut at 512 characters (`MAX_NOTIFY_CHARS`). How they are shown
   (toast, queue, rate) is up to the shell (P2c).
 
-## Frame processing contract (for P2b)
+## Frame processing contract (P2b)
 
 Measured in P1: JS costs 69.7 ms for a whole 1440×1080 frame, against a frame budget of 16.7 ms.
 So:
@@ -252,9 +252,10 @@ So:
     them off.
   - `name` names a filter marin ships. `params` is that filter's own JSON. `region` limits the
     filter to a rectangle; without it the filter covers the whole frame.
-  - A plugin typically calls `setFilters` again from `on("settings")`. hello's `invert_logo`
-    setting does this. lgd-delogo passes its `file` setting's path in `params`, and the Rust filter
-    reads the `.lgd`.
+  - A plugin typically calls `setFilters` again from `on("settings")`. `plugins-next/delogo`
+    passes its `file` setting's path in `params`, and the Rust filter reads the `.lgd`.
+  - The declarations type `FilterSpec` per filter (`DelogoFilter | InvertFilter`), so `tsc`
+    rejects a delogo spec without `lgd` or with an unknown param.
 - **Host side** (`marin_plugins::filter`):
   - `trait NativeFilter: Send { fn configure(&mut self, params) -> Result<(), String>; fn apply(&mut self, frame: &mut YuvFrame, region: Region); }`
   - `trait FilterFactory: Send + Sync { fn create(&self, name) -> Option<Box<dyn NativeFilter>>; }`
@@ -262,17 +263,54 @@ So:
   - `FilterChain` holds every plugin's active filters, in order. `set(plugin, specs, factory)`
     reports unknown names and refused params, and leaves those filters out. `apply(frame)` clips
     each region to the frame on even coordinates.
-  - This phase ships `StubFilters` with one filter, `invert`. P2b adds `delogo` (and `crop` or
-    color filters as needed) behind its own `FilterFactory`. The target is 2 ms or less at
-    1440×1080.
+  - `NativeFilters` is the factory the shell uses. It offers `delogo` only. `StubFilters`
+    (`invert`) is for tests; hello's `invert_logo` is refused in the shell. No other filter was
+    added because no repo plugin needs one.
+  - `apply_within(frame, budget)` runs the chain under a deadline (see Native filters below).
 - **JS regions.** `provideRegionProcessor(region, process)` accepts at most `MAX_REGION_PIXELS`
   (512×512). The host crops the region as packed yuv420p, calls JS and pastes the result back.
   A result of the wrong size is refused and leaves the frame as it was. The region is fixed when
-  the processor is registered; calling again changes it. P2b calls `process_region` with a
-  deadline of about one frame period, and on a timeout shows the frame unchanged.
+  the processor is registered; calling again changes it. Whoever hosts plugins in the shell calls
+  `process_region` from the video thread with what is left of the frame's budget, and on a
+  timeout shows the frame unchanged (not wired yet, see Deferred).
 - **Threads.** `FilterChain` runs on the video pipeline's thread. `Outgoing::Filters` reaches it
-  through the shell's drain of `take_outgoing()`, so JS never touches a frame that the pipeline
-  holds.
+  through the shell's drain of `take_outgoing()`, which calls `CoreHandle::set_filters(plugin,
+  specs)`, so JS never touches a frame that the pipeline holds.
+
+### Native filters (P2b)
+
+- **delogo.** `marin_plugins::filter::Delogo` is plugins/lgd-delogo's maths in Rust: the same
+  `.lgd` / `.lgd2` parser, the inverse blend in YC48 with f64 and JavaScript's rounding, and the
+  same chroma averaging over each 2×2 block. Params: `{ lgd, logoIndex?, strength?, offsetX?,
+  offsetY? }`, numbers truncated as the JS did. The logo's own position (plus the offsets) says
+  where it works; a spec `region` only narrows that. The output equals the JS plugin's byte for
+  byte: `tests/fixtures/delogo/reference.mjs` ran the old `main.js` once on a 256×144 frame with a
+  logo that is clipped by the frame edge, sits on odd coordinates, and has negative, zero and
+  over-full depths, and its output is committed as `expected.yuv`.
+- **Where filters run.** The shell's presenter, the closure marin-shell passes to `Player::open`
+  through `PlayerCore`, calls `Filters::play` on the decoded yuv420p `VideoFrame` on the video
+  thread, then hands the frame to the platform's presenter. On macOS that frame goes to Metal as
+  planes. On Windows it is then converted to BGRA. So both platforms filter the same yuv420p
+  planes, in place, and filters never see BGRA. With no filter on, `play` reads one atomic and
+  returns: no lock, no copy.
+- **Deadline.** The filters get `BUDGET` (8.3 ms, half a field period at 59.94 fps) per frame.
+  `FilterChain::apply_within` leaves out a filter whose last run took longer than what remains of
+  the budget, and returns it as `Skipped`. A filter can't be stopped midway, so its last cost
+  predicts the next one. Each time it is left out, that cost halves, so a filter that overran
+  once is tried again a few frames later instead of never. Playback never waits for a filter
+  beyond one overrun. The shell prints one `filters:` line a second (frames, mean and max ms,
+  skipped, and which filters overran), next to the player's meter.
+- **Captures.** `marin_capture::FrameFilter` is what a capture runs each decoded frame through:
+  the session around the frame on screen (before the preview's downsampling), the capture
+  window's jumps, and the full-resolution decode a save or copy makes. `PlayerCore::set_capture_filter`
+  takes it, and the capture window gets it from `CoreHandle::capture_filter`. It is built from the
+  same specs as playback but holds a chain of its own, without a deadline, so a capture never
+  takes the video thread's lock and always applies every filter.
+- **Without a plugin.** `marin-shell --filters FILE.json` turns on a `FilterSpec[]` as plugin
+  `cli`. The check scripts use it; `scripts/make-logo-fixture.sh` writes `fixtures/logo.ts` (a
+  synthetic logo burned in) and `fixtures/logo-filters.json`.
+- **Feature.** marin-shell links marin-plugins only with `js`, because marin-plugins links nsh's
+  QuickJS, which `legacy-plugins` builds must not. Those builds have no filters.
 
 Bench (`cargo run --release -p marin-plugins --example frame_bench`,
 `docs/plugins-next-evidence/frame-bench.txt`): see Measurements.
@@ -436,6 +474,8 @@ JS heap limit is not the cost; it is the most a VM may grow.
 | Work | ms per frame (mean / p95) |
 | --- | --- |
 | Native `invert` filter over the whole frame (`FilterChain`) | 0.105 / 0.152 |
+| Native `delogo`, 480×200 logo (`tests/filters.rs`, release, idle; `p2b/tests.txt`) | 0.538 / 0.564 |
+| `delogo` in marin-shell while playing `fixtures/long.ts` (`filters:` lines, `p2b/tests.txt`) | 0.498 mean, 4.86 max, 0 skipped |
 | JS delogo over a 322×120 region (crop, copy in, JS, copy out, paste) | 3.55 / 4.30 |
 | P1, for reference: JS invert of the whole Y plane | 69.7 / 71.1 |
 
@@ -449,7 +489,7 @@ JS; whole frames don't, so the API offers them only through native filters.
 | Shell layout of the panel drawer and overlay views; settings page rendering the schema; install and trust dialogs; developer-mode toggle; non-legacy keymap `BindingTarget` for plugin commands | P2c |
 | Windows: a transparent overlay `AppView` (child HWND) composited over the D3D video child. Unverified, because Windows can't be built locally. | P2c, checked on Windows CI and hardware in G1 |
 | Secrets (`secret` fields) in the OS keychain instead of `settings.json` | P2c |
-| `delogo` and the other native filters; the per-frame deadline for `process_region` | P2b |
+| Calling `process_region` from the shell's video thread with the rest of the frame budget. It needs plugins hosted in the shell, which P2b doesn't do; `Filters::play` is where it goes. | P2c |
 | `marin-plugin` CLI, the four ports (syobocal's missing-`Title` bug included), sdk-next becoming the npm SDK | P2d |
 | Hot reload through nsh's dev server (`AppSource::DevServer`). `marin-plugin dev` uses build-and-copy until then. | P2d |
 | Bytecode in packages (`Contents::bytecode`); packages ship source until then | P2d |
