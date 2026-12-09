@@ -25,6 +25,8 @@ struct Entry {
     screen: Box<dyn Screen>,
     /// Its subscription to the UI font.
     font: u64,
+    /// It floats above other windows outside full screen.
+    on_top: bool,
     _delegate: Retained<Delegate>,
 }
 
@@ -74,7 +76,7 @@ pub fn open(screen: impl Screen + 'static) {
     #[allow(deprecated)]
     NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
     WINDOWS.with_borrow_mut(|w| {
-        w.push(Entry { kind: spec.kind, keeps_app: spec.keeps_app, window, view, screen: Box::new(screen), font: crate::theme::follow_ui_font(&host), _delegate: delegate })
+        w.push(Entry { kind: spec.kind, keeps_app: spec.keeps_app, window, view, screen: Box::new(screen), font: crate::theme::follow_ui_font(&host), on_top: false, _delegate: delegate })
     });
 }
 
@@ -115,14 +117,36 @@ pub fn set_title(kind: &'static str, title: String) {
 
 pub fn set_on_top(kind: &'static str, on_top: bool) {
     on_main(move || {
-        with(kind, |w| w.setLevel(if on_top { NSFloatingWindowLevel } else { NSNormalWindowLevel }));
+        WINDOWS.with_borrow_mut(|w| {
+            if let Some(e) = w.iter_mut().find(|e| e.kind == kind) {
+                e.on_top = on_top;
+            }
+        });
+        with(kind, |w| {
+            if !w.styleMask().contains(NSWindowStyleMask::FullScreen) {
+                apply_level(w);
+            }
+        });
     });
 }
 
+/// AppKit takes only windows at the normal level into full screen, so a floating window leaves
+/// its level while there.
 pub fn toggle_fullscreen(kind: &'static str) {
     on_main(move || {
-        with(kind, |w| w.toggleFullScreen(None));
+        with(kind, |w| {
+            if !w.styleMask().contains(NSWindowStyleMask::FullScreen) {
+                w.setLevel(NSNormalWindowLevel);
+            }
+            w.toggleFullScreen(None);
+        });
     });
+}
+
+/// Gives `window` the level its entry asks for.
+fn apply_level(window: &NSWindow) {
+    let on_top = WINDOWS.with_borrow(|w| w.iter().any(|e| std::ptr::eq(&*e.window, window) && e.on_top));
+    window.setLevel(if on_top { NSFloatingWindowLevel } else { NSNormalWindowLevel });
 }
 
 pub fn hide_cursor_until_moved() {
@@ -176,6 +200,13 @@ define_class!(
         fn will_close(&self, notification: &NSNotification) {
             if let Some(window) = notification.object().and_then(|o| o.downcast::<NSWindow>().ok()) {
                 closing(&window);
+            }
+        }
+
+        #[unsafe(method(windowDidExitFullScreen:))]
+        fn did_exit_full_screen(&self, notification: &NSNotification) {
+            if let Some(window) = notification.object().and_then(|o| o.downcast::<NSWindow>().ok()) {
+                apply_level(&window);
             }
         }
     }
