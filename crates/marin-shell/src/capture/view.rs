@@ -123,7 +123,7 @@ impl Cap {
         }
         let selected = self.selected.get_untracked();
         let settings = self.settings.with_untracked(|v| v.settings.clone());
-        let Some(job) = self.with_scene(|s| s.job(selected, &settings, out())) else { return };
+        let Some(job) = self.with_scene(|s| s.job(selected, &settings, out(), core().capture_filter())) else { return };
         self.busy.set(true);
         self.note.set(Some(doing.to_owned()));
         std::thread::spawn(move || {
@@ -146,7 +146,8 @@ impl Cap {
         println!("capture: jump elapsed={elapsed} pts={}", target.pts.ticks());
         std::thread::spawn(move || {
             let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let result = marin_capture::open_preview_session_immediate_with_caption(&buffer, target, window, cancel, caption.0, caption.1);
+            let filter = core().capture_filter();
+            let result = marin_capture::open_preview_session_immediate_with_caption(&buffer, target, window, cancel, caption.0, caption.1, filter.as_ref());
             if LOADS.load(Ordering::Acquire) != load {
                 return;
             }

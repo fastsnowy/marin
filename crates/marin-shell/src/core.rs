@@ -117,6 +117,8 @@ struct Shared {
     guide: crate::guide::GuideFeed,
     listeners: Mutex<Vec<Listener>>,
     feed: Arc<Feed>,
+    #[cfg(feature = "js")]
+    filters: Arc<crate::filters::Filters>,
 }
 
 /// The windows' side of the core thread. Cheap to clone; usable from any thread.
@@ -149,6 +151,23 @@ impl CoreHandle {
 
     pub fn guide(&self) -> &crate::guide::GuideFeed {
         &self.shared.guide
+    }
+
+    /// Replaces `plugin`'s native filters; the specs left out come back as errors.
+    #[cfg(feature = "js")]
+    pub fn set_filters(&self, plugin: &str, specs: Vec<marin_plugins::api::FilterSpec>) -> Result<(), Vec<String>> {
+        self.shared.filters.set(plugin, specs)
+    }
+
+    /// What captures run the frames they decode through.
+    #[cfg(feature = "js")]
+    pub fn capture_filter(&self) -> Option<marin_capture::FrameFilter> {
+        Some(self.shared.filters.capture_filter())
+    }
+
+    #[cfg(not(feature = "js"))]
+    pub fn capture_filter(&self) -> Option<marin_capture::FrameFilter> {
+        None
     }
 
     #[cfg(windows)]
@@ -199,7 +218,15 @@ pub fn spawn(origin: Origin, settings: Settings, launched: Instant) -> CoreHandl
     let (tx, rx) = mpsc::channel();
     let feed = Arc::new(Feed::default());
     feed.set_captions(&settings);
-    let shared = Arc::new(Shared { snapshot: Mutex::default(), settings: Mutex::default(), guide: Default::default(), listeners: Mutex::default(), feed });
+    let shared = Arc::new(Shared {
+        snapshot: Mutex::default(),
+        settings: Mutex::default(),
+        guide: Default::default(),
+        listeners: Mutex::default(),
+        feed,
+        #[cfg(feature = "js")]
+        filters: Arc::default(),
+    });
     let handle = CoreHandle { tx, shared };
     let thread_handle = handle.clone();
     std::thread::Builder::new()
@@ -209,7 +236,18 @@ pub fn spawn(origin: Origin, settings: Settings, launched: Instant) -> CoreHandl
                 Origin::Mirakurun(live) => (Some(live), None),
                 Origin::File(path) => (None, Some(path)),
             };
+            #[cfg(feature = "js")]
+            let present = {
+                let filters = thread_handle.shared.filters.clone();
+                move |mut frame: marin_media::VideoFrame| {
+                    filters.play(&mut frame);
+                    present(frame)
+                }
+            };
             let mut core = PlayerCore::new(Arc::new(present), settings, mirakurun, launched);
+            if let Some(filter) = thread_handle.capture_filter() {
+                core.set_capture_filter(filter);
+            }
             match file {
                 Some(path) => core.command(Command::OpenFile(path)),
                 None => core.command(Command::Tune),

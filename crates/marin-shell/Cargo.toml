@@ -17,15 +17,13 @@ marin-source = { path = "../marin-source" }
 marin-ts = { path = "../marin-ts" }
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
-yuvutils-rs = "0.8"
-
-[dev-dependencies]
 serde_json = "1.0.154"
+yuvutils-rs = "0.8"
 
 [features]
 default = ["js"]
-# nsh's QuickJS (quickjs-jit), which TSX plugins run on.
-js = ["nsh-platform-macos/js", "nsh-platform-windows/js"]
+# nsh's QuickJS (quickjs-jit), which TSX plugins run on, and the native filters they turn on.
+js = ["nsh-platform-macos/js", "nsh-platform-windows/js", "dep:marin-plugins"]
 # The rquickjs plugin host for `--plugins`. Its unprefixed `JS_*` symbols collide with nsh's
 # QuickJS, so it cannot be combined with `js` (main.rs refuses to compile the two together).
 legacy-plugins = ["dep:marin-plugin-host"]
@@ -34,6 +32,7 @@ legacy-plugins = ["dep:marin-plugin-host"]
 nsh-core = { version = "=0.8.1", default-features = false }
 nsh-base = { version = "=0.8.1", default-features = false }
 nsh-engine = { version = "=0.8.1", default-features = false }
+marin-plugins = { path = "../marin-plugins", default-features = false, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 nsh-platform-windows = { version = "=0.8.1", default-features = false, features = ["svg"] }
