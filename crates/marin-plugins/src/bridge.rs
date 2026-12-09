@@ -5,13 +5,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::Map;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::Notify;
 
 use crate::api::{
     Chapter, CommandSpec, Enrichment, Event, FilterSpec, MediaInfo, NotifyLevel, PlayerState, Program, Region, SinkFile,
 };
 
-pub(crate) type Reply<T> = oneshot::Sender<Result<T, String>>;
+pub(crate) type Reply<T> = std::sync::mpsc::Sender<Result<T, String>>;
 
 /// What the player sends a plugin's engine.
 pub(crate) enum ToPlugin {

@@ -11,7 +11,6 @@ use nsh_core::access::Capabilities;
 use nsh_core::element::EngineContext;
 use nsh_engine::{AppError, Bundle, Engine, EngineConfig, HostChannel, Limits, MountSink};
 use serde_json::Map;
-use tokio::sync::oneshot;
 
 use crate::api::{Chapter, CommandSpec, Enrichment, Event, MediaInfo, PlayerState, Program, SettingValues, SinkFile};
 use crate::bridge::{Bridge, Outgoing, Provides, Shared, ToPlugin};
@@ -78,19 +77,26 @@ impl Plugin {
     /// it. Its capabilities are the ones the signed header declares.
     pub fn open_package(bytes: &[u8], trust: &nsh_package::TrustStore, dir: &Path) -> Result<Plugin, String> {
         let package = trust.verify(bytes, nsh_engine::BYTECODE_VERSION).map_err(|e| e.to_string())?;
+        if let Some(path) = package.assets.iter().map(|(path, _)| path).find(|p| p.contains(['/', '\\']) || p.starts_with('.')) {
+            return Err(format!("package asset `{path}` is not a plain file name"));
+        }
         let root = dir.join(&package.app.id).join(&package.sha256);
-        std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-        for (path, data) in &package.assets {
-            if path.contains(['/', '\\']) || path.starts_with('.') {
-                return Err(format!("package asset `{path}` is not a plain file name"));
+        let unpacked = (|| {
+            std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+            for (path, data) in &package.assets {
+                std::fs::write(root.join(path), data).map_err(|e| format!("{path}: {e}"))?;
             }
-            std::fs::write(root.join(path), data).map_err(|e| format!("{path}: {e}"))?;
-        }
-        std::fs::write(root.join(Surface::Main.file_name()), &package.source).map_err(|e| e.to_string())?;
-        let mut plugin = Plugin::open(&root)?;
-        if plugin.manifest.id != package.app.id {
-            return Err(format!("plugin.json names {}, the package {}", plugin.manifest.id, package.app.id));
-        }
+            std::fs::write(root.join(Surface::Main.file_name()), &package.source).map_err(|e| e.to_string())?;
+            let plugin = Plugin::open(&root)?;
+            if plugin.manifest.id != package.app.id {
+                return Err(format!("plugin.json names {}, the package {}", plugin.manifest.id, package.app.id));
+            }
+            Ok(plugin)
+        })();
+        let mut plugin = unpacked.inspect_err(|_| {
+            let _ = std::fs::remove_dir_all(&root);
+            let _ = std::fs::remove_dir(dir.join(&package.app.id));
+        })?;
         plugin.manifest.capabilities = match package.capabilities {
             Some(c) => crate::manifest::Capabilities::from_nsh(&c)?,
             None => Default::default(),
@@ -268,7 +274,7 @@ impl Plugin {
     }
 
     fn call<T>(&self, bridge: &Bridge, make: impl FnOnce(crate::bridge::Reply<T>) -> ToPlugin, timeout: Duration) -> Result<T, String> {
-        let (reply, rx) = oneshot::channel();
+        let (reply, rx) = std::sync::mpsc::channel();
         if !bridge.inbox.push(make(reply)) {
             return Err("the plugin is busy".into());
         }
@@ -367,17 +373,12 @@ impl Drop for Registration {
     }
 }
 
-fn wait<T>(mut rx: oneshot::Receiver<Result<T, String>>, timeout: Duration) -> Result<T, String> {
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        match rx.try_recv() {
-            Ok(result) => return result,
-            Err(oneshot::error::TryRecvError::Closed) => return Err("the plugin dropped the call".into()),
-            Err(oneshot::error::TryRecvError::Empty) if std::time::Instant::now() >= deadline => {
-                return Err(format!("the plugin did not answer within {timeout:?}"));
-            }
-            Err(oneshot::error::TryRecvError::Empty) => std::thread::sleep(Duration::from_micros(200)),
-        }
+fn wait<T>(rx: std::sync::mpsc::Receiver<Result<T, String>>, timeout: Duration) -> Result<T, String> {
+    use std::sync::mpsc::RecvTimeoutError;
+    match rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Disconnected) => Err("the plugin dropped the call".into()),
+        Err(RecvTimeoutError::Timeout) => Err(format!("the plugin did not answer within {timeout:?}")),
     }
 }
 
