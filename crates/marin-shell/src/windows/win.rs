@@ -20,7 +20,7 @@ use nsh_platform_windows::windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_STYLE, GetClientRect, GetMessageW,
     GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MINMAXINFO, MSG, MoveWindow,
     PostQuitMessage, PostThreadMessageW, RegisterClassW, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_APP,
+    SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_APP,
     WM_DESTROY, WM_GETMINMAXINFO, WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
 };
 use nsh_platform_windows::windows::core::{HSTRING, PCWSTR, w};
@@ -133,6 +133,13 @@ pub fn open(screen: impl Screen + 'static) {
 
 fn window_of(kind: &str) -> Option<HWND> {
     WINDOWS.with_borrow(|w| w.iter().find(|e| e.kind == kind).map(|e| e.window))
+}
+
+/// Brings the window of `kind` forward; false when none is open. Main thread only.
+pub fn raise(kind: &str) -> bool {
+    let Some(window) = window_of(kind) else { return false };
+    let _ = unsafe { SetForegroundWindow(window) };
+    true
 }
 
 /// Closes the window of `kind`, if one is open.

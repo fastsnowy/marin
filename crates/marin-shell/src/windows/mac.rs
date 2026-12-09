@@ -82,6 +82,11 @@ fn with<R>(kind: &str, f: impl FnOnce(&NSWindow) -> R) -> Option<R> {
     Some(f(&window))
 }
 
+/// Brings the window of `kind` forward; false when none is open. Main thread only.
+pub fn raise(kind: &str) -> bool {
+    with(kind, |w| w.makeKeyAndOrderFront(None)).is_some()
+}
+
 /// Closes the window of `kind`, if one is open.
 pub fn close(kind: &'static str) {
     on_main(move || {

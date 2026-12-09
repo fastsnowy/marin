@@ -42,6 +42,11 @@ icons! {
     ChevronsLeft => "chevrons-left",
     ChevronsRight => "chevrons-right",
     Storage => "hard-drive",
+    Network => "globe",
+    Plugin => "puzzle",
+    Image => "image",
+    FilePlus => "file-plus",
+    ChevronDown => "chevron-down",
 }
 
 /// `icon` at `size` points in `color`.
