@@ -183,7 +183,8 @@ pub enum Block {
 pub fn snapshot<F: Send + 'static>(core: &PlayerCore<F>, band: Option<Band>, logos: &LogoUris) -> Snapshot {
     let view = core.view();
     let settings = core.settings();
-    let now = now_ms();
+    // Whole seconds, so the clock alone changes the snapshot once a second, not every tick.
+    let now = now_ms() / 1000 * 1000;
     let program = current_program(core, now);
     let (title, subtitle) = top_bar(core, now);
     let position_ms = view.position_ms;
