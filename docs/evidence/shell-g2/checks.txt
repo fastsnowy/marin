@@ -1,0 +1,16 @@
+open: file fixtures/sample.ts
+open: file fixtures/sample.ts
+player: lines=60 av_ms_range=[-29.9, +0.0] lines_over_40ms=0 shown=3585 dropped_total=10 mean_decode_ms=5.39 mean_convert_ms=0.00 mean_upload_ms=1.08 rss_mb_10s=175 rss_growth_mb=-3
+pause: keys=2 paused_lines=3 playing_lines_after_resume=2
+future cell: guide: select program 327360102563090
+reservation: reserved program 327360102563090 as 1;cancelled reservation 1
+guide: seconds=6 scroll_steps=237 fps_avg=48 frame_ms_avg=1.79 frame_ms_max=2.28 update_ms_avg=0.071 build_ms_avg=0.046 core_ms_avg=0.596 main_ms_avg=1.120
+tuned: tune 3273601025 from program 327360102562910
+PASS
+open: the 設定 button opened the settings window
+persist: auto_skip_cm true before=0 after_click=1 after_restart=1 (<tmp>)
+setup: setup: connected http://127.0.0.1:40712 then frame: first shown 3719 ms after launch; saved "mirakurun":"http://127.0.0.1:40712",
+file: PASS lap=1 shown_pts=444318 selected_pts=444318 field=211 expected_pts=445820 saved_pts=445820 itxt_pts=445820 size=1920x1080 psnr_db_by_field=[209:42.927763 210:50.208410 211:55.463757 212:42.192809 213:42.235118] margin_db=5.3 resumed_lines=1 clipboard=PNGf file=sample_20261209_195604_4953.png
+caption: PASS itxt_caption(clean,captioned)=None,True changed_px=17359 overlay_drawn=1 files=tracks_20261209_195621_4519.png,tracks_20261209_195621_4519_sub.png
+live: PASS lap=2 shown_pts=430805 selected_pts=430805 field=202 expected_pts=432306 saved_pts=432306 itxt_pts=432306 size=1920x1080 psnr_db_by_field=[200:43.003281 201:42.994339 202:55.455416 203:51.426229 204:42.542527] margin_db=4.0 resumed_lines=2 clipboard=PNGf file=空色ステーション #12_20261209_193000_4803.png
+scrub: PASS previews=1 first_preview_line=41 jump_line=44 sessions=2
