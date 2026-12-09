@@ -12,7 +12,6 @@ use marin_capture::{
     decode_keyframe_preview, file_name, open_preview_session, open_preview_session_immediate,
     open_session, save, save_with,
 };
-use marin_plugin_host::Pipeline;
 use marin_core::{Pts90k, VideoFrame};
 use marin_ts::PACKET_LEN;
 
@@ -233,7 +232,6 @@ fn saving_writes_ffmpegs_1920_render_of_the_field_with_its_metadata() {
             format: Format::Jpeg,
             ..SaveOptions::default()
         },
-        &Pipeline::default(),
     )
     .unwrap();
     assert_eq!(jpeg.path.extension().unwrap(), "jpg");

@@ -1,13 +1,10 @@
 //! Frame capture from the ring buffer: decode the frames around one PTS exactly as playback
 //! showed them, then save one as a 1920x1080 PNG with metadata and copy it to the clipboard.
-//! Plugins run during the save through a resolved [`marin_plugin_host::Pipeline`].
 //! ARIB captions around the target are read from the same buffer, and can be burned into the
 //! saved image with the system fonts.
-//! No GPUI here, so all of it runs headless in tests.
+//! No UI here, so all of it runs headless in tests.
 
 mod caption;
-#[cfg(not(feature = "legacy-plugins"))]
-mod no_plugins;
 mod save;
 mod template;
 
@@ -23,15 +20,11 @@ use marin_ts::{IndexEntry, StreamIndex};
 
 pub use caption::{CaptionTimeline, burn_caption, extract_caption_at, extract_caption_timeline, render_caption};
 pub use jiff::Timestamp;
-#[cfg(not(feature = "legacy-plugins"))]
-pub use no_plugins::{Failure, Pipeline};
 pub use marin_caption::Screen;
 pub use save::{
-    CAPTION_TAG, CaptionBurnMode, CaptionBurnOptions, DEFAULT_CAPTION_SUFFIX, DEFAULT_JPEG_QUALITY,
-    DEFAULT_SINK_TEMP_TTL, Format, MAX_JPEG_QUALITY, MIN_JPEG_QUALITY, Meta, OutputSize,
-    SaveOptions, Saved, Sent, cleanup_stale_sink_files, copy_to_clipboard, default_dir, file_name,
-    render_with, render_with_caption, sanitize, save, save_with, save_with_caption, send_with,
-    send_with_caption,
+    CAPTION_TAG, CaptionBurnMode, CaptionBurnOptions, DEFAULT_CAPTION_SUFFIX, DEFAULT_JPEG_QUALITY, Format,
+    MAX_JPEG_QUALITY, MIN_JPEG_QUALITY, Meta, OutputSize, SaveOptions, Saved, copy_to_clipboard, default_dir,
+    file_name, render_with, render_with_caption, sanitize, save, save_with, save_with_caption,
 };
 pub use template::{DEFAULT_TEMPLATE, DEFAULT_TIME_FMT, NameTemplate, TemplateError};
 

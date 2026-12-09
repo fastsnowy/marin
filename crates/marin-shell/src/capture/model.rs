@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use marin_buffer::RingBuffer;
-use marin_capture::{FrameFilter, Meta, Pipeline, Screen as Caption, Session, Target};
+use marin_capture::{FrameFilter, Meta, Screen as Caption, Session, Target};
 use marin_core::{Plane, VideoFrame};
 use marin_player_core::keymap::{self, COMMANDS, Command as Key};
 use marin_player_core::picker::{SECOND_TICKS, build_burn_options, burns_caption, copy_note, save_note};
@@ -168,7 +168,7 @@ impl Job {
         let s = &self.settings;
         let burn = build_burn_options(s.capture_caption_mode, s);
         let caption = self.caption.as_deref();
-        let saved = marin_capture::save_with_caption(&frame, &self.meta, &self.dir, &s.save_options(), &Pipeline::default(), caption, &burn)
+        let saved = marin_capture::save_with_caption(&frame, &self.meta, &self.dir, &s.save_options(), caption, &burn)
             .map_err(|e| e.to_string())?;
         for file in &saved {
             println!("capture: saved path={} pts={}", file.path.display(), frame.pts.ticks());
@@ -185,7 +185,7 @@ impl Job {
             println!("capture: copied to clipboard");
         }
         let names: Vec<String> = saved.iter().map(|f| f.path.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
-        Ok(save_note(&names, s.copy_on_save, burns_caption(burn.mode, caption), 0))
+        Ok(save_note(&names, s.copy_on_save, burns_caption(burn.mode, caption)))
     }
 
     /// Copies the image a save would write, without saving it.
@@ -193,7 +193,7 @@ impl Job {
         let frame = self.full_frame();
         let s = &self.settings;
         let caption = self.caption.as_deref().filter(|c| burns_caption(s.capture_caption_mode.into(), Some(c)));
-        let (image, _) = marin_capture::render_with_caption(&frame, &s.save_options(), &Pipeline::default(), caption, effective_caption_font(s))
+        let image = marin_capture::render_with_caption(&frame, &s.save_options(), caption, effective_caption_font(s))
             .map_err(|e| e.to_string())?;
         marin_capture::copy_to_clipboard(&image).map_err(|e| e.to_string())?;
         println!("capture: copied to clipboard");

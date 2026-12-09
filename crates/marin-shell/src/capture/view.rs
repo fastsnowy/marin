@@ -99,7 +99,7 @@ impl Cap {
     fn step(self, by: Move) {
         let from = self.selected.get_untracked();
         if let Some(to) = self.with_scene(|s| s.step(from, by)) {
-            // A step logs even at the ends, as the GPUI picker does.
+            // A step logs even at the ends.
             if to == from {
                 let pts = self.with_scene(|s| s.session.frames[to].pts.ticks()).unwrap_or_default();
                 println!("capture: select index={to} pts={pts}");

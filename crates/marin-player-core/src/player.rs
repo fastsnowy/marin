@@ -14,8 +14,6 @@ use marin_core::Pts90k;
 use marin_core::chapter::Chapter;
 use marin_guide::{Guide, Millis};
 use marin_media::{Due, FrameTap, Pid, Selection, Startup, Tracks, VideoFrame};
-#[cfg(feature = "legacy-plugins")]
-pub use marin_plugin_host::types::NotifyLevel;
 use marin_source::{BaseUrl, Client, HttpRangeReader, Program, RecordedProgram, Service};
 
 use crate::feed::{self, Feed};
@@ -29,7 +27,6 @@ use crate::timeshift::{self, Goal, Timeline};
 use crate::tune::{Playhead, Source, Tuned};
 
 /// How loud a notice is.
-#[cfg(not(feature = "legacy-plugins"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NotifyLevel {
     #[default]

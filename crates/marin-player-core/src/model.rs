@@ -1,4 +1,4 @@
-//! The window's state as types, free of GPUI so it can be tested: whether the hover controls
+//! The window's state as types, free of UI code so it can be tested: whether the hover controls
 //! show, how their opacity eases, and whether playback follows the live edge.
 
 use std::time::{Duration, Instant};
