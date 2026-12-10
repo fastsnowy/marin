@@ -136,16 +136,6 @@ cargo test --workspace                # 上で作ったフィクスチャを使�
 > [!TIP]
 > 開発には Homebrew の FFmpeg で足ります。リリース版と同じ LGPL の FFmpeg でビルドするときは `scripts/build-ffmpeg.sh macos <prefix>` を実行し、`PKG_CONFIG_PATH=<prefix>/lib/pkgconfig` を設定します。
 
-## ドキュメント
-
-ドキュメントは英語です。
-
-| ガイド | 内容 |
-|---|---|
-| [Plugins](docs/plugins.md) | TSX プラグインの API、マニフェストと権限、ネイティブフィルタ、配布と更新 |
-| [Decisions](docs/decisions.tsv) | 設計判断とその根拠（日付付き） |
-| [Evidence](docs/evidence/) | 判断の根拠になった計測とスクリーンショット |
-
 ## 謝辞
 
 marin は次のプロジェクトとサービスを利用しています。

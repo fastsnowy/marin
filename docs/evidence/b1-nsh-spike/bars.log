@@ -1,4 +1,0 @@
-bars: Bt709 Limited max_diff=2 mean_diff=0.541 flat_samples=186155 pass
-bars: Bt709 Full max_diff=1 mean_diff=0.586 flat_samples=186029 pass
-bars: Bt601 Limited max_diff=2 mean_diff=0.420 flat_samples=186155 pass
-bars: Bt601 Full max_diff=1 mean_diff=0.555 flat_samples=186029 pass

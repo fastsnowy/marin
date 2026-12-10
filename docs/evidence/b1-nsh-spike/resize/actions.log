@@ -1,7 +1,0 @@
-action 0.00 set size of (first window whose name is "marin-shell") to {900, 600}
-action 0.62 set size of (first window whose name is "marin-shell") to {1400, 800}
-action 1.22 set size of (first window whose name is "marin-shell") to {700, 700}
-action 1.80 set size of (first window whose name is "marin-shell") to {1600, 900}
-action 2.40 set size of (first window whose name is "marin-shell") to {1280, 752}
-action 3.00 set value of attribute "AXFullScreen" of (first window whose name is "marin-shell") to true
-action 7.28 set value of attribute "AXFullScreen" of (first window whose name is "marin-shell") to false

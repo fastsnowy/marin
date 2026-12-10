@@ -136,14 +136,6 @@ cargo test --workspace                # tests read the fixtures above
 > [!TIP]
 > Homebrew's FFmpeg is fine for development. To build against the LGPL FFmpeg the release ships, run `scripts/build-ffmpeg.sh macos <prefix>` and set `PKG_CONFIG_PATH=<prefix>/lib/pkgconfig`.
 
-## Documentation
-
-| Guide | Covers |
-|---|---|
-| [Plugins](docs/plugins.md) | TSX plugin API, manifest and capabilities, native filters, distribution and updates |
-| [Decisions](docs/decisions.tsv) | Dated log of design decisions with their evidence |
-| [Evidence](docs/evidence/) | Measurements and screenshots behind the decisions |
-
 ## Acknowledgements
 
 marin builds on these projects and services.
