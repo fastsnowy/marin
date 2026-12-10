@@ -141,7 +141,6 @@ cargo test --workspace                # tests read the fixtures above
 | Guide | Covers |
 |---|---|
 | [Plugins](docs/plugins.md) | TSX plugin API, manifest and capabilities, native filters, distribution and updates |
-| [Plan](docs/plan.md) | What each slice set out to prove and how it is checked |
 | [Decisions](docs/decisions.tsv) | Dated log of design decisions with their evidence |
 | [Evidence](docs/evidence/) | Measurements and screenshots behind the decisions |
 

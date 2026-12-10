@@ -143,7 +143,6 @@ cargo test --workspace                # 上で作ったフィクスチャを使�
 | ガイド | 内容 |
 |---|---|
 | [Plugins](docs/plugins.md) | TSX プラグインの API、マニフェストと権限、ネイティブフィルタ、配布と更新 |
-| [Plan](docs/plan.md) | 各スライスで確かめたことと、その確認方法 |
 | [Decisions](docs/decisions.tsv) | 設計判断とその根拠（日付付き） |
 | [Evidence](docs/evidence/) | 判断の根拠になった計測とスクリーンショット |
 
