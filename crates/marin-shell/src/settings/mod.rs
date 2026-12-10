@@ -81,12 +81,10 @@ impl Screen for SettingsScreen {
     }
 }
 
-/// Changes the settings on the core thread, which applies and saves them.
 fn edit(f: impl FnOnce(&mut Settings) + Send + 'static) {
     core().edit(true, f);
 }
 
-/// Which connection test a result belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Test {
     Mirakurun,
@@ -118,7 +116,6 @@ fn probe(test: Test, work: impl FnOnce() -> Result<String, String> + Send + 'sta
     });
 }
 
-/// The settings window's state on the engine thread.
 #[derive(Clone, Copy)]
 pub struct State {
     view: Signal<Arc<SettingsView>>,
@@ -140,7 +137,6 @@ pub struct State {
 }
 
 impl State {
-    /// A value of the settings, tracked.
     fn read<R: PartialEq + 'static>(self, f: impl Fn(&Settings) -> R + 'static) -> Memo<R> {
         computed(move || self.view.with(|v| f(&v.settings)))
     }

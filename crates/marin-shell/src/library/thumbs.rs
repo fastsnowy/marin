@@ -41,7 +41,6 @@ impl PartialEq for Thumb {
     }
 }
 
-/// What a thumbnail is of.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ThumbKey {
     LocalTs(PathBuf),
@@ -70,7 +69,6 @@ impl ThumbKey {
     }
 }
 
-/// What the cache has for a key.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Lookup<V> {
     Ready(V),

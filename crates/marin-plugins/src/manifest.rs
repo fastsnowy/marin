@@ -92,7 +92,7 @@ impl Capabilities {
         JsonValue::Object(obj)
     }
 
-    /// Back from nsh's capability JSON (a package's signed header); other nsh keys are refused.
+    /// Converts from nsh's capability JSON; unsupported nsh keys are refused.
     pub fn from_nsh(value: &JsonValue) -> Result<Capabilities, String> {
         let mut obj = value.as_object().cloned().ok_or("capabilities are not an object")?;
         if let Some(fs) = obj.remove("fs") {
@@ -102,7 +102,6 @@ impl Capabilities {
     }
 }
 
-/// Where a plugin's code runs.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Surface {
     Main,
@@ -111,7 +110,6 @@ pub enum Surface {
 }
 
 impl Surface {
-    /// The built bundle's file name.
     pub fn file_name(&self) -> String {
         match self {
             Surface::Main => "main.js".into(),
@@ -122,20 +120,17 @@ impl Surface {
 }
 
 impl Manifest {
-    /// Reads and validates `path`.
     pub fn read(path: &Path) -> Result<Manifest, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         Manifest::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    /// Parses and validates a manifest.
     pub fn parse(text: &str) -> Result<Manifest, String> {
         let manifest: Manifest = serde_json::from_str(text).map_err(|e| e.to_string())?;
         manifest.validate().map_err(|errors| errors.join("; "))?;
         Ok(manifest)
     }
 
-    /// Every entry with the surface it runs on.
     pub fn surfaces(&self) -> Vec<(Surface, &str)> {
         let mut out = Vec::new();
         if let Some(main) = &self.main {
@@ -146,12 +141,10 @@ impl Manifest {
         out
     }
 
-    /// Whether the plugin has `surface`.
     pub fn has(&self, surface: &Surface) -> bool {
         self.surfaces().iter().any(|(s, _)| s == surface)
     }
 
-    /// Every problem with the manifest.
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
         if !valid_id(&self.id) {

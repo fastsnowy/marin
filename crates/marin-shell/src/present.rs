@@ -14,7 +14,6 @@ use marin_player_core::state::Settings;
 use marin_player_core::{record, timeshift, tracks};
 use marin_source::{Program, ServiceItemId};
 
-/// Service logos as `data:` URIs an image draws.
 pub type LogoUris = Arc<HashMap<ServiceItemId, Arc<str>>>;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -22,22 +21,18 @@ pub struct Snapshot {
     pub window_title: String,
     pub title: String,
     pub subtitle: String,
-    /// The logo of the service playing live.
     pub logo: Option<Arc<str>>,
     pub status: Option<String>,
     pub failed: bool,
-    /// A frame of what plays is on screen.
     pub shown: bool,
     pub notice: Option<(String, Level)>,
     pub capturing: bool,
-    /// The recording pill's label while recording.
     pub record_label: Option<String>,
     pub paused: bool,
     pub live_source: bool,
     pub at_live: bool,
     pub live_label: String,
     pub seek: Option<Seek>,
-    /// Position and duration of a recording or file, in ms.
     pub position_ms: Option<(u64, u64)>,
     pub has_chapters: bool,
     pub has_commercials: bool,
@@ -68,7 +63,6 @@ impl From<NotifyLevel> for Level {
     }
 }
 
-/// The settings the player screen shows.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Prefs {
     pub volume: f32,
@@ -78,7 +72,6 @@ pub struct Prefs {
     pub auto_skip_cm: bool,
     pub seek_step: i64,
     pub hide_ms: u64,
-    /// The player window's shortcuts.
     pub keys: Vec<(String, marin_player_core::keymap::Command)>,
 }
 
@@ -96,7 +89,6 @@ impl Prefs {
         }
     }
 
-    /// The level the volume slider shows.
     pub fn level(&self) -> f32 {
         if self.muted { 0.0 } else { self.volume.clamp(0.0, 1.0) }
     }

@@ -26,7 +26,6 @@ use crate::state::{self, Settings};
 use crate::timeshift::{self, Goal, Timeline};
 use crate::tune::{Playhead, Source, Tuned};
 
-/// How loud a notice is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NotifyLevel {
     #[default]
@@ -37,15 +36,12 @@ pub enum NotifyLevel {
 
 static GUIDE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// A number no other guide state had, for telling a guide snapshot is stale.
 pub fn next_guide_generation() -> u64 {
     GUIDE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// How long a notice stays over the video.
 pub const NOTICE_FOR: Duration = Duration::from_secs(6);
 
-/// A message over the video: its text, when it appeared, and how loud it is.
 #[derive(Clone, Debug)]
 pub struct Notice {
     pub text: String,
@@ -126,12 +122,10 @@ pub fn probe_mirakurun(url: &str) -> Result<usize, String> {
     Ok(Guide::new(services, Vec::new()).services().len())
 }
 
-/// Whether switching to `wanted` opens a different server than the one playing.
 pub fn should_reconnect(wanted: &BaseUrl, playing: Option<&BaseUrl>) -> bool {
     playing != Some(wanted)
 }
 
-/// Title shown by the OS window switcher for a file.
 pub fn file_window_title(path: &Path) -> String {
     match path.file_name().map(|n| n.to_string_lossy()) {
         Some(name) if !name.is_empty() => format!("{name} - marin"),
@@ -139,7 +133,6 @@ pub fn file_window_title(path: &Path) -> String {
     }
 }
 
-/// What to open again on 再試行.
 #[derive(Clone)]
 pub enum OpenRequest {
     Live,
@@ -147,7 +140,6 @@ pub enum OpenRequest {
     Recorded(Box<RecordedProgram>),
 }
 
-/// What the UI asks the player to do.
 pub enum Command {
     TogglePause,
     SetPaused(bool),

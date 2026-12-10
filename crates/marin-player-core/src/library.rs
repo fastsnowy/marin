@@ -14,12 +14,7 @@ use marin_source::{RecordedProgram, RecorderKind};
 
 use crate::jst;
 
-/// Where uncategorised captures go.
 pub const UNSORTED: &str = "未分類";
-
-// ---------------------------------------------------------------------------------------------
-// Data model
-// ---------------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum RecordingSource {
@@ -100,7 +95,6 @@ fn has_commercial(chapters: &[Chapter]) -> bool {
     chapters.iter().any(|c| c.kind == ChapterKind::Commercial)
 }
 
-/// What "再生" opens.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RecordingTarget {
     Local(PathBuf),

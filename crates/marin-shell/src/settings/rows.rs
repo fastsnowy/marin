@@ -5,7 +5,6 @@ use nsh_core::prelude::*;
 use crate::icons::{Icon, icon};
 use crate::theme::{ACCENT, BODY, BORDER, CAPTION, FILL, FILL_ACTIVE, FILL_HOVER, R_MD, SMALL, TEXT, TEXT_2, TEXT_3, WARN, c};
 
-/// Where a connection test stands.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Probe {
     Idle,
@@ -39,7 +38,6 @@ pub fn probe_note(probe: Signal<Probe>) -> AnyElement {
     })
 }
 
-/// A heading over a group of settings.
 pub fn group_heading(label: &'static str) -> View {
     view().pt(px(22.)).pb(px(6.)).child(text(label).text_size(px(CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT_3)))
 }
@@ -52,12 +50,10 @@ fn titles(title: &'static str, description: Option<AnyElement>) -> View {
         .child(description)
 }
 
-/// Small grey text under a title.
 pub fn note(line: impl IntoReactive<SharedString>) -> Text {
     text(line).text_size(px(SMALL)).text_color(c(TEXT_2))
 }
 
-/// A setting with its control on the right.
 pub fn item(title: &'static str, description: Option<&'static str>, control: impl IntoElement) -> View {
     view()
         .flex_row()
@@ -71,12 +67,10 @@ pub fn item(title: &'static str, description: Option<&'static str>, control: imp
         .child(view().flex_none().child(control))
 }
 
-/// A setting with its control under the title, full width.
 pub fn block(title: &'static str, description: Option<AnyElement>, control: impl IntoElement) -> View {
     view().gap(px(10.)).py(px(12.)).border_b_1().border_color(c(BORDER)).child(titles(title, description)).child(control)
 }
 
-/// A sidebar entry.
 pub fn nav_item(glyph: Icon, label: &'static str, on: bool, on_press: impl Fn() + 'static) -> View {
     view()
         .flex_row()
@@ -136,7 +130,6 @@ pub fn segmented(items: Vec<(String, bool, crate::kit::Action)>) -> View {
     )
 }
 
-/// A field and its buttons on one line.
 pub fn field_row(field: impl IntoElement, buttons: Vec<AnyElement>) -> View {
     view().flex_row().items_center().gap(px(8.)).child(view().flex_1().child(field)).child(buttons)
 }

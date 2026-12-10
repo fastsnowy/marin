@@ -28,7 +28,6 @@ fn page() -> View {
     view()
 }
 
-/// Mutually exclusive presets of one setting.
 fn seg<T: Copy + PartialEq + Send + 'static>(s: State, choices: &'static [(T, &'static str)], get: fn(&Settings) -> T, set: fn(&mut Settings, T)) -> AnyElement {
     let current = s.read(get);
     dynamic(move || {
@@ -37,7 +36,6 @@ fn seg<T: Copy + PartialEq + Send + 'static>(s: State, choices: &'static [(T, &'
     })
 }
 
-/// An on/off setting.
 fn toggle(s: State, get: fn(&Settings) -> bool, flip: fn(&mut Settings)) -> AnyElement {
     let on = s.read(get);
     dynamic(move || switch(on.get(), move || edit(flip)))

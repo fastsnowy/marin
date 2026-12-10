@@ -35,71 +35,52 @@ use store::{Config, Found, Layout, Source};
 pub use views::follow;
 pub use views::{close_panel, init as init_views, open_panel, reload_panel};
 
-/// How long an extension point call may take before the player goes on without it.
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
-/// How often the pump takes what the plugins asked of the player.
 const PUMP_EVERY: Duration = Duration::from_millis(50);
-/// How often developer mode looks for rebuilt folders.
 const DEV_EVERY: Duration = Duration::from_millis(500);
-/// How often the core thread looks for a new programme.
 const PROGRAM_EVERY: Duration = Duration::from_millis(500);
 
-/// One installed plugin, as the plugin list and the settings form show it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
     pub id: String,
     pub name: String,
     pub version: String,
     pub description: Option<String>,
-    /// A built folder loaded in developer mode.
     pub dev: bool,
-    /// The GitHub repository (`owner/name`) it was installed from.
     pub repo: Option<String>,
-    /// A newer version in the repository's latest release.
     pub update: Option<String>,
     pub enabled: bool,
-    /// Its headless engine runs.
     pub running: bool,
     pub error: Option<String>,
     pub capabilities: Vec<String>,
-    /// `(id, title)` of each panel.
     pub panels: Vec<(String, String)>,
     pub overlays: Vec<(String, String)>,
     pub settings: Vec<SettingField>,
     pub values: Map<String, JsonValue>,
     pub commands: Vec<CommandSpec>,
-    /// The native filters it asked for last.
     pub filters: Vec<String>,
-    /// Why some of them were left out (an unknown name, refused params).
     pub filter_errors: Vec<String>,
 }
 
-/// What the windows show of the plugins.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Listing {
     pub plugins: Vec<Item>,
     pub dev_mode: bool,
-    /// What the enrichers know of the programme playing.
     pub enrichment: Option<Enrichment>,
-    /// A release waiting for the user to install it.
     pub preview: Option<Preview>,
-    /// A download or an update check is running.
     pub busy: bool,
-    /// The outcome of the last background action, numbered so a page shows each once.
+    /// Numbered so each background action notice is shown once.
     pub notice: Option<(u64, Result<String, String>)>,
 }
 
-/// What installing or updating a plugin from a repository brings, for the user to confirm.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Preview {
-    /// `owner/name` on GitHub.
     pub repo: String,
     pub release: remote::Release,
     pub manifest: marin_plugins::Manifest,
     pub capabilities: Vec<String>,
-    /// For an update: the installed version.
     pub installed: Option<String>,
-    /// For an update: the capabilities the installed version does not have.
+    /// Capabilities requested by an update beyond the installed version.
     pub added: Vec<String>,
 }
 

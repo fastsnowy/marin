@@ -23,9 +23,8 @@ struct Entry {
     window: Retained<NSWindow>,
     view: Rc<AppView>,
     screen: Box<dyn Screen>,
-    /// Its subscription to the UI font.
     font: u64,
-    /// It floats above other windows outside full screen.
+    /// Floats above other windows outside full screen.
     on_top: bool,
     _delegate: Retained<Delegate>,
 }
@@ -34,13 +33,11 @@ thread_local! {
     static WINDOWS: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Prepares the app before its first window.
 pub fn init() {
     let mtm = MainThreadMarker::new().expect("main thread");
     NSApplication::sharedApplication(mtm).setActivationPolicy(NSApplicationActivationPolicy::Regular);
 }
 
-/// Runs the app until the last window that keeps it closes.
 pub fn run() {
     NSApplication::sharedApplication(MainThreadMarker::new().expect("main thread")).run();
 }
@@ -80,31 +77,26 @@ pub fn open(screen: impl Screen + 'static) {
     });
 }
 
-/// Runs `f` with the window of `kind`, if one is open.
 fn with<R>(kind: &str, f: impl FnOnce(&NSWindow) -> R) -> Option<R> {
     let window = WINDOWS.with_borrow(|w| w.iter().find(|e| e.kind == kind).map(|e| e.window.clone()))?;
     Some(f(&window))
 }
 
-/// The view of the window of `kind`, if one is open. Main thread only.
 #[cfg_attr(not(feature = "js"), allow(dead_code))]
 pub fn view_of(kind: &str) -> Option<Rc<AppView>> {
     WINDOWS.with_borrow(|w| w.iter().find(|e| e.kind == kind).map(|e| e.view.clone()))
 }
 
-/// Brings the window of `kind` forward; false when none is open. Main thread only.
 pub fn raise(kind: &str) -> bool {
     with(kind, |w| w.makeKeyAndOrderFront(None)).is_some()
 }
 
-/// Closes the window of `kind`, if one is open.
 pub fn close(kind: &'static str) {
     on_main(move || {
         with(kind, |w| w.close());
     });
 }
 
-/// Runs `f` on the main thread, from any thread.
 pub fn on_main(f: impl FnOnce() + Send + 'static) {
     dispatch2::DispatchQueue::main().exec_async(f);
 }
@@ -143,7 +135,6 @@ pub fn toggle_fullscreen(kind: &'static str) {
     });
 }
 
-/// Gives `window` the level its entry asks for.
 fn apply_level(window: &NSWindow) {
     let on_top = WINDOWS.with_borrow(|w| w.iter().any(|e| std::ptr::eq(&*e.window, window) && e.on_top));
     window.setLevel(if on_top { NSFloatingWindowLevel } else { NSNormalWindowLevel });
