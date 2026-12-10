@@ -9,7 +9,8 @@ use serde_json::Map;
 use tokio::sync::Notify;
 
 use crate::api::{
-    Chapter, CommandSpec, Enrichment, Event, FilterSpec, MediaInfo, NotifyLevel, PlayerState, Program, Region, SinkFile,
+    CaptureActionSpec, CaptureImage, Chapter, CommandSpec, Enrichment, Event, FilterSpec, MediaInfo, NotifyLevel,
+    PlayerState, Program, Region, SinkFile,
 };
 
 pub(crate) type Reply<T> = std::sync::mpsc::Sender<Result<T, String>>;
@@ -21,6 +22,7 @@ pub(crate) enum ToPlugin {
     Enrich { program: Program, reply: Reply<Option<Enrichment>> },
     Chapters { media: MediaInfo, reply: Reply<Vec<Chapter>> },
     Sink { file: SinkFile, reply: Reply<()> },
+    CaptureAction { id: String, image: CaptureImage, reply: Reply<()> },
     Region { data: Vec<u8>, width: u32, height: u32, reply: Reply<Vec<u8>> },
 }
 
@@ -29,7 +31,8 @@ pub(crate) enum ToPlugin {
 pub enum Outgoing {
     /// Show a notice over the player.
     Notify { plugin: String, text: String, level: NotifyLevel },
-    /// The plugin's commands changed: bind their shortcuts again (`Plugin::commands`).
+    /// The plugin's commands or capture actions changed: bind their shortcuts and show their
+    /// buttons again (`Plugin::commands`, `Plugin::capture_actions`).
     Commands { plugin: String },
     /// Replace the plugin's native filters with these.
     Filters { plugin: String, filters: Vec<FilterSpec> },
@@ -120,6 +123,7 @@ pub struct Bridge {
     pub(crate) generation: AtomicU64,
     pub(crate) provides: Mutex<Provides>,
     pub(crate) commands: Mutex<Vec<CommandSpec>>,
+    pub(crate) capture_actions: Mutex<Vec<CaptureActionSpec>>,
     /// Listeners per event name: events nobody listens to are not queued.
     pub(crate) listening: Mutex<HashMap<String, usize>>,
     out: std::sync::mpsc::Sender<Outgoing>,
@@ -139,6 +143,7 @@ impl Bridge {
             generation: AtomicU64::new(0),
             provides: Mutex::default(),
             commands: Mutex::default(),
+            capture_actions: Mutex::default(),
             listening: Mutex::default(),
             out,
         })
@@ -163,7 +168,8 @@ impl Bridge {
         *self.provides.lock().unwrap() = Provides::default();
         self.listening.lock().unwrap().clear();
         let had_commands = !std::mem::take(&mut *self.commands.lock().unwrap()).is_empty();
-        if had_commands {
+        let had_actions = !std::mem::take(&mut *self.capture_actions.lock().unwrap()).is_empty();
+        if had_commands || had_actions {
             self.send_out(|plugin| Outgoing::Commands { plugin });
         }
     }

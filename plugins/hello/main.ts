@@ -36,6 +36,10 @@ Marin.provideSink(async (file) => {
   Marin.notify(`${file.kind}: ${file.path} (${file.data?.length ?? 0} bytes)`);
 });
 
+Marin.registerCaptureAction({ id: "hello.inspect", label: "サイズを表示" }, async (image) => {
+  Marin.notify(`${image.name}: ${image.width}x${image.height} ${image.mime} (${image.data.length} bytes)`);
+});
+
 Marin.provideRegionProcessor({ x: 16, y: 16, width: 64, height: 32 }, (frame, width, height) => {
   const luma = width * height;
   for (let i = 0; i < luma; i++) frame[i] = 255 - frame[i];

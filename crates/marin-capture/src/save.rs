@@ -318,6 +318,39 @@ pub fn render_with_caption(
     Ok(image)
 }
 
+/// What a save of a frame would write, kept in memory.
+#[derive(Debug, Clone)]
+pub struct Encoded {
+    /// The file's bytes, with the metadata a save writes.
+    pub data: Vec<u8>,
+    /// The file name the save would use, without its folder.
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// [`render_with_caption`], encoded as [`save_with_caption`] would write it, without writing it.
+pub fn encode_with_caption(
+    frame: &VideoFrame,
+    meta: &Meta,
+    options: &SaveOptions,
+    caption: Option<&Screen>,
+    font_family: Option<&str>,
+) -> Result<Encoded, Error> {
+    let caption = caption.filter(|s| !s.runs.is_empty());
+    let image = render_with_caption(frame, options, caption, font_family)?;
+    let mut meta = meta.clone();
+    if caption.is_some() {
+        tag_captioned(&mut meta);
+    }
+    let captured = Timestamp::now();
+    let out = Output { frame, options, captured };
+    let data = out.encode(&meta, &image, caption.is_some())?;
+    let rel = file_name(&meta, frame.pts, captured, options.format, &options.template);
+    let name = rel.file_name().map_or_else(|| format!("capture.{}", options.format.extension()), |n| n.to_string_lossy().into_owned());
+    Ok(Encoded { data, name, width: image.width, height: image.height })
+}
+
 /// `path` with `suffix` inserted before `.ext`.
 fn with_suffix(path: &Path, suffix: &str, ext: &str) -> PathBuf {
     let name = path

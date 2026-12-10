@@ -12,7 +12,7 @@ use nsh_core::element::EngineContext;
 use nsh_engine::{AppError, Bundle, Engine, EngineConfig, HostChannel, Limits, MountSink};
 use serde_json::Map;
 
-use crate::api::{Chapter, CommandSpec, Enrichment, Event, MediaInfo, PlayerState, Program, SettingValues, SinkFile};
+use crate::api::{CaptureActionSpec, CaptureImage, Chapter, CommandSpec, Enrichment, Event, MediaInfo, PlayerState, Program, SettingValues, SinkFile};
 use crate::bridge::{Bridge, Outgoing, Provides, Shared, ToPlugin};
 use crate::filter::{YuvFrame, clip, crop, paste};
 use crate::host_module::{Bound, offer, withdraw};
@@ -219,6 +219,24 @@ impl Plugin {
         if bridge.inbox.push(ToPlugin::Command { id: id.to_owned() }) { Ok(()) } else { Err("the plugin is busy".into()) }
     }
 
+    /// The buttons the plugin's engines added to the capture window.
+    pub fn capture_actions(&self) -> Vec<CaptureActionSpec> {
+        self.bridges.lock().unwrap().iter().flat_map(|b| b.capture_actions.lock().unwrap().clone()).collect()
+    }
+
+    /// Runs capture action `id` on `image` and waits until it settles. Blocks up to `timeout`.
+    pub fn run_capture_action(&self, id: &str, image: CaptureImage, timeout: Duration) -> Result<(), String> {
+        let bridge = self
+            .bridges
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|b| b.capture_actions.lock().unwrap().iter().any(|a| a.id == id))
+            .cloned()
+            .ok_or_else(|| format!("{} has no capture action {id}", self.manifest.id))?;
+        self.call(&bridge, |reply| ToPlugin::CaptureAction { id: id.to_owned(), image, reply }, timeout)
+    }
+
     /// The extension points the plugin's engines provide.
     pub fn provides(&self) -> Provides {
         let mut all = Provides::default();
@@ -336,7 +354,7 @@ impl Drop for Registration {
         if let Some(bridges) = self.bridges.upgrade() {
             bridges.lock().unwrap().retain(|b| !Arc::ptr_eq(b, &self.bridge));
         }
-        if !self.bridge.commands.lock().unwrap().is_empty() {
+        if !self.bridge.commands.lock().unwrap().is_empty() || !self.bridge.capture_actions.lock().unwrap().is_empty() {
             self.bridge.send_out(|plugin| Outgoing::Commands { plugin });
         }
     }

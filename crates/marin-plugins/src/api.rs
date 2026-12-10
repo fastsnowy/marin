@@ -36,6 +36,9 @@ pub struct PlayerState {
     pub duration_ms: Option<f64>,
     /// Whether a recording is running.
     pub recording: bool,
+    /// When the frame on screen went on air, in Unix milliseconds from the stream's TOT; `null`
+    /// when the stream has no TOT yet.
+    pub broadcast_time_ms: Option<f64>,
 }
 
 /// A programme as the guide (EPG) has it.
@@ -56,8 +59,6 @@ pub struct Program {
     pub start_at: Option<String>,
     /// The length in milliseconds.
     pub duration_ms: Option<f64>,
-    /// Where in the programme the stream is, RFC 3339 in JST from the stream's TOT.
-    pub broadcast_time: Option<String>,
     pub network_id: Option<u32>,
     pub service_id: Option<u32>,
     pub event_id: Option<u32>,
@@ -145,6 +146,37 @@ pub struct SinkFile {
     pub enrichment: Option<Enrichment>,
 }
 
+/// A button a plugin adds to the capture window.
+#[derive(Debug, Clone, Default, PartialEq, JsObject, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureActionSpec {
+    /// Unique within the plugin: 1–64 of `a-z 0-9 . _ -`.
+    pub id: String,
+    /// The button's text.
+    pub label: String,
+}
+
+/// The frame selected in the capture window, rendered as a save would render it, handed to a
+/// capture action. Nothing is written to the capture folder.
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct CaptureImage {
+    /// The encoded image.
+    pub data: Vec<u8>,
+    /// `image/png` or `image/jpeg`, as the capture settings choose.
+    pub mime: String,
+    /// The file name a save would use, without its folder.
+    pub name: String,
+    /// The same bytes in a temporary file named `name`, for apps that import by path. It is
+    /// removed about ten minutes later.
+    pub path: String,
+    pub width: u32,
+    pub height: u32,
+    /// When the frame went on air, in Unix milliseconds from the stream's TOT.
+    pub broadcast_time_ms: Option<f64>,
+    pub program: Option<Program>,
+    pub enrichment: Option<Enrichment>,
+}
+
 /// A recording started or stopped.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PropEnum, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -220,11 +252,29 @@ pub struct Region {
     pub height: u32,
 }
 
+/// Which frames a native filter runs on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FilterScope {
+    /// The frames shown and the frames captured.
+    #[default]
+    All,
+    Playback,
+    Capture,
+}
+
+impl FilterScope {
+    /// Whether a filter of this scope runs on frames of `stage` (`Playback` or `Capture`).
+    pub fn covers(self, stage: FilterScope) -> bool {
+        self == FilterScope::All || self == stage
+    }
+}
+
 /// A native filter a plugin turns on: which one, its parameters and where it applies.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FilterSpec {
-    /// A filter marin ships (`delogo`).
+    /// A filter marin ships (`delogo`, `color`).
     pub name: String,
     /// The filter's own parameters.
     #[serde(default)]
@@ -232,6 +282,9 @@ pub struct FilterSpec {
     /// Where it applies; `null`: the whole frame.
     #[serde(default)]
     pub region: Option<Region>,
+    /// Which frames it runs on.
+    #[serde(default)]
+    pub scope: FilterScope,
 }
 
 impl JsValue for FilterSpec {
@@ -239,11 +292,13 @@ impl JsValue for FilterSpec {
         let region = Region::ts_type(types);
         types.declare("FilterSpec", |_| {
             format!(
-                "/** A native filter a plugin turns on: which one, its parameters and where it applies \
-                 (`null`: the whole frame). */\n\
-                 export type FilterSpec = DelogoFilter | InvertFilter;\n\
+                "/** A native filter a plugin turns on: which one, its parameters, where it applies \
+                 (`null`: the whole frame) and which frames it runs on (default `\"all\"`). */\n\
+                 export type FilterSpec = DelogoFilter | ColorFilter | InvertFilter;\n\
+                 /** `\"playback\"`: only the frames shown; `\"capture\"`: only captures and the capture window's preview. */\n\
+                 export type FilterScope = \"all\" | \"playback\" | \"capture\";\n\
                  /** Removes a semi-transparent logo described by an AviUtl `.lgd` / `.lgd2` file. */\n\
-                 export interface DelogoFilter {{ name: \"delogo\"; params: DelogoParams; region?: {region} | null }}\n\
+                 export interface DelogoFilter {{ name: \"delogo\"; params: DelogoParams; region?: {region} | null; scope?: FilterScope }}\n\
                  export interface DelogoParams {{\n\
                  \x20 /** Path of the `.lgd` / `.lgd2` file, typically a `file` setting's value. */\n\
                  \x20 lgd: string;\n\
@@ -255,8 +310,20 @@ impl JsValue for FilterSpec {
                  \x20 offsetX?: number;\n\
                  \x20 offsetY?: number;\n\
                  }}\n\
+                 /** Adjusts brightness, contrast, saturation and gamma of limited-range video. */\n\
+                 export interface ColorFilter {{ name: \"color\"; params: ColorParams; region?: {region} | null; scope?: FilterScope }}\n\
+                 export interface ColorParams {{\n\
+                 \x20 /** -100 to 100 (default 0): added to the luma as a percentage of its range. */\n\
+                 \x20 brightness?: number;\n\
+                 \x20 /** 0 to 200 (default 100): the luma's spread around mid grey, in percent. */\n\
+                 \x20 contrast?: number;\n\
+                 \x20 /** 0 to 200 (default 100): the chroma's distance from grey, in percent. */\n\
+                 \x20 saturation?: number;\n\
+                 \x20 /** 0.1 to 10 (default 1): above 1 lifts the mid tones. */\n\
+                 \x20 gamma?: number;\n\
+                 }}\n\
                  /** Test filter: inverts the luma of its region. */\n\
-                 export interface InvertFilter {{ name: \"invert\"; params?: null; region?: {region} | null }}"
+                 export interface InvertFilter {{ name: \"invert\"; params?: null; region?: {region} | null; scope?: FilterScope }}"
             )
         })
     }

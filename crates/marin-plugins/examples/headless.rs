@@ -27,7 +27,7 @@ fn main() {
     let program = Program {
         name: "【新】ぼっち・ざ・ろっく！ #1「転がるぼっち」".into(),
         service: "TOKYO MX1".into(),
-        broadcast_time: Some("2022-10-08T23:30:00+09:00".into()),
+        start_at: Some("2022-10-08T23:30:00+09:00".into()),
         ..Default::default()
     };
     let started = std::time::Instant::now();

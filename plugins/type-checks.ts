@@ -27,3 +27,17 @@ Marin.provideSink(async (file) => void file.data?.byteLength);
 Marin.setFilters([{ name: "delogo", params: { strength: 50 } }]);
 // @ts-expect-error delogo has no `opacity`
 Marin.setFilters([{ name: "delogo", params: { lgd: "a.lgd", opacity: 1 } }]);
+
+Marin.registerCaptureAction({ id: "send", label: "送信" }, async (image) => void image.path);
+// @ts-expect-error a capture action needs a label
+Marin.registerCaptureAction({ id: "send" }, () => {});
+// @ts-expect-error a capture image has no `kind`
+Marin.registerCaptureAction({ id: "send", label: "送信" }, (image) => image.kind);
+Marin.setFilters([{ name: "color", params: { saturation: 120 }, scope: "capture" }]);
+// @ts-expect-error color has no `hue`
+Marin.setFilters([{ name: "color", params: { hue: 10 } }]);
+// @ts-expect-error a scope is all, playback or capture
+Marin.setFilters([{ name: "color", params: {}, scope: "preview" }]);
+Marin.on("player", (state) => state.broadcastTimeMs ?? Date.now());
+// @ts-expect-error the frame's broadcast time moved to PlayerState
+Marin.on("program", (program) => program?.broadcastTime);

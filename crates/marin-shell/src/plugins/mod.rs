@@ -20,7 +20,7 @@ use marin_capture::Meta;
 use marin_player_core::keymap::PluginBinding;
 use marin_player_core::player::{Command, CoreEvent, PlayerCore};
 use marin_player_core::state::Settings;
-use marin_plugins::api::{self, CommandSpec, Enrichment, Event, FilterSpec, MediaInfo, PlayerState, Program, SinkFile, SinkKind};
+use marin_plugins::api::{self, CaptureActionSpec, CaptureImage, CommandSpec, Enrichment, Event, FilterSpec, MediaInfo, PlayerState, Program, SinkFile, SinkKind};
 use marin_plugins::settings::SettingField;
 use marin_plugins::filter::YuvFrame;
 use marin_plugins::{Headless, Outgoing, Plugin};
@@ -36,6 +36,8 @@ pub use views::follow;
 pub use views::{close_panel, init as init_views, open_panel, reload_panel};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// A capture action uploads or hands off a whole image while the user waits.
+const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 const PUMP_EVERY: Duration = Duration::from_millis(50);
 const DEV_EVERY: Duration = Duration::from_millis(500);
 const PROGRAM_EVERY: Duration = Duration::from_millis(500);
@@ -58,6 +60,7 @@ pub struct Item {
     pub settings: Vec<SettingField>,
     pub values: Map<String, JsonValue>,
     pub commands: Vec<CommandSpec>,
+    pub capture_actions: Vec<CaptureActionSpec>,
     pub filters: Vec<String>,
     pub filter_errors: Vec<String>,
 }
@@ -94,6 +97,11 @@ impl Listing {
                 p.commands.iter().map(|c| PluginBinding { plugin: p.id.clone(), command: c.id.clone(), label: c.label.clone(), defaults: c.shortcuts.clone() })
             })
             .collect()
+    }
+
+    /// `(plugin id, action)` of the enabled plugins' capture actions, for the capture window.
+    pub fn capture_actions(&self) -> Vec<(String, CaptureActionSpec)> {
+        self.plugins.iter().filter(|p| p.enabled).flat_map(|p| p.capture_actions.iter().map(|a| (p.id.clone(), a.clone()))).collect()
     }
 
     /// `(plugin id, panel id, title)` of the enabled plugins' panels, for the drawer's tabs.
@@ -539,6 +547,20 @@ impl Host {
         println!("plugins: command {plugin}/{command} {result:?}");
     }
 
+    /// The programme playing and what the enrichers know of it.
+    pub fn now_playing(&self) -> (Option<Program>, Option<Enrichment>) {
+        let inner = self.inner.lock().unwrap();
+        (inner.observed.program.clone(), inner.enrichment.clone().map(|(_, e)| e))
+    }
+
+    /// Runs capture action `action` of plugin `plugin` on `image` and waits until it settles.
+    pub fn run_capture_action(&self, plugin: &str, action: &str, image: CaptureImage) -> Result<(), String> {
+        let p = self.plugin(plugin).ok_or_else(|| format!("no plugin {plugin}"))?;
+        let result = p.run_capture_action(action, image, ACTION_TIMEOUT);
+        println!("plugins: capture action {plugin}/{action} {result:?}");
+        result
+    }
+
     /// The capture metadata `meta` with what the enrichers know of the programme playing.
     pub fn fill_meta(&self, meta: &mut Meta) {
         if let Some((_, enrichment)) = &self.inner.lock().unwrap().enrichment {
@@ -756,7 +778,10 @@ impl Host {
                     match out {
                         Outgoing::Notify { plugin, text, level } => notices.push((plugin, text, level)),
                         Outgoing::Commands { plugin } => {
-                            println!("plugins: commands of {plugin}: {:?}", entry.plugin.as_ref().map(|p| p.commands()).unwrap_or_default().iter().map(|c| c.id.as_str()).collect::<Vec<_>>());
+                            let p = entry.plugin.as_ref();
+                            let commands: Vec<String> = p.map(|p| p.commands()).unwrap_or_default().into_iter().map(|c| c.id).collect();
+                            let actions: Vec<String> = p.map(|p| p.capture_actions()).unwrap_or_default().into_iter().map(|a| a.id).collect();
+                            println!("plugins: commands of {plugin}: {commands:?} capture actions: {actions:?}");
                             changed = true;
                         }
                         Outgoing::Filters { plugin, filters } => {
@@ -861,6 +886,7 @@ fn item(e: &Entry, inner: &Inner) -> Item {
         settings: m.settings.clone(),
         values: e.plugin.as_ref().map(|p| p.settings()).unwrap_or_default(),
         commands: e.plugin.as_ref().map(|p| p.commands()).unwrap_or_default(),
+        capture_actions: e.plugin.as_ref().map(|p| p.capture_actions()).unwrap_or_default(),
         filters: e.filters.iter().map(|f| f.name.clone()).collect(),
         filter_errors: e.filter_errors.clone(),
     }

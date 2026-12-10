@@ -26,14 +26,19 @@ pub fn player_state<F: Send + 'static>(core: &PlayerCore<F>) -> PlayerState {
         position_ms: view.position_ms.map_or(0.0, |(at, _)| at as f64),
         duration_ms: view.position_ms.map(|(_, d)| d as f64),
         recording: view.recording.is_some(),
+        broadcast_time_ms: core.broadcast_time_ms().map(|t| t as f64),
     }
 }
 
-/// Whether `next` differs from `last` by more than the playback position moving on by less than
-/// a second, so the coalesced `player` event is not re-queued every frame.
+/// Whether `next` differs from `last` by more than the playback position or broadcast time moving
+/// on by less than a second, so the coalesced `player` event is not re-queued every frame.
 pub fn worth_emitting(last: &PlayerState, next: &PlayerState) -> bool {
     let moved = (last.position_ms - next.position_ms).abs() >= 1000.0;
-    moved || PlayerState { position_ms: last.position_ms, ..next.clone() } != *last
+    let aired = match (last.broadcast_time_ms, next.broadcast_time_ms) {
+        (Some(a), Some(b)) => (a - b).abs() >= 1000.0,
+        (a, b) => a.is_some() != b.is_some(),
+    };
+    moved || aired || PlayerState { position_ms: last.position_ms, broadcast_time_ms: last.broadcast_time_ms, ..next.clone() } != *last
 }
 
 /// The programme playing, as the guide or the recorder has it; `None` for a file.
@@ -177,6 +182,15 @@ mod tests {
         assert!(!worth_emitting(&last, &PlayerState { position_ms: 1500.0, ..last.clone() }));
         assert!(worth_emitting(&last, &PlayerState { position_ms: 2000.0, ..last.clone() }));
         assert!(worth_emitting(&last, &PlayerState { paused: true, ..last.clone() }));
+    }
+
+    #[test]
+    fn the_player_event_follows_the_broadcast_time_once_a_second() {
+        let last = PlayerState { broadcast_time_ms: Some(1_000_000.0), ..PlayerState::default() };
+        assert!(!worth_emitting(&last, &PlayerState { broadcast_time_ms: Some(1_000_500.0), ..last.clone() }));
+        assert!(worth_emitting(&last, &PlayerState { broadcast_time_ms: Some(1_001_000.0), ..last.clone() }));
+        assert!(worth_emitting(&last, &PlayerState { broadcast_time_ms: Some(940_000.0), ..last.clone() }), "a seek back");
+        assert!(worth_emitting(&last, &PlayerState { broadcast_time_ms: None, ..last.clone() }));
     }
 
     #[test]

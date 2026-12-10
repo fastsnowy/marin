@@ -1,6 +1,6 @@
 // しょぼいカレンダー (Syoboi Calendar) enricher plugin, on @marin/host.
 // Queries `cal.syoboi.jp`, caches the schedule in memory with a TTL, and matches the guide's
-// programme by normalized title, broadcast time and channel; falls back to parsing its name.
+// programme by normalized title, start time and channel; falls back to parsing its name.
 
 import { Marin, type Enrichment, type Program } from "@marin/host";
 import {
@@ -27,7 +27,7 @@ Marin.on("settings", (values) => {
 });
 
 async function enrich(program: Program): Promise<Enrichment | null> {
-  const broadcastUnix = program.broadcastTime ? parseRfc3339Unix(program.broadcastTime) : null;
+  const broadcastUnix = program.startAt ? parseRfc3339Unix(program.startAt) : null;
   const endpoint = buildEndpoint(settings.api_base, broadcastUnix);
   const nowUnix = Math.floor(Date.now() / 1000) || broadcastUnix || 0;
 

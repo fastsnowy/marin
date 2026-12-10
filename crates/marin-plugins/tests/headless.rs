@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use marin_plugins::api::{
-    Chapter, ChapterKind, CommandSpec, Enrichment, MediaInfo, NotifyLevel, Program, Recording, RecordingState, Region,
+    CaptureImage, Chapter, ChapterKind, CommandSpec, Enrichment, MediaInfo, NotifyLevel, Program, Recording, RecordingState, Region,
     SinkFile, SinkKind, Tune,
 };
 use marin_plugins::filter::{FilterChain, NativeFilters, StubFilters, YuvFrame};
@@ -160,6 +160,28 @@ fn the_sink_gets_a_capture_with_its_bytes_and_a_recording_by_path() {
     let recording = SinkFile { kind: SinkKind::Recording, path: "/rec/a.ts".into(), mime: "video/mp2t".into(), ..Default::default() };
     plugin.sink(recording, Duration::from_secs(5)).unwrap();
     assert_eq!(wait_notice(&plugin), "recording: /rec/a.ts (0 bytes)");
+}
+
+#[test]
+fn a_capture_action_adds_a_button_and_gets_the_rendered_image() {
+    let plugin = Plugin::open(&hello("hello-capture-action")).unwrap();
+    let engine = plugin.start_headless().unwrap();
+    started(&plugin, "hello.greet");
+    let actions = plugin.capture_actions();
+    assert_eq!(actions.iter().map(|a| (a.id.as_str(), a.label.as_str())).collect::<Vec<_>>(), [("hello.inspect", "サイズを表示")]);
+    let image = CaptureImage {
+        data: vec![0; 2048],
+        mime: "image/png".into(),
+        name: "a.png".into(),
+        width: 1920,
+        height: 1080,
+        ..Default::default()
+    };
+    plugin.run_capture_action("hello.inspect", image.clone(), Duration::from_secs(5)).unwrap();
+    assert_eq!(wait_notice(&plugin), "a.png: 1920x1080 image/png (2048 bytes)");
+    assert!(plugin.run_capture_action("nope", image, Duration::from_secs(5)).is_err());
+    drop(engine);
+    assert!(plugin.capture_actions().is_empty(), "the button goes with its engine");
 }
 
 #[test]

@@ -618,6 +618,13 @@ impl<F: Send + 'static> PlayerCore<F> {
         Some(((base + at).min(duration), duration))
     }
 
+    /// When the frame on screen went on air, in Unix ms, from the stream's TOT.
+    pub fn broadcast_time_ms(&self) -> Option<i64> {
+        let tuned = self.tuned.as_ref()?;
+        let pts = self.shown_pts?;
+        tuned.buffer.with_index(|index| index.broadcast_time(pts)).map(|t| t.as_millisecond())
+    }
+
     /// Service, programme and broadcast time (the fallback for a stream without TOT) for capture
     /// metadata. A file has none of these; its name stands in for the programme.
     pub fn capture_meta(&self) -> Meta {

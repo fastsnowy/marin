@@ -109,14 +109,15 @@ Saved values that no longer match the schema after an update fall back to defaul
 | `provideEnricher(program => Enrichment \| null \| Promise<...>)` | Supplies programme metadata (`work`, `episode`, `subtitle`, `tags`, `extra`). |
 | `provideChapters(media => Chapter[] \| Promise<...>)` | Supplies timeline chapters (`main`, `commercial`, `marker`). |
 | `provideSink(file => void \| Promise<void>)` | Receives saved captures (with `Uint8Array` bytes) and finished recordings (path only). |
-| `setFilters(FilterSpec[])` | Configures native whole-frame filters (`delogo`). |
+| `registerCaptureAction({ id, label }, image => void \| Promise<void>)` | Adds a button to the capture window; receives the selected frame as `CaptureImage`. |
+| `setFilters(FilterSpec[])` | Configures native whole-frame filters (`delogo`, `color`). |
 | `provideRegionProcessor(region, (frame, w, h) => Uint8Array)` | Processes a `yuv420p` crop up to `512×512` pixels in JS. |
 
 ### Events and Delivery
 
 | Event | Payload | Kind |
 | --- | --- | --- |
-| `player` | `PlayerState` (`mode`, `service`, `title`, `paused`, `positionMs`, `durationMs`, `recording`) | state |
+| `player` | `PlayerState` (`mode`, `service`, `title`, `paused`, `positionMs`, `durationMs`, `recording`, `broadcastTimeMs`) | state |
 | `program` | `Program \| null` | state |
 | `settings` | `SettingValues` | state |
 | `recording` | `{ state: "started" \| "stopped", path, durationMs? }` | discrete |
@@ -125,14 +126,31 @@ Saved values that no longer match the schema after an update fall back to defaul
 
 - `emit` never blocks the player thread and only enqueues to engines listening for that event.
 - Each engine has a FIFO inbox (`DEFAULT_QUEUE = 256`). Each callback runs in its own `call_async` turn with its own call budget; a timeout aborts only that turn.
+- `player` is emitted when a field other than `positionMs` / `broadcastTimeMs` changes, or when either moves by 1 s or more (about once a second while playing). `broadcastTimeMs` is the TOT-based Unix time of the frame on screen, so it follows timeshift and recordings.
 - **State events coalesce**: a newer `player`, `program`, or `settings` event replaces an unread event of the same name without consuming queue capacity.
 - **Discrete events, commands, and calls** are rejected when 256 non-state messages are queued (`Plugin::dropped()`). Provider calls run off the player thread with a 5 s host timeout.
 - Enricher results across enabled plugins merge first-field-wins (`tags` concatenated) and populate capture metadata, filename previews, and programme details.
+
+## Capture Actions
+
+`Marin.registerCaptureAction({ id, label }, run)` adds a button to the capture window's bottom bar while the engine or view that registered it runs. Pressing it renders the selected frame as **コピーのみ** would (caption burned when the caption mode burns it), encodes it in the capture format, and calls `run` with a `CaptureImage`:
+
+| Field | Meaning |
+| --- | --- |
+| `data`, `mime` | Encoded bytes (`image/png` with the capture metadata, or `image/jpeg`). |
+| `name` | The file name a save would use. |
+| `path` | The same bytes in `<temp>/marin-capture-actions/<unique>/<name>`, for apps that import by path (such as Eagle's `addFromPath`). Removed by a later action once 10 minutes old. |
+| `width`, `height`, `broadcastTimeMs`, `program`, `enrichment` | Image size, the frame's TOT time, and the programme playing with its merged enrichment. |
+
+Nothing is written to the capture folder. The window shows the button busy until `run` settles (up to 30 s), then `<label>: 完了` or the error it threw.
 
 ## Frame Processing
 
 - **Native filters (`Marin.setFilters`)**:
   - `delogo` (`{ lgd, logoIndex?, strength?, offsetX?, offsetY? }`) removes AviUtl `.lgd` / `.lgd2` logos in place on `yuv420p` frames before platform presentation.
+  - `color` (`{ brightness?: -100..100, contrast?: 0..200, saturation?: 0..200, gamma?: 0.1..10 }`, defaults `0`, `100`, `100`, `1`) adjusts limited-range luma and chroma through lookup tables. A plane whose parameters are neutral is left untouched.
+  - `scope` (`"all"` default, `"playback"`, `"capture"`) picks the frames a spec runs on: the frames shown, or captures and the capture window's preview.
+  - When a plugin changes its filters, the capture window shows the selected frame through the new ones at once (decoded at full resolution once, then filtered again per change), and decodes its session through them again 400 ms after the changes stop.
   - On the playback video thread, filters share an 8.3 ms per-frame budget (`FilterChain::apply_within`). Any filter whose previous execution exceeded the remaining budget is skipped for that frame and its estimated cost halves until retried.
   - Captures build an independent filter chain without a deadline so every capture frame is filtered deterministically.
   - `marin --filters FILE.json` loads a `FilterSpec[]` file directly without a plugin.

@@ -3,9 +3,9 @@
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use marin_capture::Format;
+use marin_capture::{Format, Target};
 use marin_player_core::keymap::Command as Key;
 use marin_player_core::picker::{fraction_to_index, index_to_fraction, sample_indices};
 use marin_player_core::picker::{format_rel_time, format_ruler_time};
@@ -31,6 +31,8 @@ const BG: u32 = 0x090A0EFF;
 const SCROLL_STEP: f32 = 18.;
 /// Left padding that clears the traffic lights.
 const TRAFFIC_LIGHTS: f32 = if cfg!(target_os = "macos") { 78. } else { 16. };
+/// How long the filters stay unchanged before the session is decoded through them again.
+const REFILTER_SETTLE: Duration = Duration::from_millis(400);
 const CAPTION_MODES: [(CaptureCaptionMode, &str); 3] =
     [(CaptureCaptionMode::None, "字幕なし"), (CaptureCaptionMode::Burned, "字幕あり"), (CaptureCaptionMode::Both, "両方")];
 
@@ -54,6 +56,11 @@ struct Cap {
     track_w: Stored<f32>,
     bar_w: Stored<f32>,
     wheel: Stored<f32>,
+    /// When a plugin last changed the filters, until the session is decoded through them again.
+    filters_changed: Stored<Option<Instant>>,
+    /// The enabled plugins' capture actions: plugin id and action.
+    #[cfg(feature = "js")]
+    actions: Signal<Rc<Vec<(String, marin_plugins::api::CaptureActionSpec)>>>,
 }
 
 impl Cap {
@@ -118,6 +125,17 @@ impl Cap {
 
     /// Runs a save or copy on its own thread; its status line comes back as the `note` event.
     fn run(self, work: fn(Job) -> Result<String, String>, doing: &str) {
+        self.run_with(doing, move |job| {
+            work(job).unwrap_or_else(|e| {
+                eprintln!("marin: capture: {e}");
+                format!("保存失敗: {e}")
+            })
+        });
+    }
+
+    /// Runs `work` on the selected frame's job on its own thread, showing `doing` until its
+    /// status line comes back as the `note` event.
+    fn run_with(self, doing: &str, work: impl FnOnce(Job) -> String + Send + 'static) {
         if self.busy.get_untracked() {
             return;
         }
@@ -127,25 +145,58 @@ impl Cap {
         self.busy.set(true);
         self.note.set(Some(doing.to_owned()));
         std::thread::spawn(move || {
-            let note = work(job).unwrap_or_else(|e| {
-                eprintln!("marin: capture: {e}");
-                format!("保存失敗: {e}")
-            });
+            let note = work(job);
             send("note", JsonValue::Array(vec![note.into(), true.into()]));
+        });
+    }
+
+    /// Hands the selected frame to capture action `action` of plugin `plugin`.
+    #[cfg(feature = "js")]
+    fn run_action(self, plugin: String, action: marin_plugins::api::CaptureActionSpec) {
+        let doing = format!("{}...", action.label);
+        self.run_with(&doing, move |job| {
+            let Some(host) = crate::plugins::host() else { return "プラグインが動いていません".into() };
+            let (program, enrichment) = host.now_playing();
+            match job.image(program, enrichment).and_then(|image| host.run_capture_action(&plugin, &action.id, image)) {
+                Ok(()) => format!("{}: 完了", action.label),
+                Err(e) => {
+                    eprintln!("marin: capture action {plugin}/{}: {e}", action.id);
+                    format!("{}: 失敗: {e}", action.label)
+                }
+            }
         });
     }
 
     /// Opens the session around `elapsed` in the buffer, replacing this one when it is ready.
     fn jump_to(self, elapsed: i64) {
-        let Some((buffer, meta, caption)) = self.with_scene(|s| (s.buffer.clone(), s.meta.clone(), s.caption_track)) else { return };
+        let Some(buffer) = self.with_scene(|s| s.buffer.clone()) else { return };
         let Some(target) = timeshift::resolve_capture_target(&buffer, elapsed) else { return };
-        let window = Duration::from_millis(u64::from(self.settings.with_untracked(|v| v.settings.clamped_capture_window_ms())));
-        let load = LOADS.fetch_add(1, Ordering::AcqRel) + 1;
         self.loading.set(true);
         self.pending.set(Some(elapsed));
         println!("capture: jump elapsed={elapsed} pts={}", target.pts.ticks());
+        self.open_at(target);
+    }
+
+    /// The filters changed and have settled: decodes the session around the selected frame
+    /// through them again, keeping the window as it is until it arrives.
+    fn refilter_session(self) {
+        if self.loading.get_untracked() || self.pending.get_untracked().is_some() {
+            return;
+        }
+        let selected = self.selected.get_untracked();
+        let Some(target) = self.with_scene(|s| s.target(selected)) else { return };
+        println!("capture: filters changed, decoding pts={} again", target.pts.ticks());
+        self.open_at(target);
+    }
+
+    /// Opens the session around `target`, replacing this one when it is ready.
+    fn open_at(self, target: Target) {
+        let Some((buffer, meta, caption)) = self.with_scene(|s| (s.buffer.clone(), s.meta.clone(), s.caption_track)) else { return };
+        let window = Duration::from_millis(u64::from(self.settings.with_untracked(|v| v.settings.clamped_capture_window_ms())));
+        let load = LOADS.fetch_add(1, Ordering::AcqRel) + 1;
         std::thread::spawn(move || {
             let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let filters = core().filter_generation();
             let filter = core().capture_filter();
             let result = marin_capture::open_preview_session_immediate_with_caption(&buffer, target, window, cancel, caption.0, caption.1, filter.as_ref());
             if LOADS.load(Ordering::Acquire) != load {
@@ -163,7 +214,7 @@ impl Cap {
                         f[session.selected].pts.ticks()
                     );
                     let read_before = session.read_before();
-                    deliver(Scene { session, meta, buffer, read_before, caption_track: caption });
+                    deliver(Scene { session, meta, buffer, read_before, caption_track: caption, filters });
                 }
                 Err(e) => {
                     eprintln!("marin: capture timeshift: {e}");
@@ -254,6 +305,9 @@ pub fn Capture() -> impl IntoElement {
         track_w: stored(1.),
         bar_w: stored(1.),
         wheel: stored(0.),
+        filters_changed: stored(None),
+        #[cfg(feature = "js")]
+        actions: signal(Rc::new(capture_actions())),
     };
     cap.take_scene();
     on_host_event("scene", move |_| cap.take_scene());
@@ -280,24 +334,42 @@ pub fn Capture() -> impl IntoElement {
             cap.timeline.set(t);
         }
     });
-    set_interval(Duration::from_millis(200), || {
+    set_interval(Duration::from_millis(200), move || {
         if let Some(p) = preview() {
             p.refresh();
+        }
+        let settled = cap.filters_changed.get().is_some_and(|t| t.elapsed() >= REFILTER_SETTLE);
+        if settled && cap.with_scene(|s| s.filters != core().filter_generation()) == Some(true) {
+            cap.filters_changed.replace(None);
+            cap.refilter_session();
+        }
+    });
+    #[cfg(feature = "js")]
+    on_host_event("plugins", move |_| {
+        let next = capture_actions();
+        if *cap.actions.get_untracked() != next {
+            cap.actions.set(Rc::new(next));
         }
     });
 
     let caption_mode = cap.read(|s| s.capture_caption_mode);
     let font = cap.read(|s| effective_caption_font(s).map(str::to_owned));
+    let overlay = move |s: &Scene, selected: usize| {
+        let show_caption = caption_mode.get_untracked() != CaptureCaptionMode::None;
+        s.caption(selected).filter(|_| show_caption).map(|c| (c, font.get_untracked()))
+    };
+    on_host_event("filters", move |_| {
+        cap.filters_changed.replace(Some(Instant::now()));
+        let selected = cap.selected.get_untracked();
+        cap.with_scene(|s| super::refilter::request(s.buffer.clone(), s.target(selected), overlay(s, selected)));
+    });
     effect(move || {
         cap.generation.get();
         let selected = cap.selected.get();
-        let show_caption = caption_mode.get() != CaptureCaptionMode::None;
-        let font = font.get();
+        let _ = (caption_mode.get(), font.get());
         let Some(p) = preview() else { return };
-        cap.with_scene(|s| {
-            let overlay = s.caption(selected).filter(|_| show_caption).map(|c| (c, font));
-            p.show(&s.session.frames[selected], overlay);
-        });
+        super::refilter::cancel();
+        cap.with_scene(|s| p.show(&s.session.frames[selected], overlay(s, selected)));
         let t = cap.with_scene(|s| s.timeline(selected)).flatten();
         cap.timeline.set(t);
     });
@@ -602,10 +674,36 @@ fn bottom_bar(cap: Cap, caption_mode: Memo<CaptureCaptionMode>) -> View {
             .items_center()
             .gap(px(8.))
             .child(show_modes.then(|| caption_toggle(mode)))
+            .child(action_buttons(cap, busy))
             .child(button("コピーのみ", Some(Icon::Copy), false, move || cap.run(Job::copy, "コピー中...")).opacity(if busy { 0.5 } else { 1.0 }))
             .child(button(save_label, Some(Icon::Save), true, move || cap.run(Job::save, "保存中...")).opacity(if busy { 0.5 } else { 1.0 }))
     });
     view().flex_row().items_center().justify_between().gap(px(12.)).child(pills).child(actions)
+}
+
+/// The enabled plugins' capture actions.
+#[cfg(feature = "js")]
+fn capture_actions() -> Vec<(String, marin_plugins::api::CaptureActionSpec)> {
+    crate::plugins::host().map(|h| h.listing().capture_actions()).unwrap_or_default()
+}
+
+/// A button per enabled plugin's capture action.
+#[cfg(feature = "js")]
+fn action_buttons(cap: Cap, busy: bool) -> Vec<View> {
+    cap.actions
+        .get()
+        .iter()
+        .cloned()
+        .map(|(plugin, action)| {
+            let label = action.label.clone();
+            button(&label, None, false, move || cap.run_action(plugin.clone(), action.clone())).opacity(if busy { 0.5 } else { 1.0 })
+        })
+        .collect()
+}
+
+#[cfg(not(feature = "js"))]
+fn action_buttons(_cap: Cap, _busy: bool) -> Vec<View> {
+    Vec::new()
 }
 
 /// The compact segmented control for `capture_caption_mode`.

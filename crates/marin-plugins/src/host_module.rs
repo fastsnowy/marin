@@ -9,7 +9,7 @@ use nsh_core::JsonValue;
 use nsh_core::element::{CallCx, Callback, Stop, engine_context, module};
 
 use crate::api::{
-    Chapter, CommandSpec, Enrichment, FilterSpec, MaybeAsync, MediaInfo, NotifyLevel, PlayerState, Program, Region,
+    CaptureActionSpec, CaptureImage, Chapter, CommandSpec, Enrichment, FilterSpec, MaybeAsync, MediaInfo, NotifyLevel, PlayerState, Program, Region,
     SettingValues, Settles, SinkFile,
 };
 use crate::bridge::{Bridge, Outgoing, ToPlugin};
@@ -46,6 +46,7 @@ struct Local {
     listeners: Vec<(u64, String, Callback<JsonValue>)>,
     next: u64,
     commands: HashMap<String, Callback>,
+    capture_actions: HashMap<String, Callback<CaptureImage, Settles>>,
     enricher: Option<Callback<Program, MaybeAsync<Option<Enrichment>>>>,
     chapters: Option<Callback<MediaInfo, MaybeAsync<Vec<Chapter>>>>,
     sink: Option<Callback<SinkFile, Settles>>,
@@ -118,6 +119,13 @@ async fn deliver(message: ToPlugin) {
             let result = match LOCAL.with(|l| l.borrow().sink.clone()) {
                 Some(f) => f.call_async(file).await.map(|_| ()),
                 None => Err("no sink".into()),
+            };
+            let _ = reply.send(result);
+        }
+        ToPlugin::CaptureAction { id, image, reply } => {
+            let result = match LOCAL.with(|l| l.borrow().capture_actions.get(&id).cloned()) {
+                Some(f) => f.call_async(image).await.map(|_| ()),
+                None => Err(format!("no capture action {id}")),
             };
             let _ = reply.send(result);
         }
@@ -245,6 +253,29 @@ impl Marin {
             let mut commands = b.commands.lock().unwrap();
             commands.retain(|c| c.id != spec.id);
             commands.push(spec);
+        }
+        b.send_out(|plugin| Outgoing::Commands { plugin });
+        start_pump(&cx);
+        Ok(())
+    }
+
+    /// Adds a button to the capture window; `run` gets the selected frame, rendered as a save would
+    /// render it, when the user presses it. The button shows busy until `run` settles, and an error
+    /// it throws is shown in the window. Registering an id again replaces it.
+    pub fn register_capture_action(
+        spec: CaptureActionSpec,
+        #[args(image)] run: Callback<CaptureImage, Settles>,
+        cx: CallCx<'_>,
+    ) -> Result<(), String> {
+        if !valid_command_id(&spec.id) {
+            return Err(format!("capture action id `{}` is not 1-64 of a-z 0-9 . _ -", spec.id));
+        }
+        let Some(b) = bridge() else { return Err("not attached to a plugin".into()) };
+        LOCAL.with(|l| l.borrow_mut().capture_actions.insert(spec.id.clone(), run));
+        {
+            let mut actions = b.capture_actions.lock().unwrap();
+            actions.retain(|a| a.id != spec.id);
+            actions.push(spec);
         }
         b.send_out(|plugin| Outgoing::Commands { plugin });
         start_pump(&cx);

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use marin_plugins::api::{FilterSpec, Region};
-use marin_plugins::filter::{Delogo, FilterChain, Logo, NativeFilter, NativeFilters, YuvFrame};
+use marin_plugins::filter::{Color, Delogo, FilterChain, Logo, NativeFilter, NativeFilters, YuvFrame};
 use serde_json::json;
 
 const W: usize = 256;
@@ -27,7 +27,7 @@ impl Planes {
 /// What reference.mjs gave the JS plugin, as `delogo`'s params.
 fn reference_spec(region: Option<Region>) -> FilterSpec {
     let params = json!({ "lgd": fixture("test.lgd"), "logoIndex": 0, "strength": 80, "offsetX": -2, "offsetY": 3 });
-    FilterSpec { name: "delogo".into(), params, region }
+    FilterSpec { name: "delogo".into(), params, region, ..Default::default() }
 }
 
 #[test]
@@ -62,7 +62,7 @@ fn delogo_keeps_to_its_region() {
 #[test]
 fn delogo_refuses_a_bad_logo_file_and_the_chain_reports_it() {
     let mut chain = FilterChain::default();
-    let spec = FilterSpec { name: "delogo".into(), params: json!({ "lgd": fixture("input.yuv") }), region: None };
+    let spec = FilterSpec { name: "delogo".into(), params: json!({ "lgd": fixture("input.yuv") }), ..Default::default() };
     let errors = chain.set("p", &[spec], &NativeFilters).unwrap_err();
     assert_eq!(errors, ["p: delogo: lgd: unrecognized magic header (expected ver 0.1 or ver 0.2)"]);
     assert!(chain.is_empty());
@@ -108,5 +108,73 @@ fn delogo_on_a_1440x1080_frame_takes_under_2_ms() {
         ms(times[times.len() - 1]),
         times.len()
     );
+    assert!(mean < Duration::from_millis(2), "mean {mean:?}");
+}
+
+fn color(params: serde_json::Value) -> FilterChain {
+    let mut chain = FilterChain::default();
+    chain.set("p", &[FilterSpec { name: "color".into(), params, ..Default::default() }], &NativeFilters).unwrap();
+    chain
+}
+
+/// A 4×2 frame: luma black, mid grey, white and over-white; chroma one reddish sample per plane.
+fn swatch() -> Planes {
+    Planes(vec![16, 126, 235, 255, 16, 126, 235, 255, 200, 128, 60, 128])
+}
+
+#[test]
+fn color_with_default_params_leaves_the_frame_alone() {
+    let mut planes = swatch();
+    color(json!({})).apply(&mut planes.frame(4, 2));
+    assert_eq!(planes.0, swatch().0);
+}
+
+#[test]
+fn color_moves_luma_and_chroma_within_the_limited_range() {
+    let mut planes = swatch();
+    color(json!({ "brightness": 100 })).apply(&mut planes.frame(4, 2));
+    assert_eq!(&planes.0[..4], &[235; 4], "brightness +100 is white");
+
+    let mut planes = swatch();
+    color(json!({ "contrast": 0 })).apply(&mut planes.frame(4, 2));
+    assert!(planes.0[..8].iter().all(|&y| y == 126), "contrast 0 is mid grey: {:?}", &planes.0[..8]);
+
+    let mut planes = swatch();
+    color(json!({ "saturation": 0 })).apply(&mut planes.frame(4, 2));
+    assert_eq!(&planes.0[8..], &[128; 4], "saturation 0 is grey");
+    assert_eq!(&planes.0[..8], &swatch().0[..8], "and keeps the luma");
+
+    let mut planes = swatch();
+    color(json!({ "saturation": 200 })).apply(&mut planes.frame(4, 2));
+    assert_eq!(&planes.0[8..], &[240, 128, 16, 128], "saturation stops at the chroma range");
+
+    let mut planes = swatch();
+    color(json!({ "gamma": 2.2 })).apply(&mut planes.frame(4, 2));
+    assert!(planes.0[1] > 126 && planes.0[0] == 16 && planes.0[2] == 235, "gamma lifts the mid tones only: {:?}", &planes.0[..4]);
+}
+
+#[test]
+fn color_refuses_unknown_or_non_numeric_params() {
+    let mut chain = FilterChain::default();
+    let spec = |params| FilterSpec { name: "color".into(), params, ..Default::default() };
+    assert!(chain.set("p", &[spec(json!({ "hue": 10 }))], &NativeFilters).is_err());
+    assert!(chain.set("p", &[spec(json!({ "contrast": "high" }))], &NativeFilters).is_err());
+    assert!(chain.is_empty());
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "timing needs --release")]
+fn color_on_a_1440x1080_frame_takes_under_2_ms() {
+    let (w, h) = (1440, 1080);
+    let mut planes = Planes((0..w * h * 3 / 2).map(|i| (16 + i % 220) as u8).collect());
+    let mut filter = Color::default();
+    filter.configure(&json!({ "brightness": 5, "contrast": 110, "saturation": 120, "gamma": 1.1 })).unwrap();
+    let whole = Region { x: 0, y: 0, width: w as u32, height: h as u32 };
+    let start = Instant::now();
+    for _ in 0..100 {
+        filter.apply(&mut planes.frame(w, h), whole);
+    }
+    let mean = start.elapsed() / 100;
+    println!("color 1440x1080: mean {:.3} ms", mean.as_secs_f64() * 1e3);
     assert!(mean < Duration::from_millis(2), "mean {mean:?}");
 }

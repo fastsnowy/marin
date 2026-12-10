@@ -8,6 +8,7 @@ mod preview;
 #[cfg(windows)]
 #[path = "preview_win.rs"]
 mod preview;
+mod refilter;
 mod scrub;
 mod view;
 
@@ -80,7 +81,12 @@ pub fn set_out(out: Option<PathBuf>) {
 pub fn open(core: &CoreHandle, ready: CaptureReady) {
     let _ = CORE.set(core.clone());
     LOADS.fetch_add(1, Ordering::AcqRel);
-    deliver(Scene::from_ready(ready));
+    deliver(Scene::from_ready(ready, core.filter_generation()));
+}
+
+/// A plugin changed the native filters: the open window shows its frame through them again.
+pub fn filters_changed() {
+    send("filters", JsonValue::Null);
 }
 
 /// Puts `scene` in the window: the open one takes it, or a new one opens on it.
@@ -105,6 +111,10 @@ impl Screen for CaptureScreen {
     fn load(&self, view: &AppView, host: &HostChannel) {
         let preview = Preview::attach(view);
         *OPEN.lock().unwrap() = Some((host.clone(), preview));
+        #[cfg(feature = "js")]
+        if let Some(plugins) = crate::plugins::host() {
+            plugins.subscribe(host.clone());
+        }
         static SUBSCRIBED: std::sync::Once = std::sync::Once::new();
         SUBSCRIBED.call_once(|| core().subscribe(|| send("core", JsonValue::Null)));
         view.load(Root::of::<view::Capture>().into());
