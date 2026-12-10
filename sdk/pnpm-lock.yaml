@@ -13,13 +13,13 @@ importers:
         version: 2.6.8
     optionalDependencies:
       '@fastsnowy/marin-plugin-darwin-arm64':
-        specifier: 0.3.0
+        specifier: 0.3.1
         version: link:npm/darwin-arm64
       '@fastsnowy/marin-plugin-linux-x64':
-        specifier: 0.3.0
+        specifier: 0.3.1
         version: link:npm/linux-x64
       '@fastsnowy/marin-plugin-win32-x64':
-        specifier: 0.3.0
+        specifier: 0.3.1
         version: link:npm/win32-x64
 
   npm/darwin-arm64: {}

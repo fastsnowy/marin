@@ -1,8 +1,8 @@
 # Plugins: TSX on Native Shell's JS runtime
 
 Status: API v1 fixed in P2a, 2026-12-09; the shell host landed in P2c. The npm SDK
-(`marin-plugin-sdk` 0.3.0) ships the declarations and the `build` / `types` CLI. `dev` is built
-in the repository and not yet in a published SDK; `new` and `check` (P2d) are not built yet.
+(`marin-plugin-sdk` 0.3.1) ships the declarations and the `build` / `types` / `dev` CLI; `new` and
+`check` (P2d) are not built yet.
 Code: `crates/marin-plugins`, `plugins/` (samples), `sdk/`. Evidence: `docs/plugins-next-evidence/`
 (the folder keeps its P1/P2 name).
 
