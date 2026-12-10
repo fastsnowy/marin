@@ -40,7 +40,7 @@ impl PlayerScreen {
 
 impl Screen for PlayerScreen {
     fn spec(&self) -> WindowSpec {
-        WindowSpec { kind: KIND, title: self.title.clone(), size: (1120., 630.), min_size: (480., 270.), keeps_app: true, hidden_title: true }
+        WindowSpec { kind: KIND, title: self.title.clone(), size: (1120., 630.), min_size: (480., 270.), keeps_app: true, hidden_title: true, standard_title_bar: false }
     }
 
     fn load(&self, view: &AppView, host: &HostChannel) {

@@ -59,6 +59,7 @@ See `sdk/README.md` for plugin directory layout and a minimal example.
   "main": "main.ts",
   "panels": [{ "id": "main", "title": "Hello", "entry": "Panel.tsx" }],
   "overlays": [{ "id": "title", "title": "番組名", "entry": "Overlay.tsx" }],
+  "windows": [{ "id": "tone", "title": "色調補正", "entry": "Tone.tsx", "width": 360, "height": 320 }],
   "capabilities": {
     "network": { "hosts": ["api.example.com"] },
     "clipboard": true,
@@ -73,7 +74,8 @@ Validation rules (`Manifest::parse`, unknown fields rejected):
 - `id`: reverse-DNS, 3–64 characters of `a-z 0-9 . -` containing at least one dot.
 - `version`: `major.minor.patch[-pre]`.
 - `api`: must equal `1` (`API_VERSION`).
-- Entries: at least one of `main`, `panels`, or `overlays`. View `id` values are 1–32 characters of `a-z 0-9 -`, unique per kind. Output bundles are `main.js`, `panel.<id>.js`, and `overlay.<id>.js`.
+- Entries: at least one of `main`, `panels`, `overlays`, or `windows`. View `id` values are 1–32 characters of `a-z 0-9 -`, unique per kind. Output bundles are `main.js`, `panel.<id>.js`, `overlay.<id>.js`, and `window.<id>.js`.
+- `windows` entries take an optional `width` and `height` in points (200–2000, default 420×560).
 - `capabilities` (required; `{}` grants access only to the plugin's own engines and data directory):
   - `network`: `nsh` network rules (`{ "hosts": [...] }` or `{ "http": [...] }`).
   - `clipboard`: boolean.
@@ -105,6 +107,7 @@ Saved values that no longer match the schema after an update fall back to defaul
 | `id()`, `player()`, `program()`, `settings()` | Plugin ID, current `PlayerState`, active EPG `Program \| null`, and `SettingValues`. |
 | `notify(text, level?: "info" \| "warn" \| "error")` | Toast notice over the player (truncated at 512 characters). |
 | `registerCommand(spec, run)` | Registers `{ id, label, shortcuts? }` using marin keymap syntax (e.g. `secondary-shift-h`). |
+| `openWindow(id)`, `closeWindow(id)` | Opens (or brings forward) and closes one of the manifest's `windows`; an undeclared id throws. |
 | `on(event, listener) => () => void` | Subscribes to typed events; returns an unsubscribe callback. |
 | `provideEnricher(program => Enrichment \| null \| Promise<...>)` | Supplies programme metadata (`work`, `episode`, `subtitle`, `tags`, `extra`). |
 | `provideChapters(media => Chapter[] \| Promise<...>)` | Supplies timeline chapters (`main`, `commercial`, `marker`). |
@@ -157,7 +160,7 @@ Nothing is written to the capture folder. The window shows the button busy until
 - **JS region processor (`Marin.provideRegionProcessor`)**:
   - Restricted to `MAX_REGION_PIXELS` (`512×512`), clipped to even chroma boundaries. Runs after native filters within the remaining frame budget; timeouts or size mismatches leave the frame unchanged.
 
-## Panels and Overlays
+## Panels, Overlays, and Windows
 
 Each view runs in its own `AppView` and QuickJS VM, receiving marin's active light/dark theme as shadcn `cssVars` (`bg-background`, `text-foreground`, `bg-primary`, etc.).
 
@@ -165,6 +168,7 @@ Each view runs in its own `AppView` and QuickJS VM, receiving marin's active lig
 - **Overlays**: Transparent views covering the video area while the plugin is enabled.
   - macOS: hosted inside a transparent `NSView` whose `hitTest:` returns `nil` so clicks pass through to player controls (display-only).
   - Windows: hosted in an owned, frameless, transparent top-level window (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`) tracking the player client rect on `WM_MOVE` / `WM_SIZE`.
+- **Windows**: Top-level marin windows with a standard title bar (the manifest's `title`), opened only by the plugin with `Marin.openWindow(id)`, typically from a command or a capture action. Each open window runs its own VM; it closes when the user closes it, on `Marin.closeWindow(id)`, or when the plugin is turned off or removed. When the plugin is replaced (an update or a `marin-plugin dev` rebuild), open windows close and open again from the new bundle. The hello sample's `tone` window drives a capture-scoped `color` filter with `nsh/base` sliders.
 
 ## Runtime Limits
 

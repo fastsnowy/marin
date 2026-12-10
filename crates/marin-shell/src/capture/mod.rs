@@ -105,7 +105,7 @@ struct CaptureScreen;
 
 impl Screen for CaptureScreen {
     fn spec(&self) -> WindowSpec {
-        WindowSpec { kind: KIND, title: "キャプチャ".into(), size: (1140., 740.), min_size: (760., 520.), keeps_app: false, hidden_title: true }
+        WindowSpec { kind: KIND, title: "キャプチャ".into(), size: (1140., 740.), min_size: (760., 520.), keeps_app: false, hidden_title: true, standard_title_bar: false }
     }
 
     fn load(&self, view: &AppView, host: &HostChannel) {

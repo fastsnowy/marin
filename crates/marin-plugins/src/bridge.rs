@@ -36,6 +36,10 @@ pub enum Outgoing {
     Commands { plugin: String },
     /// Replace the plugin's native filters with these.
     Filters { plugin: String, filters: Vec<FilterSpec> },
+    /// Open the plugin's window `id`, or bring it forward.
+    OpenWindow { plugin: String, id: String },
+    /// Close the plugin's window `id` if it is open.
+    CloseWindow { plugin: String, id: String },
 }
 
 /// The extension points an engine provides.
@@ -117,6 +121,8 @@ pub struct Shared {
 /// One engine's end: its inbox, what it registered, and the plugin's shared state.
 pub struct Bridge {
     pub plugin_id: String,
+    /// The ids of the windows the manifest declares.
+    pub(crate) windows: Vec<String>,
     pub shared: Arc<Shared>,
     pub(crate) inbox: Inbox,
     /// Bumped each time a VM binds to the bridge (a view's reload), retiring the old VM's pump.
@@ -132,12 +138,14 @@ pub struct Bridge {
 impl Bridge {
     pub(crate) fn new(
         plugin_id: String,
+        windows: Vec<String>,
         shared: Arc<Shared>,
         out: std::sync::mpsc::Sender<Outgoing>,
         capacity: usize,
     ) -> Arc<Self> {
         Arc::new(Bridge {
             plugin_id,
+            windows,
             shared,
             inbox: Inbox::new(capacity),
             generation: AtomicU64::new(0),

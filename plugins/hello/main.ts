@@ -39,6 +39,7 @@ Marin.provideSink(async (file) => {
 Marin.registerCaptureAction({ id: "hello.inspect", label: "サイズを表示" }, async (image) => {
   Marin.notify(`${image.name}: ${image.width}x${image.height} ${image.mime} (${image.data.length} bytes)`);
 });
+Marin.registerCaptureAction({ id: "hello.tone", label: "色調補正" }, () => Marin.openWindow("tone"));
 
 Marin.provideRegionProcessor({ x: 16, y: 16, width: 64, height: 32 }, (frame, width, height) => {
   const luma = width * height;

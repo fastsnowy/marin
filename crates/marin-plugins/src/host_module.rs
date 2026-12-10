@@ -356,6 +356,22 @@ impl Marin {
         Ok(())
     }
 
+    /// Opens the plugin's window `id` (declared in the manifest's `windows`), or brings it forward
+    /// when it is open. It closes when the user closes it, `closeWindow` runs, or the plugin is
+    /// turned off.
+    pub fn open_window(id: String) -> Result<(), String> {
+        let b = window_bridge(&id)?;
+        b.send_out(|plugin| Outgoing::OpenWindow { plugin, id });
+        Ok(())
+    }
+
+    /// Closes the plugin's window `id` if it is open.
+    pub fn close_window(id: String) -> Result<(), String> {
+        let b = window_bridge(&id)?;
+        b.send_out(|plugin| Outgoing::CloseWindow { plugin, id });
+        Ok(())
+    }
+
     /// Replaces the plugin's native filters with `filters`, applied in order to every frame; `[]`
     /// turns them off.
     pub fn set_filters(filters: Vec<FilterSpec>) {
@@ -363,6 +379,14 @@ impl Marin {
             b.send_out(|plugin| Outgoing::Filters { plugin, filters });
         }
     }
+}
+
+fn window_bridge(id: &str) -> Result<Arc<Bridge>, String> {
+    let b = bridge().ok_or("not attached to a plugin")?;
+    if !b.windows.iter().any(|w| w == id) {
+        return Err(format!("no window `{id}` in plugin.json"));
+    }
+    Ok(b)
 }
 
 fn provided(set: impl FnOnce(&mut crate::bridge::Provides)) {

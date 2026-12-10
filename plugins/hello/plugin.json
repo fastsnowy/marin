@@ -7,6 +7,7 @@
   "main": "main.ts",
   "panels": [{ "id": "main", "title": "Hello", "entry": "Panel.tsx" }],
   "overlays": [{ "id": "title", "title": "番組名", "entry": "Overlay.tsx" }],
+  "windows": [{ "id": "tone", "title": "色調補正", "entry": "Tone.tsx", "width": 360, "height": 320 }],
   "capabilities": {},
   "settings": [
     { "key": "greeting", "type": "string", "label": "あいさつ", "default": "こんにちは" },

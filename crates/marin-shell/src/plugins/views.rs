@@ -175,7 +175,7 @@ pub fn follow() {
 
 /// marin's look as shadcn `cssVars`, so a view's `bg-background`, `text-foreground` and
 /// `bg-primary` match the player's panels.
-fn theme() -> String {
+pub(super) fn theme() -> String {
     use crate::theme::{ACCENT, BORDER, FILL, FILL_ACTIVE, LIVE, SURFACE, TEXT, TEXT_2};
     let hex = |c: u32| format!("#{c:08x}");
     let vars = serde_json::json!({

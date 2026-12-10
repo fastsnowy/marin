@@ -168,7 +168,7 @@ fn a_capture_action_adds_a_button_and_gets_the_rendered_image() {
     let engine = plugin.start_headless().unwrap();
     started(&plugin, "hello.greet");
     let actions = plugin.capture_actions();
-    assert_eq!(actions.iter().map(|a| (a.id.as_str(), a.label.as_str())).collect::<Vec<_>>(), [("hello.inspect", "サイズを表示")]);
+    assert_eq!(actions.iter().map(|a| (a.id.as_str(), a.label.as_str())).collect::<Vec<_>>(), [("hello.inspect", "サイズを表示"), ("hello.tone", "色調補正")]);
     let image = CaptureImage {
         data: vec![0; 2048],
         mime: "image/png".into(),
@@ -182,6 +182,21 @@ fn a_capture_action_adds_a_button_and_gets_the_rendered_image() {
     assert!(plugin.run_capture_action("nope", image, Duration::from_secs(5)).is_err());
     drop(engine);
     assert!(plugin.capture_actions().is_empty(), "the button goes with its engine");
+}
+
+#[test]
+fn a_plugin_opens_and_closes_only_the_windows_it_declares() {
+    let plugin = Plugin::open(&hello("hello-window")).unwrap();
+    let _engine = plugin.start_headless().unwrap();
+    started(&plugin, "hello.greet");
+    let image = CaptureImage { data: vec![0; 4], mime: "image/png".into(), ..Default::default() };
+    plugin.run_capture_action("hello.tone", image, Duration::from_secs(5)).unwrap();
+    let opened: Vec<_> = wait_outgoing(&plugin, 1).into_iter().filter(|o| matches!(o, Outgoing::OpenWindow { .. })).collect();
+    assert_eq!(opened, [Outgoing::OpenWindow { plugin: "dev.marin.hello".into(), id: "tone".into() }]);
+
+    let view = plugin.open_view(Surface::Window("tone".into())).unwrap();
+    assert!(!view.transparent);
+    assert_eq!(view.host.params()["kind"], "window");
 }
 
 #[test]

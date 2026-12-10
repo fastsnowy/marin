@@ -41,3 +41,6 @@ Marin.setFilters([{ name: "color", params: {}, scope: "preview" }]);
 Marin.on("player", (state) => state.broadcastTimeMs ?? Date.now());
 // @ts-expect-error the frame's broadcast time moved to PlayerState
 Marin.on("program", (program) => program?.broadcastTime);
+Marin.openWindow("tone");
+// @ts-expect-error a window id is a string
+Marin.openWindow(1);

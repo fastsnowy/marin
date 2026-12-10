@@ -32,6 +32,9 @@ pub struct Manifest {
     /// Views drawn over the video.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlays: Vec<ViewEntry>,
+    /// Views in windows of their own, opened by the plugin (`Marin.openWindow`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<WindowEntry>,
     /// What the plugin may reach. Required: `{}` reaches nothing.
     pub capabilities: Capabilities,
     /// The settings the host shows in its settings window.
@@ -49,6 +52,30 @@ pub struct ViewEntry {
     pub title: String,
     /// The TSX source.
     pub entry: String,
+}
+
+/// A window of the plugin's.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WindowEntry {
+    /// Unique among the plugin's windows: 1–32 of `a-z 0-9 -`.
+    pub id: String,
+    /// The window's title.
+    pub title: String,
+    /// The TSX source.
+    pub entry: String,
+    /// The size it opens at, in points: 200–2000 (default 420×560).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+}
+
+impl WindowEntry {
+    /// The size it opens at.
+    pub fn size(&self) -> (u32, u32) {
+        (self.width.unwrap_or(420), self.height.unwrap_or(560))
+    }
 }
 
 /// What a plugin may reach beyond its own engines: nsh capabilities, in nsh's JSON format.
@@ -107,6 +134,7 @@ pub enum Surface {
     Main,
     Panel(String),
     Overlay(String),
+    Window(String),
 }
 
 impl Surface {
@@ -115,6 +143,7 @@ impl Surface {
             Surface::Main => "main.js".into(),
             Surface::Panel(id) => format!("panel.{id}.js"),
             Surface::Overlay(id) => format!("overlay.{id}.js"),
+            Surface::Window(id) => format!("window.{id}.js"),
         }
     }
 }
@@ -138,6 +167,7 @@ impl Manifest {
         }
         out.extend(self.panels.iter().map(|v| (Surface::Panel(v.id.clone()), v.entry.as_str())));
         out.extend(self.overlays.iter().map(|v| (Surface::Overlay(v.id.clone()), v.entry.as_str())));
+        out.extend(self.windows.iter().map(|w| (Surface::Window(w.id.clone()), w.entry.as_str())));
         out
     }
 
@@ -160,16 +190,27 @@ impl Manifest {
             errors.push(format!("api {} is not supported (this marin has {API_VERSION})", self.api));
         }
         if self.surfaces().is_empty() {
-            errors.push("no main, panels or overlays".into());
+            errors.push("no main, panels, overlays or windows".into());
         }
-        for (kind, views) in [("panel", &self.panels), ("overlay", &self.overlays)] {
-            for (i, view) in views.iter().enumerate() {
-                if !valid_view_id(&view.id) {
-                    errors.push(format!("{kind} id `{}` is not 1-32 of a-z 0-9 -", view.id));
+        let windows: Vec<String> = self.windows.iter().map(|w| w.id.clone()).collect();
+        for (kind, ids) in [
+            ("panel", self.panels.iter().map(|v| v.id.clone()).collect()),
+            ("overlay", self.overlays.iter().map(|v| v.id.clone()).collect()),
+            ("window", windows),
+        ] {
+            for (i, id) in ids.iter().enumerate() {
+                if !valid_view_id(id) {
+                    errors.push(format!("{kind} id `{id}` is not 1-32 of a-z 0-9 -"));
                 }
-                if views[..i].iter().any(|v| v.id == view.id) {
-                    errors.push(format!("{kind} id `{}` is used twice", view.id));
+                if ids[..i].contains(id) {
+                    errors.push(format!("{kind} id `{id}` is used twice"));
                 }
+            }
+        }
+        for w in &self.windows {
+            let (width, height) = w.size();
+            if !(200..=2000).contains(&width) || !(200..=2000).contains(&height) {
+                errors.push(format!("window `{}` is {width}x{height}; each side is 200-2000", w.id));
             }
         }
         if let Err(e) = nsh_core::access::Capabilities::from_json(&self.capabilities.to_nsh()) {
@@ -229,6 +270,23 @@ mod tests {
         assert!(Manifest::parse(&process).is_err());
         let typo = HELLO.replace(r#""main": "main.ts""#, r#""mian": "main.ts""#);
         assert!(Manifest::parse(&typo).is_err());
+    }
+
+    #[test]
+    fn windows_are_surfaces_with_a_size_in_bounds() {
+        let with = HELLO.replace(
+            r#""main": "main.ts","#,
+            r#""main": "main.ts", "windows": [{ "id": "tone", "title": "色調", "entry": "Tone.tsx", "width": 360 }],"#,
+        );
+        let m = Manifest::parse(&with).unwrap();
+        assert!(m.has(&Surface::Window("tone".into())));
+        assert_eq!(Surface::Window("tone".into()).file_name(), "window.tone.js");
+        assert_eq!(m.windows[0].size(), (360, 560));
+        let err = Manifest::parse(&with.replace(r#""width": 360"#, r#""width": 5000"#)).unwrap_err();
+        assert!(err.contains("window `tone` is 5000x560"), "{err}");
+        let only = r#"{ "id": "dev.example.w", "name": "W", "version": "0.1.0", "api": 1, "capabilities": {},
+            "windows": [{ "id": "a", "title": "A", "entry": "A.tsx" }] }"#;
+        assert!(Manifest::parse(only).is_ok(), "a window alone is an entry");
     }
 
     #[test]

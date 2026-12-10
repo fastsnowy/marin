@@ -58,7 +58,7 @@ struct GuideScreen;
 
 impl Screen for GuideScreen {
     fn spec(&self) -> WindowSpec {
-        WindowSpec { kind: KIND, title: "番組表".into(), size: (1200., 760.), min_size: (720., 480.), keeps_app: false, hidden_title: true }
+        WindowSpec { kind: KIND, title: "番組表".into(), size: (1200., 760.), min_size: (720., 480.), keeps_app: false, hidden_title: true, standard_title_bar: false }
     }
 
     fn load(&self, view: &AppView, _host: &HostChannel) {

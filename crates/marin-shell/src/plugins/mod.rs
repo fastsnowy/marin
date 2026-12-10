@@ -9,6 +9,7 @@ pub mod drawer;
 pub mod remote;
 pub mod store;
 mod views;
+mod window;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -784,6 +785,8 @@ impl Host {
                             println!("plugins: commands of {plugin}: {commands:?} capture actions: {actions:?}");
                             changed = true;
                         }
+                        Outgoing::OpenWindow { plugin, id } => window::open(plugin, id),
+                        Outgoing::CloseWindow { plugin, id } => window::close(plugin, id),
                         Outgoing::Filters { plugin, filters } => {
                             println!("plugins: filters of {plugin}: {:?}", filters.iter().map(|f| f.name.as_str()).collect::<Vec<_>>());
                             entry.filter_errors = self.core.set_filters(&plugin, filters.clone()).err().unwrap_or_default();
@@ -853,7 +856,10 @@ impl Host {
         for channel in self.listeners.lock().unwrap().iter() {
             let _ = channel.send("plugins", JsonValue::Null);
         }
-        crate::windows::on_main(views::sync);
+        crate::windows::on_main(|| {
+            views::sync();
+            window::sync();
+        });
     }
 }
 
@@ -903,6 +909,7 @@ fn placeholder(id: &str) -> marin_plugins::Manifest {
         main: None,
         panels: Vec::new(),
         overlays: Vec::new(),
+        windows: Vec::new(),
         capabilities: Default::default(),
         settings: Vec::new(),
     }

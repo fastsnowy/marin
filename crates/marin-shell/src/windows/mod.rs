@@ -11,9 +11,9 @@ mod win;
 #[cfg(target_os = "macos")]
 pub use mac::*;
 #[cfg(target_os = "macos")]
-pub use nsh_platform_macos::AppView;
+pub use nsh_platform_macos::{AppOptions, AppView};
 #[cfg(windows)]
-pub use nsh_platform_windows::AppView;
+pub use nsh_platform_windows::{AppOptions, AppView};
 #[cfg(windows)]
 pub use win::*;
 
@@ -33,6 +33,10 @@ pub struct WindowSpec {
     /// Windows the caption bar always shows it.
     #[cfg_attr(windows, allow(dead_code))]
     pub hidden_title: bool,
+    /// The content starts below an opaque title bar instead of running under a transparent one
+    /// (macOS), for content that does not keep clear of it, such as a plugin's.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub standard_title_bar: bool,
 }
 
 /// The height of the transparent title bar every screen's content runs under on macOS (nsh lays
@@ -55,6 +59,9 @@ pub fn title_bar_strip() -> View {
 /// What a window shows.
 pub trait Screen {
     fn spec(&self) -> WindowSpec;
+
+    /// Adjusts the options its view is made with; the view's channel is `options.host`.
+    fn options(&self, _options: &mut AppOptions) {}
 
     /// Registers native components and loads the root into `view`. `host` is the view's channel
     /// to its engine: events sent on it reach the root's `on_host_event` listeners.

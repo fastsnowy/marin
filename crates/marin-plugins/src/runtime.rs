@@ -100,7 +100,8 @@ impl Plugin {
     }
 
     fn register(&self, token: Option<String>) -> (Arc<Bridge>, Registration) {
-        let bridge = Bridge::new(self.manifest.id.clone(), self.shared.clone(), self.out_tx.clone(), self.queue);
+        let windows = self.manifest.windows.iter().map(|w| w.id.clone()).collect();
+        let bridge = Bridge::new(self.manifest.id.clone(), windows, self.shared.clone(), self.out_tx.clone(), self.queue);
         self.bridges.lock().unwrap().push(bridge.clone());
         if let Some(token) = &token {
             offer(token.clone(), bridge.clone());
@@ -127,13 +128,14 @@ impl Plugin {
         Ok(Headless { engine, _registration: registration })
     }
 
-    /// What the shell needs to mount the panel or overlay `surface` in an nsh `AppView`. The view's
+    /// What the shell needs to mount the panel, overlay or window `surface` in an nsh `AppView`. The view's
     /// code binds to the plugin with `Marin.attach(host.params.marin)`; dropping the `View`
     /// unbinds it.
     pub fn open_view(&self, surface: Surface) -> Result<View, String> {
         let (kind, id) = match &surface {
             Surface::Panel(id) => ("panel", id.clone()),
             Surface::Overlay(id) => ("overlay", id.clone()),
+            Surface::Window(id) => ("window", id.clone()),
             Surface::Main => return Err("main is not a view".into()),
         };
         let bundle = self.bundle(&surface)?;

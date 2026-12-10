@@ -64,7 +64,7 @@ struct SettingsScreen {
 
 impl Screen for SettingsScreen {
     fn spec(&self) -> WindowSpec {
-        WindowSpec { kind: KIND, title: "設定".into(), size: (880., 620.), min_size: (680., 480.), keeps_app: false, hidden_title: false }
+        WindowSpec { kind: KIND, title: "設定".into(), size: (880., 620.), min_size: (680., 480.), keeps_app: false, hidden_title: false, standard_title_bar: false }
     }
 
     fn load(&self, view: &AppView, host: &HostChannel) {
