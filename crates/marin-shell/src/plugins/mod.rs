@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use marin_capture::Meta;
 use marin_player_core::keymap::PluginBinding;
@@ -39,6 +39,8 @@ pub use views::{close_panel, init as init_views, open_panel, reload_panel};
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often the pump takes what the plugins asked of the player.
 const PUMP_EVERY: Duration = Duration::from_millis(50);
+/// How often developer mode looks for rebuilt folders.
+const DEV_EVERY: Duration = Duration::from_millis(500);
 /// How often the core thread looks for a new programme.
 const PROGRAM_EVERY: Duration = Duration::from_millis(500);
 
@@ -124,6 +126,8 @@ struct Entry {
     /// `None` when it does not load (`error` says why); it stays listed so it can be removed.
     plugin: Option<Arc<Plugin>>,
     dev: bool,
+    /// For a built folder: when it was replaced, as it was read (`store::dev_stamp`).
+    stamp: Option<SystemTime>,
     source: Option<Source>,
     headless: Option<Headless>,
     /// Why it does not load or start.
@@ -262,7 +266,14 @@ impl Host {
             Found::Dev { id } => (id.clone(), true, self.layout.dev_dir(&id)),
         };
         let source = if dev { None } else { Source::load(&self.layout, &id) };
-        let opened = Plugin::open(&dir);
+        let stamp = if dev { store::dev_stamp(&self.layout, &id) } else { None };
+        let opened = Plugin::open(&dir).and_then(|p| {
+            if dev && p.manifest.id != id {
+                Err(format!("{} holds plugin {}", dir.display(), p.manifest.id))
+            } else {
+                Ok(p)
+            }
+        });
         let (manifest, plugin, error) = match opened {
             Ok(mut plugin) => {
                 plugin.set_data_dir(self.layout.data(&plugin.manifest.id));
@@ -274,7 +285,7 @@ impl Host {
                 (placeholder(&id), None, Some(e))
             }
         };
-        Entry { manifest, plugin, dev, source, headless: None, error, runtime_error: None, provided: (false, false), filters: Vec::new(), filter_errors: Vec::new() }
+        Entry { manifest, plugin, dev, stamp, source, headless: None, error, runtime_error: None, provided: (false, false), filters: Vec::new(), filter_errors: Vec::new() }
     }
 
     fn start_if_enabled(&self, inner: &mut Inner, id: &str) {
@@ -488,6 +499,32 @@ impl Host {
         self.publish();
     }
 
+    /// In developer mode, loads again each built folder replaced since it was read, such as by
+    /// `marin-plugin dev`, and loads a new one.
+    fn reload_changed_dev(&self) {
+        let changed: Vec<String> = {
+            let inner = self.inner.lock().unwrap();
+            if !inner.config.dev_mode {
+                return;
+            }
+            store::scan(&self.layout, true)
+                .into_iter()
+                .filter_map(|f| match f {
+                    Found::Dev { id } => Some(id),
+                    Found::Installed { .. } => None,
+                })
+                .filter(|id| match inner.entries.iter().find(|e| &e.manifest.id == id) {
+                    Some(e) => e.dev && e.stamp != store::dev_stamp(&self.layout, id),
+                    None => true,
+                })
+                .collect()
+        };
+        for id in changed {
+            println!("plugins: {id} changed on disk");
+            self.replace(Found::Dev { id });
+        }
+    }
+
     /// Stops plugin `id` and removes it with its data.
     pub fn uninstall(&self, id: &str) -> Result<(), String> {
         let mut inner = self.inner.lock().unwrap();
@@ -495,9 +532,10 @@ impl Host {
         inner.config.enabled.remove(id);
         inner.updates.remove(id);
         inner.config.save(&self.layout)?;
+        let removed = store::uninstall(&self.layout, id);
         drop(inner);
         let _ = self.core.set_filters(id, Vec::new());
-        store::uninstall(&self.layout, id)?;
+        removed?;
         println!("plugins: uninstalled {id}");
         self.publish();
         Ok(())
@@ -864,9 +902,14 @@ fn placeholder(id: &str) -> marin_plugins::Manifest {
 }
 
 fn pump(host: &Host) {
+    let mut dev_checked = Instant::now();
     loop {
         std::thread::sleep(PUMP_EVERY);
         host.drain();
+        if dev_checked.elapsed() >= DEV_EVERY {
+            dev_checked = Instant::now();
+            host.reload_changed_dev();
+        }
     }
 }
 

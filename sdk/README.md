@@ -25,7 +25,12 @@ pnpm add -D marin-plugin-sdk typescript
 ```sh
 pnpm tsc -p .                   # type check
 pnpm marin-plugin build . dist  # writes main.js, panel.<id>.js, overlay.<id>.js and plugin.json
+pnpm marin-plugin dev .         # rebuilds on each change into marin's developer folders
 ```
+
+To try a plugin in marin, turn on 開発者モード in marin's プラグイン settings, run
+`marin-plugin dev .`, and turn the plugin on in the list. Each save rebuilds it, and marin reloads
+its engine, overlays and open panel. `MARIN_STATE_DIR` points both at another data folder.
 
 The CLI ships for macOS arm64, Linux x64 and Windows x64. On other platforms, build it with
 `cargo build --release -p marin-plugins --bin marin-plugin` and set `MARIN_PLUGIN_BINARY` to it.

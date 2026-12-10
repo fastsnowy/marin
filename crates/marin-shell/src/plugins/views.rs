@@ -113,8 +113,8 @@ pub fn reload_panel() {
     });
 }
 
-/// Follows the plugin list: views of plugins turned off, removed or replaced close; each enabled
-/// plugin's overlays show.
+/// Follows the plugin list: views of plugins turned off or removed close, the panel of a replaced
+/// plugin opens again from its new bundle, and each enabled plugin's overlays show.
 pub fn sync() {
     let Some(host) = host() else { return };
     if windows::view_of(crate::player::KIND).is_none() {
@@ -130,7 +130,18 @@ pub fn sync() {
         m.overlays = keep;
         (panel, stale)
     });
+    let reopen = stale_panel.as_ref().and_then(|mount| match &mount.view.surface {
+        Surface::Panel(panel) => listing
+            .plugins
+            .iter()
+            .any(|p| p.enabled && p.id == mount.id() && p.panels.iter().any(|(id, _)| id == panel))
+            .then(|| (mount.id().to_owned(), panel.clone())),
+        _ => None,
+    });
     stale_panel.into_iter().chain(stale_overlays).for_each(Mount::close);
+    if let Some((plugin, panel)) = reopen {
+        open_panel(plugin, panel);
+    }
     for item in listing.plugins.iter().filter(|p| p.enabled) {
         let Some(plugin) = host.plugin(&item.id) else { continue };
         for (id, _) in &item.overlays {

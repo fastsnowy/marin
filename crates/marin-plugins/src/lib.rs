@@ -5,6 +5,7 @@ pub mod api;
 mod bridge;
 #[cfg(feature = "tooling")]
 pub mod build;
+pub mod dev;
 pub mod filter;
 mod host_module;
 pub mod manifest;
