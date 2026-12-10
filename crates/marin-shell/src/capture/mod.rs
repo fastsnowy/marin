@@ -26,7 +26,7 @@ use crate::windows::{self, AppView, Screen, WindowSpec};
 use model::Scene;
 use preview::Preview;
 
-const KIND: &str = "capture";
+pub const KIND: &str = "capture";
 
 static CORE: OnceLock<CoreHandle> = OnceLock::new();
 /// `--out`: the capture folder for this run.

@@ -2,7 +2,7 @@
   "id": "dev.marin.delogo-sample",
   "name": "透過ロゴ除去 (サンプル)",
   "version": "0.1.0",
-  "api": 1,
+  "api": 2,
   "description": "marin の delogo フィルタを .lgd ファイルで有効にするサンプル。test-logo.lgd は fixtures/logo.ts のロゴです。",
   "main": "main.ts",
   "capabilities": {},

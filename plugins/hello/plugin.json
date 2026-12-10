@@ -2,7 +2,7 @@
   "id": "dev.marin.hello",
   "name": "Hello",
   "version": "0.2.0",
-  "api": 1,
+  "api": 2,
   "description": "@marin/host のすべての拡張点を使うサンプル。",
   "main": "main.ts",
   "panels": [{ "id": "main", "title": "Hello", "entry": "Panel.tsx" }],

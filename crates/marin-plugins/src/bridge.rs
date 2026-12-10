@@ -9,8 +9,8 @@ use serde_json::Map;
 use tokio::sync::Notify;
 
 use crate::api::{
-    CaptureActionSpec, CaptureImage, Chapter, CommandSpec, Enrichment, Event, FilterSpec, MediaInfo, NotifyLevel,
-    PlayerState, Program, Region, SinkFile,
+    Action, ButtonSpec, CaptureImage, Chapter, CommandInfo, CommandSpec, Enrichment, Event, FilterSpec, MediaInfo,
+    NotifyLevel, Program, Region, Service, SinkFile, State,
 };
 
 pub(crate) type Reply<T> = std::sync::mpsc::Sender<Result<T, String>>;
@@ -22,7 +22,8 @@ pub(crate) enum ToPlugin {
     Enrich { program: Program, reply: Reply<Option<Enrichment>> },
     Chapters { media: MediaInfo, reply: Reply<Vec<Chapter>> },
     Sink { file: SinkFile, reply: Reply<()> },
-    CaptureAction { id: String, image: CaptureImage, reply: Reply<()> },
+    /// A button was pressed; a capture button gets the selected frame.
+    Button { id: String, image: Option<CaptureImage>, reply: Reply<()> },
     Region { data: Vec<u8>, width: u32, height: u32, reply: Reply<Vec<u8>> },
 }
 
@@ -31,8 +32,8 @@ pub(crate) enum ToPlugin {
 pub enum Outgoing {
     /// Show a notice over the player.
     Notify { plugin: String, text: String, level: NotifyLevel },
-    /// The plugin's commands or capture actions changed: bind their shortcuts and show their
-    /// buttons again (`Plugin::commands`, `Plugin::capture_actions`).
+    /// The plugin's commands or buttons changed: bind their shortcuts and show their buttons
+    /// again (`Plugin::commands`, `Plugin::buttons`).
     Commands { plugin: String },
     /// Replace the plugin's native filters with these.
     Filters { plugin: String, filters: Vec<FilterSpec> },
@@ -40,6 +41,10 @@ pub enum Outgoing {
     OpenWindow { plugin: String, id: String },
     /// Close the plugin's window `id` if it is open.
     CloseWindow { plugin: String, id: String },
+    /// Do what the user could do in marin's windows.
+    Run { plugin: String, action: Action },
+    /// Open an `http(s)` URL in the default browser.
+    OpenUrl { plugin: String, url: String },
 }
 
 /// The extension points an engine provides.
@@ -110,12 +115,23 @@ impl Inbox {
     }
 }
 
+/// What the host answers plugins' queries from: the guide, the commands and its settings.
+pub trait HostData: Send + Sync {
+    fn services(&self) -> Vec<Service>;
+    /// The guide's programmes of a service, oldest first.
+    fn programs(&self, network_id: u32, service_id: u32) -> Vec<Program>;
+    /// The built-in commands and every enabled plugin's.
+    fn commands(&self) -> Vec<CommandInfo>;
+    /// marin's own settings as their JSON.
+    fn app_settings(&self) -> serde_json::Value;
+}
+
 /// State every engine of a plugin reads.
 #[derive(Default)]
 pub struct Shared {
-    pub player: Mutex<PlayerState>,
-    pub program: Mutex<Option<Program>>,
+    pub state: Mutex<State>,
     pub settings: Mutex<Map<String, serde_json::Value>>,
+    pub data: Mutex<Option<Arc<dyn HostData>>>,
 }
 
 /// One engine's end: its inbox, what it registered, and the plugin's shared state.
@@ -129,7 +145,7 @@ pub struct Bridge {
     pub(crate) generation: AtomicU64,
     pub(crate) provides: Mutex<Provides>,
     pub(crate) commands: Mutex<Vec<CommandSpec>>,
-    pub(crate) capture_actions: Mutex<Vec<CaptureActionSpec>>,
+    pub(crate) buttons: Mutex<Vec<ButtonSpec>>,
     /// Listeners per event name: events nobody listens to are not queued.
     pub(crate) listening: Mutex<HashMap<String, usize>>,
     out: std::sync::mpsc::Sender<Outgoing>,
@@ -151,7 +167,7 @@ impl Bridge {
             generation: AtomicU64::new(0),
             provides: Mutex::default(),
             commands: Mutex::default(),
-            capture_actions: Mutex::default(),
+            buttons: Mutex::default(),
             listening: Mutex::default(),
             out,
         })
@@ -176,8 +192,8 @@ impl Bridge {
         *self.provides.lock().unwrap() = Provides::default();
         self.listening.lock().unwrap().clear();
         let had_commands = !std::mem::take(&mut *self.commands.lock().unwrap()).is_empty();
-        let had_actions = !std::mem::take(&mut *self.capture_actions.lock().unwrap()).is_empty();
-        if had_commands || had_actions {
+        let had_buttons = !std::mem::take(&mut *self.buttons.lock().unwrap()).is_empty();
+        if had_commands || had_buttons {
             self.send_out(|plugin| Outgoing::Commands { plugin });
         }
     }

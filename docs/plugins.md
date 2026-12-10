@@ -54,7 +54,7 @@ See `sdk/README.md` for plugin directory layout and a minimal example.
   "id": "dev.marin.hello",
   "name": "Hello",
   "version": "0.2.0",
-  "api": 1,
+  "api": 2,
   "description": "Sample plugin",
   "main": "main.ts",
   "panels": [{ "id": "main", "title": "Hello", "entry": "Panel.tsx" }],
@@ -99,53 +99,79 @@ Plugins declare a `settings` array in `plugin.json`; marin renders the form in *
 
 Saved values that no longer match the schema after an update fall back to defaults, and removed keys are dropped. JS reads current values via `Marin.settings()` and subscribes to updates via `Marin.on("settings", ...)`.
 
-## `@marin/host` API v1
+## `@marin/host` API v2
 
-| Function | Purpose |
+v2 exposes what marin's windows show and what they let the user do, through a few uniform surfaces instead of one hook per feature. Control and local IPC need no capability.
+
+| Surface | Functions |
 | --- | --- |
-| `attach(token)` | Binds a panel or overlay view to its plugin (`host.params.marin`). |
-| `id()`, `player()`, `program()`, `settings()` | Plugin ID, current `PlayerState`, active EPG `Program \| null`, and `SettingValues`. |
-| `notify(text, level?: "info" \| "warn" \| "error")` | Toast notice over the player (truncated at 512 characters). |
-| `registerCommand(spec, run)` | Registers `{ id, label, shortcuts? }` using marin keymap syntax (e.g. `secondary-shift-h`). |
-| `openWindow(id)`, `closeWindow(id)` | Opens (or brings forward) and closes one of the manifest's `windows`; an undeclared id throws. |
-| `on(event, listener) => () => void` | Subscribes to typed events; returns an unsubscribe callback. |
-| `provideEnricher(program => Enrichment \| null \| Promise<...>)` | Supplies programme metadata (`work`, `episode`, `subtitle`, `tags`, `extra`). |
-| `provideChapters(media => Chapter[] \| Promise<...>)` | Supplies timeline chapters (`main`, `commercial`, `marker`). |
-| `provideSink(file => void \| Promise<void>)` | Receives saved captures (with `Uint8Array` bytes) and finished recordings (path only). |
-| `registerCaptureAction({ id, label }, image => void \| Promise<void>)` | Adds a button to the capture window; receives the selected frame as `CaptureImage`. |
-| `setFilters(FilterSpec[])` | Configures native whole-frame filters (`delogo`, `color`). |
-| `provideRegionProcessor(region, (frame, w, h) => Uint8Array)` | Processes a `yuv420p` crop up to `512×512` pixels in JS. |
+| Binding | `attach(token)` (panels, overlays, windows), `id()` |
+| State | `state(): State`, `on("state", ...)` |
+| Actions | `run(action: Action)`, `commands(): CommandInfo[]` |
+| Data | `services(): Service[]`, `programs(networkId, serviceId): Program[]`, `appSettings()`, `settings()` (the plugin's own) |
+| Events | `on(name, listener) => stop` |
+| UI | `registerCommand(spec, run)` (palette and keymap), `addButton({ id, label, place }, run)`, panels, overlays, `openWindow(id)` / `closeWindow(id)`, `notify(text, level?)` |
+| Pipelines | `provideEnricher`, `provideChapters`, `provideSink`, `setFilters`, `provideRegionProcessor` |
+| System | `openUrl(url)` (http/https), `ipcConnect(name, onData, onClose)`, `ipcWrite(handle, bytes)`, `ipcClose(handle)`, plus nsh's `fetch` / WebSocket / files / clipboard per `capabilities` |
+
+### State
+
+`State` is everything the player shows: `mode` (`idle` / `live` / `file` / `recorded`), `title`, `paused`, `busy`, `failed`, `positionMs`, `durationMs`, `broadcastTimeMs` (TOT-based Unix ms of the frame on screen), `timeshift` (`oldestMs`, `liveMs`, `atMs`, `atLive`), `chapters`, `tracks` (audio and caption streams, the picks), `service`, `program`, `enrichment` (merged from the enrichers), `recording` (`elapsedMs`, `stopAtMs`, `stopping`) and `capturing`.
+
+`state` is emitted when anything but the time fields changes, or when a time field (`positionMs`, `broadcastTimeMs`, `timeshift`, `recording.elapsedMs`) moves by 1 s or more: about once a second while playing.
+
+### Actions (`Marin.run`)
+
+| `type` | Fields | Does |
+| --- | --- | --- |
+| `command` | `command: BuiltinCommand` | Any keymap command (`toggle-pause`, `capture`, `open-guide`, `save-frame`, ... all 31), in the window its context belongs to. `commands()` lists them with labels and current keys. |
+| `setPaused` | `paused` | Pause or resume. |
+| `seekTo` | `positionMs` | A position of a file or recording; while live, a `timeshift` position. |
+| `seekBy` | `ms` | Relative seek. |
+| `goLive` | | Back to the live edge. |
+| `tune` | `networkId`, `serviceId` | Tune a service of `services()`. |
+| `openFile` | `path` | Open a local TS file. |
+| `selectTracks` | `audioPid?`, `dualMono?`, `captionPid?` (`null`: captions off), `captionLanguage?` | Pick streams. |
+| `setAppSetting` | `key`, `value` | Change one of marin's settings (`appSettings()` keys); a value that does not fit is refused. |
+| `openSettings` | `page?` | Open the settings window at a page. |
+
+`run` throws on a malformed action or unknown command; a failure on the host side (no such service, bad setting) shows as an error notice.
 
 ### Events and Delivery
 
 | Event | Payload | Kind |
 | --- | --- | --- |
-| `player` | `PlayerState` (`mode`, `service`, `title`, `paused`, `positionMs`, `durationMs`, `recording`, `broadcastTimeMs`) | state |
-| `program` | `Program \| null` | state |
+| `state` | `State` | state |
 | `settings` | `SettingValues` | state |
-| `recording` | `{ state: "started" \| "stopped", path, durationMs? }` | discrete |
+| `tuned` | `Service` | discrete |
+| `opened` | `{ mode, source }` | discrete |
+| `stopped` | none | discrete |
+| `recordingStarted`, `recordingStopped` | `{ path, durationMs? }` | discrete |
 | `captureSaved` | `{ path, mime, width, height, program? }` | discrete |
-| `tune` | `{ service, networkId?, serviceId? }` | discrete |
+| `caption` | `{ text, broadcastTimeMs? }` (empty `text`: cleared) | discrete |
 
 - `emit` never blocks the player thread and only enqueues to engines listening for that event.
 - Each engine has a FIFO inbox (`DEFAULT_QUEUE = 256`). Each callback runs in its own `call_async` turn with its own call budget; a timeout aborts only that turn.
-- `player` is emitted when a field other than `positionMs` / `broadcastTimeMs` changes, or when either moves by 1 s or more (about once a second while playing). `broadcastTimeMs` is the TOT-based Unix time of the frame on screen, so it follows timeshift and recordings.
-- **State events coalesce**: a newer `player`, `program`, or `settings` event replaces an unread event of the same name without consuming queue capacity.
+- **State events coalesce**: a newer `state` or `settings` event replaces an unread one without consuming queue capacity.
 - **Discrete events, commands, and calls** are rejected when 256 non-state messages are queued (`Plugin::dropped()`). Provider calls run off the player thread with a 5 s host timeout.
-- Enricher results across enabled plugins merge first-field-wins (`tags` concatenated) and populate capture metadata, filename previews, and programme details.
+- Enricher results across enabled plugins merge first-field-wins (`tags` concatenated) and populate `state.enrichment`, capture metadata, filename previews, and programme details.
 
-## Capture Actions
+### Buttons
 
-`Marin.registerCaptureAction({ id, label }, run)` adds a button to the capture window's bottom bar while the engine or view that registered it runs. Pressing it renders the selected frame as **コピーのみ** would (caption burned when the caption mode burns it), encodes it in the capture format, and calls `run` with a `CaptureImage`:
+`Marin.addButton({ id, label, place }, run)` adds a button to the player's control bar (`place: "player"`, `run(null)`) or the capture window's bottom bar (`"capture"`). A capture button renders the selected frame as **コピーのみ** would (caption burned when the caption mode burns it), encodes it in the capture format, and calls `run` with a `CaptureImage`:
 
 | Field | Meaning |
 | --- | --- |
 | `data`, `mime` | Encoded bytes (`image/png` with the capture metadata, or `image/jpeg`). |
 | `name` | The file name a save would use. |
-| `path` | The same bytes in `<temp>/marin-capture-actions/<unique>/<name>`, for apps that import by path (such as Eagle's `addFromPath`). Removed by a later action once 10 minutes old. |
+| `path` | The same bytes in `<temp>/marin-capture-actions/<unique>/<name>`, for apps that import by path (such as Eagle's `addFromPath`). Removed by a later press once 10 minutes old. |
 | `width`, `height`, `broadcastTimeMs`, `program`, `enrichment` | Image size, the frame's TOT time, and the programme playing with its merged enrichment. |
 
-Nothing is written to the capture folder. The window shows the button busy until `run` settles (up to 30 s), then `<label>: 完了` or the error it threw.
+Nothing is written to the capture folder. The capture window shows the button busy until `run` settles (up to 30 s), then `<label>: 完了` or the error it threw.
+
+### Local IPC
+
+`ipcConnect(name, onData, onClose)` connects to another app's local socket and returns a handle: on macOS a Unix domain socket `name` in `$XDG_RUNTIME_DIR`, `$TMPDIR`, `$TMP`, `$TEMP` or `/tmp` (the first that accepts), on Windows the named pipe `\\.\pipe\<name>`. `name` is 1–100 of `A-Z a-z 0-9 . _ -`. `onData` gets each chunk read as a `Uint8Array`; `onClose` runs once when either side closes. Connections close with the VM that opened them. Discord Rich Presence (`discord-ipc-0`) is the motivating client.
 
 ## Frame Processing
 

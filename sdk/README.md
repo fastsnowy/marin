@@ -80,6 +80,7 @@ my-plugin/
   main.ts         optional: logic without a view (events, commands, extension points)
   Panel.tsx       optional: a side panel (any number, listed in "panels")
   Overlay.tsx     optional: drawn over the video (any number, listed in "overlays")
+  Window.tsx      optional: a window of its own (any number, listed in "windows", opened by Marin.openWindow)
 ```
 
 ```json
@@ -87,7 +88,7 @@ my-plugin/
   "id": "dev.example.my-plugin",
   "name": "My plugin",
   "version": "0.1.0",
-  "api": 1,
+  "api": 2,
   "main": "main.ts",
   "panels": [{ "id": "main", "title": "My plugin", "entry": "Panel.tsx" }],
   "capabilities": { "network": { "hosts": ["api.example.com"] } },
@@ -102,7 +103,8 @@ to the plugin.
 ```ts
 import { Marin } from "@marin/host";
 
-Marin.on("tune", (tune) => Marin.notify(`${tune.service} を選局しました`));
+Marin.on("tuned", (service) => Marin.notify(`${service.name} を選局しました`));
+Marin.addButton({ id: "back", label: "10秒戻る", place: "player" }, () => Marin.run({ type: "seekBy", ms: -10_000 }));
 Marin.registerCommand({ id: "greet", label: "あいさつ", shortcuts: ["secondary-shift-g"] }, () =>
   Marin.notify(String(Marin.settings().greeting)),
 );
@@ -118,7 +120,7 @@ cargo run -p marin-plugins --bin marin-plugin -- types sdk/generated
 # Type check (any TypeScript 5.x; plugins/tsconfig.json extends sdk/generated)
 npx -p typescript@5.9.3 tsc -p plugins
 
-# Bundle: writes main.js, panel.<id>.js, overlay.<id>.js and plugin.json to the output folder
+# Bundle: writes main.js, panel.<id>.js, overlay.<id>.js, window.<id>.js and plugin.json to the output folder
 cargo run -p marin-plugins --bin marin-plugin -- build plugins/hello target/plugins/hello
 
 # Native filters: plugins/delogo turns on delogo with the .lgd its `lgd` setting names.

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::settings::SettingField;
 
 /// The `@marin/host` API version this host implements.
-pub const API_VERSION: u32 = 1;
+pub const API_VERSION: u32 = 2;
 
 /// A plugin's manifest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -245,7 +245,7 @@ mod tests {
     use super::*;
 
     const HELLO: &str = r#"{
-        "id": "dev.example.hello", "name": "Hello", "version": "0.1.0", "api": 1,
+        "id": "dev.example.hello", "name": "Hello", "version": "0.1.0", "api": 2,
         "main": "main.ts",
         "panels": [{ "id": "main", "title": "Hello", "entry": "Panel.tsx" }],
         "capabilities": { "network": { "hosts": ["api.example.com"] }, "clipboard": true },
@@ -284,7 +284,7 @@ mod tests {
         assert_eq!(m.windows[0].size(), (360, 560));
         let err = Manifest::parse(&with.replace(r#""width": 360"#, r#""width": 5000"#)).unwrap_err();
         assert!(err.contains("window `tone` is 5000x560"), "{err}");
-        let only = r#"{ "id": "dev.example.w", "name": "W", "version": "0.1.0", "api": 1, "capabilities": {},
+        let only = r#"{ "id": "dev.example.w", "name": "W", "version": "0.1.0", "api": 2, "capabilities": {},
             "windows": [{ "id": "a", "title": "A", "entry": "A.tsx" }] }"#;
         assert!(Manifest::parse(only).is_ok(), "a window alone is an entry");
     }
@@ -294,8 +294,8 @@ mod tests {
         let bad = HELLO
             .replace("dev.example.hello", "Hello")
             .replace(r#""version": "0.1.0""#, r#""version": "1""#)
-            .replace(r#""api": 1"#, r#""api": 2"#);
+            .replace(r#""api": 2"#, r#""api": 3"#);
         let err = Manifest::parse(&bad).unwrap_err();
-        assert!(err.contains("id `Hello`") && err.contains("version `1`") && err.contains("api 2"), "{err}");
+        assert!(err.contains("id `Hello`") && err.contains("version `1`") && err.contains("api 3"), "{err}");
     }
 }

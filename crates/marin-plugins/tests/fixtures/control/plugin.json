@@ -1,0 +1,8 @@
+{
+  "id": "dev.test.control",
+  "name": "Control",
+  "version": "0.1.0",
+  "api": 2,
+  "main": "main.ts",
+  "capabilities": {}
+}

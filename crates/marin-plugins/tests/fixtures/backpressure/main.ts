@@ -4,14 +4,14 @@ let players = 0;
 let lastPosition = -1;
 const recordings: number[] = [];
 
-Marin.on("player", (state) => {
+Marin.on("state", (state) => {
   const until = Date.now() + 2;
   while (Date.now() < until) {}
   players++;
-  lastPosition = state.positionMs;
+  lastPosition = state.positionMs ?? -1;
 });
 
-Marin.on("recording", (recording) => {
+Marin.on("recordingStopped", (recording) => {
   recordings.push(recording.durationMs ?? -1);
 });
 

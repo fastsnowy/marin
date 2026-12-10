@@ -6,11 +6,9 @@ Marin.registerCommand({ id: "hello.greet", label: "あいさつする", shortcut
   Marin.notify(String(Marin.settings().greeting));
 });
 
-Marin.on("tune", (tune) => Marin.notify(`hello: ${tune.service} を選局しました`));
+Marin.on("tuned", (service) => Marin.notify(`hello: ${service.name} を選局しました`));
 
-Marin.on("recording", (recording) => {
-  if (recording.state === "stopped") Marin.notify(`録画を保存しました: ${recording.path}`);
-});
+Marin.on("recordingStopped", (recording) => Marin.notify(`録画を保存しました: ${recording.path}`));
 
 function applySettings(settings: SettingValues) {
   Marin.setFilters(settings.invert_logo ? [{ name: "invert", params: null, region: LOGO }] : []);
@@ -36,10 +34,11 @@ Marin.provideSink(async (file) => {
   Marin.notify(`${file.kind}: ${file.path} (${file.data?.length ?? 0} bytes)`);
 });
 
-Marin.registerCaptureAction({ id: "hello.inspect", label: "サイズを表示" }, async (image) => {
-  Marin.notify(`${image.name}: ${image.width}x${image.height} ${image.mime} (${image.data.length} bytes)`);
+Marin.addButton({ id: "hello.inspect", label: "サイズを表示", place: "capture" }, async (image) => {
+  if (image) Marin.notify(`${image.name}: ${image.width}x${image.height} ${image.mime} (${image.data.length} bytes)`);
 });
-Marin.registerCaptureAction({ id: "hello.tone", label: "色調補正" }, () => Marin.openWindow("tone"));
+Marin.addButton({ id: "hello.tone", label: "色調補正", place: "capture" }, () => Marin.openWindow("tone"));
+Marin.addButton({ id: "hello.live", label: "ライブへ", place: "player" }, () => Marin.run({ type: "goLive" }));
 
 Marin.provideRegionProcessor({ x: 16, y: 16, width: 64, height: 32 }, (frame, width, height) => {
   const luma = width * height;

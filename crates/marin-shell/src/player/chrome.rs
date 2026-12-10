@@ -335,6 +335,7 @@ fn right_controls(ui: Ui) -> View {
         .child(icon_button(32., || Icon::FolderOpen, || false, open_file))
         .child(icon_button(32., || Icon::Info, move || panel.get() == Panel::Info, move || ui.toggle(Panel::Info)))
         .child(plugin_button(ui))
+        .child(plugin_buttons(ui))
         .child(when(
             move || live.get(),
             move || {
@@ -367,5 +368,34 @@ fn plugin_button(ui: Ui) -> AnyElement {
 
 #[cfg(not(feature = "js"))]
 fn plugin_button(_: Ui) -> Option<AnyElement> {
+    None
+}
+
+/// The enabled plugins' player buttons; a press runs the plugin's handler off the UI thread.
+#[cfg(feature = "js")]
+fn plugin_buttons(ui: Ui) -> AnyElement {
+    dynamic(move || {
+        let buttons = ui.plugins.with(|l| l.buttons(marin_plugins::api::Place::Player));
+        view().flex_row().gap(px(4.)).child(
+            buttons
+                .into_iter()
+                .map(|(plugin, spec)| {
+                    crate::kit::button(&spec.label, None, false, move || {
+                        let (plugin, id) = (plugin.clone(), spec.id.clone());
+                        std::thread::spawn(move || {
+                            if let Some(host) = crate::plugins::host() {
+                                let _ = host.press_button(&plugin, &id, None);
+                            }
+                        });
+                    })
+                })
+                .collect::<Vec<_>>(),
+        )
+    })
+    .into_element()
+}
+
+#[cfg(not(feature = "js"))]
+fn plugin_buttons(_: Ui) -> Option<AnyElement> {
     None
 }

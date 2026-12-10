@@ -4,6 +4,7 @@
 //! player (notices, filters) taken from them by a pump thread. Windows read a [`Listing`] and hear
 //! `plugins` on their host channel when it changes.
 
+mod control;
 pub mod convert;
 pub mod drawer;
 pub mod remote;
@@ -21,7 +22,7 @@ use marin_capture::Meta;
 use marin_player_core::keymap::PluginBinding;
 use marin_player_core::player::{Command, CoreEvent, PlayerCore};
 use marin_player_core::state::Settings;
-use marin_plugins::api::{self, CaptureActionSpec, CaptureImage, CommandSpec, Enrichment, Event, FilterSpec, MediaInfo, PlayerState, Program, SinkFile, SinkKind};
+use marin_plugins::api::{self, ButtonSpec, CaptureImage, CommandSpec, Enrichment, Event, FilterSpec, MediaInfo, Place, Program, SinkFile, SinkKind, State};
 use marin_plugins::settings::SettingField;
 use marin_plugins::filter::YuvFrame;
 use marin_plugins::{Headless, Outgoing, Plugin};
@@ -37,8 +38,10 @@ pub use views::follow;
 pub use views::{close_panel, init as init_views, open_panel, reload_panel};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
-/// A capture action uploads or hands off a whole image while the user waits.
-const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
+/// A button's handler may upload or hand off a whole image while the user waits.
+const BUTTON_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often the guide copy plugins query is refreshed at most.
+const GUIDE_EVERY: Duration = Duration::from_secs(1);
 const PUMP_EVERY: Duration = Duration::from_millis(50);
 const DEV_EVERY: Duration = Duration::from_millis(500);
 const PROGRAM_EVERY: Duration = Duration::from_millis(500);
@@ -61,7 +64,7 @@ pub struct Item {
     pub settings: Vec<SettingField>,
     pub values: Map<String, JsonValue>,
     pub commands: Vec<CommandSpec>,
-    pub capture_actions: Vec<CaptureActionSpec>,
+    pub buttons: Vec<ButtonSpec>,
     pub filters: Vec<String>,
     pub filter_errors: Vec<String>,
 }
@@ -100,9 +103,13 @@ impl Listing {
             .collect()
     }
 
-    /// `(plugin id, action)` of the enabled plugins' capture actions, for the capture window.
-    pub fn capture_actions(&self) -> Vec<(String, CaptureActionSpec)> {
-        self.plugins.iter().filter(|p| p.enabled).flat_map(|p| p.capture_actions.iter().map(|a| (p.id.clone(), a.clone()))).collect()
+    /// `(plugin id, button)` of the enabled plugins' buttons at `place`.
+    pub fn buttons(&self, place: Place) -> Vec<(String, ButtonSpec)> {
+        self.plugins
+            .iter()
+            .filter(|p| p.enabled)
+            .flat_map(|p| p.buttons.iter().filter(|b| b.place == place).map(|b| (p.id.clone(), b.clone())))
+            .collect()
     }
 
     /// `(plugin id, panel id, title)` of the enabled plugins' panels, for the drawer's tabs.
@@ -133,11 +140,15 @@ struct Entry {
 
 #[derive(Default)]
 struct Observed {
-    player: PlayerState,
+    state: State,
     program: Option<Program>,
     program_checked: Option<Instant>,
     /// The file playing, for a chapter provider that starts after it opened.
     media: Option<MediaInfo>,
+    /// The caption last reported, by identity.
+    caption: Option<Arc<marin_media::Screen>>,
+    /// The guide generation copied into `data`, and when.
+    guide: Option<(u64, Instant)>,
 }
 
 struct Inner {
@@ -159,6 +170,8 @@ pub struct Host {
     listing: Mutex<Arc<Listing>>,
     listeners: Mutex<Vec<HostChannel>>,
     core: CoreHandle,
+    /// What plugins' queries are answered from.
+    data: Arc<control::Data>,
     /// Some plugin runs, so the core thread has events to deliver.
     active: AtomicBool,
     /// The running plugins with a JS region processor, for the video thread.
@@ -199,6 +212,7 @@ pub fn init(core: CoreHandle, install: Option<&Path>) {
         }),
         listing: Mutex::default(),
         listeners: Mutex::default(),
+        data: control::Data::new(core.clone()),
         core,
         active: AtomicBool::new(false),
         regions: Mutex::default(),
@@ -280,11 +294,11 @@ impl Host {
 
     fn start_if_enabled(&self, inner: &mut Inner, id: &str) {
         let enabled = inner.config.enabled.contains(id);
-        let (player, program) = (inner.observed.player.clone(), inner.observed.program.clone());
+        let state = inner.observed.state.clone();
         let Some(entry) = inner.entries.iter_mut().find(|e| e.manifest.id == id) else { return };
         let Some(plugin) = entry.plugin.clone().filter(|_| enabled && entry.headless.is_none()) else { return };
-        plugin.set_player(player);
-        plugin.set_program(program);
+        plugin.set_host_data(self.data.clone());
+        plugin.set_state(state);
         if plugin.manifest.main.is_none() {
             println!("plugins: enabled {id} (no main)");
             return;
@@ -554,11 +568,12 @@ impl Host {
         (inner.observed.program.clone(), inner.enrichment.clone().map(|(_, e)| e))
     }
 
-    /// Runs capture action `action` of plugin `plugin` on `image` and waits until it settles.
-    pub fn run_capture_action(&self, plugin: &str, action: &str, image: CaptureImage) -> Result<(), String> {
+    /// Runs button `button` of plugin `plugin` (with the selected frame, for a capture button) and
+    /// waits until it settles.
+    pub fn press_button(&self, plugin: &str, button: &str, image: Option<CaptureImage>) -> Result<(), String> {
         let p = self.plugin(plugin).ok_or_else(|| format!("no plugin {plugin}"))?;
-        let result = p.run_capture_action(action, image, ACTION_TIMEOUT);
-        println!("plugins: capture action {plugin}/{action} {result:?}");
+        let result = p.press_button(button, image, BUTTON_TIMEOUT);
+        println!("plugins: button {plugin}/{button} {result:?}");
         result
     }
 
@@ -594,7 +609,7 @@ impl Host {
     pub fn capture_saved(&self, path: &Path, mime: &str, size: (u32, u32), data: Option<Vec<u8>>) {
         let program = self.inner.lock().unwrap().observed.program.clone();
         let path_text = path.display().to_string();
-        self.emit(Event::CaptureSaved(api::CaptureSaved { path: path_text.clone(), mime: mime.into(), width: size.0, height: size.1, program: program.clone() }));
+        self.emit(Event::CaptureSaved(Box::new(api::CaptureSaved { path: path_text.clone(), mime: mime.into(), width: size.0, height: size.1, program: program.clone() })));
         let enrichment = self.inner.lock().unwrap().enrichment.clone().map(|(_, e)| e);
         self.sink(SinkFile {
             kind: SinkKind::Capture,
@@ -609,32 +624,23 @@ impl Host {
         });
     }
 
-    /// Follows the core after a tick: the state events, and what `events` started.
+    /// Follows the core after a tick: the state, the caption, the guide plugins query, and the
+    /// events `events` bring.
     pub fn observe<F: Send + 'static>(&self, core: &PlayerCore<F>, events: &[CoreEvent]) {
         if !self.active.load(Ordering::Relaxed) {
             return;
         }
-        let state = convert::player_state(core);
         let now = Instant::now();
-        let (player_changed, check_program) = {
+        let check_program = {
             let mut inner = self.inner.lock().unwrap();
             let o = &mut inner.observed;
-            let changed = convert::worth_emitting(&o.player, &state);
-            if changed {
-                o.player = state.clone();
-            }
             let structural = events.iter().any(|e| matches!(e, CoreEvent::Opened { .. } | CoreEvent::ServiceChanged(_) | CoreEvent::Connected | CoreEvent::PlaybackStopped));
             let check = structural || o.program_checked.is_none_or(|t| now.duration_since(t) >= PROGRAM_EVERY);
             if check {
                 o.program_checked = Some(now);
             }
-            (changed, check)
+            check
         };
-        if player_changed {
-            for plugin in self.running() {
-                plugin.set_player(state.clone());
-            }
-        }
         if check_program {
             let program = convert::program(core);
             let changed = {
@@ -647,37 +653,71 @@ impl Host {
             };
             if changed {
                 println!("plugins: program {:?}", program.as_ref().map(|p| p.name.as_str()));
-                for plugin in self.running() {
-                    plugin.set_program(program.clone());
-                }
                 self.enrich(program);
             }
         }
+        if let Some(live) = core.live() {
+            let copy = self.inner.lock().unwrap().observed.guide.is_none_or(|(g, at)| g != live.guide_generation && now.duration_since(at) >= GUIDE_EVERY);
+            if copy {
+                self.data.set_guide(Arc::new(live.guide.clone()));
+                self.inner.lock().unwrap().observed.guide = Some((live.guide_generation, now));
+            }
+        }
+        let (state, caption) = {
+            let mut inner = self.inner.lock().unwrap();
+            let program = inner.observed.program.clone();
+            let enrichment = inner.enrichment.as_ref().filter(|(p, _)| Some(p) == program.as_ref()).map(|(_, e)| e.clone());
+            let state = convert::state(core, program, enrichment);
+            let o = &mut inner.observed;
+            let state = convert::worth_emitting(&o.state, &state).then(|| {
+                o.state = state.clone();
+                state
+            });
+            let shown = core.frame_source().and_then(|tap| tap.caption());
+            let caption = (!same(&o.caption, &shown)).then(|| {
+                o.caption = shown.clone();
+                api::Caption { text: shown.map(|c| c.text()).unwrap_or_default(), broadcast_time_ms: core.broadcast_time_ms().map(|t| t as f64) }
+            });
+            (state, caption)
+        };
+        if let Some(state) = state {
+            for plugin in self.running() {
+                plugin.set_state(state.clone());
+            }
+        }
+        if let Some(caption) = caption {
+            self.emit(Event::Caption(caption));
+        }
         for event in events {
             match event {
-                CoreEvent::Opened { live: true } => {
-                    self.inner.lock().unwrap().observed.media = None;
-                    if let Some(live) = core.live() {
-                        self.emit(Event::Tune(convert::tune(&live.service)));
+                CoreEvent::Opened { live } => {
+                    let mode = if *live { api::PlaybackMode::Live } else { convert::state(core, None, None).mode };
+                    let source = core.media_source().unwrap_or_default();
+                    self.emit(Event::Opened(api::Opened { mode, source: source.clone() }));
+                    if *live {
+                        self.inner.lock().unwrap().observed.media = None;
+                        if let Some(live) = core.live() {
+                            self.emit(Event::Tuned(convert::service(&live.service)));
+                        }
+                    } else {
+                        let media = MediaInfo {
+                            source,
+                            title: core.capture_meta().program,
+                            duration_ms: core.playback().duration_ms().map(|d| d as f64),
+                            program: convert::program(core),
+                        };
+                        self.inner.lock().unwrap().observed.media = Some(media.clone());
+                        self.chapters(media);
                     }
                 }
-                CoreEvent::Opened { live: false } => {
-                    let media = MediaInfo {
-                        source: core.media_source().unwrap_or_default(),
-                        title: core.capture_meta().program,
-                        duration_ms: core.playback().duration_ms().map(|d| d as f64),
-                        program: convert::program(core),
-                    };
-                    self.inner.lock().unwrap().observed.media = Some(media.clone());
-                    self.chapters(media);
-                }
+                CoreEvent::PlaybackStopped => self.emit(Event::Stopped),
                 CoreEvent::RecordingStarted { path } => {
-                    self.emit(Event::Recording(api::Recording { state: api::RecordingState::Started, path: path.display().to_string(), duration_ms: None }));
+                    self.emit(Event::RecordingStarted(api::RecordingFile { path: path.display().to_string(), duration_ms: None }));
                 }
                 CoreEvent::RecordingFinished { path, duration_ms } => {
                     let path = path.display().to_string();
                     let duration = Some(*duration_ms as f64);
-                    self.emit(Event::Recording(api::Recording { state: api::RecordingState::Stopped, path: path.clone(), duration_ms: duration }));
+                    self.emit(Event::RecordingStopped(api::RecordingFile { path: path.clone(), duration_ms: duration }));
                     let (program, enrichment) = {
                         let inner = self.inner.lock().unwrap();
                         (inner.observed.program.clone(), inner.enrichment.clone().map(|(_, e)| e))
@@ -771,7 +811,8 @@ impl Host {
         let mut changed = false;
         let mut new_providers = (false, false);
         let mut notices = Vec::new();
-        {
+        let mut runs = Vec::new();
+        let mode = {
             let mut inner = self.inner.lock().unwrap();
             for entry in &mut inner.entries {
                 let Some(plugin) = entry.plugin.clone() else { continue };
@@ -781,11 +822,16 @@ impl Host {
                         Outgoing::Commands { plugin } => {
                             let p = entry.plugin.as_ref();
                             let commands: Vec<String> = p.map(|p| p.commands()).unwrap_or_default().into_iter().map(|c| c.id).collect();
-                            let actions: Vec<String> = p.map(|p| p.capture_actions()).unwrap_or_default().into_iter().map(|a| a.id).collect();
-                            println!("plugins: commands of {plugin}: {commands:?} capture actions: {actions:?}");
+                            let buttons: Vec<String> = p.map(|p| p.buttons()).unwrap_or_default().into_iter().map(|a| a.id).collect();
+                            println!("plugins: commands of {plugin}: {commands:?} buttons: {buttons:?}");
                             changed = true;
                         }
                         Outgoing::OpenWindow { plugin, id } => window::open(plugin, id),
+                        Outgoing::Run { plugin, action } => runs.push((plugin, action)),
+                        Outgoing::OpenUrl { plugin, url } => {
+                            println!("plugins: open url {plugin} {url}");
+                            open_url(&url);
+                        }
                         Outgoing::CloseWindow { plugin, id } => window::close(plugin, id),
                         Outgoing::Filters { plugin, filters } => {
                             println!("plugins: filters of {plugin}: {:?}", filters.iter().map(|f| f.name.as_str()).collect::<Vec<_>>());
@@ -813,6 +859,15 @@ impl Host {
             let regions: Vec<_> = inner.entries.iter().filter(|e| e.headless.is_some()).filter_map(|e| e.plugin.clone()).filter(|p| p.provides().region.is_some()).collect();
             self.has_regions.store(!regions.is_empty(), Ordering::Relaxed);
             *self.regions.lock().unwrap() = regions;
+            inner.observed.state.mode
+        };
+        for (plugin, action) in runs {
+            let what = format!("{action:?}");
+            let result = control::run(&self.core, &self.data, mode, action);
+            println!("plugins: run {plugin} {what} {result:?}");
+            if let Err(e) = result {
+                notices.push((plugin, e, api::NotifyLevel::Error));
+            }
         }
         for (plugin, text, level) in notices {
             println!("plugins: notify {plugin} {level:?}: {text}");
@@ -863,6 +918,14 @@ impl Host {
     }
 }
 
+/// Whether `a` and `b` are the same caption screen (or both none).
+fn same(a: &Option<Arc<marin_media::Screen>>, b: &Option<Arc<marin_media::Screen>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (a, b) => a.is_none() && b.is_none(),
+    }
+}
+
 /// Whether version `latest` comes after `installed`.
 fn newer(installed: &str, latest: &str) -> bool {
     match (semver::Version::parse(installed), semver::Version::parse(latest)) {
@@ -892,7 +955,7 @@ fn item(e: &Entry, inner: &Inner) -> Item {
         settings: m.settings.clone(),
         values: e.plugin.as_ref().map(|p| p.settings()).unwrap_or_default(),
         commands: e.plugin.as_ref().map(|p| p.commands()).unwrap_or_default(),
-        capture_actions: e.plugin.as_ref().map(|p| p.capture_actions()).unwrap_or_default(),
+        buttons: e.plugin.as_ref().map(|p| p.buttons()).unwrap_or_default(),
         filters: e.filters.iter().map(|f| f.name.clone()).collect(),
         filter_errors: e.filter_errors.clone(),
     }
@@ -912,6 +975,17 @@ fn placeholder(id: &str) -> marin_plugins::Manifest {
         windows: Vec::new(),
         capabilities: Default::default(),
         settings: Vec::new(),
+    }
+}
+
+/// Opens an `http(s)` URL (checked by `Marin.openUrl`) in the default browser.
+fn open_url(url: &str) {
+    #[cfg(target_os = "macos")]
+    let result = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(windows)]
+    let result = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
+    if let Err(e) = result {
+        println!("plugins: open {url}: {e}");
     }
 }
 

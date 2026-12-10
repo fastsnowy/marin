@@ -42,7 +42,7 @@ fn main() {
     use std::time::{Duration, Instant};
 
     use marin_media::{Player, Selection, Startup, VideoFrame};
-    use marin_plugins::{Outgoing, Plugin, PlayerState, Surface};
+    use marin_plugins::{Outgoing, Plugin, State, Surface};
     use nsh_core::prelude::*;
     use nsh_platform_macos::objc2::rc::Retained;
     use nsh_platform_macos::objc2::{MainThreadMarker, MainThreadOnly};
@@ -127,11 +127,11 @@ fn main() {
     std::thread::spawn(move || {
         let started = Instant::now();
         loop {
-            feed.set_player(PlayerState {
-                service: "TEST MX1".into(),
+            feed.set_state(State {
+                service: Some(marin_plugins::api::Service { name: "TEST MX1".into(), ..Default::default() }),
                 title: "テスト番組 #1「はじまり」".into(),
-                position_ms: started.elapsed().as_millis() as f64,
-                ..PlayerState::default()
+                position_ms: Some(started.elapsed().as_millis() as f64),
+                ..State::default()
             });
             for out in feed.take_outgoing() {
                 if let Outgoing::Notify { plugin, text, level } = out {

@@ -170,6 +170,11 @@ pub fn Player() -> impl IntoElement {
     on_host_event("core", move |_| ui.snap.set(core().snapshot()));
     #[cfg(feature = "js")]
     on_host_event("plugins", move |_| ui.plugins.set(crate::plugins::drawer::listing()));
+    on_host_event("run", move |e| {
+        if let Ok(key) = serde_json::from_value::<Key>(e.clone()) {
+            ui.run(key);
+        }
+    });
     set_interval(Duration::from_millis(16), move || ui.tick());
 
     let hide_ms = ui.read(|s| s.prefs.hide_ms);

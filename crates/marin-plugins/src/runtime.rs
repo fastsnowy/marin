@@ -12,8 +12,8 @@ use nsh_core::element::EngineContext;
 use nsh_engine::{AppError, Bundle, Engine, EngineConfig, HostChannel, Limits, MountSink};
 use serde_json::Map;
 
-use crate::api::{CaptureActionSpec, CaptureImage, Chapter, CommandSpec, Enrichment, Event, MediaInfo, PlayerState, Program, SettingValues, SinkFile};
-use crate::bridge::{Bridge, Outgoing, Provides, Shared, ToPlugin};
+use crate::api::{ButtonSpec, CaptureImage, Chapter, CommandSpec, Enrichment, Event, MediaInfo, Program, SettingValues, SinkFile, State};
+use crate::bridge::{Bridge, HostData, Outgoing, Provides, Shared, ToPlugin};
 use crate::filter::{YuvFrame, clip, crop, paste};
 use crate::host_module::{Bound, offer, withdraw};
 use crate::manifest::{Manifest, Surface};
@@ -158,16 +158,15 @@ impl Plugin {
         })
     }
 
-    /// Updates what `Marin.player()` returns and emits `player`.
-    pub fn set_player(&self, state: PlayerState) {
-        *self.shared.player.lock().unwrap() = state.clone();
-        self.emit(Event::Player(state));
+    /// Updates what `Marin.state()` returns and emits `state`.
+    pub fn set_state(&self, state: State) {
+        *self.shared.state.lock().unwrap() = state.clone();
+        self.emit(Event::State(Box::new(state)));
     }
 
-    /// Updates what `Marin.program()` returns and emits `program`.
-    pub fn set_program(&self, program: Option<Program>) {
-        *self.shared.program.lock().unwrap() = program.clone();
-        self.emit(Event::Program(program));
+    /// What `Marin.services()`, `programs()`, `commands()` and `appSettings()` answer from.
+    pub fn set_host_data(&self, data: Arc<dyn HostData>) {
+        *self.shared.data.lock().unwrap() = Some(data);
     }
 
     /// Queues `event` for every engine listening to it. Never blocks: a full inbox drops it
@@ -221,22 +220,23 @@ impl Plugin {
         if bridge.inbox.push(ToPlugin::Command { id: id.to_owned() }) { Ok(()) } else { Err("the plugin is busy".into()) }
     }
 
-    /// The buttons the plugin's engines added to the capture window.
-    pub fn capture_actions(&self) -> Vec<CaptureActionSpec> {
-        self.bridges.lock().unwrap().iter().flat_map(|b| b.capture_actions.lock().unwrap().clone()).collect()
+    /// The buttons the plugin's engines added to marin's windows.
+    pub fn buttons(&self) -> Vec<ButtonSpec> {
+        self.bridges.lock().unwrap().iter().flat_map(|b| b.buttons.lock().unwrap().clone()).collect()
     }
 
-    /// Runs capture action `id` on `image` and waits until it settles. Blocks up to `timeout`.
-    pub fn run_capture_action(&self, id: &str, image: CaptureImage, timeout: Duration) -> Result<(), String> {
+    /// Runs button `id`'s handler (with the selected frame, for a capture button) and waits until
+    /// it settles. Blocks up to `timeout`.
+    pub fn press_button(&self, id: &str, image: Option<CaptureImage>, timeout: Duration) -> Result<(), String> {
         let bridge = self
             .bridges
             .lock()
             .unwrap()
             .iter()
-            .find(|b| b.capture_actions.lock().unwrap().iter().any(|a| a.id == id))
+            .find(|b| b.buttons.lock().unwrap().iter().any(|a| a.id == id))
             .cloned()
-            .ok_or_else(|| format!("{} has no capture action {id}", self.manifest.id))?;
-        self.call(&bridge, |reply| ToPlugin::CaptureAction { id: id.to_owned(), image, reply }, timeout)
+            .ok_or_else(|| format!("{} has no button {id}", self.manifest.id))?;
+        self.call(&bridge, |reply| ToPlugin::Button { id: id.to_owned(), image, reply }, timeout)
     }
 
     /// The extension points the plugin's engines provide.
@@ -356,7 +356,7 @@ impl Drop for Registration {
         if let Some(bridges) = self.bridges.upgrade() {
             bridges.lock().unwrap().retain(|b| !Arc::ptr_eq(b, &self.bridge));
         }
-        if !self.bridge.commands.lock().unwrap().is_empty() || !self.bridge.capture_actions.lock().unwrap().is_empty() {
+        if !self.bridge.commands.lock().unwrap().is_empty() || !self.bridge.buttons.lock().unwrap().is_empty() {
             self.bridge.send_out(|plugin| Outgoing::Commands { plugin });
         }
     }

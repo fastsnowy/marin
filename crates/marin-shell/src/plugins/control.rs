@@ -1,0 +1,187 @@
+//! What plugins read of marin beyond its state (the guide, the commands, the settings) and what
+//! they ask it to do (`Marin.run`): each action goes where the user's own would, the core thread
+//! for playback and the window of a built-in command for the rest.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use marin_guide::Guide;
+use marin_player_core::keymap::{self, COMMANDS, Command as Key};
+use marin_player_core::player::Command;
+use marin_player_core::state::Settings;
+use marin_player_core::timeshift::Goal;
+use marin_plugins::HostData;
+use marin_plugins::api::{Action, CommandInfo, PlaybackMode, Program, Service};
+
+use super::{convert, host};
+use crate::core::{CoreHandle, Msg};
+use crate::present::Pick;
+use crate::settings::model::Category;
+
+/// The answers to plugins' queries: a copy of the guide the core thread refreshes, and the core's
+/// settings and the plugin listing, read when asked.
+pub struct Data {
+    core: CoreHandle,
+    guide: Mutex<Option<Arc<Guide>>>,
+}
+
+impl Data {
+    pub fn new(core: CoreHandle) -> Arc<Data> {
+        Arc::new(Data { core, guide: Mutex::default() })
+    }
+
+    pub fn set_guide(&self, guide: Arc<Guide>) {
+        *self.guide.lock().unwrap() = Some(guide);
+    }
+
+    fn guide(&self) -> Option<Arc<Guide>> {
+        self.guide.lock().unwrap().clone()
+    }
+
+    fn find(&self, network_id: u32, service_id: u32) -> Option<marin_source::Service> {
+        let guide = self.guide()?;
+        guide.services().iter().find(|s| u32::from(s.network_id.0) == network_id && u32::from(s.service_id.0) == service_id).cloned()
+    }
+}
+
+impl HostData for Data {
+    fn services(&self) -> Vec<Service> {
+        self.guide().map(|g| g.services().iter().map(convert::service).collect()).unwrap_or_default()
+    }
+
+    fn programs(&self, network_id: u32, service_id: u32) -> Vec<Program> {
+        let (Some(guide), Some(service)) = (self.guide(), self.find(network_id, service_id)) else { return Vec::new() };
+        guide.programs(service.id).iter().map(|p| convert::guide_program(&service, p)).collect()
+    }
+
+    fn commands(&self) -> Vec<CommandInfo> {
+        let settings = &self.core.settings().settings;
+        let builtin = COMMANDS.iter().map(|spec| CommandInfo {
+            id: command_id(spec.command),
+            label: spec.label.to_owned(),
+            group: Some(spec.group.to_owned()),
+            plugin: None,
+            shortcuts: keymap::effective_keys(settings, spec.command),
+        });
+        let plugins = host().map(|h| h.listing().bindings()).unwrap_or_default().into_iter().map(|b| CommandInfo {
+            shortcuts: keymap::effective_plugin_command_keys(settings, &b),
+            id: b.command,
+            label: b.label,
+            group: None,
+            plugin: Some(b.plugin),
+        });
+        builtin.chain(plugins).collect()
+    }
+
+    fn app_settings(&self) -> serde_json::Value {
+        serde_json::to_value(&self.core.settings().settings).unwrap_or_default()
+    }
+}
+
+fn command_id(command: Key) -> String {
+    serde_json::to_value(command).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()
+}
+
+/// Does `action` for plugin `plugin`, as the user would in marin's windows.
+pub fn run(core: &CoreHandle, data: &Data, mode: PlaybackMode, action: Action) -> Result<(), String> {
+    match action {
+        Action::Command { command } => {
+            let key: Key = serde_json::from_value(serde_json::Value::String(command.clone())).map_err(|_| format!("no built-in command `{command}`"))?;
+            run_key(key);
+        }
+        Action::SetPaused { paused } => core.command(Command::SetPaused(paused)),
+        Action::SeekTo { position_ms } if mode == PlaybackMode::Live => core.command(Command::SeekTimeshift(Goal::At((position_ms * 90.0) as i64))),
+        Action::SeekTo { position_ms } => core.command(Command::SeekTo(position_ms.max(0.0) as u64)),
+        Action::SeekBy { ms } => core.command(Command::SeekRelativeMs(ms as i64)),
+        Action::GoLive => core.command(Command::SeekTimeshift(Goal::Live)),
+        Action::Tune { network_id, service_id } => {
+            let service = data.find(network_id, service_id).ok_or_else(|| format!("no service {network_id}/{service_id}"))?;
+            core.send(Msg::SelectService(service.id));
+        }
+        Action::OpenFile { path } => core.command(Command::OpenFile(PathBuf::from(path))),
+        Action::SelectTracks { audio_pid, dual_mono, caption_pid, caption_language } => {
+            if let Some(pid) = audio_pid {
+                core.send(Msg::Pick(Pick::Audio(marin_ts::Pid::new(pid as u16))));
+            }
+            if let Some(mode) = dual_mono {
+                core.send(Msg::Pick(Pick::DualMono(match mode {
+                    marin_plugins::api::DualMono::Main => marin_media::DualMono::Main,
+                    marin_plugins::api::DualMono::Sub => marin_media::DualMono::Sub,
+                    marin_plugins::api::DualMono::Both => marin_media::DualMono::Both,
+                })));
+            }
+            if let Some(tag) = caption_language {
+                core.send(Msg::Pick(Pick::CaptionLanguage(tag as u8)));
+            }
+            match caption_pid {
+                Some(Some(pid)) => {
+                    core.send(Msg::Pick(Pick::Caption(marin_ts::Pid::new(pid as u16))));
+                    core.edit(true, |s| s.captions = true);
+                }
+                Some(None) => core.edit(true, |s| s.captions = false),
+                None => {}
+            }
+        }
+        Action::SetAppSetting { key, value } => {
+            let current = core.settings().settings.clone();
+            with_setting(&current, &key, value.clone())?;
+            core.edit(true, move |s| {
+                if let Ok(next) = with_setting(s, &key, value) {
+                    *s = next;
+                }
+            });
+        }
+        Action::OpenSettings { page } => {
+            let page = page.as_deref().map_or(Some(Category::Appearance), Category::parse).ok_or("no such settings page")?;
+            crate::settings::open(core.clone(), page);
+        }
+    }
+    Ok(())
+}
+
+/// `settings` with `key` set to `value`, when `key` is one of its fields and `value` fits it.
+fn with_setting(settings: &Settings, key: &str, value: serde_json::Value) -> Result<Settings, String> {
+    let mut json = serde_json::to_value(settings).map_err(|e| e.to_string())?;
+    let field = json.get_mut(key).ok_or_else(|| format!("no setting `{key}`"))?;
+    *field = value;
+    let next: Settings = serde_json::from_value(json).map_err(|e| format!("setting `{key}`: {e}"))?;
+    Ok(next)
+}
+
+/// Runs built-in command `key` in the window whose context it belongs to.
+fn run_key(key: Key) {
+    let context = keymap::spec(key).context;
+    let kind = if context.starts_with("Capture") {
+        crate::capture::KIND
+    } else if context.starts_with("Guide") {
+        crate::guide::KIND
+    } else {
+        crate::player::KIND
+    };
+    let name = command_id(key);
+    crate::windows::on_main(move || {
+        if let Some(view) = crate::windows::view_of(kind) {
+            let _ = view.host().send("run", serde_json::Value::String(name));
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_builtin_command_is_offered_to_plugins_by_its_keymap_id() {
+        let ids: Vec<String> = COMMANDS.iter().map(|s| command_id(s.command)).collect();
+        assert_eq!(ids, marin_plugins::api::BUILTIN_COMMANDS);
+    }
+
+    #[test]
+    fn an_app_setting_changes_only_when_its_key_and_value_fit() {
+        let settings = Settings::default();
+        let next = with_setting(&settings, "copy_on_save", serde_json::json!(!settings.copy_on_save)).unwrap();
+        assert_eq!(next.copy_on_save, !settings.copy_on_save);
+        assert!(with_setting(&settings, "no_such_key", serde_json::json!(1)).unwrap_err().contains("no setting"));
+        assert!(with_setting(&settings, "copy_on_save", serde_json::json!("yes")).is_err());
+    }
+}

@@ -8,7 +8,7 @@ description: >-
 
 # Marin TSX Plugin Workflow
 
-Read `docs/plugins.md` for the current `@marin/host` API v1 specification, manifest rules, settings schema, event coalescing, frame filters, and limits. See `sdk/README.md` for standalone package usage.
+Read `docs/plugins.md` for the current `@marin/host` API v2 specification (state, actions, events, data, buttons, windows, IPC), manifest rules, settings schema, event coalescing, frame filters, and limits. See `sdk/README.md` for standalone package usage.
 
 ## Key Contracts
 

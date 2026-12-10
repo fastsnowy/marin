@@ -217,7 +217,7 @@ mod tests {
         dir
     }
 
-    const MANIFEST: &str = r#"{ "id": "dev.example.hi", "name": "Hi", "version": "1.0.0", "api": 1, "main": "main.ts",
+    const MANIFEST: &str = r#"{ "id": "dev.example.hi", "name": "Hi", "version": "1.0.0", "api": 2, "main": "main.ts",
         "capabilities": { "network": { "hosts": ["api.example.com"] } } }"#;
 
     fn built(dir: &Path, main: &str) -> PathBuf {

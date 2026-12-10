@@ -3,8 +3,8 @@
 
 use std::time::Duration;
 
-use marin_plugins::api::{Program, Tune};
-use marin_plugins::{Event, PlayerState, Plugin};
+use marin_plugins::api::{Program, Service};
+use marin_plugins::{Event, Plugin, State};
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -13,8 +13,9 @@ fn main() {
     let _engine = plugin.start_headless().expect("engine");
     std::thread::sleep(Duration::from_millis(300));
 
-    plugin.set_player(PlayerState { service: "TOKYO MX1".into(), title: "テスト番組".into(), ..Default::default() });
-    plugin.emit(Event::Tune(Tune { service: "TOKYO MX1".into(), ..Default::default() }));
+    let service = Service { name: "TOKYO MX1".into(), ..Default::default() };
+    plugin.set_state(State { service: Some(service.clone()), title: "テスト番組".into(), ..Default::default() });
+    plugin.emit(Event::Tuned(service));
     for command in plugin.commands() {
         println!("command: {command:?}");
         let _ = plugin.run_command(&command.id);

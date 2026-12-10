@@ -8,13 +8,15 @@ pub mod build;
 pub mod dev;
 pub mod filter;
 mod host_module;
+#[cfg(feature = "runtime")]
+mod ipc;
 pub mod manifest;
 #[cfg(feature = "runtime")]
 mod runtime;
 pub mod settings;
 
-pub use api::{Event, PlayerState};
-pub use bridge::{Outgoing, Provides};
+pub use api::{Event, State};
+pub use bridge::{HostData, Outgoing, Provides};
 pub use host_module::{MAX_NOTIFY_CHARS, MAX_REGION_PIXELS, Marin};
 pub use manifest::{API_VERSION, Manifest, Surface};
 #[cfg(feature = "runtime")]

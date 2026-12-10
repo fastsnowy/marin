@@ -2,11 +2,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use marin_plugins::api::{
-    CaptureImage, Chapter, ChapterKind, CommandSpec, Enrichment, MediaInfo, NotifyLevel, Program, Recording, RecordingState, Region,
-    SinkFile, SinkKind, Tune,
+    ButtonSpec, CaptureImage, Chapter, ChapterKind, CommandInfo, CommandSpec, Enrichment, MediaInfo, NotifyLevel, Place, Program,
+    RecordingFile, Region, Service, SinkFile, SinkKind,
 };
 use marin_plugins::filter::{FilterChain, NativeFilters, StubFilters, YuvFrame};
-use marin_plugins::{Event, Outgoing, PlayerState, Plugin, Surface};
+use marin_plugins::{Event, HostData, Outgoing, Plugin, State, Surface};
 use nsh_engine::{Engine, EngineConfig, Limits};
 use serde_json::json;
 
@@ -87,9 +87,9 @@ fn typed_events_reach_their_listeners() {
     let plugin = Plugin::open(&hello("hello-events")).unwrap();
     let _engine = plugin.start_headless().unwrap();
     started(&plugin, "hello.greet");
-    plugin.emit(Event::Tune(Tune { service: "TOKYO MX1".into(), ..Default::default() }));
+    plugin.emit(Event::Tuned(Service { name: "TOKYO MX1".into(), ..Default::default() }));
     assert_eq!(wait_notice(&plugin), "hello: TOKYO MX1 を選局しました");
-    plugin.emit(Event::Recording(Recording { state: RecordingState::Stopped, path: "/rec/a.ts".into(), duration_ms: Some(1.0) }));
+    plugin.emit(Event::RecordingStopped(RecordingFile { path: "/rec/a.ts".into(), duration_ms: Some(1.0) }));
     assert_eq!(wait_notice(&plugin), "録画を保存しました: /rec/a.ts");
 }
 
@@ -163,12 +163,15 @@ fn the_sink_gets_a_capture_with_its_bytes_and_a_recording_by_path() {
 }
 
 #[test]
-fn a_capture_action_adds_a_button_and_gets_the_rendered_image() {
-    let plugin = Plugin::open(&hello("hello-capture-action")).unwrap();
+fn buttons_show_where_they_ask_and_a_capture_button_gets_the_rendered_image() {
+    let plugin = Plugin::open(&hello("hello-buttons")).unwrap();
     let engine = plugin.start_headless().unwrap();
     started(&plugin, "hello.greet");
-    let actions = plugin.capture_actions();
-    assert_eq!(actions.iter().map(|a| (a.id.as_str(), a.label.as_str())).collect::<Vec<_>>(), [("hello.inspect", "サイズを表示"), ("hello.tone", "色調補正")]);
+    let button = |id: &str, label: &str, place| ButtonSpec { id: id.into(), label: label.into(), place };
+    assert_eq!(
+        plugin.buttons(),
+        [button("hello.inspect", "サイズを表示", Place::Capture), button("hello.tone", "色調補正", Place::Capture), button("hello.live", "ライブへ", Place::Player)]
+    );
     let image = CaptureImage {
         data: vec![0; 2048],
         mime: "image/png".into(),
@@ -177,11 +180,11 @@ fn a_capture_action_adds_a_button_and_gets_the_rendered_image() {
         height: 1080,
         ..Default::default()
     };
-    plugin.run_capture_action("hello.inspect", image.clone(), Duration::from_secs(5)).unwrap();
+    plugin.press_button("hello.inspect", Some(image.clone()), Duration::from_secs(5)).unwrap();
     assert_eq!(wait_notice(&plugin), "a.png: 1920x1080 image/png (2048 bytes)");
-    assert!(plugin.run_capture_action("nope", image, Duration::from_secs(5)).is_err());
+    assert!(plugin.press_button("nope", Some(image), Duration::from_secs(5)).is_err());
     drop(engine);
-    assert!(plugin.capture_actions().is_empty(), "the button goes with its engine");
+    assert!(plugin.buttons().is_empty(), "the buttons go with their engine");
 }
 
 #[test]
@@ -189,8 +192,7 @@ fn a_plugin_opens_and_closes_only_the_windows_it_declares() {
     let plugin = Plugin::open(&hello("hello-window")).unwrap();
     let _engine = plugin.start_headless().unwrap();
     started(&plugin, "hello.greet");
-    let image = CaptureImage { data: vec![0; 4], mime: "image/png".into(), ..Default::default() };
-    plugin.run_capture_action("hello.tone", image, Duration::from_secs(5)).unwrap();
+    plugin.press_button("hello.tone", None, Duration::from_secs(5)).unwrap();
     let opened: Vec<_> = wait_outgoing(&plugin, 1).into_iter().filter(|o| matches!(o, Outgoing::OpenWindow { .. })).collect();
     assert_eq!(opened, [Outgoing::OpenWindow { plugin: "dev.marin.hello".into(), id: "tone".into() }]);
 
@@ -199,12 +201,43 @@ fn a_plugin_opens_and_closes_only_the_windows_it_declares() {
     assert_eq!(view.host.params()["kind"], "window");
 }
 
+struct Data;
+
+impl HostData for Data {
+    fn services(&self) -> Vec<Service> {
+        vec![Service { name: "TOKYO MX1".into(), network_id: 32391, service_id: 23608, channel_type: Some("GR".into()) }]
+    }
+    fn programs(&self, network_id: u32, service_id: u32) -> Vec<Program> {
+        vec![Program { name: format!("{network_id}/{service_id}"), ..Default::default() }]
+    }
+    fn commands(&self) -> Vec<CommandInfo> {
+        vec![CommandInfo { id: "toggle-pause".into(), label: "再生 / 一時停止".into(), ..Default::default() }]
+    }
+    fn app_settings(&self) -> serde_json::Value {
+        json!({ "format": "png" })
+    }
+}
+
+#[test]
+fn a_plugin_reads_the_state_and_the_host_data_and_runs_actions() {
+    let plugin = Plugin::open(&fixture("control")).unwrap();
+    plugin.set_host_data(std::sync::Arc::new(Data));
+    plugin.set_state(State { title: "テスト番組".into(), paused: true, ..Default::default() });
+    let _engine = plugin.start_headless().unwrap();
+    let out = wait_outgoing(&plugin, 4);
+    let runs: Vec<_> = out.iter().filter_map(|o| if let Outgoing::Run { action, .. } = o { Some(serde_json::to_value(action).unwrap()) } else { None }).collect();
+    assert_eq!(runs, [json!({ "type": "command", "command": "toggle-pause" }), json!({ "type": "seekBy", "ms": -10000.0 })]);
+    assert!(out.contains(&Outgoing::OpenUrl { plugin: "dev.test.control".into(), url: "https://example.com/".into() }));
+    let report = notices(out).pop().expect("a report");
+    assert_eq!(report, r#"{"title":"テスト番組","paused":true,"services":["TOKYO MX1"],"programs":"32391/23608","commands":["toggle-pause"],"format":"png","bad":["no built-in command `jump`","only http and https URLs open"]}"#);
+}
+
 #[test]
 fn notifications_carry_their_level_and_are_cut_to_length() {
     let plugin = Plugin::open(&fixture("sandboxed")).unwrap();
     let _engine = plugin.start_headless().unwrap();
     std::thread::sleep(Duration::from_millis(200));
-    plugin.emit(Event::Tune(Tune { service: "long".into(), ..Default::default() }));
+    plugin.emit(Event::Tuned(Service { name: "long".into(), ..Default::default() }));
     let out = wait_outgoing(&plugin, 1);
     let [Outgoing::Notify { text, level, .. }] = out.as_slice() else { panic!("{out:?}") };
     assert_eq!((text.chars().count(), *level), (marin_plugins::MAX_NOTIFY_CHARS, NotifyLevel::Warn));
@@ -288,8 +321,8 @@ fn a_call_past_its_budget_is_cut_off_and_the_plugin_goes_on() {
     plugin.limits = Limits { call_budget: Duration::from_millis(100), ..plugin.limits };
     let _engine = plugin.start_headless().unwrap();
     std::thread::sleep(Duration::from_millis(200));
-    plugin.emit(Event::Tune(Tune { service: "spin".into(), ..Default::default() }));
-    plugin.emit(Event::Tune(Tune { service: "ping".into(), ..Default::default() }));
+    plugin.emit(Event::Tuned(Service { name: "spin".into(), ..Default::default() }));
+    plugin.emit(Event::Tuned(Service { name: "ping".into(), ..Default::default() }));
     assert_eq!(wait_notice(&plugin), "pong ping");
     assert!(plugin.errors().iter().any(|e| e.contains("budget")), "{:?}", plugin.errors());
 }
@@ -299,13 +332,13 @@ fn a_runaway_plugin_never_stalls_the_caller() {
     let plugin = Plugin::open(&fixture("sandboxed")).unwrap();
     let _engine = plugin.start_headless().unwrap();
     std::thread::sleep(Duration::from_millis(200));
-    plugin.emit(Event::Tune(Tune { service: "spin".into(), ..Default::default() }));
+    plugin.emit(Event::Tuned(Service { name: "spin".into(), ..Default::default() }));
     std::thread::sleep(Duration::from_millis(50));
 
     let started = Instant::now();
     for i in 0..10_000 {
-        plugin.set_player(PlayerState { position_ms: i as f64, ..Default::default() });
-        plugin.emit(Event::Tune(Tune { service: format!("t{i}"), ..Default::default() }));
+        plugin.set_state(State { position_ms: Some(i as f64), ..Default::default() });
+        plugin.emit(Event::Tuned(Service { name: format!("t{i}"), ..Default::default() }));
     }
     let emitting = started.elapsed();
     assert!(emitting < Duration::from_millis(200), "emitting took {emitting:?}");
@@ -334,10 +367,10 @@ fn a_slow_listener_gets_the_newest_state_and_discrete_events_in_order_up_to_the_
 
     let started = Instant::now();
     for i in 0..300 {
-        plugin.set_player(PlayerState { position_ms: i as f64, ..Default::default() });
-        plugin.emit(Event::Recording(Recording { state: RecordingState::Started, path: String::new(), duration_ms: Some(i as f64) }));
+        plugin.set_state(State { position_ms: Some(i as f64), ..Default::default() });
+        plugin.emit(Event::RecordingStopped(RecordingFile { path: String::new(), duration_ms: Some(i as f64) }));
     }
-    plugin.set_player(PlayerState { position_ms: 9999.0, ..Default::default() });
+    plugin.set_state(State { position_ms: Some(9999.0), ..Default::default() });
     assert!(started.elapsed() < Duration::from_millis(50), "emitting took {:?}", started.elapsed());
     std::thread::sleep(Duration::from_millis(300));
     plugin.run_command("report").unwrap();

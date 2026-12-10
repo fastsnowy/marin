@@ -2,7 +2,7 @@
   "id": "dev.marin.test-views",
   "name": "views",
   "version": "0.1.0",
-  "api": 1,
+  "api": 2,
   "panels": [{ "id": "side", "title": "Side", "entry": "Panel.tsx" }],
   "capabilities": {}
 }

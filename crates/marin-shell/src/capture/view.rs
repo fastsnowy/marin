@@ -58,9 +58,9 @@ struct Cap {
     wheel: Stored<f32>,
     /// When a plugin last changed the filters, until the session is decoded through them again.
     filters_changed: Stored<Option<Instant>>,
-    /// The enabled plugins' capture actions: plugin id and action.
+    /// The enabled plugins' capture buttons: plugin id and button.
     #[cfg(feature = "js")]
-    actions: Signal<Rc<Vec<(String, marin_plugins::api::CaptureActionSpec)>>>,
+    buttons: Signal<Rc<Vec<(String, marin_plugins::api::ButtonSpec)>>>,
 }
 
 impl Cap {
@@ -150,18 +150,18 @@ impl Cap {
         });
     }
 
-    /// Hands the selected frame to capture action `action` of plugin `plugin`.
+    /// Hands the selected frame to capture button `button` of plugin `plugin`.
     #[cfg(feature = "js")]
-    fn run_action(self, plugin: String, action: marin_plugins::api::CaptureActionSpec) {
-        let doing = format!("{}...", action.label);
+    fn press(self, plugin: String, button: marin_plugins::api::ButtonSpec) {
+        let doing = format!("{}...", button.label);
         self.run_with(&doing, move |job| {
             let Some(host) = crate::plugins::host() else { return "プラグインが動いていません".into() };
             let (program, enrichment) = host.now_playing();
-            match job.image(program, enrichment).and_then(|image| host.run_capture_action(&plugin, &action.id, image)) {
-                Ok(()) => format!("{}: 完了", action.label),
+            match job.image(program, enrichment).and_then(|image| host.press_button(&plugin, &button.id, Some(image))) {
+                Ok(()) => format!("{}: 完了", button.label),
                 Err(e) => {
-                    eprintln!("marin: capture action {plugin}/{}: {e}", action.id);
-                    format!("{}: 失敗: {e}", action.label)
+                    eprintln!("marin: capture button {plugin}/{}: {e}", button.id);
+                    format!("{}: 失敗: {e}", button.label)
                 }
             }
         });
@@ -307,7 +307,7 @@ pub fn Capture() -> impl IntoElement {
         wheel: stored(0.),
         filters_changed: stored(None),
         #[cfg(feature = "js")]
-        actions: signal(Rc::new(capture_actions())),
+        buttons: signal(Rc::new(capture_buttons())),
     };
     cap.take_scene();
     on_host_event("scene", move |_| cap.take_scene());
@@ -346,9 +346,14 @@ pub fn Capture() -> impl IntoElement {
     });
     #[cfg(feature = "js")]
     on_host_event("plugins", move |_| {
-        let next = capture_actions();
-        if *cap.actions.get_untracked() != next {
-            cap.actions.set(Rc::new(next));
+        let next = capture_buttons();
+        if *cap.buttons.get_untracked() != next {
+            cap.buttons.set(Rc::new(next));
+        }
+    });
+    on_host_event("run", move |e| {
+        if let Ok(key) = serde_json::from_value::<Key>(e.clone()) {
+            cap.run_key(key);
         }
     });
 
@@ -674,35 +679,35 @@ fn bottom_bar(cap: Cap, caption_mode: Memo<CaptureCaptionMode>) -> View {
             .items_center()
             .gap(px(8.))
             .child(show_modes.then(|| caption_toggle(mode)))
-            .child(action_buttons(cap, busy))
+            .child(plugin_buttons(cap, busy))
             .child(button("コピーのみ", Some(Icon::Copy), false, move || cap.run(Job::copy, "コピー中...")).opacity(if busy { 0.5 } else { 1.0 }))
             .child(button(save_label, Some(Icon::Save), true, move || cap.run(Job::save, "保存中...")).opacity(if busy { 0.5 } else { 1.0 }))
     });
     view().flex_row().items_center().justify_between().gap(px(12.)).child(pills).child(actions)
 }
 
-/// The enabled plugins' capture actions.
+/// The enabled plugins' capture buttons.
 #[cfg(feature = "js")]
-fn capture_actions() -> Vec<(String, marin_plugins::api::CaptureActionSpec)> {
-    crate::plugins::host().map(|h| h.listing().capture_actions()).unwrap_or_default()
+fn capture_buttons() -> Vec<(String, marin_plugins::api::ButtonSpec)> {
+    crate::plugins::host().map(|h| h.listing().buttons(marin_plugins::api::Place::Capture)).unwrap_or_default()
 }
 
-/// A button per enabled plugin's capture action.
+/// The enabled plugins' capture buttons.
 #[cfg(feature = "js")]
-fn action_buttons(cap: Cap, busy: bool) -> Vec<View> {
-    cap.actions
+fn plugin_buttons(cap: Cap, busy: bool) -> Vec<View> {
+    cap.buttons
         .get()
         .iter()
         .cloned()
-        .map(|(plugin, action)| {
-            let label = action.label.clone();
-            button(&label, None, false, move || cap.run_action(plugin.clone(), action.clone())).opacity(if busy { 0.5 } else { 1.0 })
+        .map(|(plugin, spec)| {
+            let label = spec.label.clone();
+            button(&label, None, false, move || cap.press(plugin.clone(), spec.clone())).opacity(if busy { 0.5 } else { 1.0 })
         })
         .collect()
 }
 
 #[cfg(not(feature = "js"))]
-fn action_buttons(_cap: Cap, _busy: bool) -> Vec<View> {
+fn plugin_buttons(_cap: Cap, _busy: bool) -> Vec<View> {
     Vec::new()
 }
 
