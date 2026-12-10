@@ -1,6 +1,6 @@
 {
   "name": "@fastsnowy/marin-plugin-darwin-arm64",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "macOS arm64 binary for the marin-plugin CLI.",
   "license": "MIT",
   "os": [
