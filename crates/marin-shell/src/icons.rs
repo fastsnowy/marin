@@ -55,7 +55,6 @@ icons! {
     ChevronRight => "chevron-right",
 }
 
-/// `icon` at `size` points in `color`.
 pub fn icon(icon: Icon, size: f32, color: u32) -> impl IntoElement {
     svg(ImageSrc::svg_markup(icon.markup())).w(px(size)).h(px(size)).flex_none().text_color(crate::theme::c(color))
 }

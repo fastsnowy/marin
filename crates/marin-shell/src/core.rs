@@ -18,7 +18,6 @@ use marin_source::ServiceItemId;
 
 use crate::present::{self, LogoUris, Pick, Snapshot};
 
-/// What the video component draws, made on the video thread by [`present`].
 pub type YuvFrame = crate::video::Frame;
 
 #[cfg(target_os = "macos")]
@@ -31,22 +30,18 @@ use crate::video::present;
 
 const TICK: Duration = Duration::from_micros(16_667);
 
-/// What the core thread is asked to do.
 pub enum Msg {
     Command(Command),
-    /// The video thread drew a frame from the current source; `upload` is what drawing it took.
+    /// `upload` is the time the video thread spent drawing the frame.
     Presented { due: Due<()>, upload: Duration },
     Pick(Pick),
     SelectService(ServiceItemId),
-    /// Shows another band in the channel drawer.
     Band(Band),
     SeekChapter(usize),
-    /// Changes the settings; `save` writes them to disk too.
     Settings { edit: Box<dyn FnOnce(&mut Settings) + Send>, save: bool },
     SaveSettings,
 }
 
-/// What the video thread reads: the frame source and how captions show.
 #[derive(Default)]
 pub struct Feed {
     source: Mutex<Option<FrameTap<YuvFrame>>>,
@@ -248,13 +243,11 @@ impl crate::video::VideoFeed for CoreHandle {
     }
 }
 
-/// What the player opens on.
 pub enum Origin {
     File(PathBuf),
     Mirakurun(Box<Live>),
 }
 
-/// Starts the core thread on `origin`.
 pub fn spawn(origin: Origin, settings: Settings, launched: Instant) -> CoreHandle {
     let (tx, rx) = mpsc::channel();
     let feed = Arc::new(Feed::default());

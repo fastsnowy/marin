@@ -30,7 +30,6 @@ pub fn dir() -> Option<PathBuf> {
     }
 }
 
-/// The capture file format, as stored.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Format {
@@ -94,7 +93,6 @@ impl SinkCaptionMode {
     }
 }
 
-/// The capture output resolution, as stored.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CaptureSize {

@@ -6,7 +6,6 @@ use std::path::PathBuf;
 pub enum Mode {
     #[default]
     Play,
-    /// The component kit window.
     Kit,
     /// Checks the video shader's colours on the file's first frame.
     Bars(String),
@@ -19,12 +18,10 @@ pub struct Args {
     pub service: Option<String>,
     pub out: Option<PathBuf>,
     pub file: Option<PathBuf>,
-    /// A settings page to open over the player (`--settings keyboard`).
     pub settings: Option<String>,
-    /// Native filters to turn on, as `FilterSpec[]` JSON (`--filters delogo.json`).
+    /// Native filters as `FilterSpec[]` JSON (`--filters delogo.json`).
     pub filters: Option<PathBuf>,
-    /// A built plugin folder to install as an unsigned plugin on start (developer mode), or a
-    /// signed package for the プラグイン page to install.
+    /// Built plugin folder (developer mode) or GitHub repository (`owner/repo`).
     #[cfg_attr(not(feature = "js"), allow(dead_code))]
     pub install_plugin: Option<PathBuf>,
 }
@@ -64,11 +61,8 @@ mod decide {
     use super::Args;
     use crate::core::Origin;
 
-    /// What the app opens first.
     pub enum Start {
         Play(Origin),
-        /// No source on the command line and none saved, or the saved Mirakurun did not answer
-        /// (the error).
         Setup(Option<String>),
     }
 

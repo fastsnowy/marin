@@ -41,20 +41,16 @@ pub struct SettingField {
     pub extensions: Vec<String>,
 }
 
-/// What a field holds and how the form shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SettingType {
-    /// Text.
     String,
-    /// Text the form masks (API tokens).
+    /// Masked text input (e.g. API tokens).
     Secret,
     Number,
     Integer,
     Boolean,
-    /// One of `options`.
     Select,
-    /// The path of a file the user picks.
     File,
 }
 
@@ -156,10 +152,8 @@ pub fn validate(fields: &[SettingField], values: &Map<String, JsonValue>) -> Res
     if errors.is_empty() { Ok(()) } else { Err(errors) }
 }
 
-/// The file the host keeps a plugin's saved values in, under the plugin's data directory.
 pub const FILE: &str = "settings.json";
 
-/// The values saved in `dir`, or none.
 pub fn load(dir: &Path) -> Map<String, JsonValue> {
     std::fs::read(dir.join(FILE))
         .ok()
@@ -167,7 +161,6 @@ pub fn load(dir: &Path) -> Map<String, JsonValue> {
         .unwrap_or_default()
 }
 
-/// Saves `values` in `dir`, replacing the file whole.
 pub fn save(dir: &Path, values: &Map<String, JsonValue>) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let tmp = dir.join(format!("{FILE}.tmp"));

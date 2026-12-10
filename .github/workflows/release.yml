@@ -20,12 +20,20 @@ permissions:
   contents: read
 
 jobs:
-  meta:
-    name: Resolve release version
-    runs-on: ubuntu-latest
+  ffmpeg-windows:
+    name: FFmpeg (Windows)
+    uses: ./.github/workflows/ffmpeg-windows.yml
+
+  build-macos:
+    name: Build macOS (arm64)
+    runs-on: macos-15
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
-      version: ${{ steps.meta.outputs.version }}
+    env:
+      # Matches LSMinimumSystemVersion and the FFmpeg build.
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
@@ -51,51 +59,6 @@ jobs:
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-
-  notices:
-    name: Third-party notices
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7.0.1
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.1
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2.9.3
-
-      - name: Install cargo-about
-        run: cargo install cargo-about --version 0.9.3 --features cli --locked
-
-      - name: Generate third-party notices
-        run: cargo about generate --locked --fail -o THIRD-PARTY-NOTICES.txt scripts/third-party-notices.hbs
-
-      - name: Upload notices artifact
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: third-party-notices
-          path: THIRD-PARTY-NOTICES.txt
-          if-no-files-found: error
-
-  ffmpeg-windows:
-    name: FFmpeg (Windows)
-    uses: ./.github/workflows/ffmpeg-windows.yml
-
-  build-macos:
-    name: Build macOS (arm64)
-    runs-on: macos-15
-    needs:
-      - meta
-      - notices
-    env:
-      # Matches LSMinimumSystemVersion and the FFmpeg build.
-      MACOSX_DEPLOYMENT_TARGET: '14.0'
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7.0.1
 
       - name: Install pkg-config and dylibbundler
         run: brew install pkg-config dylibbundler
@@ -132,12 +95,6 @@ jobs:
       - name: Use the LGPL FFmpeg
         run: echo "PKG_CONFIG_PATH=$RUNNER_TEMP/ffmpeg/lib/pkgconfig" >> "$GITHUB_ENV"
 
-      - name: Download third-party notices
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: third-party-notices
-          path: ${{ runner.temp }}/notices
-
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
@@ -145,14 +102,19 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2.9.3
+        with:
+          save-if: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
       - name: Build marin
-        run: cargo build --release -p marin-shell
+        run: cargo build --release --locked -p marin-shell
+
+      - name: Generate third-party notices
+        run: scripts/generate-notices.sh "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt"
 
       - name: Package and ad-hoc sign marin.app
         env:
-          TAG: ${{ needs.meta.outputs.tag }}
-          VERSION: ${{ needs.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
 
@@ -197,7 +159,7 @@ jobs:
             -p "@executable_path/../Frameworks/"
 
           scripts/stage-licenses.sh "$APP_DIR/Contents/Resources/licenses" \
-            "$RUNNER_TEMP/ffmpeg" "$RUNNER_TEMP/notices/THIRD-PARTY-NOTICES.txt"
+            "$RUNNER_TEMP/ffmpeg" "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt"
 
           codesign --force --deep --sign - "$APP_DIR"
           codesign --verify --deep --strict "$APP_DIR"
@@ -216,19 +178,34 @@ jobs:
         uses: actions/upload-artifact@v7.0.2
         with:
           name: marin-macos-arm64
-          path: dist/marin-${{ needs.meta.outputs.tag }}-macos-arm64.dmg
+          path: dist/marin-${{ steps.meta.outputs.tag }}-macos-arm64.dmg
           if-no-files-found: error
 
   build-windows:
     name: Build Windows (x86_64)
     runs-on: windows-latest
-    needs:
-      - meta
-      - notices
-      - ffmpeg-windows
+    needs: ffmpeg-windows
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
+
+      - name: Resolve tag
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$INPUT_TAG" ]]; then
+            TAG="$INPUT_TAG"
+          elif [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            TAG="$GITHUB_REF_NAME"
+          else
+            VERSION="$(sed -n 's/^version *= *"\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+            TAG="v${VERSION}"
+          fi
+          [[ "$TAG" == v* ]] || TAG="v${TAG}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Download FFmpeg artifact (fallback)
         if: needs.ffmpeg-windows.outputs.prebuilt != 'true'
@@ -236,12 +213,6 @@ jobs:
         with:
           name: ffmpeg-windows-x86_64
           path: ${{ runner.temp }}
-
-      - name: Download third-party notices
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: third-party-notices
-          path: ${{ runner.temp }}/notices
 
       - name: Install FFmpeg (LGPL)
         shell: bash
@@ -274,39 +245,36 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2.9.3
+        with:
+          save-if: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
       - name: Build marin
-        run: cargo build --release -p marin-shell
+        run: cargo build --release --locked -p marin-shell
 
-      - name: Package Windows bundle
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $bundleDir = "dist\marin-windows-x86_64"
-          New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
-          Copy-Item -Path "target\release\marin.exe" -Destination "$bundleDir\marin.exe"
-          Copy-Item -Path "C:\ffmpeg\bin\*.dll" -Destination $bundleDir
-
-      - name: Stage licenses
+      - name: Package Windows bundle and licenses
         shell: bash
         run: |
-          scripts/stage-licenses.sh dist/marin-windows-x86_64/licenses /c/ffmpeg \
-            "$(cygpath -u "$RUNNER_TEMP")/notices/THIRD-PARTY-NOTICES.txt"
+          set -euo pipefail
+          notices="$(cygpath -u "$RUNNER_TEMP")/THIRD-PARTY-NOTICES.txt"
+          scripts/generate-notices.sh "$notices"
+          mkdir -p dist/marin-windows-x86_64
+          cp target/release/marin.exe dist/marin-windows-x86_64/marin.exe
+          cp /c/ffmpeg/bin/*.dll dist/marin-windows-x86_64/
+          scripts/stage-licenses.sh dist/marin-windows-x86_64/licenses /c/ffmpeg "$notices"
 
       - name: Compress Windows bundle
         shell: pwsh
         env:
-          TAG: ${{ needs.meta.outputs.tag }}
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
           $ErrorActionPreference = "Stop"
-          $bundleDir = "dist\marin-windows-x86_64"
-          Compress-Archive -Path "$bundleDir\*" -DestinationPath "dist\marin-$($env:TAG)-windows-x86_64.zip" -Force
+          Compress-Archive -Path "dist\marin-windows-x86_64\*" -DestinationPath "dist\marin-$($env:TAG)-windows-x86_64.zip" -Force
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v7.0.2
         with:
           name: marin-windows-x86_64
-          path: dist/marin-${{ needs.meta.outputs.tag }}-windows-x86_64.zip
+          path: dist/marin-${{ steps.meta.outputs.tag }}-windows-x86_64.zip
           if-no-files-found: error
 
   release:
@@ -317,7 +285,6 @@ jobs:
       id-token: write
       attestations: write
     needs:
-      - meta
       - build-macos
       - build-windows
     steps:
@@ -333,7 +300,7 @@ jobs:
 
       - name: Check license files and FFmpeg license
         env:
-          TAG: ${{ needs.meta.outputs.tag }}
+          TAG: ${{ needs.build-macos.outputs.tag }}
         run: |
           set -euo pipefail
           # macOS .dmg is mounted and verified with check-release-licenses.sh in build-macos.
@@ -342,7 +309,7 @@ jobs:
 
       - name: Generate SHA256 checksums
         env:
-          TAG: ${{ needs.meta.outputs.tag }}
+          TAG: ${{ needs.build-macos.outputs.tag }}
         run: |
           set -euo pipefail
           (cd release-assets && sha256sum "marin-${TAG}-macos-arm64.dmg" "marin-${TAG}-windows-x86_64.zip" > SHA256SUMS.txt)
@@ -353,16 +320,16 @@ jobs:
         uses: actions/attest-build-provenance@v4.2.2
         with:
           subject-path: |
-            release-assets/marin-${{ needs.meta.outputs.tag }}-macos-arm64.dmg
-            release-assets/marin-${{ needs.meta.outputs.tag }}-windows-x86_64.zip
+            release-assets/marin-${{ needs.build-macos.outputs.tag }}-macos-arm64.dmg
+            release-assets/marin-${{ needs.build-macos.outputs.tag }}-windows-x86_64.zip
 
       - name: Create GitHub Release
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
         uses: softprops/action-gh-release@v3.0.5
         with:
-          tag_name: ${{ needs.meta.outputs.tag }}
+          tag_name: ${{ needs.build-macos.outputs.tag }}
           generate_release_notes: true
           files: |
-            release-assets/marin-${{ needs.meta.outputs.tag }}-macos-arm64.dmg
-            release-assets/marin-${{ needs.meta.outputs.tag }}-windows-x86_64.zip
+            release-assets/marin-${{ needs.build-macos.outputs.tag }}-macos-arm64.dmg
+            release-assets/marin-${{ needs.build-macos.outputs.tag }}-windows-x86_64.zip
             release-assets/SHA256SUMS.txt

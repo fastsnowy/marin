@@ -26,19 +26,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7.0.1
 
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.1
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2.9.3
-
-      - name: Install cargo-about
-        run: cargo install cargo-about --version 0.9.3 --features cli --locked
-
       - name: Generate third-party notices
-        run: cargo about generate --locked --fail -o THIRD-PARTY-NOTICES.txt scripts/third-party-notices.hbs
+        run: scripts/generate-notices.sh THIRD-PARTY-NOTICES.txt
 
       - name: Upload notices artifact
         uses: actions/upload-artifact@v7.0.2
@@ -88,9 +77,10 @@ jobs:
         uses: Swatinem/rust-cache@v2.9.3
         with:
           key: cli-${{ matrix.target }}
+          save-if: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
       - name: Build marin-plugin
-        run: cargo build --release --locked -p marin-plugins --bin marin-plugin --target ${{ matrix.target }}
+        run: cargo build --release --locked -p marin-plugins --bin marin-plugin --no-default-features --features tooling --target ${{ matrix.target }}
 
       - name: Ad-hoc sign binary (macOS)
         if: matrix.key == 'darwin-arm64'
@@ -166,7 +156,6 @@ jobs:
             --binaries "$RUNNER_TEMP/binaries" \
             --notices "$RUNNER_TEMP/notices/THIRD-PARTY-NOTICES.txt"
 
-      # Through the launcher, so it also checks that it finds the linux-x64 package.
       - name: Generate declarations
         run: node sdk/bin/marin-plugin.mjs types sdk/generated
 

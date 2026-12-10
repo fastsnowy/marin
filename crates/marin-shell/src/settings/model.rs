@@ -8,7 +8,6 @@ use marin_source::{RecorderInfo, RecorderKind};
 
 use crate::icons::Icon;
 
-/// A page of the settings window, in sidebar order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Category {
     Appearance,
@@ -103,7 +102,6 @@ pub fn retained_label(retained_secs: u64, buffer_mb: u32) -> String {
     format!("現在の遡及可能時間: {} / 最大目安 約{}分", format_duration_ja(retained_secs), (buffer_mb / 128).max(1))
 }
 
-/// Which font the open font picker sets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FontTarget {
     Ui,

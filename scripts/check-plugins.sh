@@ -154,7 +154,7 @@ settings_click 638 419
 step "$log" "plugins: installed dev.marin.hello 0.3.0 from o/hello v0.3.0"
 stop
 
-# Logs are committed as evidence: no local paths.
+# Strip local paths from logs.
 for f in "$out"/*.log; do sed -i '' -e "s|$PWD/||g" -e "s|${TMPDIR%/}|\$TMPDIR|g" -e "s|$HOME|~|g" "$f"; done
 echo "screenshots: $out/*.png"
 exit $status

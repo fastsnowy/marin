@@ -62,7 +62,6 @@ impl Screen for PlayerScreen {
     }
 }
 
-/// Which side panel is open; one at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Panel {
     None,
@@ -73,7 +72,6 @@ pub enum Panel {
     Plugins,
 }
 
-/// The player window's state on the engine thread.
 #[derive(Clone, Copy)]
 pub struct Ui {
     pub snap: Signal<Arc<Snapshot>>,
@@ -129,7 +127,6 @@ impl Ui {
         self.opacity.set((opacity * 100.0).round() / 100.0);
     }
 
-    /// Runs a player shortcut.
     pub fn run(self, key: Key) {
         println!("key: {key:?}");
         let core = core();
@@ -152,7 +149,6 @@ impl Ui {
     }
 }
 
-/// Asks for a `.ts` file and plays it.
 pub fn open_file() {
     windows::pick_ts_file(|path| core().command(Command::OpenFile(path)));
 }

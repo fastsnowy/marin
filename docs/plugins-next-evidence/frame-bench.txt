@@ -1,3 +1,0 @@
-$ cargo run --release -p marin-plugins --example frame_bench
-native invert, whole frame   mean   0.105 ms  p50   0.096  p95   0.152  max   0.170  (budget at 59.94 fps: 16.68 ms)
-js delogo, 322x120 region    mean   3.547 ms  p50   3.366  p95   4.296  max   4.593  (budget at 59.94 fps: 16.68 ms)

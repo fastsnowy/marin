@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use marin_plugins::Manifest;
 
-/// The most one asset may weigh.
 const MAX_ASSET: usize = 16 << 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,7 +49,6 @@ pub fn api_base() -> String {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Release {
     pub tag: String,
-    /// Asset name to download URL.
     pub assets: BTreeMap<String, String>,
 }
 
@@ -103,7 +101,6 @@ fn asset(release: &Release, name: &str) -> Result<Vec<u8>, String> {
     get(url)
 }
 
-/// The release's `plugin.json`.
 pub fn manifest(release: &Release) -> Result<Manifest, String> {
     let bytes = asset(release, "plugin.json")?;
     Manifest::parse(std::str::from_utf8(&bytes).map_err(|e| e.to_string())?)

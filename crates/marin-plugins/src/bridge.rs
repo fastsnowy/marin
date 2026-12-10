@@ -1,4 +1,5 @@
 //! The channel between the player and one engine of a plugin.
+#![cfg_attr(not(feature = "runtime"), allow(dead_code))]
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};

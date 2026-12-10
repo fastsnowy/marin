@@ -1,7 +1,0 @@
-$ cargo run --release -p marin-plugins --example vm_memory -- 10
-plugins: 10 (hello, release bundles)
-process footprint, base:                 9.3 MiB
-  + 10 headless engines:                28.8 MiB  (1.95 MiB each)
-  + 10 panel engines:                   52.5 MiB  (2.38 MiB each)
-headless + one panel, per plugin:   4.33 MiB
-JS heap per VM (perf monitor): headless n/a, panel 0.34 MiB

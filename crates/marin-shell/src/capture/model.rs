@@ -16,12 +16,9 @@ use marin_player_core::timeshift::Timeline;
 use marin_ts::Pid;
 use yuvutils_rs::{YuvPlanarImage, YuvRange, YuvStandardMatrix};
 
-/// Thumbnails in the filmstrip.
 pub const FILMSTRIP_COUNT: usize = 10;
-/// About how wide a thumbnail is, in pixels.
 const THUMB_TARGET_WIDTH: usize = 360;
 
-/// A capture session and the source it was decoded from.
 pub struct Scene {
     pub session: Session,
     pub meta: Meta,
@@ -101,7 +98,6 @@ impl Scene {
     }
 }
 
-/// What the bars show of the selected frame.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Info {
     pub index: usize,

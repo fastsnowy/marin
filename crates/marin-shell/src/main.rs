@@ -4,10 +4,10 @@
 //! Usage: `marin [--out DIR] [--file] FILE.ts`, or
 //! `marin [--out DIR] --mirakurun http://host:40772 [--service NAME_OR_ID]`. With neither, it
 //! plays the saved Mirakurun, or opens the setup window when there is none or it does not answer.
-//! `--settings PAGE` opens a settings page over the player; `--install-plugin DIR|FILE.nshpkg`
-//! installs a built plugin folder (developer mode) or a signed package; `--kit` opens the component
-//! kit; `--bars FILE.ts` checks the video shader's colours (macOS). `--filters FILE.json` turns on
-//! native filters (`FilterSpec[]`) without a plugin.
+//! `--settings PAGE` opens a settings page over the player; `--install-plugin DIR|OWNER/REPO`
+//! installs a built plugin folder (developer mode) or opens the GitHub release install prompt;
+//! `--kit` opens the component kit; `--bars FILE.ts` checks the video shader's colours (macOS);
+//! `--filters FILE.json` turns on native filters (`FilterSpec[]`) without a plugin.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 

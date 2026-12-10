@@ -59,7 +59,6 @@ const CLOSE_HOVER: COLORREF = COLORREF(0x001C2BC4);
 const CLOSE_PRESSED: COLORREF = COLORREF(0x001824A8);
 const WHITE: COLORREF = COLORREF(0x00FFFFFF);
 
-/// A caption button.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Button {
     Minimize,
@@ -68,10 +67,10 @@ enum Button {
 }
 
 impl Button {
-    /// From the right edge.
+    /// Ordered from the right edge.
     const ALL: [Button; 3] = [Button::Close, Button::Maximize, Button::Minimize];
 
-    /// Its Segoe MDL2 Assets glyph.
+    /// Segoe MDL2 Assets glyph.
     fn glyph(self, zoomed: bool) -> u16 {
         match self {
             Button::Minimize => 0xE921,
@@ -82,7 +81,6 @@ impl Button {
     }
 }
 
-/// The UI thread, which thread messages go to.
 static UI_THREAD: AtomicU32 = AtomicU32::new(0);
 
 struct Entry {
@@ -91,13 +89,11 @@ struct Entry {
     window: HWND,
     view: Rc<AppView>,
     screen: Box<dyn Screen>,
-    /// Its subscription to the UI font.
     font: u64,
-    /// The smallest client area, in points.
+    /// Minimum client area, in points.
     min_size: (f64, f64),
-    /// The style and frame to go back to when full screen ends.
+    /// Style and frame restored when leaving full screen.
     restore: Option<(isize, RECT)>,
-    /// The caption button under the pointer, and the one held down.
     hover: Option<Button>,
     pressed: Option<Button>,
     active: bool,

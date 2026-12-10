@@ -9,10 +9,8 @@ use nsh_core::prelude::*;
 use crate::icons::{Icon, icon};
 use crate::theme::{ACCENT, ACCENT_SOFT, BODY, BORDER, CAPTION, FILL, FILL_ACTIVE, FILL_HOVER, R_LG, R_MD, SMALL, SURFACE, TEXT, TEXT_2, TEXT_3, TITLE, c};
 
-/// What a menu item or an option runs when pressed.
 pub type Action = Rc<dyn Fn()>;
 
-/// A text button, optionally with a leading icon. Primary buttons are filled with the accent.
 pub fn button(label: &str, glyph: Option<Icon>, primary: bool, on_press: impl Fn() + 'static) -> View {
     let fg = if primary { 0x04121EFF } else { TEXT };
     view()
@@ -98,7 +96,6 @@ pub fn slider(value: impl Fn() -> f32 + 'static, on_change: impl Fn(f32) + 'stat
         )
 }
 
-/// A floating panel: dark, translucent, rounded, with a hairline border.
 pub fn panel() -> View {
     view().bg(c(SURFACE)).border_1().border_color(c(BORDER)).rounded(px(R_LG)).overflow_hidden()
 }
@@ -174,7 +171,6 @@ pub fn popup_menu(open: Signal<bool>, anchor: (f32, f32), items: Vec<(&'static s
     .into_element()
 }
 
-/// A one-line text field. Typing (and IME composition) edits `value`; Return calls `on_submit`.
 pub fn text_input(value: Signal<String>, placeholder: &'static str, on_submit: impl Fn() + 'static) -> Input {
     input()
         .value(move || value.get())
@@ -191,12 +187,10 @@ pub fn text_input(value: Signal<String>, placeholder: &'static str, on_submit: i
         .text_color(c(TEXT))
 }
 
-/// A small heading over a group of rows.
 pub fn section_label(label: impl Into<SharedString>) -> Text {
     text(label.into()).text_size(px(CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT_3))
 }
 
-/// A pill-shaped selectable row of a menu.
 pub fn choice_row(label: String, selected: bool, on_press: impl Fn() + 'static) -> View {
     view()
         .flex_row()
