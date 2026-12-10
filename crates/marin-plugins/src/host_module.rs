@@ -15,16 +15,18 @@ use crate::api::{
 use crate::bridge::{Bridge, Outgoing, ToPlugin};
 
 /// The engine's link to its plugin, given in its `EngineContext`.
+#[cfg_attr(not(feature = "runtime"), allow(dead_code))]
 #[derive(Clone)]
 pub struct Bound(pub Arc<Bridge>);
 
 static VIEWS: Mutex<Option<HashMap<String, Arc<Bridge>>>> = Mutex::new(None);
 
-/// Lets a view's engine bind itself to `bridge` with `token` (`Marin.attach`) until withdrawn.
+#[cfg(feature = "runtime")]
 pub(crate) fn offer(token: String, bridge: Arc<Bridge>) {
     VIEWS.lock().unwrap().get_or_insert_with(HashMap::new).insert(token, bridge);
 }
 
+#[cfg(feature = "runtime")]
 pub(crate) fn withdraw(token: &str) {
     if let Some(map) = VIEWS.lock().unwrap().as_mut() {
         map.remove(token);

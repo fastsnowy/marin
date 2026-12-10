@@ -9,6 +9,7 @@ pub mod dev;
 pub mod filter;
 mod host_module;
 pub mod manifest;
+#[cfg(feature = "runtime")]
 mod runtime;
 pub mod settings;
 
@@ -16,6 +17,7 @@ pub use api::{Event, PlayerState};
 pub use bridge::{Outgoing, Provides};
 pub use host_module::{MAX_NOTIFY_CHARS, MAX_REGION_PIXELS, Marin};
 pub use manifest::{API_VERSION, Manifest, Surface};
+#[cfg(feature = "runtime")]
 pub use runtime::{DEFAULT_QUEUE, Headless, Plugin, View, default_limits};
 
 #[nsh_core::element::native_module("@marin/host")]
