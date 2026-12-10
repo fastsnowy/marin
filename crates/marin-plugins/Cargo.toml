@@ -19,6 +19,10 @@ required-features = ["tooling"]
 name = "headless"
 required-features = ["tooling"]
 
+[[test]]
+name = "dev"
+required-features = ["tooling"]
+
 [[example]]
 name = "headless"
 

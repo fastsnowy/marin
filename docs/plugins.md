@@ -1,8 +1,8 @@
 # Plugins: TSX on Native Shell's JS runtime
 
 Status: API v1 fixed in P2a, 2026-12-09; the shell host landed in P2c. The npm SDK
-(`marin-plugin-sdk` 0.3.0) ships the declarations and the `build` / `types` CLI; the rest of the
-CLI (P2d) is not built yet.
+(`marin-plugin-sdk` 0.3.0) ships the declarations and the `build` / `types` CLI. `dev` is built
+in the repository and not yet in a published SDK; `new` and `check` (P2d) are not built yet.
 Code: `crates/marin-plugins`, `plugins/` (samples), `sdk/`. Evidence: `docs/plugins-next-evidence/`
 (the folder keeps its P1/P2 name).
 
@@ -34,6 +34,8 @@ npx -p typescript@5.9.3 tsc -p plugins
 cargo run -p marin-plugins --bin marin-plugin -- build plugins/hello target/plugins/hello
 # Install the built folder (developer mode) and start marin
 cargo run --release -p marin-shell -- --install-plugin target/plugins/hello fixtures/sample.ts
+# Or rebuild into marin's developer folders on each change; marin reloads the plugin
+cargo run -p marin-plugins --bin marin-plugin -- dev plugins/hello
 ```
 
 The layout of a plugin and a short example are in `sdk/README.md`.
@@ -614,8 +616,8 @@ all four packages on an `sdk-v<version>` tag. A manual run defaults to `--dry-ru
 bump `version` in `sdk/package.json`, its `optionalDependencies` and `sdk/npm/*/package.json`
 together (`node sdk/scripts/stage-cli.mjs --check` and CI verify they match), then push the tag.
 
-**CLI** (`marin-plugin`). Today the bin in `crates/marin-plugins` has `build` and `types`; P2d
-adds the rest:
+**CLI** (`marin-plugin`). Today the bin in `crates/marin-plugins` has `build`, `types` and `dev`;
+P2d adds the rest:
 
 | Command | Does |
 | --- | --- |
@@ -624,6 +626,17 @@ adds the rest:
 | `marin-plugin check [<dir>]` | Validates the manifest (`Manifest::parse`), then runs `tsc --noEmit` if TypeScript is installed. |
 | `marin-plugin build [<dir>] [--out <dir>] [--release]` | Bundles every entry (`build::build`). |
 | `marin-plugin dev [<dir>]` | Builds on each change and copies to `plugins-dev/<id>/`. marin, in developer mode, reloads the plugin's engines and views. |
+
+**Developer loop** (`marin-plugin dev`, `marin_plugins::dev`). The CLI looks at the plugin's
+sources every 300 ms (skipping `node_modules`, `dist`, `target` and dot folders), builds into
+`plugins-dev/.<id>.tmp`, and renames that over `plugins-dev/<id>/`, so marin never reads a
+half-written folder. A failed build prints its error and leaves the last good folder. The state
+folder is found as marin finds it, so `MARIN_STATE_DIR` applies to both. marin, in developer mode,
+checks every 500 ms for a dev folder whose `plugin.json` is newer than when it was read, or a new
+one, and loads it again (`Host::reload_changed_dev`): the headless engine restarts, overlays open
+again, and an open panel opens again from the new bundle. Settings and storage are kept, since they
+live under `plugins/<id>/`. A dev folder whose manifest has another id does not load. A new plugin
+is off until turned on, as with フォルダを追加.
 
 ## Measurements
 
@@ -673,7 +686,7 @@ JS; whole frames don't, so the API offers them only through native filters.
 | Secrets (`secret` fields) in the OS keychain instead of `settings.json`. The form masks them; they are still saved in plain text. | Open. Keychain access needs a crate and a Windows Credential Manager path. |
 | Overlay input on macOS. nsh's root view takes every click, so overlays are display-only. | Open, with the next nsh |
 | Rebinding plugin commands on the ホットキー page. The storage and the conflict check exist (`keymap::plugin_command_conflicts`). | Open |
-| The rest of the `marin-plugin` CLI (`new`, `check`, `dev`) | P2d |
+| The rest of the `marin-plugin` CLI (`new`, `check`) | P2d |
 | Rebuilding the earlier plugins (syobocal-enricher with its missing-`Title` bug, lgd-delogo, eagle-sink) | Separate, later |
 | Hot reload through nsh's dev server (`AppSource::DevServer`). `marin-plugin dev` uses build-and-copy until then. | P2d |
 | WASM for third-party native-speed filters | No owner. Reopen when a plugin needs a filter marin doesn't ship. It would add a second runtime and its own sandbox. |

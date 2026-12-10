@@ -5,6 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use marin_plugins::Manifest;
 use marin_plugins::manifest::Capabilities;
@@ -108,7 +109,7 @@ pub fn scan(layout: &Layout, dev_mode: bool) -> Vec<Found> {
             .into_iter()
             .flatten()
             .flatten()
-            .filter(|e| manifest(&e.path()).is_file())
+            .filter(|e| !e.file_name().to_string_lossy().starts_with('.') && manifest(&e.path()).is_file())
             .filter_map(|e| e.file_name().to_str().map(str::to_owned))
             .collect();
         ids.sort();
@@ -121,6 +122,11 @@ pub fn scan(layout: &Layout, dev_mode: bool) -> Vec<Found> {
     out
 }
 
+/// When the built folder `id` was last replaced: each build or copy writes a new `plugin.json`.
+pub fn dev_stamp(layout: &Layout, id: &str) -> Option<SystemTime> {
+    std::fs::metadata(layout.dev_dir(id).join("plugin.json")).and_then(|m| m.modified()).ok()
+}
+
 /// Makes the release downloaded to `staged` the bundle of its plugin, in place of an earlier
 /// one, and records where it came from. A plugin installed from another repository keeps its id.
 /// Returns the id.
@@ -129,7 +135,7 @@ pub fn install_release(layout: &Layout, staged: &Path, source: &Source) -> Resul
     if let Some(other) = Source::load(layout, &id).filter(|s| !s.repo.eq_ignore_ascii_case(&source.repo)) {
         return Err(format!("{id} は {} からインストール済みです。先に削除してください", other.repo));
     }
-    swap_in(staged, &layout.bundle(&id))?;
+    marin_plugins::dev::replace_dir(staged, &layout.bundle(&id))?;
     source.save(layout, &id)?;
     Ok(id)
 }
@@ -143,27 +149,6 @@ fn check_built(dir: &Path) -> Result<Manifest, String> {
     Ok(manifest)
 }
 
-/// Moves `src` to `dest`, replacing what was there only once the move succeeded.
-fn swap_in(src: &Path, dest: &Path) -> Result<(), String> {
-    let old = dest.with_extension("old");
-    let _ = std::fs::remove_dir_all(&old);
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    }
-    let had = dest.exists();
-    if had {
-        std::fs::rename(dest, &old).map_err(|e| format!("{}: {e}", dest.display()))?;
-    }
-    if let Err(e) = std::fs::rename(src, dest) {
-        if had {
-            let _ = std::fs::rename(&old, dest);
-        }
-        return Err(format!("{}: {e}", dest.display()));
-    }
-    let _ = std::fs::remove_dir_all(&old);
-    Ok(())
-}
-
 /// Copies the built plugin folder `src` (its `plugin.json` and bundles) to the developer folders.
 /// Returns its id.
 pub fn install_folder(layout: &Layout, src: &Path) -> Result<String, String> {
@@ -171,7 +156,7 @@ pub fn install_folder(layout: &Layout, src: &Path) -> Result<String, String> {
     let tmp = layout.dev.join(format!(".{}.tmp", manifest.id));
     let _ = std::fs::remove_dir_all(&tmp);
     copy_dir(src, &tmp).map_err(|e| format!("{}: {e}", src.display()))?;
-    swap_in(&tmp, &layout.dev_dir(&manifest.id))?;
+    marin_plugins::dev::replace_dir(&tmp, &layout.dev_dir(&manifest.id))?;
     Ok(manifest.id)
 }
 
@@ -293,6 +278,23 @@ mod tests {
         assert_eq!(scan(&layout, true), vec![Found::Dev { id: "dev.example.hi".into() }]);
         uninstall(&layout, "dev.example.hi").unwrap();
         assert_eq!(scan(&layout, true), vec![]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_rebuilt_folder_shows_as_replaced_and_one_being_written_is_not_a_plugin() {
+        let dir = temp("rebuilt");
+        let layout = Layout::new(&dir.join("state"));
+        install_folder(&layout, &built(&dir.join("v1"), "// v1")).unwrap();
+        let first = dev_stamp(&layout, "dev.example.hi");
+        assert!(first.is_some());
+        built(&layout.dev.join(".dev.example.hi.tmp"), "// half");
+        assert_eq!(scan(&layout, true), vec![Found::Dev { id: "dev.example.hi".into() }]);
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        install_folder(&layout, &built(&dir.join("v2"), "// v2")).unwrap();
+        assert_ne!(dev_stamp(&layout, "dev.example.hi"), first);
+        assert_eq!(std::fs::read_to_string(layout.dev_dir("dev.example.hi").join("main.js")).unwrap(), "// v2");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
