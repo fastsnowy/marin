@@ -3,7 +3,7 @@
 marin plugins are written in TypeScript / TSX and run on Native Shell (`nsh` 0.9.0) QuickJS VMs.
 
 - Host implementation: `crates/marin-plugins`, `crates/marin-shell/src/plugins/`
-- Sample plugins: `plugins/` (`hello`, `syobocal-enricher`)
+- Sample plugin: `plugins/hello`
 - npm SDK: `sdk/` (`marin-plugin-sdk`)
 
 ## Quickstart

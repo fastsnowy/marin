@@ -111,7 +111,7 @@ pnpm tsc -p .                             # type check
 pnpm marin-plugin build . dist            # bundle
 ```
 
-You can also try them from the repository. The samples are in [plugins/](plugins) (`hello` and a しょぼいカレンダー spike).
+You can also try them from the repository. The sample is in [plugins/hello](plugins/hello).
 
 ```bash
 cargo run -p marin-plugins --bin marin-plugin -- types sdk/generated            # declarations
@@ -148,7 +148,6 @@ marin builds on these projects and services.
 | [l3tnun/EPGStation](https://github.com/l3tnun/EPGStation) | Recording playback, reservations |
 | [tsukumijima/KonomiTV](https://github.com/tsukumijima/KonomiTV) | Recording playback, CM-section chapters, reservations |
 | [xtne6f/EDCB](https://github.com/xtne6f/EDCB) | Backend for reservations through KonomiTV |
-| [しょぼいカレンダー](https://cal.syoboi.jp/) | Program data for the sample plugin |
 
 **Libraries and assets**
 

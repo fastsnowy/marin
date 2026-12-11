@@ -111,7 +111,7 @@ pnpm tsc -p .                             # 型チェック
 pnpm marin-plugin build . dist            # バンドル
 ```
 
-リポジトリからも試せます。サンプルは [plugins/](plugins) にあります（`hello`、しょぼいカレンダーの試作）。
+リポジトリからも試せます。サンプルは [plugins/hello](plugins/hello) にあります。
 
 ```bash
 cargo run -p marin-plugins --bin marin-plugin -- types sdk/generated            # 型定義を生成
@@ -148,7 +148,6 @@ marin は次のプロジェクトとサービスを利用しています。
 | [l3tnun/EPGStation](https://github.com/l3tnun/EPGStation) | 録画番組の再生、録画予約 |
 | [tsukumijima/KonomiTV](https://github.com/tsukumijima/KonomiTV) | 録画番組の再生、CM 区間のチャプター、録画予約 |
 | [xtne6f/EDCB](https://github.com/xtne6f/EDCB) | KonomiTV 経由の録画予約のバックエンド |
-| [しょぼいカレンダー](https://cal.syoboi.jp/) | サンプルプラグインの番組情報 |
 
 **ライブラリ・素材**
 
