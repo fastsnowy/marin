@@ -570,6 +570,29 @@ pub fn render_caption(
     rasterize(screen, width, height, font_family).map(tiny_skia::Pixmap::take)
 }
 
+fn natural_em_width(ch: char) -> f32 {
+    match ch {
+        '(' | ')' | '[' | ']' | '{' | '}' | '!' | '|' | '\'' | '"' | '.' | ',' | ':' | ';'
+        | '`' | 'i' | 'j' | 'l' | 'I' | 't' | 'f' | 'r' | '1' | '\u{FF61}'..='\u{FF65}' => 0.50,
+        'W' | 'M' | 'w' | 'm' | '@' | '%' | '&' => 0.92,
+        'A'..='Z' | '#' | '+' | '=' | '<' | '>' | '^' | '~' | '$' | '\u{A5}' | '\u{203E}' => 0.70,
+        '!'..='~' | '\u{FF66}'..='\u{FF9F}' => 0.58,
+        _ => 1.0,
+    }
+}
+
+fn glyph_scale_x(ch: char, glyph_box: marin_caption::Size, sx: f32, sy: f32) -> f32 {
+    let glyph_w = f32::from(glyph_box.width) * sx;
+    let font_size = (f32::from(glyph_box.height) * sy).max(1.0);
+    let em = natural_em_width(ch);
+    if em >= 1.0 {
+        return (glyph_w / font_size).max(0.1);
+    }
+    let aspect = sx / sy.max(f32::EPSILON);
+    let wide_cap = (f32::from(glyph_box.width) / f32::from(glyph_box.height).max(1.0)).max(1.0) * aspect;
+    (glyph_w / (em * font_size)).clamp(0.1, wide_cap)
+}
+
 fn rasterize(
     screen: &Screen,
     w: u32,
@@ -592,6 +615,37 @@ fn rasterize(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">"
     );
     let mut has_vector = false;
+
+    // Emit all background boxes before foreground text so a run's semi-transparent box never
+    // paints over an adjacent run's glyphs, and merge contiguous same-colour boxes on a row to
+    // avoid fractional-pixel anti-aliasing seams at MSZ/NSZ transitions.
+    let mut boxes: Vec<(u16, u16, Rgba, u32, u32)> = Vec::new();
+    for run in &screen.runs {
+        if run.glyphs.is_empty() || run.bg.a == 0 {
+            continue;
+        }
+        let x0 = u32::from(run.x);
+        let x1 = x0 + u32::from(run.cell.width) * run.glyphs.len() as u32;
+        match boxes.last_mut() {
+            Some(prev) if (prev.0, prev.1, prev.2, prev.4) == (run.y, run.cell.height, run.bg, x0) => {
+                prev.4 = x1;
+            }
+            _ => boxes.push((run.y, run.cell.height, run.bg, x0, x1)),
+        }
+    }
+    for (y, ch, bg, x0, x1) in boxes {
+        let bx = x0 as f32 * sx;
+        let by = f32::from(y) * sy;
+        let bw = (x1 - x0) as f32 * sx;
+        let bh = f32::from(ch) * sy;
+        let _ = write!(
+            svg,
+            "<rect x=\"{bx:.2}\" y=\"{by:.2}\" width=\"{bw:.2}\" height=\"{bh:.2}\" {}/>",
+            svg_fill(bg)
+        );
+        has_vector = true;
+    }
+
     let mut drcs_list = Vec::new();
     for run in &screen.runs {
         if run.glyphs.is_empty() {
@@ -603,16 +657,7 @@ fn rasterize(
         let glyph_h = f32::from(run.glyph.height) * sy;
         let run_x = f32::from(run.x) * sx;
         let run_y = f32::from(run.y) * sy;
-        if run.bg.a > 0 {
-            let _ = write!(
-                svg,
-                "<rect x=\"{run_x:.2}\" y=\"{run_y:.2}\" width=\"{:.2}\" height=\"{cell_h:.2}\" {}/>",
-                cell_w * run.glyphs.len() as f32,
-                svg_fill(run.bg)
-            );
-            has_vector = true;
-        }
-        let font_size = (f32::from(run.glyph.height) * sx.min(sy)).max(1.0);
+        let font_size = glyph_h.max(1.0);
         let shadow = (run.bg.a == 0).then(|| (font_size * 0.06).clamp(1.0, 2.5));
         for (i, glyph) in run.glyphs.iter().enumerate() {
             let cx = run_x + i as f32 * cell_w;
@@ -621,11 +666,19 @@ fn rasterize(
                 Glyph::Char(ch) => {
                     let text = xml_escape(ch.encode_utf8(&mut [0; 4]));
                     let (mid_x, mid_y) = (cx + cell_w * 0.5, run_y + cell_h * 0.5);
+                    let scale_x = glyph_scale_x(*ch, run.glyph, sx, sy);
                     let mut glyph_svg = |x: f32, y: f32, fill: &str| {
-                        let _ = write!(
-                            svg,
-                            "<text x=\"{x:.2}\" y=\"{y:.2}\" font-family=\"{families}\" font-size=\"{font_size:.2}\" font-weight=\"600\" text-anchor=\"middle\" dominant-baseline=\"central\" {fill}>{text}</text>"
-                        );
+                        if (scale_x - 1.0).abs() < 0.001 {
+                            let _ = write!(
+                                svg,
+                                "<text x=\"{x:.2}\" y=\"{y:.2}\" font-family=\"{families}\" font-size=\"{font_size:.2}\" font-weight=\"600\" text-anchor=\"middle\" dominant-baseline=\"central\" {fill}>{text}</text>"
+                            );
+                        } else {
+                            let _ = write!(
+                                svg,
+                                "<text transform=\"translate({x:.2},{y:.2}) scale({scale_x:.4},1)\" font-family=\"{families}\" font-size=\"{font_size:.2}\" font-weight=\"600\" text-anchor=\"middle\" dominant-baseline=\"central\" {fill}>{text}</text>"
+                            );
+                        }
                     };
                     if let Some(offset) = shadow {
                         glyph_svg(
@@ -819,5 +872,199 @@ mod tests {
         assert_eq!(t.at(Pts90k::new(20_000 + 90_000)).unwrap().text(), "c");
         assert!(t.at(Pts90k::new(20_001 + MAX_HOLD_TICKS as u64)).is_none());
         assert!(t.has_any_captions());
+    }
+
+    #[test]
+    fn msz_parentheses_and_katakana_stay_inside_halfwidth_cells_without_box_shadow() {
+        use marin_caption::{Run, Size};
+
+        let white = Rgba { r: 255, g: 255, b: 255, a: 255 };
+        let half_black = Rgba { r: 0, g: 0, b: 0, a: 128 };
+        let msz_cell = Size { width: 20, height: 60 };
+        let msz_glyph = Size { width: 18, height: 36 };
+        let nsz_cell = Size { width: 40, height: 60 };
+        let nsz_glyph = Size { width: 36, height: 36 };
+
+        // 1. Half-width (MSZ) full-width parenthesis `（` followed by an NSZ run with a
+        // semi-transparent black background box: `（` must fit inside its 20-dot cell (200..240 at
+        // 1920x1080) and never be darkened by the following run's background box.
+        let paren_screen = Screen {
+            plane: Size { width: 960, height: 540 },
+            runs: vec![
+                Run {
+                    x: 100,
+                    y: 400,
+                    cell: msz_cell,
+                    glyph: msz_glyph,
+                    fg: white,
+                    bg: half_black,
+                    glyphs: vec![Glyph::Char('（')],
+                },
+                Run {
+                    x: 120,
+                    y: 400,
+                    cell: nsz_cell,
+                    glyph: nsz_glyph,
+                    fg: white,
+                    bg: half_black,
+                    glyphs: vec![Glyph::Char('\u{3000}')],
+                },
+            ],
+        };
+        let mut canvas = RgbImage {
+            width: 1920,
+            height: 1080,
+            data: vec![0; 1920 * 1080 * 3],
+        };
+        burn_caption(&mut canvas, &paren_screen, None);
+        let data = &canvas.data;
+        let max_in_next_cell = (800..920)
+            .flat_map(|y| (241..320).map(move |x| data[(y * 1920 + x) * 3]))
+            .max()
+            .unwrap_or(0);
+        assert_eq!(
+            max_in_next_cell, 0,
+            "MSZ `（` bled into the next cell (max red={max_in_next_cell})"
+        );
+
+        // Even if a proportional glyph extends across a run boundary, a later run's background
+        // `<rect>` must never paint over an earlier run's foreground text. Compare contiguous
+        // background boxes at a fractional scale (2000x1125) for subpixel seam uniformity too.
+        let mut bright = RgbImage {
+            width: 2000,
+            height: 1125,
+            data: vec![240; 2000 * 1125 * 3],
+        };
+        let seam_screen = Screen {
+            plane: Size { width: 960, height: 540 },
+            runs: vec![
+                Run {
+                    x: 110,
+                    y: 400,
+                    cell: msz_cell,
+                    glyph: msz_glyph,
+                    fg: white,
+                    bg: half_black,
+                    glyphs: vec![Glyph::Char(' ')],
+                },
+                Run {
+                    x: 130,
+                    y: 400,
+                    cell: nsz_cell,
+                    glyph: nsz_glyph,
+                    fg: white,
+                    bg: half_black,
+                    glyphs: vec![Glyph::Char('\u{3000}')],
+                },
+            ],
+        };
+        burn_caption(&mut bright, &seam_screen, None);
+        // Plane x=110..170 -> canvas x=229.17..354.17, y=400 -> 833.3..958.3.
+        let row_vals: Vec<u8> = (232..350)
+            .map(|x| bright.data[(850 * 2000 + x) * 3])
+            .collect();
+        let min_v = *row_vals.iter().min().unwrap();
+        let max_v = *row_vals.iter().max().unwrap();
+        assert_eq!(
+            min_v, max_v,
+            "contiguous MSZ/NSZ background boxes should have no seam: min={min_v} max={max_v}"
+        );
+
+        // 2. Half-width (MSZ) Katakana `ア` in cell 100..120 (canvas x=200..240) must not bleed
+        // into adjacent MSZ Katakana cell 120..140 (canvas x=240..280).
+        let kana_screen = Screen {
+            plane: Size { width: 960, height: 540 },
+            runs: vec![Run {
+                x: 100,
+                y: 400,
+                cell: msz_cell,
+                glyph: msz_glyph,
+                fg: white,
+                bg: half_black,
+                glyphs: vec![Glyph::Char('ア')],
+            }],
+        };
+        let mut kana_canvas = RgbImage {
+            width: 1920,
+            height: 1080,
+            data: vec![0; 1920 * 1080 * 3],
+        };
+        burn_caption(&mut kana_canvas, &kana_screen, None);
+        let kdata = &kana_canvas.data;
+        let kana_drawn: usize = (800..920)
+            .flat_map(|y| (200..240).map(move |x| usize::from(kdata[(y * 1920 + x) * 3] > 0)))
+            .sum();
+        let kana_bleed_right: usize = (800..920)
+            .flat_map(|y| (241..280).map(move |x| usize::from(kdata[(y * 1920 + x) * 3] > 0)))
+            .sum();
+        let kana_bleed_left: usize = (800..920)
+            .flat_map(|y| (160..199).map(move |x| usize::from(kdata[(y * 1920 + x) * 3] > 0)))
+            .sum();
+        assert!(kana_drawn > 200, "MSZ Katakana drew {kana_drawn} pixels");
+        assert_eq!(kana_bleed_right, 0, "MSZ Katakana bled {kana_bleed_right} px into next cell");
+        assert_eq!(kana_bleed_left, 0, "MSZ Katakana bled {kana_bleed_left} px into previous cell");
+
+        // 3. Wide proportional ASCII (`W`) in MSZ also fits its cell without bleeding.
+        let wide_ascii = Screen {
+            plane: Size { width: 960, height: 540 },
+            runs: vec![Run {
+                x: 100,
+                y: 400,
+                cell: msz_cell,
+                glyph: msz_glyph,
+                fg: white,
+                bg: half_black,
+                glyphs: vec![Glyph::Char('W')],
+            }],
+        };
+        let mut ascii_canvas = RgbImage {
+            width: 1920,
+            height: 1080,
+            data: vec![0; 1920 * 1080 * 3],
+        };
+        burn_caption(&mut ascii_canvas, &wide_ascii, None);
+        let adata = &ascii_canvas.data;
+        let ascii_bleed_right: usize = (800..920)
+            .flat_map(|y| (241..280).map(move |x| usize::from(adata[(y * 1920 + x) * 3] > 0)))
+            .sum();
+        assert_eq!(ascii_bleed_right, 0, "MSZ `W` bled {ascii_bleed_right} px into next cell");
+
+        // 4. Even when an oversized glyph intentionally overhangs into the following run, the
+        // following run's background box must sit behind it rather than darkening it to ~127.
+        let overhang = Screen {
+            plane: Size { width: 960, height: 540 },
+            runs: vec![
+                Run {
+                    x: 100,
+                    y: 400,
+                    cell: msz_cell,
+                    glyph: Size { width: 54, height: 36 },
+                    fg: white,
+                    bg: half_black,
+                    glyphs: vec![Glyph::Char('（')],
+                },
+                Run {
+                    x: 120,
+                    y: 400,
+                    cell: nsz_cell,
+                    glyph: nsz_glyph,
+                    fg: white,
+                    bg: half_black,
+                    glyphs: vec![Glyph::Char('\u{3000}')],
+                },
+            ],
+        };
+        let mut overhang_canvas = RgbImage {
+            width: 1920,
+            height: 1080,
+            data: vec![0; 1920 * 1080 * 3],
+        };
+        burn_caption(&mut overhang_canvas, &overhang, None);
+        let odata = &overhang_canvas.data;
+        let peak_overhang = (800..920)
+            .flat_map(|y| (241..275).map(move |x| odata[(y * 1920 + x) * 3]))
+            .max()
+            .unwrap_or(0);
+        assert_eq!(peak_overhang, 255, "overhanging stroke was darkened by next run's box (peak={peak_overhang})");
     }
 }
