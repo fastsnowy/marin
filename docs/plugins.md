@@ -32,15 +32,22 @@ See `sdk/README.md` for plugin directory layout and a minimal example.
 
 ## Architecture
 
-```
-             marin (Rust)                                 one QuickJS VM per entry
-  ┌───────────────────────────────┐  Bridge + Inbox        ┌──────────────────────────────┐
-  │ marin_plugins::Plugin          │  events, commands, ──▶ │ main.js        headless      │
-  │  manifest, settings,           │  provider calls        │ panel.<id>.js  AppView       │
-  │  capabilities, limits,         │ ◀── Outgoing: notify,  │ overlay.<id>.js AppView      │
-  │  shared player state           │  commands, filters     │                (transparent) │
-  └───────────────────────────────┘                         └──────────────────────────────┘
-                                    all import "@marin/host" (nsh #[module] Marin)
+```mermaid
+flowchart TB
+  subgraph marin["marin (Rust)"]
+    shell["marin-shell<br/>player, capture window, filters"]
+    plugin["marin_plugins::Plugin<br/>manifest, settings, capabilities, limits,<br/>shared state and host data"]
+  end
+  subgraph vms["one QuickJS VM per entry, each importing @marin/host"]
+    main["main.js<br/>headless"]
+    panel["panel.&lt;id&gt;.js<br/>AppView in a drawer"]
+    overlay["overlay.&lt;id&gt;.js<br/>transparent AppView"]
+    window["window.&lt;id&gt;.js<br/>AppView in its own window"]
+  end
+  shell -- "state, events, frames" --> plugin
+  plugin -- "Bridge + Inbox: events, commands, provider calls" --> vms
+  vms -- "Outgoing: run, notify, filters, panels, windows, settings" --> plugin
+  plugin -- "actions, filters, UI" --> shell
 ```
 
 - **`@marin/host`**: Native Shell module (`#[native_module("@marin/host")]`) exposing `Marin` alongside `nsh_base::registry()`. TypeScript declarations are generated directly from the Rust doc comments in `crates/marin-plugins/src/{api,host_module}.rs`.
