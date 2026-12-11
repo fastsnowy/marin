@@ -16,46 +16,13 @@
   <a href="README.md">日本語</a> | English
 </p>
 
-A desktop DTV app for watching terrestrial, BS and CS broadcasts from a [Mirakurun](https://github.com/Chinachu/Mirakurun) server. It is plugin-first: what its windows show and everything they let you do is open to plugins too.
+A desktop DTV app for watching terrestrial, BS and CS broadcasts from a [Mirakurun](https://github.com/Chinachu/Mirakurun) server.
 
 ![Player](docs/assets/screenshots/player.png)
 
 ## Plugin-first
 
-Everything marin's windows show and everything the user can do in them is exposed through the plugin API (`@marin/host`). Features are added as plugins written with the SDK ([marin-plugin-sdk](https://www.npmjs.com/package/marin-plugin-sdk)) alone, without changing marin.
-
-| What | Covers |
-|---|---|
-| Read the state | Playback, programme, service, tracks, timeshift, recording, volume, the frame selected in the capture window; changes arrive as events |
-| Act | Every command a shortcut can run, seeking, tuning, volume, track selection, marin's settings |
-| Add UI | Panels and buttons in the player and the capture window, overlays on the video, windows of their own, commands |
-| Work with video | Native filters (logo removal, colour correction), reading the frames shown, the capture image |
-| Connect | Programme metadata, handing captures and recordings on, HTTP, local IPC (Unix sockets, named pipes) |
-
-A button that sends captures to an image manager, colour correction for captures, ニコニコ実況 comments over the video, a Discord "now watching" status, and building a logo's `.lgd` can all be plugins.
-
-### Installing and writing plugins
-
-Plugins are written in TSX and run on Native Shell's QuickJS. Enter a plugin's GitHub repository (`owner/repo` or its URL) in settings → **プラグイン** → プラグインを追加 (Add plugin) and turn it on with its switch. marin installs the latest release, and first shows the plugin's id and the capabilities it asks for (network, clipboard, files). Controlling the player, reading and changing marin's settings, and local IPC need no declaration. A newer release shows an Update button. Plugins are not signed and marin does not review them; install only from repositories you trust. Built folders load only in developer mode.
-
-> [!NOTE]
-> The earlier JavaScript plugins (`syobocal-enricher`, `lgd-delogo`, `eagle-sink`) will be rebuilt on the new API. The SDK is on npm as [marin-plugin-sdk](https://www.npmjs.com/package/marin-plugin-sdk).
-
-```bash
-pnpm add -D marin-plugin-sdk typescript   # tsconfig.json extends marin-plugin-sdk/tsconfig.base.json
-pnpm tsc -p .                             # type check
-pnpm marin-plugin build . dist            # bundle
-```
-
-You can also try them from the repository. The sample is in [plugins/hello](plugins/hello).
-
-```bash
-cargo run -p marin-plugins --bin marin-plugin -- types sdk/generated            # declarations
-cargo run -p marin-plugins --bin marin-plugin -- build plugins/hello target/plugins/hello
-cargo run --release -p marin-shell -- --install-plugin target/plugins/hello      # load in developer mode
-```
-
-The API and the manifest are in [docs/plugins.md](docs/plugins.md).
+marin's features can be extended with plugins ([Plugins](#plugins)).
 
 ## Features
 
@@ -69,7 +36,7 @@ The API and the manifest are in [docs/plugins.md](docs/plugins.md).
 | Guide | GR / BS / CS in its own window. Presets, genre filter, search. Recording reservations on EPGStation / KonomiTV |
 | Library | Recordings (local / EPGStation / KonomiTV) and captures, grouped by series |
 | Chapters | From KonomiTV's CM sections or a chapter file next to a local `.ts` (OGM, `.edl`, and others). CM skip |
-| Plugins | Add and change features in TSX ([plugin-first](#plugin-first)). Installed and updated from a GitHub repository |
+| Plugins | Add and change features in TSX. Installed and updated from a GitHub repository |
 
 | Guide | Capture |
 |---|---|
@@ -134,6 +101,29 @@ Everything works with the mouse; moving it over the video shows the controls. Ke
 | `T` | Always on top |
 | `Cmd+O` / `Ctrl+O` | Open a TS file |
 | `Esc` | Close panels and windows |
+
+## Plugins
+
+Plugins are written in TSX and run on Native Shell's QuickJS. Enter a plugin's GitHub repository (`owner/repo` or its URL) in settings → **プラグイン** → プラグインを追加 (Add plugin) and turn it on with its switch. marin installs the latest release, and first shows the plugin's id and the capabilities it asks for (network, clipboard, files). Controlling the player, reading and changing marin's settings, and local IPC need no declaration. A newer release shows an Update button. Plugins are not signed and marin does not review them; install only from repositories you trust. Built folders load only in developer mode.
+
+> [!NOTE]
+> The earlier JavaScript plugins (`syobocal-enricher`, `lgd-delogo`, `eagle-sink`) will be rebuilt on the new API. The SDK is on npm as [marin-plugin-sdk](https://www.npmjs.com/package/marin-plugin-sdk).
+
+```bash
+pnpm add -D marin-plugin-sdk typescript   # tsconfig.json extends marin-plugin-sdk/tsconfig.base.json
+pnpm tsc -p .                             # type check
+pnpm marin-plugin build . dist            # bundle
+```
+
+You can also try them from the repository. The sample is in [plugins/hello](plugins/hello).
+
+```bash
+cargo run -p marin-plugins --bin marin-plugin -- types sdk/generated            # declarations
+cargo run -p marin-plugins --bin marin-plugin -- build plugins/hello target/plugins/hello
+cargo run --release -p marin-shell -- --install-plugin target/plugins/hello      # load in developer mode
+```
+
+The API and the manifest are in [docs/plugins.md](docs/plugins.md).
 
 ## Build from source
 

@@ -16,46 +16,13 @@
   日本語 | <a href="README.en.md">English</a>
 </p>
 
-[Mirakurun](https://github.com/Chinachu/Mirakurun) サーバーにつないで地デジ・BS・CS を見る、デスクトップ向けの DTV アプリです。プラグインファーストで作っていて、画面に出ている状態と UI でできる操作はすべてプラグインからも扱えます。
+[Mirakurun](https://github.com/Chinachu/Mirakurun) サーバーにつないで地デジ・BS・CS を見る、デスクトップ向けの DTV アプリです。
 
 ![プレーヤー](docs/assets/screenshots/player.png)
 
 ## プラグインファースト
 
-marin の画面が表示する状態と、ユーザーが UI でできる操作は、すべてプラグイン API（`@marin/host`）に公開しています。機能は marin 本体を変えずに、SDK（[marin-plugin-sdk](https://www.npmjs.com/package/marin-plugin-sdk)）だけで書いたプラグインとして追加できます。
-
-| できること | 内容 |
-|---|---|
-| 状態を読む | 再生状態、番組、局、トラック、タイムシフト、録画、音量、キャプチャで選択中のフレーム。変化はイベントで届く |
-| 操作する | ショートカットに割り当てられる全コマンド、シーク、選局、音量、トラック選択、marin の設定の変更 |
-| UI を足す | プレイヤーとキャプチャウインドウのパネルとボタン、映像上のオーバーレイ、独立したウインドウ、コマンド |
-| 映像を扱う | ネイティブフィルタ（ロゴ除去、色調補正）、表示中の映像の読み取り、キャプチャ画像の受け取り |
-| 外とつなぐ | 番組情報の補完、キャプチャや録画の受け渡し、HTTP、ローカル IPC（Unix ソケット・名前付きパイプ） |
-
-たとえば、キャプチャを画像管理アプリに送るボタン、キャプチャの色調補正、ニコニコ実況のコメントを映像に重ねる表示、Discord への視聴中ステータス表示、透過ロゴ（`.lgd`）の作成は、どれもプラグインとして作れます。
-
-### インストールと開発
-
-プラグインは TSX で書き、Native Shell の QuickJS で動きます。設定の **プラグイン** の「プラグインを追加」にプラグインの GitHub リポジトリ（`owner/repo` か URL）を入力して追加し、スイッチで有効にします。最新のリリースからインストールされ、インストール前にプラグインの ID と要求する権限（ネットワーク、クリップボード、ファイル）が表示されます。プレイヤーの操作、marin の設定の読み書き、ローカル IPC は、どのプラグインも宣言なしで使えます。新しいリリースが出ると「更新」ボタンが表示されます。プラグインに署名はなく、marin は中身を確認しません。信頼できるリポジトリのものだけを入れてください。ビルド済みのフォルダは開発者モードでのみ読み込めます。
-
-> [!NOTE]
-> 以前の JavaScript プラグイン（`syobocal-enricher`、`lgd-delogo`、`eagle-sink`）は新しい API で作り直す予定です。SDK は npm の [marin-plugin-sdk](https://www.npmjs.com/package/marin-plugin-sdk) で配布しています。
-
-```bash
-pnpm add -D marin-plugin-sdk typescript   # tsconfig.json は marin-plugin-sdk/tsconfig.base.json を extends する
-pnpm tsc -p .                             # 型チェック
-pnpm marin-plugin build . dist            # バンドル
-```
-
-リポジトリからも試せます。サンプルは [plugins/hello](plugins/hello) にあります。
-
-```bash
-cargo run -p marin-plugins --bin marin-plugin -- types sdk/generated            # 型定義を生成
-cargo run -p marin-plugins --bin marin-plugin -- build plugins/hello target/plugins/hello
-cargo run --release -p marin-shell -- --install-plugin target/plugins/hello      # 開発者モードで読み込む
-```
-
-API とマニフェストは [docs/plugins.md](docs/plugins.md)（英語）を参照してください。
+marin の機能はプラグインで拡張できます（[プラグイン](#プラグイン)）。
 
 ## 機能
 
@@ -69,7 +36,7 @@ API とマニフェストは [docs/plugins.md](docs/plugins.md)（英語）を�
 | 番組表 | 地デジ / BS / CS を別ウィンドウで表示。プリセット・ジャンル絞り込み・検索。EPGStation / KonomiTV への録画予約 |
 | ライブラリ | 録画（ローカル / EPGStation / KonomiTV）とキャプチャをシリーズごとに一覧 |
 | チャプター | KonomiTV の CM 区間、またはローカル `.ts` と同名のチャプターファイル（OGM / `.edl` など）から作成。CM スキップ |
-| プラグイン | TSX で機能を追加・変更（[プラグインファースト](#プラグインファースト)）。GitHub のリポジトリを登録してインストール・更新 |
+| プラグイン | TSX で機能を追加・変更。GitHub のリポジトリを登録してインストール・更新 |
 
 | 番組表 | キャプチャ |
 |---|---|
@@ -134,6 +101,29 @@ marin path/to/recording.ts                    # ローカルの MPEG-TS を再�
 | `T` | 最前面に固定 |
 | `Cmd+O` / `Ctrl+O` | TS ファイルを開く |
 | `Esc` | パネル・ウィンドウを閉じる |
+
+## プラグイン
+
+プラグインは TSX で書き、Native Shell の QuickJS で動きます。設定の **プラグイン** の「プラグインを追加」にプラグインの GitHub リポジトリ（`owner/repo` か URL）を入力して追加し、スイッチで有効にします。最新のリリースからインストールされ、インストール前にプラグインの ID と要求する権限（ネットワーク、クリップボード、ファイル）が表示されます。プレイヤーの操作、marin の設定の読み書き、ローカル IPC は、どのプラグインも宣言なしで使えます。新しいリリースが出ると「更新」ボタンが表示されます。プラグインに署名はなく、marin は中身を確認しません。信頼できるリポジトリのものだけを入れてください。ビルド済みのフォルダは開発者モードでのみ読み込めます。
+
+> [!NOTE]
+> 以前の JavaScript プラグイン（`syobocal-enricher`、`lgd-delogo`、`eagle-sink`）は新しい API で作り直す予定です。SDK は npm の [marin-plugin-sdk](https://www.npmjs.com/package/marin-plugin-sdk) で配布しています。
+
+```bash
+pnpm add -D marin-plugin-sdk typescript   # tsconfig.json は marin-plugin-sdk/tsconfig.base.json を extends する
+pnpm tsc -p .                             # 型チェック
+pnpm marin-plugin build . dist            # バンドル
+```
+
+リポジトリからも試せます。サンプルは [plugins/hello](plugins/hello) にあります。
+
+```bash
+cargo run -p marin-plugins --bin marin-plugin -- types sdk/generated            # 型定義を生成
+cargo run -p marin-plugins --bin marin-plugin -- build plugins/hello target/plugins/hello
+cargo run --release -p marin-shell -- --install-plugin target/plugins/hello      # 開発者モードで読み込む
+```
+
+API とマニフェストは [docs/plugins.md](docs/plugins.md)（英語）を参照してください。
 
 ## ソースからのビルド
 
