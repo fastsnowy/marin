@@ -11,7 +11,6 @@ use marin_plugins::api::Place;
 use marin_player_core::keymap::Command as Key;
 use marin_player_core::picker::{fraction_to_index, index_to_fraction, sample_indices};
 use marin_player_core::picker::{format_rel_time, format_ruler_time};
-use marin_player_core::player::Command;
 use marin_player_core::prefs::effective_caption_font;
 use marin_player_core::state::{CaptureCaptionMode, Settings};
 use marin_player_core::timeshift::{self, SECOND, Timeline};
@@ -655,7 +654,7 @@ fn timeshift_bar(cap: Cap) -> View {
                 .border_color(c(BORDER))
                 .hover(|s| s.bg(c(FILL_HOVER)))
                 .cursor(Cursor::Pointer)
-                .on_press(|| core().command(Command::Capture))
+                .on_press(|| core().send(crate::core::Msg::CaptureImmediate))
                 .child(view().w(px(6.)).h(px(6.)).rounded_full().bg(c(LIVE)))
                 .child(text("現在の再生位置").text_size(px(CAPTION)).font_weight(FontWeight::MEDIUM).text_color(c(TEXT))),
         )
