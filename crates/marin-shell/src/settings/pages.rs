@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use marin_capture::{DEFAULT_TEMPLATE, Meta, NameTemplate, Timestamp};
 use marin_core::Pts90k;
 use marin_player_core::prefs;
-use marin_player_core::state::{Format, MAX_JPEG_QUALITY, MIN_JPEG_QUALITY, Settings, SinkCaptionMode, ToolbarItem};
+use marin_player_core::state::{self, Format, MAX_JPEG_QUALITY, MIN_JPEG_QUALITY, Settings, SinkCaptionMode, ToolbarItem};
 use marin_source::{BaseUrl, RecorderClient, RecorderKind};
 use nsh_core::element::scroll;
 use nsh_core::prelude::*;
@@ -487,6 +487,20 @@ pub fn playback(s: State) -> AnyElement {
             seg(s, model::CONTROLS_HIDE_PRESETS, |st| st.clamped_controls_hide_ms(), |st, v| st.controls_hide_ms = v),
         ))
         .child(item("常に最前面に表示", None, toggle(s, |st| st.always_on_top, |st| st.always_on_top = !st.always_on_top)))
+        .child(group_heading("診断ログ"))
+        .child(block(
+            "ログ保存先",
+            Some(
+                note(format!(
+                    "実行ログ (marin.log) とエラー・クラッシュログ (crash.log) の出力先: {}",
+                    state::logs_dir().display()
+                ))
+                .into_element(),
+            ),
+            view()
+                .flex_row()
+                .child(button("ログフォルダを開く", Some(Icon::FolderOpen), false, crate::log::open_logs_dir)),
+        ))
         .into_element()
 }
 

@@ -34,6 +34,8 @@ mod kit_demo;
 #[cfg(any(target_os = "macos", windows))]
 mod library;
 #[cfg(any(target_os = "macos", windows))]
+mod log;
+#[cfg(any(target_os = "macos", windows))]
 mod player;
 #[cfg(all(any(target_os = "macos", windows), feature = "js"))]
 mod plugins;
@@ -69,11 +71,12 @@ fn main() -> std::process::ExitCode {
 
     use start::{Mode, Start};
 
+    let _log = log::init();
     let launched = Instant::now();
     let args = match start::parse(std::env::args().skip(1)) {
         Ok(args) => args,
         Err(e) => {
-            eprintln!("marin: {e}");
+            log::fatal(&e);
             return std::process::ExitCode::FAILURE;
         }
     };
@@ -82,7 +85,7 @@ fn main() -> std::process::ExitCode {
         Mode::Bars(path) => return bars::check(path),
         #[cfg(not(target_os = "macos"))]
         Mode::Bars(_) => {
-            eprintln!("marin: --bars runs on macOS only");
+            log::fatal("--bars runs on macOS only");
             return std::process::ExitCode::FAILURE;
         }
         _ => {}
@@ -107,7 +110,7 @@ fn main() -> std::process::ExitCode {
                 if let Some(path) = &args.filters
                     && let Err(e) = filters::load(path).and_then(|specs| core.set_filters("cli", specs).map_err(|e| e.join("; ")))
                 {
-                    eprintln!("marin: --filters: {e}");
+                    log::fatal(&format!("--filters: {e}"));
                     return std::process::ExitCode::FAILURE;
                 }
                 #[cfg(feature = "js")]
@@ -123,7 +126,7 @@ fn main() -> std::process::ExitCode {
             }
             Ok(Start::Setup(error)) => windows::open(setup::SetupScreen::new(error, launched)),
             Err(e) => {
-                eprintln!("marin: {e}");
+                log::fatal(&e);
                 return std::process::ExitCode::FAILURE;
             }
         },

@@ -30,6 +30,11 @@ pub fn dir() -> Option<PathBuf> {
     }
 }
 
+/// Where session (`marin.log`) and crash (`crash.log`) logs are written.
+pub fn logs_dir() -> PathBuf {
+    dir().unwrap_or_else(|| std::env::temp_dir().join("marin")).join("logs")
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Format {
