@@ -81,6 +81,9 @@ const sel = Marin.state().capture;
 if (sel) sel.offsetMs satisfies number;
 Marin.closePanel("frame");
 Marin.captureImage().then((image) => image?.width satisfies number | undefined);
+Marin.sampleFrames({ x: 0, y: 0, width: 64, height: 32 }, { count: 10, everyMs: 100 }).then((frames) => frames[0].data satisfies Uint8Array);
+// @ts-expect-error a region has x, y, width and height
+Marin.sampleFrames({ width: 64 });
 // @ts-expect-error captureImage resolves to an image or null, not bytes
 Marin.captureImage().then((image) => image.byteLength);
 Marin.openUrl("https://example.com/");

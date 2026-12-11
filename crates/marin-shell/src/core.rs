@@ -197,6 +197,12 @@ impl CoreHandle {
         result
     }
 
+    /// The plugins' requests for samples of the frames shown (`Marin.sampleFrames`).
+    #[cfg(feature = "js")]
+    pub fn sampler(&self) -> &marin_plugins::filter::Sampler {
+        &self.shared.filters.sampler
+    }
+
     /// Bumped each time a plugin changes its native filters.
     #[cfg(feature = "js")]
     pub fn filter_generation(&self) -> u64 {

@@ -224,6 +224,11 @@ impl HostData for Data {
     fn app_settings(&self) -> serde_json::Value {
         json!({ "format": "png" })
     }
+    fn sample_frames(&self, request: marin_plugins::filter::SampleRequest, reply: marin_plugins::filter::SampleReply) {
+        let (w, h) = (request.region.width, request.region.height);
+        let sample = |i: usize| marin_plugins::api::FrameSample { data: vec![i as u8; (w * h * 3 / 2) as usize], width: w, height: h, pts_ms: i as f64 * 33.0 };
+        reply(Ok((0..request.count).map(sample).collect()));
+    }
     fn capture_image(&self, reply: marin_plugins::CaptureImageReply) {
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
@@ -256,7 +261,7 @@ fn a_plugin_reads_the_state_and_the_host_data_and_runs_actions() {
     let report = notices(out).pop().expect("a report");
     assert_eq!(
         report,
-        r#"{"title":"テスト番組","paused":true,"services":["TOKYO MX1"],"programs":"32391/23608","commands":["toggle-pause"],"format":"png","image":"a.png 1920x1080","bad":["no built-in command `jump`","no settings page `general`","volume 2 is not 0 to 1","only http and https URLs open","no panel `nope` in plugin.json"]}"#
+        r#"{"title":"テスト番組","paused":true,"services":["TOKYO MX1"],"programs":"32391/23608","commands":["toggle-pause"],"format":"png","image":"a.png 1920x1080","samples":"3 64x32 66ms","bad":["no built-in command `jump`","no settings page `general`","volume 2 is not 0 to 1","only http and https URLs open","no panel `nope` in plugin.json","a region is 1 to 262144 pixels"]}"#
     );
 }
 

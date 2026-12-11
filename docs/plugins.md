@@ -113,6 +113,7 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 | Events | `on(name, listener) => stop`, `postMessage(data)` (to the plugin's other engines) |
 | UI | `registerCommand(spec, run)` (palette and keymap), `addButton({ id, label, place }, run)`, `openPanel(id)` / `closePanel(id)`, overlays, `openWindow(id)` / `closeWindow(id)`, `notify(text, level?)` |
 | Capture | `captureImage(): Promise<CaptureImage \| null>` (the capture window's selected frame, as a save renders it) |
+| Frames | `sampleFrames(region, { count?, everyMs?, timeoutMs? }): Promise<FrameSample[]>` (regions of the frames shown, read only) |
 | Pipelines | `provideEnricher`, `provideChapters`, `provideSink`, `setFilters(filters)`, `provideRegionProcessor` |
 | System | `openUrl(url)` (http/https), `ipcConnect(name, onData, onClose)`, `ipcWrite(handle, bytes)`, `ipcClose(handle)`, plus nsh's `fetch` / WebSocket / files / clipboard per `capabilities` |
 
@@ -203,6 +204,7 @@ Nothing is written to the capture folder. The capture window shows the button bu
   - On the playback video thread, filters share an 8.3 ms per-frame budget (`FilterChain::apply_within`). Any filter whose previous execution exceeded the remaining budget is skipped for that frame and its estimated cost halves until retried.
   - Captures build an independent filter chain without a deadline so every capture frame is filtered deterministically.
   - `marin --filters FILE.json` loads a `FilterSpec[]` file directly without a plugin.
+- **Frame samples (`Marin.sampleFrames`)**: copies a region (at most 512×512) of up to 300 of the next frames shown, as decoded and before any filter, as yuv420p `FrameSample`s (`data`, `width`, `height`, `ptsMs`). The video thread only copies; the promise resolves once all are in, or with those in when `timeoutMs` (default 30 s) passes, as it does while paused. For analysis (a logo's `.lgd`, levels) rather than changing the picture.
 - **JS region processor (`Marin.provideRegionProcessor`)**:
   - Restricted to `MAX_REGION_PIXELS` (`512×512`), clipped to even chroma boundaries. Runs after native filters within the remaining frame budget; timeouts or size mismatches leave the frame unchanged.
 
@@ -210,7 +212,7 @@ Nothing is written to the capture folder. The capture window shows the button bu
 
 Each view runs in its own `AppView` and QuickJS VM, receiving marin's active light/dark theme as shadcn `cssVars` (`bg-background`, `text-foreground`, `bg-primary`, etc.).
 
-- **Panels**: Mounted in the drawer of the window their `place` names, opened by its puzzle button or by `Marin.openPanel(id)`: the player's floats over the video's right side, the capture window's is a column right of the preview. One panel VM runs per drawer; switching tabs, closing the drawer, or closing the capture window drops the VM, its token, and any commands it registered. The drawer's reload button reloads the bundle from disk. A capture panel reads the selected frame with `Marin.captureImage()`.
+- **Panels**: Mounted in the drawer of the window their `place` names, opened by its puzzle button or by `Marin.openPanel(id)`: the player's floats over the video's right side, the capture window's is a column right of the preview. One panel VM runs per drawer; switching tabs, closing the drawer, or closing the capture window drops the VM, its token, and any commands it registered. The drawer's reload button reloads the bundle from disk. A capture panel reads the selected frame with `Marin.captureImage()` and shows it with `URL.createObjectURL(new Blob([image.data], { type: image.mime }))` as an `Image`'s `src`.
 - **Overlays**: Transparent views covering the video area while the plugin is enabled.
   - macOS: hosted inside a transparent `NSView` whose `hitTest:` returns `nil` so clicks pass through to player controls (display-only).
   - Windows: hosted in an owned, frameless, transparent top-level window (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`) tracking the player client rect on `WM_MOVE` / `WM_SIZE`.

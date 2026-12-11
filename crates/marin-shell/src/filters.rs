@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use marin_media::VideoFrame;
 use marin_plugins::api::{FilterScope, FilterSpec};
-use marin_plugins::filter::{FilterChain, NativeFilters, Skipped, YuvFrame};
+use marin_plugins::filter::{FilterChain, NativeFilters, Sampler, Skipped, YuvFrame};
 
 /// What the filters may take of one frame on the video thread. Half a field period at 59.94 fps,
 /// so decoding and drawing keep the other half.
@@ -25,6 +25,8 @@ pub struct Filters {
     specs: Mutex<Vec<(String, Vec<FilterSpec>)>>,
     playing: Mutex<FilterChain>,
     meter: Mutex<Meter>,
+    /// Copies of frames plugins asked for, taken before the filters.
+    pub sampler: Sampler,
 }
 
 impl Filters {
@@ -56,6 +58,8 @@ impl Filters {
     /// [`BUDGET`]. With no filter on, the frame is not touched.
     /// The plugins' JS region processors run after them, with what is left of the budget.
     pub fn play(&self, frame: &mut VideoFrame) {
+        let pts_ms = frame.pts.ticks() as f64 / 90.0;
+        self.sampler.offer(&yuv(frame), pts_ms);
         let regions = crate::plugins::host().filter(|h| h.has_regions());
         if !self.on.load(Ordering::Acquire) && regions.is_none() {
             return;
@@ -236,6 +240,23 @@ mod tests {
         filters.set("p", vec![FilterSpec { scope: FilterScope::Playback, ..delogo() }]).unwrap();
         assert!(run(&|f| filters.play(f)) == expected, "playback only: the screen is filtered");
         assert!(run(&*capture) == frame_of(&input), "playback only: captures are untouched");
+    }
+
+    #[test]
+    fn a_sample_is_the_frame_shown_as_decoded_before_the_filters() {
+        let input = std::fs::read(delogo_fixture("input.yuv")).unwrap();
+        let filters = Filters::default();
+        filters.set("p", vec![delogo()]).unwrap();
+        let got = Arc::new(Mutex::new(None));
+        let sink = got.clone();
+        let region = marin_plugins::api::Region { x: 0, y: 0, width: W as u32, height: H as u32 };
+        let request = marin_plugins::filter::SampleRequest { region, count: 1, every: Duration::ZERO, timeout: Duration::from_secs(5) };
+        filters.sampler.add(request, Box::new(move |r| *sink.lock().unwrap() = r.ok()));
+        let mut frame = frame_of(&input);
+        filters.play(&mut frame);
+        let samples = got.lock().unwrap().take().expect("answered after one frame");
+        assert!(samples[0].data == input, "the decoded frame, not the delogoed one");
+        assert!(frame != frame_of(&input), "the screen still gets the filtered frame");
     }
 
     #[test]

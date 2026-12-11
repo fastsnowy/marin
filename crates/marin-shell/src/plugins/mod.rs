@@ -857,6 +857,7 @@ impl Host {
 
     /// Takes what each plugin asked of the player, and notices extension points that appeared.
     fn drain(&self) {
+        self.core.sampler().expire();
         let mut changed = false;
         let mut new_providers = (false, false);
         let mut notices = Vec::new();

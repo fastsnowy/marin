@@ -4,6 +4,7 @@
 
 mod color;
 mod delogo;
+mod sample;
 
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,7 @@ use nsh_core::JsonValue;
 
 pub use color::Color;
 pub use delogo::{Delogo, Logo, parse_lgd};
+pub use sample::{SampleReply, SampleRequest, Sampler};
 
 use crate::api::{FilterSpec, Region};
 

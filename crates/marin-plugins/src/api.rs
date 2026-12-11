@@ -449,8 +449,33 @@ pub struct ButtonSpec {
     pub place: Place,
 }
 
+/// A region of a frame the player showed, as it was decoded (before any filter): yuv420p, the Y,
+/// U and V planes in turn (`Marin.sampleFrames`).
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct FrameSample {
+    pub data: Vec<u8>,
+    /// The region's size, which `sampleFrames` evened and clipped to the frame.
+    pub width: u32,
+    pub height: u32,
+    /// The frame's presentation time in the stream, ms.
+    pub pts_ms: f64,
+}
+
+/// How `Marin.sampleFrames` samples.
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct SampleOptions {
+    /// How many frames, 1 to 300 (default 1).
+    pub count: Option<u32>,
+    /// The least time between two of them, ms (default 0: every frame).
+    pub every_ms: Option<f64>,
+    /// How long to wait for them before answering with those in, ms (default 30 000, at most
+    /// 600 000).
+    pub timeout_ms: Option<f64>,
+}
+
 /// The frame selected in the capture window, rendered as a save would render it, handed to a
-/// capture button. Nothing is written to the capture folder.
+/// capture button. Nothing is written to the capture folder. A view shows it with
+/// `URL.createObjectURL(new Blob([image.data], { type: image.mime }))` as an `Image`'s `src`.
 #[derive(Debug, Clone, Default, PartialEq, JsObject)]
 pub struct CaptureImage {
     /// The encoded image.

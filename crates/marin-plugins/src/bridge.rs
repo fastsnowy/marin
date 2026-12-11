@@ -133,6 +133,8 @@ pub trait HostData: Send + Sync {
     /// Calls `reply`, from any thread, with the capture window's selected frame rendered as a save
     /// would render it; `None` while the window is closed.
     fn capture_image(&self, reply: CaptureImageReply);
+    /// Calls `reply`, from any thread, with samples of the frames the player shows next.
+    fn sample_frames(&self, request: crate::filter::SampleRequest, reply: crate::filter::SampleReply);
 }
 
 /// What `HostData::capture_image` answers with.

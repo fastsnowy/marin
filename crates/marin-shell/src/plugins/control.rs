@@ -73,6 +73,11 @@ impl HostData for Data {
         builtin.chain(plugins).collect()
     }
 
+    fn sample_frames(&self, request: marin_plugins::filter::SampleRequest, reply: marin_plugins::filter::SampleReply) {
+        println!("plugins: sample {} frames of {:?}", request.count, request.region);
+        self.core.sampler().add(request, reply);
+    }
+
     fn capture_image(&self, reply: marin_plugins::CaptureImageReply) {
         crate::capture::request_image(reply);
     }

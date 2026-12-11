@@ -9,7 +9,7 @@ use nsh_core::JsonValue;
 use nsh_core::element::{CallCx, Callback, Stop, engine_context, module};
 
 use crate::api::{
-    Action, BUILTIN_COMMANDS, ButtonSpec, CaptureImage, Chapter, CommandInfo, CommandSpec, Enrichment, FilterSpec, MaybeAsync, MediaInfo,
+    Action, BUILTIN_COMMANDS, ButtonSpec, CaptureImage, FrameSample, SampleOptions, Chapter, CommandInfo, CommandSpec, Enrichment, FilterSpec, MaybeAsync, MediaInfo,
     NotifyLevel, Program, Region, Service, SettingValues, Settles, SinkFile, State,
 };
 use crate::bridge::{Bridge, Outgoing, ToPlugin};
@@ -35,6 +35,8 @@ pub(crate) fn withdraw(token: &str) {
 
 /// The most pixels a JS region processor gets per frame.
 pub const MAX_REGION_PIXELS: u32 = 512 * 512;
+/// The most frames one `sampleFrames` call takes.
+pub const MAX_SAMPLES: u32 = 300;
 /// The longest button label, in characters.
 pub const MAX_BUTTON_LABEL_CHARS: usize = 32;
 /// The longest notification text, in characters.
@@ -523,6 +525,38 @@ impl Marin {
             let _ = tx.send(image);
         }));
         rx.await.map_err(|_| "the capture window did not answer".to_owned())?
+    }
+
+    /// Copies `region` (at most 512×512 pixels) of the next frames the player shows, as decoded and
+    /// before any filter, without holding up playback: for analysis such as building a logo's
+    /// `.lgd`. Resolves once `count` are in, or with fewer when `timeoutMs` passes first (nothing
+    /// plays while paused).
+    pub async fn sample_frames(region: Region, options: Option<SampleOptions>) -> Result<Vec<FrameSample>, String> {
+        let o = options.unwrap_or_default();
+        if region.width == 0 || region.height == 0 || region.width.saturating_mul(region.height) > MAX_REGION_PIXELS {
+            return Err(format!("a region is 1 to {MAX_REGION_PIXELS} pixels"));
+        }
+        let count = o.count.unwrap_or(1);
+        if !(1..=MAX_SAMPLES).contains(&count) {
+            return Err(format!("count is 1 to {MAX_SAMPLES}"));
+        }
+        let every = o.every_ms.unwrap_or(0.0);
+        let timeout = o.timeout_ms.unwrap_or(30_000.0);
+        if !every.is_finite() || every < 0.0 || !timeout.is_finite() || !(0.0..=600_000.0).contains(&timeout) {
+            return Err("everyMs is 0 or more and timeoutMs 0 to 600000".into());
+        }
+        let data = bridge().and_then(|b| b.shared.data.lock().unwrap().clone()).ok_or("not attached to a plugin")?;
+        let request = crate::filter::SampleRequest {
+            region,
+            count: count as usize,
+            every: std::time::Duration::from_secs_f64(every / 1000.0),
+            timeout: std::time::Duration::from_secs_f64(timeout / 1000.0),
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        data.sample_frames(request, Box::new(move |samples| {
+            let _ = tx.send(samples);
+        }));
+        rx.await.map_err(|_| "the player did not answer".to_owned())?
     }
 
     /// Replaces the native filters this engine (`main`, a panel, an overlay or a window) turned on
