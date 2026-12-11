@@ -64,6 +64,11 @@ Marin.setFilters([{ name: "color", params: {}, scope: "preview" }]);
 Marin.openWindow("tone");
 // @ts-expect-error a window id is a string
 Marin.openWindow(1);
+Marin.openPanel("frame");
+Marin.closePanel("frame");
+Marin.captureImage().then((image) => image?.width satisfies number | undefined);
+// @ts-expect-error captureImage resolves to an image or null, not bytes
+Marin.captureImage().then((image) => image.byteLength);
 Marin.openUrl("https://example.com/");
 const pipe = Marin.ipcConnect("discord-ipc-0", (data) => data.byteLength, () => {});
 Marin.ipcWrite(pipe, new Uint8Array([0]));

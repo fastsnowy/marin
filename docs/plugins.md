@@ -73,8 +73,9 @@ Validation rules (`Manifest::parse`, unknown fields rejected):
 
 - `id`: reverse-DNS, 3–64 characters of `a-z 0-9 . -` containing at least one dot.
 - `version`: `major.minor.patch[-pre]`.
-- `api`: must equal `1` (`API_VERSION`).
+- `api`: must equal `2` (`API_VERSION`).
 - Entries: at least one of `main`, `panels`, `overlays`, or `windows`. View `id` values are 1–32 characters of `a-z 0-9 -`, unique per kind. Output bundles are `main.js`, `panel.<id>.js`, `overlay.<id>.js`, and `window.<id>.js`.
+- `panels` entries take an optional `place`: `player` (default) or `capture`.
 - `windows` entries take an optional `width` and `height` in points (200–2000, default 420×560).
 - `capabilities` (required; `{}` grants access only to the plugin's own engines and data directory):
   - `network`: `nsh` network rules (`{ "hosts": [...] }` or `{ "http": [...] }`).
@@ -110,7 +111,8 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 | Actions | `run(action: Action)`, `commands(): CommandInfo[]` |
 | Data | `services(): Service[]`, `programs(networkId, serviceId): Program[]`, `appSettings()`, `settings()` (the plugin's own) |
 | Events | `on(name, listener) => stop` |
-| UI | `registerCommand(spec, run)` (palette and keymap), `addButton({ id, label, place }, run)`, panels, overlays, `openWindow(id)` / `closeWindow(id)`, `notify(text, level?)` |
+| UI | `registerCommand(spec, run)` (palette and keymap), `addButton({ id, label, place }, run)`, `openPanel(id)` / `closePanel(id)`, overlays, `openWindow(id)` / `closeWindow(id)`, `notify(text, level?)` |
+| Capture | `captureImage(): Promise<CaptureImage \| null>` (the capture window's selected frame, as a save renders it) |
 | Pipelines | `provideEnricher`, `provideChapters`, `provideSink`, `setFilters`, `provideRegionProcessor` |
 | System | `openUrl(url)` (http/https), `ipcConnect(name, onData, onClose)`, `ipcWrite(handle, bytes)`, `ipcClose(handle)`, plus nsh's `fetch` / WebSocket / files / clipboard per `capabilities` |
 
@@ -190,7 +192,7 @@ Nothing is written to the capture folder. The capture window shows the button bu
 
 Each view runs in its own `AppView` and QuickJS VM, receiving marin's active light/dark theme as shadcn `cssVars` (`bg-background`, `text-foreground`, `bg-primary`, etc.).
 
-- **Panels**: Mounted in the player's right-hand drawer when the puzzle button is clicked. One panel VM runs at a time; switching tabs or closing the drawer drops the VM, its token, and any commands it registered. The drawer's reload button reloads the bundle from disk.
+- **Panels**: Mounted in the drawer of the window their `place` names, opened by its puzzle button or by `Marin.openPanel(id)`: the player's floats over the video's right side, the capture window's is a column right of the preview. One panel VM runs per drawer; switching tabs, closing the drawer, or closing the capture window drops the VM, its token, and any commands it registered. The drawer's reload button reloads the bundle from disk. A capture panel reads the selected frame with `Marin.captureImage()`.
 - **Overlays**: Transparent views covering the video area while the plugin is enabled.
   - macOS: hosted inside a transparent `NSView` whose `hitTest:` returns `nil` so clicks pass through to player controls (display-only).
   - Windows: hosted in an owned, frameless, transparent top-level window (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`) tracking the player client rect on `WM_MOVE` / `WM_SIZE`.

@@ -6,6 +6,8 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use marin_capture::{Format, Target};
+#[cfg(feature = "js")]
+use marin_plugins::api::Place;
 use marin_player_core::keymap::Command as Key;
 use marin_player_core::picker::{fraction_to_index, index_to_fraction, sample_indices};
 use marin_player_core::picker::{format_rel_time, format_ruler_time};
@@ -58,9 +60,11 @@ struct Cap {
     wheel: Stored<f32>,
     /// When a plugin last changed the filters, until the session is decoded through them again.
     filters_changed: Stored<Option<Instant>>,
-    /// The enabled plugins' capture buttons: plugin id and button.
     #[cfg(feature = "js")]
-    buttons: Signal<Rc<Vec<(String, marin_plugins::api::ButtonSpec)>>>,
+    plugins: Signal<Arc<crate::plugins::Listing>>,
+    /// Whether the plugin panel drawer is open.
+    #[cfg(feature = "js")]
+    drawer: Signal<bool>,
 }
 
 impl Cap {
@@ -164,6 +168,20 @@ impl Cap {
                     format!("{}: 失敗: {e}", button.label)
                 }
             }
+        });
+    }
+
+    /// Answers the plugins waiting for the selected frame (`Marin.captureImage`).
+    #[cfg(feature = "js")]
+    fn answer_image(self) {
+        let selected = self.selected.get_untracked();
+        let settings = self.settings.with_untracked(|v| v.settings.clone());
+        let Some(job) = self.with_scene(|s| s.job(selected, &settings, out(), core().capture_filter())) else {
+            return super::answer_image(Ok(None));
+        };
+        std::thread::spawn(move || {
+            let (program, enrichment) = crate::plugins::host().map(|h| h.now_playing()).unwrap_or_default();
+            super::answer_image(job.image(program, enrichment).map(Some));
         });
     }
 
@@ -307,7 +325,9 @@ pub fn Capture() -> impl IntoElement {
         wheel: stored(0.),
         filters_changed: stored(None),
         #[cfg(feature = "js")]
-        buttons: signal(Rc::new(capture_buttons())),
+        plugins: signal(crate::plugins::drawer::listing()),
+        #[cfg(feature = "js")]
+        drawer: signal(false),
     };
     cap.take_scene();
     on_host_event("scene", move |_| cap.take_scene());
@@ -346,11 +366,18 @@ pub fn Capture() -> impl IntoElement {
     });
     #[cfg(feature = "js")]
     on_host_event("plugins", move |_| {
-        let next = capture_buttons();
-        if *cap.buttons.get_untracked() != next {
-            cap.buttons.set(Rc::new(next));
+        let next = crate::plugins::drawer::listing();
+        if *cap.plugins.get_untracked() != *next {
+            cap.plugins.set(next);
         }
     });
+    #[cfg(feature = "js")]
+    on_host_event("image", move |_| cap.answer_image());
+    #[cfg(feature = "js")]
+    let drawer = {
+        let open = computed(move || cap.drawer.get());
+        crate::plugins::drawer::Drawer::new(Place::Capture, cap.plugins, open, move |on| cap.drawer.set(on))
+    };
     on_host_event("run", move |e| {
         if let Ok(key) = serde_json::from_value::<Key>(e.clone()) {
             cap.run_key(key);
@@ -392,11 +419,66 @@ pub fn Capture() -> impl IntoElement {
             view()
                 .flex_1()
                 .min_h(px(0.))
-                .p(px(10.))
-                .on_wheel(move |e: &WheelEvent| cap.wheel(e))
-                .child(native(super::preview::NAME).size_full()),
+                .flex_row()
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_h(px(0.))
+                                .p(px(10.))
+                                .on_wheel(move |e: &WheelEvent| cap.wheel(e))
+                                .child(native(super::preview::NAME).size_full()),
+                        )
+                        .child(controls(cap, caption_mode)),
+                )
+                .child(side(
+                    cap,
+                    #[cfg(feature = "js")]
+                    drawer,
+                )),
         )
-        .child(controls(cap, caption_mode))
+}
+
+/// The plugin panel drawer on the right, while it is open.
+#[cfg(feature = "js")]
+fn side(cap: Cap, drawer: crate::plugins::drawer::Drawer) -> AnyElement {
+    when(
+        move || cap.drawer.get(),
+        move || {
+            view()
+                .flex_none()
+                .w(px(crate::plugins::CAPTURE_BODY.width as f32))
+                .bg(c(0x0B0C10F2))
+                .border_l_1()
+                .border_color(c(BORDER))
+                .child(drawer.header(move || cap.drawer.set(false)))
+                .child(drawer.body())
+        },
+    )
+    .into_element()
+}
+
+#[cfg(not(feature = "js"))]
+fn side(_cap: Cap) -> Option<View> {
+    None
+}
+
+/// Opens the plugin panel drawer, while an enabled plugin has a capture panel.
+#[cfg(feature = "js")]
+fn drawer_button(cap: Cap) -> AnyElement {
+    when(
+        move || cap.plugins.with(|l| !l.panels(Place::Capture).is_empty()),
+        move || icon_button(28., || Icon::Plugin, move || cap.drawer.get(), move || cap.drawer.update(|o| *o = !*o)),
+    )
+    .into_element()
+}
+
+#[cfg(not(feature = "js"))]
+fn drawer_button(_cap: Cap) -> Option<View> {
+    None
 }
 
 fn info(cap: Cap) -> Memo<Info> {
@@ -439,6 +521,7 @@ fn top_bar(cap: Cap) -> View {
                 text(n).flex_none().max_w(px(520.)).truncate().text_size(px(SMALL)).text_color(c(color))
             })
         }))
+        .child(drawer_button(cap))
         .child(icon_button(28., || Icon::Settings, || false, || crate::settings::open(core().clone(), Category::Capture)))
         .child((!cfg!(windows)).then(|| icon_button(28., || Icon::Close, || false, || windows::close(KIND))))
 }
@@ -675,7 +758,10 @@ fn bottom_bar(cap: Cap, caption_mode: Memo<CaptureCaptionMode>) -> View {
         let show_modes = info.with(|i| i.any_captions) || mode != CaptureCaptionMode::None;
         let save_label = if copy_on_save.get() { "保存してコピー" } else { "保存" };
         view()
+            .ml(nsh_core::geometry::auto())
             .flex_row()
+            .flex_wrap()
+            .justify_end()
             .items_center()
             .gap(px(8.))
             .child(show_modes.then(|| caption_toggle(mode)))
@@ -683,22 +769,15 @@ fn bottom_bar(cap: Cap, caption_mode: Memo<CaptureCaptionMode>) -> View {
             .child(button("コピーのみ", Some(Icon::Copy), false, move || cap.run(Job::copy, "コピー中...")).opacity(if busy { 0.5 } else { 1.0 }))
             .child(button(save_label, Some(Icon::Save), true, move || cap.run(Job::save, "保存中...")).opacity(if busy { 0.5 } else { 1.0 }))
     });
-    view().flex_row().items_center().justify_between().gap(px(12.)).child(pills).child(actions)
-}
-
-/// The enabled plugins' capture buttons.
-#[cfg(feature = "js")]
-fn capture_buttons() -> Vec<(String, marin_plugins::api::ButtonSpec)> {
-    crate::plugins::host().map(|h| h.listing().buttons(marin_plugins::api::Place::Capture)).unwrap_or_default()
+    view().flex_row().flex_wrap().items_center().gap(px(12.)).child(pills).child(actions)
 }
 
 /// The enabled plugins' capture buttons.
 #[cfg(feature = "js")]
 fn plugin_buttons(cap: Cap, busy: bool) -> Vec<View> {
-    cap.buttons
-        .get()
-        .iter()
-        .cloned()
+    cap.plugins
+        .with(|l| l.buttons(Place::Capture))
+        .into_iter()
         .map(|(plugin, spec)| {
             let label = spec.label.clone();
             button(&label, None, false, move || cap.press(plugin.clone(), spec.clone())).opacity(if busy { 0.5 } else { 1.0 })

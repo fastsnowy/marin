@@ -7,6 +7,8 @@ use std::sync::Arc;
 use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
 
+use marin_plugins::api::Place;
+
 use super::{Listing, host};
 use crate::icons::Icon;
 use crate::kit::{icon_button, panel};
@@ -18,51 +20,109 @@ pub fn listing() -> Arc<Listing> {
     host().map(|h| h.listing()).unwrap_or_default()
 }
 
-/// The drawer of the enabled plugins' panels, one tab each; the panel shown runs in its own view
-/// over the drawer's body while the drawer is open.
-pub fn drawer(ui: Ui) -> AnyElement {
-    let tabs = computed(move || ui.plugins.with(|l| l.panels()));
-    let picked: Signal<Option<(String, String)>> = signal(None);
-    let open = computed(move || ui.panel.get() == Panel::Plugins);
-    let shown = computed(move || {
-        let tabs = tabs.get();
-        let want = picked.get();
-        open.get().then(|| want.filter(|w| tabs.iter().any(|(p, id, _)| (p, id) == (&w.0, &w.1))).or_else(|| tabs.first().map(|(p, id, _)| (p.clone(), id.clone())))).flatten()
+/// A window's drawer of the enabled plugins' panels at its place, one tab each: the panel shown
+/// runs in its own view over the drawer's body (`views`) while the drawer is open. A plugin's
+/// `openPanel` / `closePanel` reaches it as the window's `panel` host event.
+#[derive(Clone, Copy)]
+pub struct Drawer {
+    place: Place,
+    tabs: Memo<Vec<(String, String, String)>>,
+    picked: Signal<Option<(String, String)>>,
+    shown: Memo<Option<(String, String)>>,
+}
+
+impl Drawer {
+    /// In the window's component; `open` says whether the drawer is open and `set_open` opens or
+    /// closes it.
+    pub fn new(place: Place, listing: Signal<Arc<Listing>>, open: Memo<bool>, set_open: impl Fn(bool) + 'static) -> Drawer {
+        let tabs = computed(move || listing.with(|l| l.panels(place)));
+        let picked: Signal<Option<(String, String)>> = signal(None);
+        let shown = computed(move || {
+            let tabs = tabs.get();
+            let want = picked.get();
+            open.get().then(|| want.filter(|w| tabs.iter().any(|(p, id, _)| (p, id) == (&w.0, &w.1))).or_else(|| tabs.first().map(|(p, id, _)| (p.clone(), id.clone())))).flatten()
+        });
+        effect(move || match shown.get() {
+            Some((plugin, panel)) => super::open_panel(place, plugin, panel),
+            None => super::close_panel(place),
+        });
+        on_host_event("panel", move |e| {
+            let (Some(plugin), Some(id)) = (e["plugin"].as_str(), e["id"].as_str()) else { return };
+            let want = (plugin.to_owned(), id.to_owned());
+            if e["open"].as_bool() == Some(true) {
+                picked.set(Some(want));
+                set_open(true);
+            } else if shown.get_untracked().as_ref() == Some(&want) {
+                set_open(false);
+            }
+        });
+        Drawer { place, tabs, picked, shown }
+    }
+
+    /// The header: a tab per panel, reload and close.
+    pub fn header(self, on_close: impl Fn() + 'static) -> View {
+        let Drawer { place, tabs, picked, shown } = self;
+        view()
+            .flex_none()
+            .flex_row()
+            .h(px(52.))
+            .px(px(10.))
+            .gap(px(4.))
+            .items_center()
+            .border_b_1()
+            .border_color(c(BORDER))
+            .child(view().flex_1().flex_row().gap(px(4.)).overflow_hidden().child(dynamic(move || {
+                let on = shown.get();
+                tabs.get()
+                    .into_iter()
+                    .map(|(plugin, id, title)| {
+                        let selected = on.as_ref() == Some(&(plugin.clone(), id.clone()));
+                        tab(title, selected, move || picked.set(Some((plugin.clone(), id.clone()))))
+                    })
+                    .collect::<Vec<_>>()
+            })))
+            .child(icon_button(28., || Icon::Back, || false, move || super::reload_panel(place)))
+            .child(icon_button(28., || Icon::Close, || false, on_close))
+    }
+
+    /// What the body shows under the panel's view: a hint while no panel is there.
+    pub fn body(self) -> View {
+        let tabs = self.tabs;
+        view().flex_1().child(when(
+            move || tabs.with(Vec::is_empty),
+            || view().p(px(16.)).child(text("パネルを持つプラグインが有効になっていません。設定の「プラグイン」で有効にできます。").text_size(px(SMALL)).text_color(c(TEXT_2))),
+        ))
+    }
+}
+
+/// Sends plugin `plugin`'s `openPanel(id)` (`open`) or `closePanel(id)` to the window its panel
+/// is placed in.
+pub fn request(manifest: &marin_plugins::Manifest, plugin: String, id: String, open: bool) {
+    let Some(place) = manifest.panels.iter().find(|p| p.id == id).map(|p| p.place) else { return };
+    println!("plugins: {} panel {plugin}/{id} in {place:?}", if open { "open" } else { "close" });
+    let kind = super::views::kind(place);
+    crate::windows::on_main(move || {
+        if let Some(view) = crate::windows::view_of(kind) {
+            let _ = view.host().send("panel", serde_json::json!({ "plugin": plugin, "id": id, "open": open }));
+        }
     });
-    effect(move || match shown.get() {
-        Some((plugin, panel)) => super::open_panel(plugin, panel),
-        None => super::close_panel(),
+}
+
+/// The player's drawer, floating over the video's right side.
+pub fn drawer(ui: Ui) -> AnyElement {
+    let open = computed(move || ui.panel.get() == Panel::Plugins);
+    let drawer = Drawer::new(Place::Player, ui.plugins, open, move |on| {
+        if on {
+            ui.panel.set(Panel::Plugins);
+        } else if ui.panel.get_untracked() == Panel::Plugins {
+            ui.panel.set(Panel::None);
+        }
     });
     when(
         move || open.get(),
         move || {
             let hover = ui.hover(|h| &mut h.program_info);
             let leave = hover.clone();
-            let header = view()
-                .flex_none()
-                .flex_row()
-                .h(px(52.))
-                .px(px(10.))
-                .gap(px(4.))
-                .items_center()
-                .border_b_1()
-                .border_color(c(BORDER))
-                .child(view().flex_1().flex_row().gap(px(4.)).overflow_hidden().child(dynamic(move || {
-                    let on = shown.get();
-                    tabs.get()
-                        .into_iter()
-                        .map(|(plugin, id, title)| {
-                            let selected = on.as_ref() == Some(&(plugin.clone(), id.clone()));
-                            tab(title, selected, move || picked.set(Some((plugin.clone(), id.clone()))))
-                        })
-                        .collect::<Vec<_>>()
-                })))
-                .child(icon_button(28., || Icon::Back, || false, super::reload_panel))
-                .child(icon_button(28., || Icon::Close, || false, move || ui.panel.set(Panel::None)));
-            let empty = when(
-                move || tabs.with(Vec::is_empty),
-                || view().p(px(16.)).child(text("パネルを持つプラグインが有効になっていません。設定の「プラグイン」で有効にできます。").text_size(px(SMALL)).text_color(c(TEXT_2))),
-            );
             panel()
                 .absolute()
                 .top(px(64.))
@@ -72,8 +132,8 @@ pub fn drawer(ui: Ui) -> AnyElement {
                 .on_mouse_enter(move |_: &MouseEvent| hover(true))
                 .on_mouse_leave(move |_: &MouseEvent| leave(false))
                 .on_press(|| {})
-                .child(header)
-                .child(view().flex_1().child(empty))
+                .child(drawer.header(move || ui.panel.set(Panel::None)))
+                .child(drawer.body())
         },
     )
     .into_element()

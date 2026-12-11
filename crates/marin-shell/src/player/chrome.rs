@@ -360,7 +360,7 @@ fn right_controls(ui: Ui) -> View {
 fn plugin_button(ui: Ui) -> AnyElement {
     let panel = ui.panel;
     when(
-        move || ui.plugins.with(|l| !l.panels().is_empty()),
+        move || ui.plugins.with(|l| !l.panels(marin_plugins::api::Place::Player).is_empty()),
         move || icon_button(32., || Icon::Plugin, move || panel.get() == Panel::Plugins, move || ui.toggle(Panel::Plugins)),
     )
     .into_element()

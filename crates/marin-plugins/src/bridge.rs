@@ -41,6 +41,10 @@ pub enum Outgoing {
     OpenWindow { plugin: String, id: String },
     /// Close the plugin's window `id` if it is open.
     CloseWindow { plugin: String, id: String },
+    /// Show the plugin's panel `id` in its window's drawer.
+    OpenPanel { plugin: String, id: String },
+    /// Close the drawer if it shows the plugin's panel `id`.
+    ClosePanel { plugin: String, id: String },
     /// Do what the user could do in marin's windows.
     Run { plugin: String, action: Action },
     /// Open an `http(s)` URL in the default browser.
@@ -124,7 +128,13 @@ pub trait HostData: Send + Sync {
     fn commands(&self) -> Vec<CommandInfo>;
     /// marin's own settings as their JSON.
     fn app_settings(&self) -> serde_json::Value;
+    /// Calls `reply`, from any thread, with the capture window's selected frame rendered as a save
+    /// would render it; `None` while the window is closed.
+    fn capture_image(&self, reply: CaptureImageReply);
 }
+
+/// What `HostData::capture_image` answers with.
+pub type CaptureImageReply = Box<dyn FnOnce(Result<Option<CaptureImage>, String>) + Send>;
 
 /// State every engine of a plugin reads.
 #[derive(Default)]
@@ -139,6 +149,8 @@ pub struct Bridge {
     pub plugin_id: String,
     /// The ids of the windows the manifest declares.
     pub(crate) windows: Vec<String>,
+    /// The ids of the panels the manifest declares.
+    pub(crate) panels: Vec<String>,
     pub shared: Arc<Shared>,
     pub(crate) inbox: Inbox,
     /// Bumped each time a VM binds to the bridge (a view's reload), retiring the old VM's pump.
@@ -155,6 +167,7 @@ impl Bridge {
     pub(crate) fn new(
         plugin_id: String,
         windows: Vec<String>,
+        panels: Vec<String>,
         shared: Arc<Shared>,
         out: std::sync::mpsc::Sender<Outgoing>,
         capacity: usize,
@@ -162,6 +175,7 @@ impl Bridge {
         Arc::new(Bridge {
             plugin_id,
             windows,
+            panels,
             shared,
             inbox: Inbox::new(capacity),
             generation: AtomicU64::new(0),

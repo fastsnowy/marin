@@ -5,6 +5,7 @@ use std::path::Path;
 use nsh_core::JsonValue;
 use serde::{Deserialize, Serialize};
 
+use crate::api::Place;
 use crate::settings::SettingField;
 
 /// The `@marin/host` API version this host implements.
@@ -26,9 +27,9 @@ pub struct Manifest {
     /// Logic without a view: events, commands and the extension points.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main: Option<String>,
-    /// Views shown in the side panel.
+    /// Views shown in a window's plugin drawer: the player's or the capture window's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub panels: Vec<ViewEntry>,
+    pub panels: Vec<PanelEntry>,
     /// Views drawn over the video.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlays: Vec<ViewEntry>,
@@ -42,16 +43,35 @@ pub struct Manifest {
     pub settings: Vec<SettingField>,
 }
 
-/// A panel or overlay.
+/// An overlay.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ViewEntry {
-    /// Unique among the plugin's views of its kind: 1–32 of `a-z 0-9 -`.
+    /// Unique among the plugin's overlays: 1–32 of `a-z 0-9 -`.
     pub id: String,
-    /// Shown on the panel's tab or the overlay's toggle.
+    /// Shown on the overlay's toggle.
     pub title: String,
     /// The TSX source.
     pub entry: String,
+}
+
+/// A panel.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PanelEntry {
+    /// Unique among the plugin's panels: 1–32 of `a-z 0-9 -`.
+    pub id: String,
+    /// Shown on the panel's tab.
+    pub title: String,
+    /// The TSX source.
+    pub entry: String,
+    /// The window whose drawer shows it (default `player`).
+    #[serde(default, skip_serializing_if = "is_player")]
+    pub place: Place,
+}
+
+fn is_player(place: &Place) -> bool {
+    *place == Place::Player
 }
 
 /// A window of the plugin's.
@@ -287,6 +307,16 @@ mod tests {
         let only = r#"{ "id": "dev.example.w", "name": "W", "version": "0.1.0", "api": 2, "capabilities": {},
             "windows": [{ "id": "a", "title": "A", "entry": "A.tsx" }] }"#;
         assert!(Manifest::parse(only).is_ok(), "a window alone is an entry");
+    }
+
+    #[test]
+    fn a_panel_goes_in_the_player_unless_it_names_the_capture_window() {
+        let m = Manifest::parse(HELLO).unwrap();
+        assert_eq!(m.panels[0].place, Place::Player);
+        let capture = HELLO.replace(r#""entry": "Panel.tsx" }"#, r#""entry": "Panel.tsx", "place": "capture" }"#);
+        assert_eq!(Manifest::parse(&capture).unwrap().panels[0].place, Place::Capture);
+        let elsewhere = HELLO.replace(r#""entry": "Panel.tsx" }"#, r#""entry": "Panel.tsx", "place": "guide" }"#);
+        assert!(Manifest::parse(&elsewhere).is_err());
     }
 
     #[test]

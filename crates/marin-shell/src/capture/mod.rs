@@ -37,6 +37,9 @@ static INBOX: Mutex<Option<Scene>> = Mutex::new(None);
 static OPEN: Mutex<Option<(HostChannel, Arc<Preview>)>> = Mutex::new(None);
 /// Bumped by every scene load the window starts; a load delivers only while it is the latest.
 static LOADS: AtomicU64 = AtomicU64::new(0);
+/// Plugins waiting for the selected frame (`Marin.captureImage`).
+#[cfg(feature = "js")]
+static IMAGE_WAITERS: Mutex<Vec<marin_plugins::CaptureImageReply>> = Mutex::new(Vec::new());
 
 fn core() -> &'static CoreHandle {
     CORE.get().expect("capture::open sets the core")
@@ -84,7 +87,34 @@ pub fn open(core: &CoreHandle, ready: CaptureReady) {
     deliver(Scene::from_ready(ready, core.filter_generation()));
 }
 
+/// Answers `reply` with the selected frame, rendered as a save would render it, or `None` while
+/// the window is closed.
+#[cfg(feature = "js")]
+pub fn request_image(reply: marin_plugins::CaptureImageReply) {
+    let open = OPEN.lock().unwrap();
+    let Some((host, _)) = open.as_ref() else {
+        drop(open);
+        return reply(Ok(None));
+    };
+    IMAGE_WAITERS.lock().unwrap().push(reply);
+    let _ = host.send("image", JsonValue::Null);
+}
+
+/// Answers every plugin waiting for the selected frame.
+#[cfg(feature = "js")]
+fn answer_image(image: Result<Option<marin_plugins::api::CaptureImage>, String>) {
+    match &image {
+        Ok(Some(i)) => println!("capture: image for plugins {} {}x{}", i.name, i.width, i.height),
+        Ok(None) => println!("capture: image for plugins none"),
+        Err(e) => println!("capture: image for plugins failed: {e}"),
+    }
+    for reply in std::mem::take(&mut *IMAGE_WAITERS.lock().unwrap()) {
+        reply(image.clone());
+    }
+}
+
 /// A plugin changed the native filters: the open window shows its frame through them again.
+#[cfg(feature = "js")]
 pub fn filters_changed() {
     send("filters", JsonValue::Null);
 }
@@ -124,6 +154,11 @@ impl Screen for CaptureScreen {
         LOADS.fetch_add(1, Ordering::AcqRel);
         OPEN.lock().unwrap().take();
         INBOX.lock().unwrap().take();
+        #[cfg(feature = "js")]
+        {
+            answer_image(Ok(None));
+            crate::plugins::close_panel(marin_plugins::api::Place::Capture);
+        }
         println!("capture: closed");
     }
 }

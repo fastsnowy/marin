@@ -16,7 +16,7 @@ mod runtime;
 pub mod settings;
 
 pub use api::{Event, State};
-pub use bridge::{HostData, Outgoing, Provides};
+pub use bridge::{CaptureImageReply, HostData, Outgoing, Provides};
 pub use host_module::{MAX_NOTIFY_CHARS, MAX_REGION_PIXELS, Marin};
 pub use manifest::{API_VERSION, Manifest, Surface};
 #[cfg(feature = "runtime")]

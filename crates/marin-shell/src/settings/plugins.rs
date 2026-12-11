@@ -281,7 +281,7 @@ fn card(s: State, item: Item) -> AnyElement {
         info.push(("リポジトリ", repo.clone()));
     }
     if !item.panels.is_empty() || !item.overlays.is_empty() {
-        let views: Vec<String> = item.panels.iter().map(|(_, t)| format!("パネル「{t}」")).chain(item.overlays.iter().map(|(_, t)| format!("オーバーレイ「{t}」"))).collect();
+        let views: Vec<String> = item.panels.iter().map(|v| format!("パネル「{}」", v.title)).chain(item.overlays.iter().map(|(_, t)| format!("オーバーレイ「{t}」"))).collect();
         info.push(("表示", views.join("、")));
     }
     if !item.filters.is_empty() {

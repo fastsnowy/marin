@@ -170,7 +170,12 @@ fn buttons_show_where_they_ask_and_a_capture_button_gets_the_rendered_image() {
     let button = |id: &str, label: &str, place| ButtonSpec { id: id.into(), label: label.into(), place };
     assert_eq!(
         plugin.buttons(),
-        [button("hello.inspect", "サイズを表示", Place::Capture), button("hello.tone", "色調補正", Place::Capture), button("hello.live", "ライブへ", Place::Player)]
+        [
+            button("hello.inspect", "サイズを表示", Place::Capture),
+            button("hello.tone", "色調補正", Place::Capture),
+            button("hello.frame", "フレーム情報", Place::Capture),
+            button("hello.live", "ライブへ", Place::Player)
+        ]
     );
     let image = CaptureImage {
         data: vec![0; 2048],
@@ -216,6 +221,12 @@ impl HostData for Data {
     fn app_settings(&self) -> serde_json::Value {
         json!({ "format": "png" })
     }
+    fn capture_image(&self, reply: marin_plugins::CaptureImageReply) {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            reply(Ok(Some(CaptureImage { name: "a.png".into(), width: 1920, height: 1080, ..Default::default() })));
+        });
+    }
 }
 
 #[test]
@@ -224,12 +235,16 @@ fn a_plugin_reads_the_state_and_the_host_data_and_runs_actions() {
     plugin.set_host_data(std::sync::Arc::new(Data));
     plugin.set_state(State { title: "テスト番組".into(), paused: true, ..Default::default() });
     let _engine = plugin.start_headless().unwrap();
-    let out = wait_outgoing(&plugin, 4);
+    let out = wait_outgoing(&plugin, 5);
     let runs: Vec<_> = out.iter().filter_map(|o| if let Outgoing::Run { action, .. } = o { Some(serde_json::to_value(action).unwrap()) } else { None }).collect();
     assert_eq!(runs, [json!({ "type": "command", "command": "toggle-pause" }), json!({ "type": "seekBy", "ms": -10000.0 })]);
     assert!(out.contains(&Outgoing::OpenUrl { plugin: "dev.test.control".into(), url: "https://example.com/".into() }));
+    assert!(out.contains(&Outgoing::OpenPanel { plugin: "dev.test.control".into(), id: "side".into() }));
     let report = notices(out).pop().expect("a report");
-    assert_eq!(report, r#"{"title":"テスト番組","paused":true,"services":["TOKYO MX1"],"programs":"32391/23608","commands":["toggle-pause"],"format":"png","bad":["no built-in command `jump`","only http and https URLs open"]}"#);
+    assert_eq!(
+        report,
+        r#"{"title":"テスト番組","paused":true,"services":["TOKYO MX1"],"programs":"32391/23608","commands":["toggle-pause"],"format":"png","image":"a.png 1920x1080","bad":["no built-in command `jump`","only http and https URLs open","no panel `nope` in plugin.json"]}"#
+    );
 }
 
 #[test]

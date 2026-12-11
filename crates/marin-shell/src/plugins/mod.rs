@@ -23,6 +23,7 @@ use marin_player_core::keymap::PluginBinding;
 use marin_player_core::player::{Command, CoreEvent, PlayerCore};
 use marin_player_core::state::Settings;
 use marin_plugins::api::{self, ButtonSpec, CaptureImage, CommandSpec, Enrichment, Event, FilterSpec, MediaInfo, Place, Program, SinkFile, SinkKind, State};
+use marin_plugins::manifest::PanelEntry;
 use marin_plugins::settings::SettingField;
 use marin_plugins::filter::YuvFrame;
 use marin_plugins::{Headless, Outgoing, Plugin};
@@ -35,7 +36,7 @@ use store::{Config, Found, Layout, Source};
 
 #[cfg(windows)]
 pub use views::follow;
-pub use views::{close_panel, init as init_views, open_panel, reload_panel};
+pub use views::{CAPTURE_BODY, close_panel, init as init_views, open_panel, reload_panel};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// A button's handler may upload or hand off a whole image while the user waits.
@@ -59,7 +60,7 @@ pub struct Item {
     pub running: bool,
     pub error: Option<String>,
     pub capabilities: Vec<String>,
-    pub panels: Vec<(String, String)>,
+    pub panels: Vec<PanelEntry>,
     pub overlays: Vec<(String, String)>,
     pub settings: Vec<SettingField>,
     pub values: Map<String, JsonValue>,
@@ -112,9 +113,14 @@ impl Listing {
             .collect()
     }
 
-    /// `(plugin id, panel id, title)` of the enabled plugins' panels, for the drawer's tabs.
-    pub fn panels(&self) -> Vec<(String, String, String)> {
-        self.plugins.iter().filter(|p| p.enabled).flat_map(|p| p.panels.iter().map(|(id, title)| (p.id.clone(), id.clone(), title.clone()))).collect()
+    /// `(plugin id, panel id, title)` of the enabled plugins' panels at `place`, for its drawer's
+    /// tabs.
+    pub fn panels(&self, place: Place) -> Vec<(String, String, String)> {
+        self.plugins
+            .iter()
+            .filter(|p| p.enabled)
+            .flat_map(|p| p.panels.iter().filter(|v| v.place == place).map(|v| (p.id.clone(), v.id.clone(), v.title.clone())))
+            .collect()
     }
 }
 
@@ -833,6 +839,8 @@ impl Host {
                             open_url(&url);
                         }
                         Outgoing::CloseWindow { plugin, id } => window::close(plugin, id),
+                        Outgoing::OpenPanel { plugin, id } => drawer::request(&entry.manifest, plugin, id, true),
+                        Outgoing::ClosePanel { plugin, id } => drawer::request(&entry.manifest, plugin, id, false),
                         Outgoing::Filters { plugin, filters } => {
                             println!("plugins: filters of {plugin}: {:?}", filters.iter().map(|f| f.name.as_str()).collect::<Vec<_>>());
                             entry.filter_errors = self.core.set_filters(&plugin, filters.clone()).err().unwrap_or_default();
@@ -950,7 +958,7 @@ fn item(e: &Entry, inner: &Inner) -> Item {
         running: e.headless.is_some(),
         error: e.error.clone().or_else(|| e.runtime_error.clone()),
         capabilities: store::capability_labels(&m.capabilities),
-        panels: if e.plugin.is_some() { views(&m.panels) } else { Vec::new() },
+        panels: if e.plugin.is_some() { m.panels.clone() } else { Vec::new() },
         overlays: if e.plugin.is_some() { views(&m.overlays) } else { Vec::new() },
         settings: m.settings.clone(),
         values: e.plugin.as_ref().map(|p| p.settings()).unwrap_or_default(),

@@ -38,6 +38,7 @@ Marin.addButton({ id: "hello.inspect", label: "サイズを表示", place: "capt
   if (image) Marin.notify(`${image.name}: ${image.width}x${image.height} ${image.mime} (${image.data.length} bytes)`);
 });
 Marin.addButton({ id: "hello.tone", label: "色調補正", place: "capture" }, () => Marin.openWindow("tone"));
+Marin.addButton({ id: "hello.frame", label: "フレーム情報", place: "capture" }, () => Marin.openPanel("frame"));
 Marin.addButton({ id: "hello.live", label: "ライブへ", place: "player" }, () => Marin.run({ type: "goLive" }));
 
 Marin.provideRegionProcessor({ x: 16, y: 16, width: 64, height: 32 }, (frame, width, height) => {

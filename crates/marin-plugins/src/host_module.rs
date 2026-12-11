@@ -483,6 +483,33 @@ impl Marin {
         Ok(())
     }
 
+    /// Shows the plugin's panel `id` (declared in the manifest's `panels`) in the drawer of the
+    /// window it is placed in, opening the drawer. A capture panel shows only while the capture
+    /// window is open.
+    pub fn open_panel(id: String) -> Result<(), String> {
+        let b = panel_bridge(&id)?;
+        b.send_out(|plugin| Outgoing::OpenPanel { plugin, id });
+        Ok(())
+    }
+
+    /// Closes the drawer if it shows the plugin's panel `id`.
+    pub fn close_panel(id: String) -> Result<(), String> {
+        let b = panel_bridge(&id)?;
+        b.send_out(|plugin| Outgoing::ClosePanel { plugin, id });
+        Ok(())
+    }
+
+    /// The capture window's selected frame, rendered as a save would render it, as a capture
+    /// button gets it; `null` while the capture window is closed.
+    pub async fn capture_image() -> Result<Option<CaptureImage>, String> {
+        let data = bridge().and_then(|b| b.shared.data.lock().unwrap().clone()).ok_or("not attached to a plugin")?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        data.capture_image(Box::new(move |image| {
+            let _ = tx.send(image);
+        }));
+        rx.await.map_err(|_| "the capture window did not answer".to_owned())?
+    }
+
     /// Replaces the plugin's native filters with `filters`, applied in order to every frame; `[]`
     /// turns them off.
     pub fn set_filters(filters: Vec<FilterSpec>) {
@@ -501,6 +528,14 @@ fn window_bridge(id: &str) -> Result<Arc<Bridge>, String> {
     let b = bridge().ok_or("not attached to a plugin")?;
     if !b.windows.iter().any(|w| w == id) {
         return Err(format!("no window `{id}` in plugin.json"));
+    }
+    Ok(b)
+}
+
+fn panel_bridge(id: &str) -> Result<Arc<Bridge>, String> {
+    let b = bridge().ok_or("not attached to a plugin")?;
+    if !b.panels.iter().any(|p| p == id) {
+        return Err(format!("no panel `{id}` in plugin.json"));
     }
     Ok(b)
 }

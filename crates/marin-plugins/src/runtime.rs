@@ -101,7 +101,8 @@ impl Plugin {
 
     fn register(&self, token: Option<String>) -> (Arc<Bridge>, Registration) {
         let windows = self.manifest.windows.iter().map(|w| w.id.clone()).collect();
-        let bridge = Bridge::new(self.manifest.id.clone(), windows, self.shared.clone(), self.out_tx.clone(), self.queue);
+        let panels = self.manifest.panels.iter().map(|p| p.id.clone()).collect();
+        let bridge = Bridge::new(self.manifest.id.clone(), windows, panels, self.shared.clone(), self.out_tx.clone(), self.queue);
         self.bridges.lock().unwrap().push(bridge.clone());
         if let Some(token) = &token {
             offer(token.clone(), bridge.clone());

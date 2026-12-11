@@ -73,6 +73,10 @@ impl HostData for Data {
         builtin.chain(plugins).collect()
     }
 
+    fn capture_image(&self, reply: marin_plugins::CaptureImageReply) {
+        crate::capture::request_image(reply);
+    }
+
     fn app_settings(&self) -> serde_json::Value {
         serde_json::to_value(&self.core.settings().settings).unwrap_or_default()
     }

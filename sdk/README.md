@@ -78,7 +78,7 @@ Pin the actions to commit SHAs in your own repository.
 my-plugin/
   plugin.json     id, version, api, entries, capabilities, settings
   main.ts         optional: logic without a view (events, commands, extension points)
-  Panel.tsx       optional: a side panel (any number, listed in "panels")
+  Panel.tsx       optional: a panel in the player's or the capture window's drawer (any number, listed in "panels")
   Overlay.tsx     optional: drawn over the video (any number, listed in "overlays")
   Window.tsx      optional: a window of its own (any number, listed in "windows", opened by Marin.openWindow)
 ```
