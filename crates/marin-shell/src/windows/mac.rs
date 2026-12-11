@@ -4,7 +4,6 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use nsh_engine::HostChannel;
 use nsh_platform_macos::{AppOptions, AppView};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -46,20 +45,21 @@ pub fn run() {
 pub fn open(screen: impl Screen + 'static) {
     let mtm = MainThreadMarker::new().expect("windows open on the main thread");
     let spec = screen.spec();
-    let host = HostChannel::new();
-    let view = AppView::new(mtm, AppOptions { host: host.clone(), size: (spec.size.0 as i32, spec.size.1 as i32), ..AppOptions::default() });
+    let mut options = AppOptions { size: (spec.size.0 as i32, spec.size.1 as i32), ..AppOptions::default() };
+    screen.options(&mut options);
+    let host = options.host.clone();
+    let view = AppView::new(mtm, options);
     screen.load(&view, &host);
     let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(spec.size.0, spec.size.1));
-    let style = NSWindowStyleMask::Titled
-        | NSWindowStyleMask::Closable
-        | NSWindowStyleMask::Miniaturizable
-        | NSWindowStyleMask::Resizable
-        | NSWindowStyleMask::FullSizeContentView;
+    let mut style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Miniaturizable | NSWindowStyleMask::Resizable;
+    if !spec.standard_title_bar {
+        style |= NSWindowStyleMask::FullSizeContentView;
+    }
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(NSWindow::alloc(mtm), rect, style, NSBackingStoreType::Buffered, false)
     };
     unsafe { window.setReleasedWhenClosed(false) };
-    window.setTitlebarAppearsTransparent(true);
+    window.setTitlebarAppearsTransparent(!spec.standard_title_bar);
     if spec.hidden_title {
         window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
     }

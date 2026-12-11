@@ -30,7 +30,7 @@ pnpm marin-plugin dev .         # rebuilds on each change into marin's developer
 
 To try a plugin in marin, turn on 開発者モード in marin's プラグイン settings, run
 `marin-plugin dev .`, and turn the plugin on in the list. Each save rebuilds it, and marin reloads
-its engine, overlays and open panel. `MARIN_STATE_DIR` points both at another data folder.
+its engine, overlays, open panels and windows. `MARIN_STATE_DIR` points both at another data folder.
 
 The CLI ships for macOS arm64, Linux x64 and Windows x64. On other platforms, build it with
 `cargo build --release -p marin-plugins --bin marin-plugin` and set `MARIN_PLUGIN_BINARY` to it.
@@ -78,8 +78,9 @@ Pin the actions to commit SHAs in your own repository.
 my-plugin/
   plugin.json     id, version, api, entries, capabilities, settings
   main.ts         optional: logic without a view (events, commands, extension points)
-  Panel.tsx       optional: a side panel (any number, listed in "panels")
+  Panel.tsx       optional: a panel in the player's or the capture window's drawer (any number, listed in "panels")
   Overlay.tsx     optional: drawn over the video (any number, listed in "overlays")
+  Window.tsx      optional: a window of its own (any number, listed in "windows", opened by Marin.openWindow)
 ```
 
 ```json
@@ -87,7 +88,7 @@ my-plugin/
   "id": "dev.example.my-plugin",
   "name": "My plugin",
   "version": "0.1.0",
-  "api": 1,
+  "api": 2,
   "main": "main.ts",
   "panels": [{ "id": "main", "title": "My plugin", "entry": "Panel.tsx" }],
   "capabilities": { "network": { "hosts": ["api.example.com"] } },
@@ -102,7 +103,8 @@ to the plugin.
 ```ts
 import { Marin } from "@marin/host";
 
-Marin.on("tune", (tune) => Marin.notify(`${tune.service} を選局しました`));
+Marin.on("tuned", (service) => Marin.notify(`${service.name} を選局しました`));
+Marin.addButton({ id: "back", label: "10秒戻る", place: "player" }, () => Marin.run({ type: "seekBy", ms: -10_000 }));
 Marin.registerCommand({ id: "greet", label: "あいさつ", shortcuts: ["secondary-shift-g"] }, () =>
   Marin.notify(String(Marin.settings().greeting)),
 );
@@ -118,11 +120,10 @@ cargo run -p marin-plugins --bin marin-plugin -- types sdk/generated
 # Type check (any TypeScript 5.x; plugins/tsconfig.json extends sdk/generated)
 npx -p typescript@5.9.3 tsc -p plugins
 
-# Bundle: writes main.js, panel.<id>.js, overlay.<id>.js and plugin.json to the output folder
+# Bundle: writes main.js, panel.<id>.js, overlay.<id>.js, window.<id>.js and plugin.json to the output folder
 cargo run -p marin-plugins --bin marin-plugin -- build plugins/hello target/plugins/hello
 
-# Native filters: plugins/delogo turns on delogo with the .lgd its `lgd` setting names.
-# Without a plugin host, marin takes the same FilterSpec[] from a file:
+# Native filters without a plugin host: marin takes a FilterSpec[] from a file
 scripts/make-logo-fixture.sh && cargo run --release -p marin-shell -- --filters fixtures/logo-filters.json fixtures/logo.ts
 
 # Run main headless, or see the panel and overlay over a video

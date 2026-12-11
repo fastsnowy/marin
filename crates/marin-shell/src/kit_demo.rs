@@ -15,7 +15,7 @@ pub struct KitScreen;
 
 impl Screen for KitScreen {
     fn spec(&self) -> WindowSpec {
-        WindowSpec { kind: "kit", title: "marin kit".into(), size: (900., 560.), min_size: (600., 400.), keeps_app: true, hidden_title: false }
+        WindowSpec { kind: "kit", title: "marin kit".into(), size: (900., 560.), min_size: (600., 400.), keeps_app: true, hidden_title: false, standard_title_bar: false }
     }
 
     fn load(&self, view: &AppView, _: &HostChannel) {

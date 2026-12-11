@@ -185,6 +185,9 @@ pub fn uninstall(layout: &Layout, id: &str) -> Result<(), String> {
 }
 
 /// What a plugin may reach, in words for the plugin list and the install prompt.
+/// What every plugin may do without declaring it, for the install dialog and the plugin's row.
+pub const ALWAYS: &str = "プレイヤーの操作、marin の設定の読み書き、ローカル IPC（ソケット・名前付きパイプ）";
+
 pub fn capability_labels(c: &Capabilities) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(network) = &c.network {
@@ -217,7 +220,7 @@ mod tests {
         dir
     }
 
-    const MANIFEST: &str = r#"{ "id": "dev.example.hi", "name": "Hi", "version": "1.0.0", "api": 1, "main": "main.ts",
+    const MANIFEST: &str = r#"{ "id": "dev.example.hi", "name": "Hi", "version": "1.0.0", "api": 2, "main": "main.ts",
         "capabilities": { "network": { "hosts": ["api.example.com"] } } }"#;
 
     fn built(dir: &Path, main: &str) -> PathBuf {

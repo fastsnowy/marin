@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use marin_media::VideoFrame;
-use marin_plugins::api::FilterSpec;
-use marin_plugins::filter::{FilterChain, NativeFilters, Skipped, YuvFrame};
+use marin_plugins::api::{FilterScope, FilterSpec};
+use marin_plugins::filter::{FilterChain, NativeFilters, Sampler, Skipped, YuvFrame};
 
 /// What the filters may take of one frame on the video thread. Half a field period at 59.94 fps,
 /// so decoding and drawing keep the other half.
@@ -17,27 +17,38 @@ pub const BUDGET: Duration = Duration::from_micros(8_300);
 /// Every plugin's filters, in the order the plugins set them.
 #[derive(Default)]
 pub struct Filters {
+    /// Some filter runs on the frames shown.
     on: AtomicBool,
+    /// Some filter runs on captures.
+    capture_on: AtomicBool,
     generation: AtomicU64,
     specs: Mutex<Vec<(String, Vec<FilterSpec>)>>,
     playing: Mutex<FilterChain>,
     meter: Mutex<Meter>,
+    /// Copies of frames plugins asked for, taken before the filters.
+    pub sampler: Sampler,
 }
 
 impl Filters {
     /// Replaces `plugin`'s filters with `specs`. Specs naming no filter, or whose parameters their
     /// filter refuses, are left out and returned as errors.
     pub fn set(&self, plugin: &str, specs: Vec<FilterSpec>) -> Result<(), Vec<String>> {
+        let (shown, captured): (Vec<FilterSpec>, Vec<FilterSpec>) = specs.iter().cloned().partition(|s| s.scope.covers(FilterScope::Playback));
         let mut all = self.specs.lock().unwrap();
         all.retain(|(p, _)| p != plugin);
         if !specs.is_empty() {
             all.push((plugin.to_owned(), specs));
         }
-        let (chain, errors) = build(&all, plugin);
-        let on = !chain.is_empty();
-        *self.playing.lock().unwrap() = chain;
+        let mut playing = self.playing.lock().unwrap();
+        let mut errors = playing.set(plugin, &shown, &NativeFilters).err().unwrap_or_default();
+        // Specs that skip playback are configured here only to report their errors.
+        errors.extend(FilterChain::default().set(plugin, &captured, &NativeFilters).err().unwrap_or_default());
+        let on = !playing.is_empty();
+        drop(playing);
+        let capture_on = all.iter().flat_map(|(_, s)| s).any(|s| s.scope.covers(FilterScope::Capture));
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.on.store(on, Ordering::Release);
+        self.capture_on.store(capture_on, Ordering::Release);
         let names: Vec<_> = all.iter().flat_map(|(p, s)| s.iter().map(move |s| format!("{p}/{}", s.name))).collect();
         println!("filters: set {plugin} active=[{}] errors={errors:?}", names.join(","));
         if errors.is_empty() { Ok(()) } else { Err(errors) }
@@ -47,6 +58,8 @@ impl Filters {
     /// [`BUDGET`]. With no filter on, the frame is not touched.
     /// The plugins' JS region processors run after them, with what is left of the budget.
     pub fn play(&self, frame: &mut VideoFrame) {
+        let pts_ms = frame.pts.ticks() as f64 / 90.0;
+        self.sampler.offer(&yuv(frame), pts_ms);
         let regions = crate::plugins::host().filter(|h| h.has_regions());
         if !self.on.load(Ordering::Acquire) && regions.is_none() {
             return;
@@ -61,19 +74,24 @@ impl Filters {
         }
     }
 
-    /// What captures run their frames through: the same filters, with no deadline, in a chain of
-    /// their own so a capture never holds up playback.
+    /// Bumped each time a plugin changes its filters.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// What captures run their frames through: the filters whose scope covers captures, with no
+    /// deadline, in a chain of their own so a capture never holds up playback.
     pub fn capture_filter(self: &Arc<Self>) -> marin_capture::FrameFilter {
         let filters = self.clone();
         let chain = Mutex::new((u64::MAX, FilterChain::default()));
         Arc::new(move |frame: &mut VideoFrame| {
-            if !filters.on.load(Ordering::Acquire) {
+            if !filters.capture_on.load(Ordering::Acquire) {
                 return;
             }
             let mut chain = chain.lock().unwrap();
             let generation = filters.generation.load(Ordering::Acquire);
             if chain.0 != generation {
-                *chain = (generation, build(&filters.specs.lock().unwrap(), "").0);
+                *chain = (generation, build(&filters.specs.lock().unwrap(), FilterScope::Capture));
             }
             chain.1.apply(&mut yuv(frame));
         })
@@ -86,18 +104,14 @@ pub fn load(path: &Path) -> Result<Vec<FilterSpec>, String> {
     serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// The chain of `all`, and the errors of `plugin`'s specs.
-fn build(all: &[(String, Vec<FilterSpec>)], plugin: &str) -> (FilterChain, Vec<String>) {
+/// The chain of `all` that runs on frames of `stage`.
+fn build(all: &[(String, Vec<FilterSpec>)], stage: FilterScope) -> FilterChain {
     let mut chain = FilterChain::default();
-    let mut errors = Vec::new();
     for (p, specs) in all {
-        if let Err(e) = chain.set(p, specs, &NativeFilters)
-            && p == plugin
-        {
-            errors = e;
-        }
+        let specs: Vec<FilterSpec> = specs.iter().filter(|s| s.scope.covers(stage)).cloned().collect();
+        let _ = chain.set(p, &specs, &NativeFilters);
     }
-    (chain, errors)
+    chain
 }
 
 fn yuv(frame: &mut VideoFrame) -> YuvFrame<'_> {
@@ -182,7 +196,7 @@ mod tests {
 
     fn delogo() -> FilterSpec {
         let params = serde_json::json!({ "lgd": delogo_fixture("test.lgd"), "strength": 80, "offsetX": -2, "offsetY": 3 });
-        FilterSpec { name: "delogo".into(), params, region: None }
+        FilterSpec { name: "delogo".into(), params, ..Default::default() }
     }
 
     #[test]
@@ -199,12 +213,50 @@ mod tests {
         assert!(run(&|f| filters.play(f)) == frame_of(&input));
         assert!(run(&*capture) == frame_of(&input));
 
-        filters.set("dev.marin.delogo-sample", vec![delogo()]).unwrap();
+        filters.set("dev.example.delogo", vec![delogo()]).unwrap();
         assert!(run(&|f| filters.play(f)) == expected, "on screen");
         assert!(run(&*capture) == expected, "in a capture taken after the plugin turned it on");
 
-        filters.set("dev.marin.delogo-sample", Vec::new()).unwrap();
+        filters.set("dev.example.delogo", Vec::new()).unwrap();
         assert!(run(&*capture) == frame_of(&input), "turned off again");
+    }
+
+    #[test]
+    fn a_scoped_filter_runs_only_on_its_frames() {
+        let input = std::fs::read(delogo_fixture("input.yuv")).unwrap();
+        let expected = frame_of(&std::fs::read(delogo_fixture("expected.yuv")).unwrap());
+        let filters = Arc::new(Filters::default());
+        let capture = filters.capture_filter();
+        let run = |f: &dyn Fn(&mut VideoFrame)| {
+            let mut frame = frame_of(&input);
+            f(&mut frame);
+            frame
+        };
+
+        filters.set("p", vec![FilterSpec { scope: FilterScope::Capture, ..delogo() }]).unwrap();
+        assert!(run(&|f| filters.play(f)) == frame_of(&input), "capture only: the screen is untouched");
+        assert!(run(&*capture) == expected, "capture only: captures are filtered");
+
+        filters.set("p", vec![FilterSpec { scope: FilterScope::Playback, ..delogo() }]).unwrap();
+        assert!(run(&|f| filters.play(f)) == expected, "playback only: the screen is filtered");
+        assert!(run(&*capture) == frame_of(&input), "playback only: captures are untouched");
+    }
+
+    #[test]
+    fn a_sample_is_the_frame_shown_as_decoded_before_the_filters() {
+        let input = std::fs::read(delogo_fixture("input.yuv")).unwrap();
+        let filters = Filters::default();
+        filters.set("p", vec![delogo()]).unwrap();
+        let got = Arc::new(Mutex::new(None));
+        let sink = got.clone();
+        let region = marin_plugins::api::Region { x: 0, y: 0, width: W as u32, height: H as u32 };
+        let request = marin_plugins::filter::SampleRequest { region, count: 1, every: Duration::ZERO, timeout: Duration::from_secs(5) };
+        filters.sampler.add(request, Box::new(move |r| *sink.lock().unwrap() = r.ok()));
+        let mut frame = frame_of(&input);
+        filters.play(&mut frame);
+        let samples = got.lock().unwrap().take().expect("answered after one frame");
+        assert!(samples[0].data == input, "the decoded frame, not the delogoed one");
+        assert!(frame != frame_of(&input), "the screen still gets the filtered frame");
     }
 
     #[test]

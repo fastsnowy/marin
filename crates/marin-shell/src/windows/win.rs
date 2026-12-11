@@ -8,7 +8,6 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use nsh_engine::HostChannel;
 use nsh_platform_windows::windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use nsh_platform_windows::windows::Win32::Foundation::COLORREF;
 use nsh_platform_windows::windows::Win32::Graphics::Gdi::{
@@ -166,8 +165,9 @@ pub fn open(screen: impl Screen + 'static) {
         )
         .expect("CreateWindowExW")
     };
-    let host = HostChannel::new();
-    let options = AppOptions { host: host.clone(), size: (spec.size.0 as i32, spec.size.1 as i32), ..AppOptions::default() };
+    let mut options = AppOptions { size: (spec.size.0 as i32, spec.size.1 as i32), ..AppOptions::default() };
+    screen.options(&mut options);
+    let host = options.host.clone();
     let view = AppView::new(Some(window), options).expect("AppView");
     screen.load(&view, &host);
     WINDOWS.with_borrow_mut(|w| {

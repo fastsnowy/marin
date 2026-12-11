@@ -6,6 +6,15 @@ use std::sync::Arc;
 
 use marin_buffer::RingBuffer;
 use marin_capture::{FrameFilter, Meta, Screen as Caption, Session, Target};
+#[cfg(feature = "js")]
+use marin_plugins::api::{CaptureImage, Enrichment, Program};
+
+/// How long a capture image's file is kept for the app it was handed to.
+#[cfg(feature = "js")]
+const ACTION_FILE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+/// The most capture image files kept at once: full-size images add up when pressed often.
+#[cfg(feature = "js")]
+const ACTION_FILES_KEPT: usize = 8;
 use marin_core::{Plane, VideoFrame};
 use marin_player_core::keymap::{self, COMMANDS, Command as Key};
 use marin_player_core::picker::{SECOND_TICKS, build_burn_options, burns_caption, copy_note, save_note};
@@ -26,13 +35,20 @@ pub struct Scene {
     /// A buffer offset every frame of the session was read before.
     pub read_before: u64,
     pub caption_track: (Option<Pid>, u8),
+    /// The filters' generation (`CoreHandle::filter_generation`) its frames were decoded through.
+    pub filters: u64,
 }
 
 impl Scene {
-    pub fn from_ready(ready: CaptureReady) -> Self {
+    pub fn from_ready(ready: CaptureReady, filters: u64) -> Self {
         let CaptureReady { session, meta, buffer, caption_pid, caption_language } = ready;
         let read_before = session.read_before();
-        Scene { session, meta, buffer, read_before, caption_track: (caption_pid, caption_language) }
+        Scene { session, meta, buffer, read_before, caption_track: (caption_pid, caption_language), filters }
+    }
+
+    /// Where frame `index` is in the buffer.
+    pub fn target(&self, index: usize) -> Target {
+        Target { pts: self.session.frames[index].pts, read_before: self.read_before }
     }
 
     pub fn len(&self) -> usize {
@@ -58,6 +74,18 @@ impl Scene {
         let mut meta = self.meta.clone();
         meta.broadcast_time = self.session.broadcast_time(index).or(meta.broadcast_time);
         meta
+    }
+
+    /// Frame `index` as plugins see it (`State.capture`).
+    #[cfg(feature = "js")]
+    pub fn selection(&self, index: usize) -> marin_plugins::api::CaptureSelection {
+        let info = self.info(index);
+        marin_plugins::api::CaptureSelection {
+            index: info.index as u32,
+            count: info.total as u32,
+            offset_ms: info.rel as f64 / 90.0,
+            broadcast_time_ms: self.meta_at(index).broadcast_time.map(|t| t.as_millisecond() as f64),
+        }
     }
 
     /// The buffer around frame `index`, for the timeshift bar.
@@ -195,6 +223,57 @@ impl Job {
         println!("capture: copied to clipboard");
         Ok(copy_note(caption.is_some()))
     }
+}
+
+#[cfg(feature = "js")]
+impl Job {
+    /// The image a copy would put on the clipboard, encoded as a save would write it, for a
+    /// plugin's capture button or `Marin.captureImage`. It is also written under `<temp>/marin-capture-actions/` for apps
+    /// that import by path; that folder's files go once they are ten minutes old.
+    pub fn image(self, program: Option<Program>, enrichment: Option<Enrichment>) -> Result<CaptureImage, String> {
+        let frame = self.full_frame();
+        let s = &self.settings;
+        let caption = self.caption.as_deref().filter(|c| burns_caption(s.capture_caption_mode.into(), Some(c)));
+        let options = s.save_options();
+        let encoded = marin_capture::encode_with_caption(&frame, &self.meta, &options, caption, effective_caption_font(s)).map_err(|e| e.to_string())?;
+        let path = write_action_file(&encoded.name, &encoded.data)?;
+        Ok(CaptureImage {
+            data: encoded.data,
+            mime: options.format.mime().into(),
+            name: encoded.name,
+            path: path.display().to_string(),
+            width: encoded.width,
+            height: encoded.height,
+            broadcast_time_ms: self.meta.broadcast_time.map(|t| t.as_millisecond() as f64),
+            program,
+            enrichment,
+        })
+    }
+}
+
+/// Writes `data` as `<temp>/marin-capture-actions/<unique>/<name>`, removing older files first.
+#[cfg(feature = "js")]
+fn write_action_file(name: &str, data: &[u8]) -> Result<PathBuf, String> {
+    let root = std::env::temp_dir().join("marin-capture-actions");
+    let mut kept: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+        let modified = entry.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+        if modified.elapsed().is_ok_and(|age| age > ACTION_FILE_TTL) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        } else {
+            kept.push((modified, entry.path()));
+        }
+    }
+    kept.sort();
+    for (_, old) in kept.iter().rev().skip(ACTION_FILES_KEPT - 1) {
+        let _ = std::fs::remove_dir_all(old);
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let dir = root.join(format!("{nanos:x}"));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let path = dir.join(marin_capture::sanitize(name));
+    std::fs::write(&path, data).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(path)
 }
 
 /// `frame` subsampled to about [`THUMB_TARGET_WIDTH`] pixels wide, as straight RGBA converted as

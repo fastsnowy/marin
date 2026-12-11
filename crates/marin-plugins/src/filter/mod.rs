@@ -2,13 +2,17 @@
 //! (`Marin.setFilters`), the chain the video thread runs them in under a per-frame deadline, and the
 //! crop and paste around a JS region processor.
 
+mod color;
 mod delogo;
+mod sample;
 
 use std::time::{Duration, Instant};
 
 use nsh_core::JsonValue;
 
+pub use color::Color;
 pub use delogo::{Delogo, Logo, parse_lgd};
+pub use sample::{SampleReply, SampleRequest, Sampler};
 
 use crate::api::{FilterSpec, Region};
 
@@ -37,7 +41,7 @@ pub trait FilterFactory: Send + Sync {
     fn create(&self, name: &str) -> Option<Box<dyn NativeFilter>>;
 }
 
-/// The filters marin ships to plugins: `delogo`.
+/// The filters marin ships to plugins: `delogo` and `color`.
 #[derive(Default)]
 pub struct NativeFilters;
 
@@ -45,6 +49,7 @@ impl FilterFactory for NativeFilters {
     fn create(&self, name: &str) -> Option<Box<dyn NativeFilter>> {
         match name {
             "delogo" => Some(Box::new(Delogo::default())),
+            "color" => Some(Box::new(Color::default())),
             _ => None,
         }
     }
@@ -252,7 +257,7 @@ mod tests {
         let mut owned = Owned::new(8, 8);
         let before = owned.y.clone();
         let mut chain = FilterChain::default();
-        let spec = FilterSpec { name: "invert".into(), params: JsonValue::Null, region: Some(Region { x: 2, y: 2, width: 2, height: 2 }) };
+        let spec = FilterSpec { name: "invert".into(), params: JsonValue::Null, region: Some(Region { x: 2, y: 2, width: 2, height: 2 }), ..Default::default() };
         chain.set("p", &[spec], &StubFilters).unwrap();
         chain.apply(&mut owned.frame(8, 8));
         for (i, (a, b)) in before.iter().zip(&owned.y).enumerate() {
@@ -267,7 +272,7 @@ mod tests {
         let mut chain = FilterChain::default();
         let specs = [
             FilterSpec { name: "nope".into(), ..Default::default() },
-            FilterSpec { name: "invert".into(), params: serde_json::json!({ "x": 1 }), region: None },
+            FilterSpec { name: "invert".into(), params: serde_json::json!({ "x": 1 }), ..Default::default() },
         ];
         let errors = chain.set("p", &specs, &StubFilters).unwrap_err();
         assert_eq!(errors, vec!["p: no filter `nope`", "p: invert: takes no parameters"]);

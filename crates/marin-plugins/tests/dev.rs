@@ -16,7 +16,7 @@ fn temp(name: &str) -> PathBuf {
 
 fn write_plugin(src: &Path, main: &str) {
     std::fs::create_dir_all(src).unwrap();
-    std::fs::write(src.join("plugin.json"), format!(r#"{{ "id": "{ID}", "name": "Dev", "version": "0.1.0", "api": 1, "main": "main.ts", "capabilities": {{}} }}"#)).unwrap();
+    std::fs::write(src.join("plugin.json"), format!(r#"{{ "id": "{ID}", "name": "Dev", "version": "0.1.0", "api": 2, "main": "main.ts", "capabilities": {{}} }}"#)).unwrap();
     std::fs::write(src.join("main.ts"), main).unwrap();
 }
 

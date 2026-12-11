@@ -5,10 +5,11 @@ use std::path::Path;
 use nsh_core::JsonValue;
 use serde::{Deserialize, Serialize};
 
+use crate::api::Place;
 use crate::settings::SettingField;
 
 /// The `@marin/host` API version this host implements.
-pub const API_VERSION: u32 = 1;
+pub const API_VERSION: u32 = 2;
 
 /// A plugin's manifest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -26,12 +27,15 @@ pub struct Manifest {
     /// Logic without a view: events, commands and the extension points.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main: Option<String>,
-    /// Views shown in the side panel.
+    /// Views shown in a window's plugin drawer: the player's or the capture window's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub panels: Vec<ViewEntry>,
+    pub panels: Vec<PanelEntry>,
     /// Views drawn over the video.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlays: Vec<ViewEntry>,
+    /// Views in windows of their own, opened by the plugin (`Marin.openWindow`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<WindowEntry>,
     /// What the plugin may reach. Required: `{}` reaches nothing.
     pub capabilities: Capabilities,
     /// The settings the host shows in its settings window.
@@ -39,16 +43,59 @@ pub struct Manifest {
     pub settings: Vec<SettingField>,
 }
 
-/// A panel or overlay.
+/// An overlay.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ViewEntry {
-    /// Unique among the plugin's views of its kind: 1–32 of `a-z 0-9 -`.
+    /// Unique among the plugin's overlays: 1–32 of `a-z 0-9 -`.
     pub id: String,
-    /// Shown on the panel's tab or the overlay's toggle.
+    /// Shown on the overlay's toggle.
     pub title: String,
     /// The TSX source.
     pub entry: String,
+}
+
+/// A panel.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PanelEntry {
+    /// Unique among the plugin's panels: 1–32 of `a-z 0-9 -`.
+    pub id: String,
+    /// Shown on the panel's tab.
+    pub title: String,
+    /// The TSX source.
+    pub entry: String,
+    /// The window whose drawer shows it (default `player`).
+    #[serde(default, skip_serializing_if = "is_player")]
+    pub place: Place,
+}
+
+fn is_player(place: &Place) -> bool {
+    *place == Place::Player
+}
+
+/// A window of the plugin's.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WindowEntry {
+    /// Unique among the plugin's windows: 1–32 of `a-z 0-9 -`.
+    pub id: String,
+    /// The window's title.
+    pub title: String,
+    /// The TSX source.
+    pub entry: String,
+    /// The size it opens at, in points: 200–2000 (default 420×560).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+}
+
+impl WindowEntry {
+    /// The size it opens at.
+    pub fn size(&self) -> (u32, u32) {
+        (self.width.unwrap_or(420), self.height.unwrap_or(560))
+    }
 }
 
 /// What a plugin may reach beyond its own engines: nsh capabilities, in nsh's JSON format.
@@ -107,6 +154,7 @@ pub enum Surface {
     Main,
     Panel(String),
     Overlay(String),
+    Window(String),
 }
 
 impl Surface {
@@ -115,6 +163,7 @@ impl Surface {
             Surface::Main => "main.js".into(),
             Surface::Panel(id) => format!("panel.{id}.js"),
             Surface::Overlay(id) => format!("overlay.{id}.js"),
+            Surface::Window(id) => format!("window.{id}.js"),
         }
     }
 }
@@ -138,6 +187,7 @@ impl Manifest {
         }
         out.extend(self.panels.iter().map(|v| (Surface::Panel(v.id.clone()), v.entry.as_str())));
         out.extend(self.overlays.iter().map(|v| (Surface::Overlay(v.id.clone()), v.entry.as_str())));
+        out.extend(self.windows.iter().map(|w| (Surface::Window(w.id.clone()), w.entry.as_str())));
         out
     }
 
@@ -160,16 +210,27 @@ impl Manifest {
             errors.push(format!("api {} is not supported (this marin has {API_VERSION})", self.api));
         }
         if self.surfaces().is_empty() {
-            errors.push("no main, panels or overlays".into());
+            errors.push("no main, panels, overlays or windows".into());
         }
-        for (kind, views) in [("panel", &self.panels), ("overlay", &self.overlays)] {
-            for (i, view) in views.iter().enumerate() {
-                if !valid_view_id(&view.id) {
-                    errors.push(format!("{kind} id `{}` is not 1-32 of a-z 0-9 -", view.id));
+        let windows: Vec<String> = self.windows.iter().map(|w| w.id.clone()).collect();
+        for (kind, ids) in [
+            ("panel", self.panels.iter().map(|v| v.id.clone()).collect()),
+            ("overlay", self.overlays.iter().map(|v| v.id.clone()).collect()),
+            ("window", windows),
+        ] {
+            for (i, id) in ids.iter().enumerate() {
+                if !valid_view_id(id) {
+                    errors.push(format!("{kind} id `{id}` is not 1-32 of a-z 0-9 -"));
                 }
-                if views[..i].iter().any(|v| v.id == view.id) {
-                    errors.push(format!("{kind} id `{}` is used twice", view.id));
+                if ids[..i].contains(id) {
+                    errors.push(format!("{kind} id `{id}` is used twice"));
                 }
+            }
+        }
+        for w in &self.windows {
+            let (width, height) = w.size();
+            if !(200..=2000).contains(&width) || !(200..=2000).contains(&height) {
+                errors.push(format!("window `{}` is {width}x{height}; each side is 200-2000", w.id));
             }
         }
         if let Err(e) = nsh_core::access::Capabilities::from_json(&self.capabilities.to_nsh()) {
@@ -204,7 +265,7 @@ mod tests {
     use super::*;
 
     const HELLO: &str = r#"{
-        "id": "dev.example.hello", "name": "Hello", "version": "0.1.0", "api": 1,
+        "id": "dev.example.hello", "name": "Hello", "version": "0.1.0", "api": 2,
         "main": "main.ts",
         "panels": [{ "id": "main", "title": "Hello", "entry": "Panel.tsx" }],
         "capabilities": { "network": { "hosts": ["api.example.com"] }, "clipboard": true },
@@ -232,12 +293,39 @@ mod tests {
     }
 
     #[test]
+    fn windows_are_surfaces_with_a_size_in_bounds() {
+        let with = HELLO.replace(
+            r#""main": "main.ts","#,
+            r#""main": "main.ts", "windows": [{ "id": "tone", "title": "色調", "entry": "Tone.tsx", "width": 360 }],"#,
+        );
+        let m = Manifest::parse(&with).unwrap();
+        assert!(m.has(&Surface::Window("tone".into())));
+        assert_eq!(Surface::Window("tone".into()).file_name(), "window.tone.js");
+        assert_eq!(m.windows[0].size(), (360, 560));
+        let err = Manifest::parse(&with.replace(r#""width": 360"#, r#""width": 5000"#)).unwrap_err();
+        assert!(err.contains("window `tone` is 5000x560"), "{err}");
+        let only = r#"{ "id": "dev.example.w", "name": "W", "version": "0.1.0", "api": 2, "capabilities": {},
+            "windows": [{ "id": "a", "title": "A", "entry": "A.tsx" }] }"#;
+        assert!(Manifest::parse(only).is_ok(), "a window alone is an entry");
+    }
+
+    #[test]
+    fn a_panel_goes_in_the_player_unless_it_names_the_capture_window() {
+        let m = Manifest::parse(HELLO).unwrap();
+        assert_eq!(m.panels[0].place, Place::Player);
+        let capture = HELLO.replace(r#""entry": "Panel.tsx" }"#, r#""entry": "Panel.tsx", "place": "capture" }"#);
+        assert_eq!(Manifest::parse(&capture).unwrap().panels[0].place, Place::Capture);
+        let elsewhere = HELLO.replace(r#""entry": "Panel.tsx" }"#, r#""entry": "Panel.tsx", "place": "guide" }"#);
+        assert!(Manifest::parse(&elsewhere).is_err());
+    }
+
+    #[test]
     fn bad_ids_versions_and_api_are_reported_together() {
         let bad = HELLO
             .replace("dev.example.hello", "Hello")
             .replace(r#""version": "0.1.0""#, r#""version": "1""#)
-            .replace(r#""api": 1"#, r#""api": 2"#);
+            .replace(r#""api": 2"#, r#""api": 3"#);
         let err = Manifest::parse(&bad).unwrap_err();
-        assert!(err.contains("id `Hello`") && err.contains("version `1`") && err.contains("api 2"), "{err}");
+        assert!(err.contains("id `Hello`") && err.contains("version `1`") && err.contains("api 3"), "{err}");
     }
 }

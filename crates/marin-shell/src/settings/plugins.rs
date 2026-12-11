@@ -152,6 +152,7 @@ fn preview_prompt(p: PageState) -> AnyElement {
                     ("ID", preview.manifest.id.clone()),
                     ("リポジトリ", format!("{} ({})", preview.repo, preview.release.tag)),
                     ("権限", if preview.capabilities.is_empty() { none() } else { preview.capabilities.clone() }.join("\n")),
+                    ("宣言不要", crate::plugins::store::ALWAYS.to_owned()),
                 ],
                 "インストール",
             ),
@@ -276,12 +277,12 @@ fn card(s: State, item: Item) -> AnyElement {
             .h(px(28.))
         }));
     let caps = if item.capabilities.is_empty() { "なし（自分のデータフォルダのみ）".to_owned() } else { item.capabilities.join("、") };
-    let mut info = vec![("権限", caps)];
+    let mut info = vec![("権限", caps), ("宣言不要", crate::plugins::store::ALWAYS.to_owned())];
     if let Some(repo) = &item.repo {
         info.push(("リポジトリ", repo.clone()));
     }
     if !item.panels.is_empty() || !item.overlays.is_empty() {
-        let views: Vec<String> = item.panels.iter().map(|(_, t)| format!("パネル「{t}」")).chain(item.overlays.iter().map(|(_, t)| format!("オーバーレイ「{t}」"))).collect();
+        let views: Vec<String> = item.panels.iter().map(|v| format!("パネル「{}」", v.title)).chain(item.overlays.iter().map(|(_, t)| format!("オーバーレイ「{t}」"))).collect();
         info.push(("表示", views.join("、")));
     }
     if !item.filters.is_empty() {

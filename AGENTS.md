@@ -17,7 +17,7 @@ marin is a desktop DTV player for [Mirakurun](https://github.com/Chinachu/Miraku
 - `crates/marin-guide` / `crates/marin-source` / `crates/marin-core`: In-memory EPG, Mirakurun/EPGStation/KonomiTV HTTP clients, and shared types (`Pts90k`, `VideoFrame`).
 - `crates/marin-plugins`: TSX plugin host (`runtime` feature) and `marin-plugin` CLI bundler/type generator (`tooling` feature).
 - `crates/fake-mirakurun`: Local fake Mirakurun HTTP server for tests and check scripts.
-- `plugins/`: Sample TSX plugins (`hello`, `delogo`, `syobocal-enricher`) and `@ts-expect-error` contract tests (`type-checks.ts`).
+- `plugins/`: Sample TSX plugin (`hello`) and `@ts-expect-error` contract tests (`type-checks.ts`).
 - `sdk/`: `marin-plugin-sdk` npm package and platform CLI packages (`sdk/npm/{darwin-arm64,linux-x64,win32-x64}`).
 - `scripts/`: FFmpeg builders, license staging/verification, fixture generators, and macOS UI check scripts.
 

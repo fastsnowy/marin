@@ -8,34 +8,318 @@ use nsh_core::JsonValue;
 use nsh_core::element::{JsObject, JsValue, PropEnum, PropError, TsTypes};
 use serde::{Deserialize, Serialize};
 
-/// What the player is doing.
+/// What plays.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PropEnum, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PlaybackMode {
     #[default]
     Idle,
+    /// A live service from Mirakurun.
     Live,
+    /// A local file.
     File,
+    /// A recording from EPGStation or KonomiTV.
+    Recorded,
 }
 
-/// What the player shows now.
+/// A service (channel).
+#[derive(Debug, Clone, Default, PartialEq, JsObject, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Service {
+    pub name: String,
+    pub network_id: u32,
+    pub service_id: u32,
+    /// `"GR"`, `"BS"`, `"CS"` or `"SKY"`.
+    pub channel_type: Option<String>,
+}
+
+/// An audio or caption stream of what plays.
+#[derive(Debug, Clone, Default, PartialEq, JsObject, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Track {
+    pub pid: u32,
+    /// The ARIB component tag.
+    pub component_tag: Option<u32>,
+    /// Audio: one stream carrying two mono programmes (二か国語, 主/副音声).
+    #[prop(default)]
+    #[serde(default)]
+    pub dual_mono: bool,
+    /// Captions: the language codes (`"jpn"`, `"eng"`) in tag order.
+    #[prop(default)]
+    #[serde(default)]
+    pub languages: Vec<String>,
+}
+
+/// Which programme of a dual mono stream plays.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PropEnum, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DualMono {
+    #[default]
+    Main,
+    Sub,
+    Both,
+}
+
+/// The streams of what plays and the ones picked.
 #[derive(Debug, Clone, Default, PartialEq, JsObject, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-pub struct PlayerState {
-    /// Idle, a live service, or a file.
+pub struct Tracks {
+    #[prop(default)]
+    pub audio: Vec<Track>,
+    #[prop(default)]
+    pub captions: Vec<Track>,
+    /// The audio PID picked; `null`: the first.
+    pub audio_pid: Option<u32>,
+    #[prop(default)]
+    pub dual_mono: DualMono,
+    /// The caption PID shown; `null`: captions off.
+    pub caption_pid: Option<u32>,
+    /// The caption language tag shown (0 is the first).
+    #[prop(default)]
+    pub caption_language: u32,
+}
+
+/// The timeshift buffer of a live service, in milliseconds of stream.
+#[derive(Debug, Clone, Default, PartialEq, JsObject, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Timeshift {
+    /// The oldest frame held.
+    pub oldest_ms: f64,
+    /// The newest frame: the live edge.
+    pub live_ms: f64,
+    /// The frame on screen.
+    pub at_ms: f64,
+    /// Whether the frame on screen is at the live edge.
+    pub at_live: bool,
+}
+
+/// A recording in progress.
+#[derive(Debug, Clone, Default, PartialEq, JsObject, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingInfo {
+    pub elapsed_ms: f64,
+    /// When it stops by itself at the programme's end, Unix ms.
+    pub stop_at_ms: Option<f64>,
+    /// Stopping, finishing the file.
+    pub stopping: bool,
+}
+
+/// Everything the player shows: `Marin.state()` and the `state` event.
+#[derive(Debug, Clone, Default, PartialEq, JsObject, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct State {
     pub mode: PlaybackMode,
-    /// The service (channel) name, empty when nothing is tuned.
-    pub service: String,
-    /// The title of the programme on air or of the file.
+    /// The programme on air, the recording's title, or the file's name.
     pub title: String,
-    /// Whether playback is paused.
     pub paused: bool,
-    /// The playback position in milliseconds.
-    pub position_ms: f64,
-    /// The length of the file in milliseconds; `null` when live or unknown.
+    /// A tune or open is in progress.
+    pub busy: bool,
+    /// Nothing plays because the last tune or open failed.
+    pub failed: bool,
+    /// The position in a file or recording, ms.
+    pub position_ms: Option<f64>,
+    /// The length of a file or recording, ms.
     pub duration_ms: Option<f64>,
-    /// Whether a recording is running.
-    pub recording: bool,
+    /// When the frame on screen went on air, Unix ms from the stream's TOT.
+    pub broadcast_time_ms: Option<f64>,
+    /// The timeshift buffer while a live service plays.
+    pub timeshift: Option<Timeshift>,
+    #[prop(default)]
+    pub chapters: Vec<Chapter>,
+    #[prop(default)]
+    pub tracks: Tracks,
+    /// The live service tuned.
+    pub service: Option<Service>,
+    /// The programme playing, as the guide or the recorder has it.
+    pub program: Option<Program>,
+    /// What the enabled enrichers say of `program`.
+    pub enrichment: Option<Enrichment>,
+    pub recording: Option<RecordingInfo>,
+    /// A capture session is being decoded.
+    pub capturing: bool,
+    /// The frame selected in the capture window while it is open.
+    pub capture: Option<CaptureSelection>,
+    /// The URL or path of what plays.
+    pub source: Option<String>,
+    /// The volume, 0 to 1.
+    pub volume: f64,
+    pub muted: bool,
+    pub always_on_top: bool,
+}
+
+/// The capture window's selected frame.
+#[derive(Debug, Clone, Default, PartialEq, JsObject, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureSelection {
+    /// Its place among the session's frames, from 0.
+    pub index: u32,
+    pub count: u32,
+    /// How far it is from the frame the capture was taken at, ms (negative: before it).
+    pub offset_ms: f64,
+    /// When it went on air, Unix ms from the stream's TOT.
+    pub broadcast_time_ms: Option<f64>,
+}
+
+/// A built-in or plugin command, as `Marin.commands()` lists it.
+#[derive(Debug, Clone, Default, PartialEq, JsObject, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandInfo {
+    /// The command's id for `Marin.run({ type: "command" })`, with `plugin` for a plugin's.
+    pub id: String,
+    pub label: String,
+    /// The settings group, for a built-in command.
+    pub group: Option<String>,
+    /// The plugin that registered it; `null` for a built-in command.
+    pub plugin: Option<String>,
+    /// The keys bound to it now, in marin's keymap syntax.
+    #[prop(default)]
+    pub shortcuts: Vec<String>,
+}
+
+/// The pages of marin's settings window, for `Marin.run({ type: "openSettings" })`.
+pub const SETTINGS_PAGES: &[&str] = &["appearance", "connection", "playback", "capture", "fileName", "keyboard", "plugins"];
+
+/// The ids of the built-in commands, as the keymap names them.
+pub const BUILTIN_COMMANDS: &[&str] = &[
+    "toggle-pause",
+    "prev-channel",
+    "next-channel",
+    "capture",
+    "toggle-recording",
+    "toggle-always-on-top",
+    "open-guide",
+    "open-library",
+    "open-file",
+    "toggle-program-info",
+    "prev-chapter",
+    "next-chapter",
+    "close-panel",
+    "close-guide",
+    "guide-up",
+    "guide-down",
+    "guide-page-up",
+    "guide-page-down",
+    "guide-left",
+    "guide-right",
+    "guide-now",
+    "next-band",
+    "toggle-anime",
+    "open-search",
+    "prev-frame",
+    "next-frame",
+    "back-second",
+    "forward-second",
+    "save-frame",
+    "copy-frame",
+    "close-capture",
+];
+
+/// What a plugin asks the player to do (`Marin.run`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum Action {
+    /// A built-in command, as its key would run it, or with `plugin` that plugin's command.
+    Command {
+        command: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plugin: Option<String>,
+    },
+    SetPaused { paused: bool },
+    /// 0 to 1.
+    SetVolume { volume: f64 },
+    SetMuted { muted: bool },
+    ToggleFullscreen,
+    /// Tunes or opens again after a failure.
+    Retry,
+    /// To a position of a file or recording, or of the timeshift buffer while live.
+    SeekTo { position_ms: f64 },
+    /// Forward (positive) or back.
+    SeekBy { ms: f64 },
+    /// Back to the live edge of the timeshift buffer.
+    GoLive,
+    Tune { network_id: u32, service_id: u32 },
+    OpenFile { path: String },
+    /// Picks streams; a field left out keeps its pick. `captionPid: null` turns captions off.
+    SelectTracks {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio_pid: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dual_mono: Option<DualMono>,
+        #[serde(default, with = "double_option", skip_serializing_if = "Option::is_none")]
+        caption_pid: Option<Option<u32>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caption_language: Option<u32>,
+    },
+    /// Changes one of marin's own settings (`Marin.appSettings()`); a value it does not accept is
+    /// refused.
+    SetAppSetting { key: String, value: JsonValue },
+    /// Opens marin's settings window, at a page.
+    OpenSettings {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<String>,
+    },
+}
+
+mod double_option {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &Option<Option<u32>>, s: S) -> Result<S::Ok, S::Error> {
+        value.flatten().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<u32>>, D::Error> {
+        Option::<u32>::deserialize(d).map(Some)
+    }
+}
+
+impl JsValue for Action {
+    fn ts_type(types: &mut TsTypes) -> String {
+        let dual = DualMono::ts_type(types);
+        types.declare("Action", |_| {
+            let commands = BUILTIN_COMMANDS.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>().join(" | ");
+            let pages = SETTINGS_PAGES.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>().join(" | ");
+            format!(
+                "/** A built-in command's id, as the keymap names it. */\n\
+                 export type BuiltinCommand = {commands};\n\
+                 /** What a plugin asks the player to do (`Marin.run`). */\n\
+                 export type Action =\n\
+                 \x20 /** A built-in command, as its key would run it. */\n\
+                 \x20 | {{ type: \"command\"; command: BuiltinCommand }}\n\
+                 \x20 /** A plugin's command, as `Marin.commands()` lists it. */\n\
+                 \x20 | {{ type: \"command\"; plugin: string; command: string }}\n\
+                 \x20 | {{ type: \"setPaused\"; paused: boolean }}\n\
+                 \x20 /** 0 to 1. */\n\
+                 \x20 | {{ type: \"setVolume\"; volume: number }}\n\
+                 \x20 | {{ type: \"setMuted\"; muted: boolean }}\n\
+                 \x20 | {{ type: \"toggleFullscreen\" }}\n\
+                 \x20 /** Tunes or opens again after a failure. */\n\
+                 \x20 | {{ type: \"retry\" }}\n\
+                 \x20 /** To a position of a file or recording, or of the timeshift buffer while live (`Timeshift` ms). */\n\
+                 \x20 | {{ type: \"seekTo\"; positionMs: number }}\n\
+                 \x20 /** Forward (positive) or back, in ms. */\n\
+                 \x20 | {{ type: \"seekBy\"; ms: number }}\n\
+                 \x20 | {{ type: \"goLive\" }}\n\
+                 \x20 | {{ type: \"tune\"; networkId: number; serviceId: number }}\n\
+                 \x20 | {{ type: \"openFile\"; path: string }}\n\
+                 \x20 /** Picks streams; a field left out keeps its pick. `captionPid: null` turns captions off. */\n\
+                 \x20 | {{ type: \"selectTracks\"; audioPid?: number; dualMono?: {dual}; captionPid?: number | null; captionLanguage?: number }}\n\
+                 \x20 /** Changes one of marin's own settings (`Marin.appSettings()`). */\n\
+                 \x20 | {{ type: \"setAppSetting\"; key: string; value: unknown }}\n\
+                 \x20 /** Opens marin's settings window, at a page (the first without one). */\n\
+                 \x20 | {{ type: \"openSettings\"; page?: SettingsPage }};\n\
+                 /** A page of marin's settings window. */\n\
+                 export type SettingsPage = {pages};"
+            )
+        })
+    }
+
+    fn from_js(value: nsh_core::element::JsIn<'_>) -> Result<Self, PropError> {
+        serde_json::from_value(JsonValue::from_js(value)?).map_err(|e| PropError(format!("action: {e}")))
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn nsh_core::element::JsHost) -> Result<nsh_core::element::JsOwned<'a>, PropError> {
+        serde_json::to_value(self).map_err(|e| PropError(e.to_string()))?.to_js(host)
+    }
 }
 
 /// A programme as the guide (EPG) has it.
@@ -56,8 +340,6 @@ pub struct Program {
     pub start_at: Option<String>,
     /// The length in milliseconds.
     pub duration_ms: Option<f64>,
-    /// Where in the programme the stream is, RFC 3339 in JST from the stream's TOT.
-    pub broadcast_time: Option<String>,
     pub network_id: Option<u32>,
     pub service_id: Option<u32>,
     pub event_id: Option<u32>,
@@ -145,24 +427,101 @@ pub struct SinkFile {
     pub enrichment: Option<Enrichment>,
 }
 
-/// A recording started or stopped.
+/// Where a plugin's button shows.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PropEnum, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum RecordingState {
+pub enum Place {
+    /// The player's control bar.
     #[default]
-    Started,
-    Stopped,
+    Player,
+    /// The capture window's bottom bar; the button gets the selected frame.
+    Capture,
 }
 
-/// The `recording` event.
+/// A button a plugin adds to marin's windows.
 #[derive(Debug, Clone, Default, PartialEq, JsObject, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Recording {
-    pub state: RecordingState,
+pub struct ButtonSpec {
+    /// Unique within the plugin: 1–64 of `a-z 0-9 . _ -`.
+    pub id: String,
+    /// The button's text.
+    pub label: String,
+    pub place: Place,
+}
+
+/// A region of a frame the player showed, as it was decoded (before any filter): yuv420p, the Y,
+/// U and V planes in turn (`Marin.sampleFrames`).
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct FrameSample {
+    pub data: Vec<u8>,
+    /// The region's size, which `sampleFrames` evened and clipped to the frame.
+    pub width: u32,
+    pub height: u32,
+    /// The frame's presentation time in the stream, ms.
+    pub pts_ms: f64,
+}
+
+/// How `Marin.sampleFrames` samples.
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct SampleOptions {
+    /// How many frames, 1 to 300 (default 1).
+    pub count: Option<u32>,
+    /// The least time between two of them, ms (default 0: every frame).
+    pub every_ms: Option<f64>,
+    /// How long to wait for them before answering with those in, ms (default 30 000, at most
+    /// 600 000).
+    pub timeout_ms: Option<f64>,
+}
+
+/// The frame selected in the capture window, rendered as a save would render it, handed to a
+/// capture button. Nothing is written to the capture folder. A view shows it with
+/// `URL.createObjectURL(new Blob([image.data], { type: image.mime }))` as an `Image`'s `src`.
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct CaptureImage {
+    /// The encoded image.
+    pub data: Vec<u8>,
+    /// `image/png` or `image/jpeg`, as the capture settings choose.
+    pub mime: String,
+    /// The file name a save would use, without its folder.
+    pub name: String,
+    /// The same bytes in a temporary file named `name`, for apps that import by path. It is
+    /// removed about ten minutes later.
+    pub path: String,
+    pub width: u32,
+    pub height: u32,
+    /// When the frame went on air, in Unix milliseconds from the stream's TOT.
+    pub broadcast_time_ms: Option<f64>,
+    pub program: Option<Program>,
+    pub enrichment: Option<Enrichment>,
+}
+
+/// The `opened` event: a tune or open finished.
+#[derive(Debug, Clone, Default, PartialEq, JsObject, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Opened {
+    pub mode: PlaybackMode,
+    /// A file path or a stream URL.
+    pub source: String,
+}
+
+/// The `recordingStarted` and `recordingStopped` events.
+#[derive(Debug, Clone, Default, PartialEq, JsObject, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingFile {
     /// The file being written.
     pub path: String,
     /// Set when it stopped.
     pub duration_ms: Option<f64>,
+}
+
+/// The `caption` event: the caption on screen changed.
+#[derive(Debug, Clone, Default, PartialEq, JsObject, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Caption {
+    /// Its text, lines joined by `\n`; empty when the caption cleared.
+    pub text: String,
+    /// When its frame went on air, Unix ms.
+    pub broadcast_time_ms: Option<f64>,
 }
 
 /// The `captureSaved` event.
@@ -174,16 +533,6 @@ pub struct CaptureSaved {
     pub width: u32,
     pub height: u32,
     pub program: Option<Program>,
-}
-
-/// The `tune` event: the player switched to a live service.
-#[derive(Debug, Clone, Default, PartialEq, JsObject, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Tune {
-    /// The service name.
-    pub service: String,
-    pub network_id: Option<u32>,
-    pub service_id: Option<u32>,
 }
 
 /// A command the user runs from the palette or a shortcut.
@@ -220,11 +569,29 @@ pub struct Region {
     pub height: u32,
 }
 
+/// Which frames a native filter runs on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FilterScope {
+    /// The frames shown and the frames captured.
+    #[default]
+    All,
+    Playback,
+    Capture,
+}
+
+impl FilterScope {
+    /// Whether a filter of this scope runs on frames of `stage` (`Playback` or `Capture`).
+    pub fn covers(self, stage: FilterScope) -> bool {
+        self == FilterScope::All || self == stage
+    }
+}
+
 /// A native filter a plugin turns on: which one, its parameters and where it applies.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FilterSpec {
-    /// A filter marin ships (`delogo`).
+    /// A filter marin ships (`delogo`, `color`).
     pub name: String,
     /// The filter's own parameters.
     #[serde(default)]
@@ -232,6 +599,9 @@ pub struct FilterSpec {
     /// Where it applies; `null`: the whole frame.
     #[serde(default)]
     pub region: Option<Region>,
+    /// Which frames it runs on.
+    #[serde(default)]
+    pub scope: FilterScope,
 }
 
 impl JsValue for FilterSpec {
@@ -239,11 +609,13 @@ impl JsValue for FilterSpec {
         let region = Region::ts_type(types);
         types.declare("FilterSpec", |_| {
             format!(
-                "/** A native filter a plugin turns on: which one, its parameters and where it applies \
-                 (`null`: the whole frame). */\n\
-                 export type FilterSpec = DelogoFilter | InvertFilter;\n\
+                "/** A native filter a plugin turns on: which one, its parameters, where it applies \
+                 (`null`: the whole frame) and which frames it runs on (default `\"all\"`). */\n\
+                 export type FilterSpec = DelogoFilter | ColorFilter;\n\
+                 /** `\"playback\"`: only the frames shown; `\"capture\"`: only captures and the capture window's preview. */\n\
+                 export type FilterScope = \"all\" | \"playback\" | \"capture\";\n\
                  /** Removes a semi-transparent logo described by an AviUtl `.lgd` / `.lgd2` file. */\n\
-                 export interface DelogoFilter {{ name: \"delogo\"; params: DelogoParams; region?: {region} | null }}\n\
+                 export interface DelogoFilter {{ name: \"delogo\"; params: DelogoParams; region?: {region} | null; scope?: FilterScope }}\n\
                  export interface DelogoParams {{\n\
                  \x20 /** Path of the `.lgd` / `.lgd2` file, typically a `file` setting's value. */\n\
                  \x20 lgd: string;\n\
@@ -255,8 +627,18 @@ impl JsValue for FilterSpec {
                  \x20 offsetX?: number;\n\
                  \x20 offsetY?: number;\n\
                  }}\n\
-                 /** Test filter: inverts the luma of its region. */\n\
-                 export interface InvertFilter {{ name: \"invert\"; params?: null; region?: {region} | null }}"
+                 /** Adjusts brightness, contrast, saturation and gamma of limited-range video. */\n\
+                 export interface ColorFilter {{ name: \"color\"; params: ColorParams; region?: {region} | null; scope?: FilterScope }}\n\
+                 export interface ColorParams {{\n\
+                 \x20 /** -100 to 100 (default 0): added to the luma as a percentage of its range. */\n\
+                 \x20 brightness?: number;\n\
+                 \x20 /** 0 to 200 (default 100): the luma's spread around mid grey, in percent. */\n\
+                 \x20 contrast?: number;\n\
+                 \x20 /** 0 to 200 (default 100): the chroma's distance from grey, in percent. */\n\
+                 \x20 saturation?: number;\n\
+                 \x20 /** 0.1 to 10 (default 1): above 1 lifts the mid tones. */\n\
+                 \x20 gamma?: number;\n\
+                 }}"
             )
         })
     }
@@ -298,41 +680,56 @@ impl JsValue for SettingValues {
 /// What the player tells a plugin's engines.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
-    Player(PlayerState),
-    Program(Option<Program>),
-    Recording(Recording),
-    CaptureSaved(CaptureSaved),
-    Tune(Tune),
+    State(Box<State>),
     Settings(SettingValues),
+    Tuned(Service),
+    Opened(Opened),
+    Stopped,
+    RecordingStarted(RecordingFile),
+    RecordingStopped(RecordingFile),
+    CaptureSaved(Box<CaptureSaved>),
+    Caption(Caption),
+    /// marin's own settings changed (`Marin.appSettings()`).
+    AppSettings(JsonValue),
+    /// Another engine of the same plugin posted it (`Marin.postMessage`).
+    Message(JsonValue),
 }
 
 impl Event {
     /// Its name in `Marin.on(name, ...)`.
     pub fn name(&self) -> &'static str {
         match self {
-            Event::Player(_) => "player",
-            Event::Program(_) => "program",
-            Event::Recording(_) => "recording",
-            Event::CaptureSaved(_) => "captureSaved",
-            Event::Tune(_) => "tune",
+            Event::State(_) => "state",
             Event::Settings(_) => "settings",
+            Event::Tuned(_) => "tuned",
+            Event::Opened(_) => "opened",
+            Event::Stopped => "stopped",
+            Event::RecordingStarted(_) => "recordingStarted",
+            Event::RecordingStopped(_) => "recordingStopped",
+            Event::CaptureSaved(_) => "captureSaved",
+            Event::Caption(_) => "caption",
+            Event::AppSettings(_) => "appSettings",
+            Event::Message(_) => "message",
         }
     }
 
     /// A state event: a newer one replaces one still queued.
     pub fn coalesces(&self) -> bool {
-        matches!(self, Event::Player(_) | Event::Program(_) | Event::Settings(_))
+        matches!(self, Event::State(_) | Event::Settings(_) | Event::AppSettings(_))
     }
 
     /// Its payload, as the listener gets it.
     pub fn data(&self) -> JsonValue {
         let value = match self {
-            Event::Player(v) => serde_json::to_value(v),
-            Event::Program(v) => serde_json::to_value(v),
-            Event::Recording(v) => serde_json::to_value(v),
-            Event::CaptureSaved(v) => serde_json::to_value(v),
-            Event::Tune(v) => serde_json::to_value(v),
+            Event::State(v) => serde_json::to_value(v),
             Event::Settings(v) => Ok(JsonValue::Object(v.0.clone())),
+            Event::Tuned(v) => serde_json::to_value(v),
+            Event::Opened(v) => serde_json::to_value(v),
+            Event::Stopped => Ok(JsonValue::Null),
+            Event::RecordingStarted(v) | Event::RecordingStopped(v) => serde_json::to_value(v),
+            Event::CaptureSaved(v) => serde_json::to_value(v),
+            Event::Caption(v) => serde_json::to_value(v),
+            Event::AppSettings(v) | Event::Message(v) => Ok(v.clone()),
         };
         value.unwrap_or_default()
     }

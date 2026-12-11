@@ -9,7 +9,7 @@ use std::time::Duration;
 use marin_buffer::{RingBuffer, Writer};
 use marin_capture::{
     Error, Format, Meta, NameTemplate, SaveOptions, Session, Target, decode_frame,
-    decode_keyframe_preview, file_name, open_preview_session, open_preview_session_immediate,
+    decode_keyframe_preview, encode_with_caption, file_name, open_preview_session, open_preview_session_immediate,
     open_session, save, save_with,
 };
 use marin_core::{Pts90k, VideoFrame};
@@ -323,6 +323,26 @@ fn a_stream_with_a_tot_dates_the_field_and_names_the_file_by_it() {
     );
     let want = format!("マリンテレビ_20261205_210005_{}.png", target.ticks() / 90);
     assert_eq!(name.file_name().unwrap().to_str().unwrap(), want);
+}
+
+#[test]
+fn encoding_in_memory_gives_the_bytes_and_name_a_save_writes() {
+    let (_w, buf, len) = buffer("encode", 1);
+    let target = field_pts(first_pts(&buf), 301);
+    let frame = session_at(&buf, target, len).frames.into_iter().find(|f| f.pts == target).unwrap();
+    let meta = Meta {
+        service: Some("マリンテレビ".into()),
+        broadcast_time: Some("2026-12-05T21:00:00+09:00".parse().unwrap()),
+        ..Meta::default()
+    };
+    let options = SaveOptions { format: Format::Jpeg, ..SaveOptions::default() };
+    let dir = std::env::temp_dir().join(format!("marin-capture-encode-{}", std::process::id()));
+    let saved = save_with(&frame, &meta, &dir, &options).unwrap();
+    let encoded = encode_with_caption(&frame, &meta, &options, None, None).unwrap();
+    assert!(encoded.data == std::fs::read(&saved.path).unwrap(), "the same JPEG as the saved file");
+    assert_eq!(encoded.name, saved.path.file_name().unwrap().to_string_lossy());
+    assert_eq!((encoded.width, encoded.height), (1920, 1080));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn plane_bytes(f: &VideoFrame) -> usize {

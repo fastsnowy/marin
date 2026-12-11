@@ -335,6 +335,7 @@ fn right_controls(ui: Ui) -> View {
         .child(icon_button(32., || Icon::FolderOpen, || false, open_file))
         .child(icon_button(32., || Icon::Info, move || panel.get() == Panel::Info, move || ui.toggle(Panel::Info)))
         .child(plugin_button(ui))
+        .child(plugin_buttons(ui))
         .child(when(
             move || live.get(),
             move || {
@@ -359,7 +360,7 @@ fn right_controls(ui: Ui) -> View {
 fn plugin_button(ui: Ui) -> AnyElement {
     let panel = ui.panel;
     when(
-        move || ui.plugins.with(|l| !l.panels().is_empty()),
+        move || ui.plugins.with(|l| !l.panels(marin_plugins::api::Place::Player).is_empty()),
         move || icon_button(32., || Icon::Plugin, move || panel.get() == Panel::Plugins, move || ui.toggle(Panel::Plugins)),
     )
     .into_element()
@@ -367,5 +368,37 @@ fn plugin_button(ui: Ui) -> AnyElement {
 
 #[cfg(not(feature = "js"))]
 fn plugin_button(_: Ui) -> Option<AnyElement> {
+    None
+}
+
+/// The enabled plugins' player buttons; a press runs the plugin's handler off the UI thread.
+#[cfg(feature = "js")]
+fn plugin_buttons(ui: Ui) -> AnyElement {
+    dynamic(move || {
+        let buttons = ui.plugins.with(|l| l.buttons(marin_plugins::api::Place::Player));
+        view().flex_row().gap(px(4.)).child(
+            buttons
+                .into_iter()
+                .map(|(plugin, spec)| {
+                    let shown = spec.label.clone();
+                    crate::kit::button(&shown, None, false, move || {
+                        let (plugin, id, label) = (plugin.clone(), spec.id.clone(), spec.label.clone());
+                        std::thread::spawn(move || {
+                            if let Some(host) = crate::plugins::host()
+                                && let Err(e) = host.press_button(&plugin, &id, None)
+                            {
+                                host.notice(&plugin, format!("{label}: 失敗: {e}"), marin_plugins::api::NotifyLevel::Error);
+                            }
+                        });
+                    })
+                })
+                .collect::<Vec<_>>(),
+        )
+    })
+    .into_element()
+}
+
+#[cfg(not(feature = "js"))]
+fn plugin_buttons(_: Ui) -> Option<AnyElement> {
     None
 }

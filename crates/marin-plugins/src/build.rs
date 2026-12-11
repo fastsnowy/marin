@@ -6,7 +6,7 @@ use nsh_core::element::description::SetDescription;
 
 use crate::manifest::Manifest;
 
-/// Bundles every entry of the plugin in `src` into `out` (`main.js`, `panel.<id>.js`,
+/// Bundles every entry of the plugin in `src` into `out` (`main.js`, `panel.<id>.js`, `window.<id>.js`,
 /// `overlay.<id>.js`) and copies its manifest there.
 pub fn build(src: &Path, out: &Path, minify: bool) -> Result<Manifest, String> {
     let manifest = Manifest::read(&src.join("plugin.json"))?;

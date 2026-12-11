@@ -42,7 +42,7 @@ impl SetupScreen {
 
 impl Screen for SetupScreen {
     fn spec(&self) -> WindowSpec {
-        WindowSpec { kind: KIND, title: "marin 初期設定".into(), size: (540., 420.), min_size: (460., 360.), keeps_app: true, hidden_title: true }
+        WindowSpec { kind: KIND, title: "marin 初期設定".into(), size: (540., 420.), min_size: (460., 360.), keeps_app: true, hidden_title: true, standard_title_bar: false }
     }
 
     fn load(&self, view: &AppView, host: &HostChannel) {

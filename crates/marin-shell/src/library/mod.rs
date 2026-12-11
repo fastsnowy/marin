@@ -75,7 +75,7 @@ struct LibraryScreen {
 
 impl Screen for LibraryScreen {
     fn spec(&self) -> WindowSpec {
-        WindowSpec { kind: KIND, title: "ライブラリ".into(), size: (1120., 700.), min_size: (760., 480.), keeps_app: false, hidden_title: true }
+        WindowSpec { kind: KIND, title: "ライブラリ".into(), size: (1120., 700.), min_size: (760., 480.), keeps_app: false, hidden_title: true, standard_title_bar: false }
     }
 
     fn load(&self, view: &AppView, host: &HostChannel) {

@@ -192,7 +192,26 @@ impl CoreHandle {
     /// Replaces `plugin`'s native filters; the specs left out come back as errors.
     #[cfg(feature = "js")]
     pub fn set_filters(&self, plugin: &str, specs: Vec<marin_plugins::api::FilterSpec>) -> Result<(), Vec<String>> {
-        self.shared.filters.set(plugin, specs)
+        let result = self.shared.filters.set(plugin, specs);
+        crate::capture::filters_changed();
+        result
+    }
+
+    /// The plugins' requests for samples of the frames shown (`Marin.sampleFrames`).
+    #[cfg(feature = "js")]
+    pub fn sampler(&self) -> &marin_plugins::filter::Sampler {
+        &self.shared.filters.sampler
+    }
+
+    /// Bumped each time a plugin changes its native filters.
+    #[cfg(feature = "js")]
+    pub fn filter_generation(&self) -> u64 {
+        self.shared.filters.generation()
+    }
+
+    #[cfg(not(feature = "js"))]
+    pub fn filter_generation(&self) -> u64 {
+        0
     }
 
     /// What captures run the frames they decode through.

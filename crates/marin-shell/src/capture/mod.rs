@@ -8,6 +8,7 @@ mod preview;
 #[cfg(windows)]
 #[path = "preview_win.rs"]
 mod preview;
+mod refilter;
 mod scrub;
 mod view;
 
@@ -25,7 +26,7 @@ use crate::windows::{self, AppView, Screen, WindowSpec};
 use model::Scene;
 use preview::Preview;
 
-const KIND: &str = "capture";
+pub const KIND: &str = "capture";
 
 static CORE: OnceLock<CoreHandle> = OnceLock::new();
 /// `--out`: the capture folder for this run.
@@ -36,6 +37,12 @@ static INBOX: Mutex<Option<Scene>> = Mutex::new(None);
 static OPEN: Mutex<Option<(HostChannel, Arc<Preview>)>> = Mutex::new(None);
 /// Bumped by every scene load the window starts; a load delivers only while it is the latest.
 static LOADS: AtomicU64 = AtomicU64::new(0);
+/// The selected frame while the window is open, for plugins (`State.capture`).
+#[cfg(feature = "js")]
+static SELECTION: Mutex<Option<marin_plugins::api::CaptureSelection>> = Mutex::new(None);
+/// Plugins waiting for the selected frame (`Marin.captureImage`).
+#[cfg(feature = "js")]
+static IMAGE_WAITERS: Mutex<Vec<marin_plugins::CaptureImageReply>> = Mutex::new(Vec::new());
 
 fn core() -> &'static CoreHandle {
     CORE.get().expect("capture::open sets the core")
@@ -80,7 +87,56 @@ pub fn set_out(out: Option<PathBuf>) {
 pub fn open(core: &CoreHandle, ready: CaptureReady) {
     let _ = CORE.set(core.clone());
     LOADS.fetch_add(1, Ordering::AcqRel);
-    deliver(Scene::from_ready(ready));
+    deliver(Scene::from_ready(ready, core.filter_generation()));
+}
+
+/// Answers `reply` with the selected frame, rendered as a save would render it, or `None` while
+/// the window is closed.
+#[cfg(feature = "js")]
+pub fn request_image(reply: marin_plugins::CaptureImageReply) {
+    let open = OPEN.lock().unwrap();
+    let Some((host, _)) = open.as_ref() else {
+        drop(open);
+        return reply(Ok(None));
+    };
+    IMAGE_WAITERS.lock().unwrap().push(reply);
+    let _ = host.send("image", JsonValue::Null);
+}
+
+/// The open window's selected frame.
+#[cfg(feature = "js")]
+pub fn selection() -> Option<marin_plugins::api::CaptureSelection> {
+    SELECTION.lock().unwrap().clone()
+}
+
+#[cfg(feature = "js")]
+fn set_selection(selection: Option<marin_plugins::api::CaptureSelection>) {
+    *SELECTION.lock().unwrap() = selection;
+}
+
+/// Whether a plugin is waiting for the selected frame.
+#[cfg(feature = "js")]
+fn images_waiting() -> bool {
+    !IMAGE_WAITERS.lock().unwrap().is_empty()
+}
+
+/// Answers every plugin waiting for the selected frame.
+#[cfg(feature = "js")]
+fn answer_image(image: Result<Option<marin_plugins::api::CaptureImage>, String>) {
+    match &image {
+        Ok(Some(i)) => println!("capture: image for plugins {} {}x{}", i.name, i.width, i.height),
+        Ok(None) => println!("capture: image for plugins none"),
+        Err(e) => println!("capture: image for plugins failed: {e}"),
+    }
+    for reply in std::mem::take(&mut *IMAGE_WAITERS.lock().unwrap()) {
+        reply(image.clone());
+    }
+}
+
+/// A plugin changed the native filters: the open window shows its frame through them again.
+#[cfg(feature = "js")]
+pub fn filters_changed() {
+    send("filters", JsonValue::Null);
 }
 
 /// Puts `scene` in the window: the open one takes it, or a new one opens on it.
@@ -99,12 +155,16 @@ struct CaptureScreen;
 
 impl Screen for CaptureScreen {
     fn spec(&self) -> WindowSpec {
-        WindowSpec { kind: KIND, title: "キャプチャ".into(), size: (1140., 740.), min_size: (760., 520.), keeps_app: false, hidden_title: true }
+        WindowSpec { kind: KIND, title: "キャプチャ".into(), size: (1140., 740.), min_size: (760., 520.), keeps_app: false, hidden_title: true, standard_title_bar: false }
     }
 
     fn load(&self, view: &AppView, host: &HostChannel) {
         let preview = Preview::attach(view);
         *OPEN.lock().unwrap() = Some((host.clone(), preview));
+        #[cfg(feature = "js")]
+        if let Some(plugins) = crate::plugins::host() {
+            plugins.subscribe(KIND, host.clone());
+        }
         static SUBSCRIBED: std::sync::Once = std::sync::Once::new();
         SUBSCRIBED.call_once(|| core().subscribe(|| send("core", JsonValue::Null)));
         view.load(Root::of::<view::Capture>().into());
@@ -114,6 +174,12 @@ impl Screen for CaptureScreen {
         LOADS.fetch_add(1, Ordering::AcqRel);
         OPEN.lock().unwrap().take();
         INBOX.lock().unwrap().take();
+        #[cfg(feature = "js")]
+        {
+            set_selection(None);
+            answer_image(Ok(None));
+            crate::plugins::close_panel(marin_plugins::api::Place::Capture);
+        }
         println!("capture: closed");
     }
 }

@@ -64,14 +64,14 @@ struct SettingsScreen {
 
 impl Screen for SettingsScreen {
     fn spec(&self) -> WindowSpec {
-        WindowSpec { kind: KIND, title: "設定".into(), size: (880., 620.), min_size: (680., 480.), keeps_app: false, hidden_title: false }
+        WindowSpec { kind: KIND, title: "設定".into(), size: (880., 620.), min_size: (680., 480.), keeps_app: false, hidden_title: false, standard_title_bar: false }
     }
 
     fn load(&self, view: &AppView, host: &HostChannel) {
         *CONTEXT.lock().unwrap() = Some(Context { core: self.core.clone(), host: host.clone(), page: self.page });
         #[cfg(feature = "js")]
         if let Some(plugins) = crate::plugins::host() {
-            plugins.subscribe(host.clone());
+            plugins.subscribe(KIND, host.clone());
         }
         let events = host.clone();
         self.core.subscribe(move || {

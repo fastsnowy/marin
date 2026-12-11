@@ -70,7 +70,7 @@ fn main() {
         })
         .collect();
     for p in &plugins {
-        p.set_player(marin_plugins::PlayerState { service: "TOKYO MX1".into(), ..Default::default() });
+        p.set_state(marin_plugins::State { title: "TOKYO MX1".into(), ..Default::default() });
     }
     settle();
     let with_panels = footprint();

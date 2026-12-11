@@ -34,7 +34,7 @@ use crate::core::{CoreHandle, Msg};
 use crate::theme::{ACCENT, BORDER, CAPTION, LIVE, SMALL, TEXT, TEXT_2, c};
 use crate::windows::{self, AppView, Screen, WindowSpec};
 
-const KIND: &str = "guide";
+pub const KIND: &str = "guide";
 const TICK: Duration = Duration::from_millis(500);
 const GUTTER_BG: u32 = 0x121318FF;
 
@@ -58,7 +58,7 @@ struct GuideScreen;
 
 impl Screen for GuideScreen {
     fn spec(&self) -> WindowSpec {
-        WindowSpec { kind: KIND, title: "番組表".into(), size: (1200., 760.), min_size: (720., 480.), keeps_app: false, hidden_title: true }
+        WindowSpec { kind: KIND, title: "番組表".into(), size: (1200., 760.), min_size: (720., 480.), keeps_app: false, hidden_title: true, standard_title_bar: false }
     }
 
     fn load(&self, view: &AppView, _host: &HostChannel) {
@@ -481,6 +481,14 @@ pub fn Guide() -> impl IntoElement {
             keys.with(|k| crate::keys::bind(k, move |key| g.key(key)));
             view()
         }))
+        .child({
+            on_host_event("run", move |e| {
+                if let Ok(key) = serde_json::from_value::<Key>(e.clone()) {
+                    g.key(key);
+                }
+            });
+            view()
+        })
         .child(parts::title_row(g))
         .child(parts::toolbar(g))
         .child(when(move || g.genre_bar.get(), move || parts::genre_bar(g)))

@@ -9,8 +9,8 @@ Marin.provideEnricher(async (program) => {
   }
 });
 
-Marin.on("tune", (tune) => {
-  if (tune.service === "spin") for (;;) {}
-  if (tune.service === "long") Marin.notify("x".repeat(2000), "warn");
-  else Marin.notify(`pong ${tune.service}`);
+Marin.on("tuned", (service) => {
+  if (service.name === "spin") for (;;) {}
+  if (service.name === "long") Marin.notify("x".repeat(2000), "warn");
+  else Marin.notify(`pong ${service.name}`);
 });

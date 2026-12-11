@@ -203,7 +203,7 @@ mod tests {
     #[test]
     fn a_release_downloads_its_manifest_and_the_bundles_it_lists() {
         let github = fake::Github::start();
-        let manifest = r#"{ "id": "dev.example.hi", "name": "Hi", "version": "1.0.0", "api": 1, "main": "main.ts", "capabilities": {} }"#;
+        let manifest = r#"{ "id": "dev.example.hi", "name": "Hi", "version": "1.0.0", "api": 2, "main": "main.ts", "capabilities": {} }"#;
         github.release("o/r", "v1", &[("plugin.json", manifest), ("main.js", "export {};"), ("notes.txt", "x")]);
         let release = latest(&github.api, &parse_repo("o/r").unwrap()).unwrap();
         assert_eq!(release.tag, "v1");

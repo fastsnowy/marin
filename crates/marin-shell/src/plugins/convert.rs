@@ -5,35 +5,135 @@ use marin_capture::Meta;
 use marin_core::chapter::{Chapter, ChapterKind};
 use marin_player_core::jst;
 use marin_player_core::playback::PlaybackOrigin;
-use marin_player_core::player::{NotifyLevel, PlayerCore};
-use marin_plugins::api::{self, Enrichment, PlaybackMode, PlayerState, Program};
+use marin_player_core::player::{NotifyLevel, PlayerCore, PlayerView};
+use marin_plugins::api::{self, Enrichment, PlaybackMode, Program, State};
+use marin_media::DualMono;
 use marin_source::{ChannelType, Service};
 
-/// What `Marin.player()` reports of `core`.
-pub fn player_state<F: Send + 'static>(core: &PlayerCore<F>) -> PlayerState {
+/// What `Marin.state()` reports of `core`, with the programme and enrichment the host keeps.
+pub fn state<F: Send + 'static>(core: &PlayerCore<F>, program: Option<Program>, enrichment: Option<Enrichment>) -> State {
     let view = core.view();
-    let meta = core.capture_meta();
     let mode = match (view.playing, core.playback()) {
         (false, _) => PlaybackMode::Idle,
         (true, PlaybackOrigin::Live) => PlaybackMode::Live,
-        (true, _) => PlaybackMode::File,
+        (true, PlaybackOrigin::File(_)) => PlaybackMode::File,
+        (true, PlaybackOrigin::Recorded(_)) => PlaybackMode::Recorded,
     };
-    PlayerState {
+    let ms = |ticks: i64| ticks as f64 / 90.0;
+    State {
         mode,
-        service: meta.service.unwrap_or_default(),
-        title: meta.program.unwrap_or_default(),
+        title: core.capture_meta().program.unwrap_or_default(),
         paused: view.paused,
-        position_ms: view.position_ms.map_or(0.0, |(at, _)| at as f64),
+        busy: view.busy_tuning,
+        failed: view.failed,
+        position_ms: view.position_ms.map(|(at, _)| at as f64),
         duration_ms: view.position_ms.map(|(_, d)| d as f64),
-        recording: view.recording.is_some(),
+        broadcast_time_ms: core.broadcast_time_ms().map(|t| t as f64),
+        timeshift: view
+            .timeline
+            .filter(|_| view.live_source)
+            .map(|t| api::Timeshift { oldest_ms: ms(t.oldest), live_ms: ms(t.live), at_ms: ms(t.at), at_live: view.at_live }),
+        chapters: view.chapters.iter().map(chapter).collect(),
+        tracks: tracks(view, core.settings().captions),
+        service: core.live().filter(|_| mode == PlaybackMode::Live).map(|l| service(&l.service)),
+        program,
+        enrichment,
+        recording: view.recording.as_ref().map(|r| api::RecordingInfo {
+            elapsed_ms: r.elapsed.as_millis() as f64,
+            stop_at_ms: r.stop_at.map(|t| t as f64),
+            stopping: r.stopping,
+        }),
+        capturing: view.capturing,
+        capture: crate::capture::selection(),
+        source: core.media_source(),
+        volume: decimal(core.settings().volume),
+        muted: core.settings().muted,
+        always_on_top: core.settings().always_on_top,
     }
 }
 
-/// Whether `next` differs from `last` by more than the playback position moving on by less than
-/// a second, so the coalesced `player` event is not re-queued every frame.
-pub fn worth_emitting(last: &PlayerState, next: &PlayerState) -> bool {
-    let moved = (last.position_ms - next.position_ms).abs() >= 1000.0;
-    moved || PlayerState { position_ms: last.position_ms, ..next.clone() } != *last
+fn chapter(c: &Chapter) -> api::Chapter {
+    api::Chapter {
+        start_ms: c.start_ms as f64,
+        end_ms: c.end_ms.map(|e| e as f64),
+        kind: match c.kind {
+            ChapterKind::Main => api::ChapterKind::Main,
+            ChapterKind::Commercial => api::ChapterKind::Commercial,
+            ChapterKind::Marker => api::ChapterKind::Marker,
+        },
+        title: (!c.title.is_empty()).then(|| c.title.clone()),
+    }
+}
+
+fn tracks(view: &PlayerView, captions_on: bool) -> api::Tracks {
+    let tracks = view.tracks.clone().unwrap_or_default();
+    let sel = &view.selection;
+    api::Tracks {
+        audio: tracks
+            .audio
+            .iter()
+            .map(|a| api::Track { pid: u32::from(a.pid.value()), component_tag: a.component_tag.map(u32::from), dual_mono: a.dual_mono, languages: Vec::new() })
+            .collect(),
+        captions: tracks
+            .captions
+            .iter()
+            .map(|c| api::Track {
+                pid: u32::from(c.pid.value()),
+                component_tag: c.component_tag.map(u32::from),
+                dual_mono: false,
+                languages: c.languages.iter().map(|l| String::from_utf8_lossy(&l.code).into_owned()).collect(),
+            })
+            .collect(),
+        audio_pid: sel.audio.map(|p| u32::from(p.value())),
+        dual_mono: match sel.dual_mono {
+            DualMono::Main => api::DualMono::Main,
+            DualMono::Sub => api::DualMono::Sub,
+            DualMono::Both => api::DualMono::Both,
+        },
+        caption_pid: sel.caption.filter(|_| captions_on).map(|p| u32::from(p.value())),
+        caption_language: u32::from(sel.caption_language),
+    }
+}
+
+/// Whether `next` differs from `last` by more than the time fields moving on by less than a
+/// second, so the coalesced `state` event is not re-queued every frame.
+pub fn worth_emitting(last: &State, next: &State) -> bool {
+    let far = |a: Option<f64>, b: Option<f64>| match (a, b) {
+        (Some(a), Some(b)) => (a - b).abs() >= 1000.0,
+        (a, b) => a.is_some() != b.is_some(),
+    };
+    let shift = |s: &State| s.timeshift.as_ref().map(|t| (t.oldest_ms, t.live_ms, t.at_ms));
+    let shift_far = match (shift(last), shift(next)) {
+        (Some(a), Some(b)) => far(Some(a.0), Some(b.0)) || far(Some(a.1), Some(b.1)) || far(Some(a.2), Some(b.2)),
+        (a, b) => a.is_some() != b.is_some(),
+    };
+    let elapsed = |s: &State| s.recording.as_ref().map(|r| r.elapsed_ms);
+    let moved = far(last.position_ms, next.position_ms) || far(last.broadcast_time_ms, next.broadcast_time_ms) || shift_far || far(elapsed(last), elapsed(next));
+    moved || without_time(last) != without_time(next)
+}
+
+fn without_time(s: &State) -> State {
+    let mut s = s.clone();
+    s.position_ms = None;
+    s.broadcast_time_ms = None;
+    if let Some(t) = &mut s.timeshift {
+        (t.oldest_ms, t.live_ms, t.at_ms) = (0.0, 0.0, 0.0);
+    }
+    if let Some(r) = &mut s.recording {
+        r.elapsed_ms = 0.0;
+    }
+    s
+}
+
+/// `value` as the decimal it is written as (`0.3`, not `0.30000001192092896`).
+fn decimal(value: f32) -> f64 {
+    value.to_string().parse().unwrap_or_default()
+}
+
+/// marin's settings as plugins read them (`Marin.appSettings()`): `settings.json`, with each `f32`
+/// as the decimal it is saved as.
+pub fn app_settings(settings: &marin_player_core::state::Settings) -> serde_json::Value {
+    serde_json::to_string(settings).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
 }
 
 /// The programme playing, as the guide or the recorder has it; `None` for a file.
@@ -42,24 +142,16 @@ pub fn program<F: Send + 'static>(core: &PlayerCore<F>) -> Option<Program> {
         PlaybackOrigin::Live => {
             let live = core.live()?;
             let service = &live.service;
-            let mut program = match live.on_air_program(service) {
-                Some(p) => Program {
-                    name: p.name.clone().unwrap_or_default(),
-                    description: p.description.clone(),
-                    extended: p.extended.clone().unwrap_or_default(),
-                    genres: genre_labels(&p.genres),
-                    start_at: Some(jst::rfc3339(p.start_at)),
-                    duration_ms: Some(p.duration as f64),
-                    event_id: Some(u32::from(p.event_id.0)),
+            Some(match live.on_air_program(service) {
+                Some(p) => guide_program(service, p),
+                None => Program {
+                    service: service.name.clone(),
+                    network_id: Some(u32::from(service.network_id.0)),
+                    service_id: Some(u32::from(service.service_id.0)),
+                    channel_type: channel_type(service),
                     ..Program::default()
                 },
-                None => Program::default(),
-            };
-            program.service = service.name.clone();
-            program.network_id = Some(u32::from(service.network_id.0));
-            program.service_id = Some(u32::from(service.service_id.0));
-            program.channel_type = channel_type(service);
-            Some(program)
+            })
         }
         PlaybackOrigin::Recorded(r) => {
             let p = &r.program;
@@ -77,9 +169,31 @@ pub fn program<F: Send + 'static>(core: &PlayerCore<F>) -> Option<Program> {
     }
 }
 
-/// The `tune` event for `service`.
-pub fn tune(service: &Service) -> api::Tune {
-    api::Tune { service: service.name.clone(), network_id: Some(u32::from(service.network_id.0)), service_id: Some(u32::from(service.service_id.0)) }
+/// `service` as plugins see it.
+pub fn service(service: &Service) -> api::Service {
+    api::Service {
+        name: service.name.clone(),
+        network_id: u32::from(service.network_id.0),
+        service_id: u32::from(service.service_id.0),
+        channel_type: channel_type(service),
+    }
+}
+
+/// A guide programme of `service` as plugins see it.
+pub fn guide_program(service: &Service, p: &marin_source::Program) -> Program {
+    Program {
+        name: p.name.clone().unwrap_or_default(),
+        service: service.name.clone(),
+        description: p.description.clone(),
+        extended: p.extended.clone().unwrap_or_default(),
+        genres: genre_labels(&p.genres),
+        start_at: Some(jst::rfc3339(p.start_at)),
+        duration_ms: Some(p.duration as f64),
+        network_id: Some(u32::from(service.network_id.0)),
+        service_id: Some(u32::from(service.service_id.0)),
+        event_id: Some(u32::from(p.event_id.0)),
+        channel_type: channel_type(service),
+    }
 }
 
 fn channel_type(service: &Service) -> Option<String> {
@@ -172,11 +286,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_player_event_follows_state_but_not_every_frame_of_position() {
-        let last = PlayerState { title: "a".into(), position_ms: 1000.0, ..PlayerState::default() };
-        assert!(!worth_emitting(&last, &PlayerState { position_ms: 1500.0, ..last.clone() }));
-        assert!(worth_emitting(&last, &PlayerState { position_ms: 2000.0, ..last.clone() }));
-        assert!(worth_emitting(&last, &PlayerState { paused: true, ..last.clone() }));
+    fn plugins_read_the_volume_as_it_is_saved() {
+        let settings = marin_player_core::state::Settings { volume: 0.3, ..Default::default() };
+        assert_eq!(app_settings(&settings)["volume"], serde_json::json!(0.3));
+        assert_eq!(decimal(0.3), 0.3);
+    }
+
+    #[test]
+    fn the_state_event_follows_changes_but_time_only_once_a_second() {
+        let last = State {
+            title: "a".into(),
+            position_ms: Some(1000.0),
+            broadcast_time_ms: Some(1_000_000.0),
+            timeshift: Some(api::Timeshift { oldest_ms: 0.0, live_ms: 60_000.0, at_ms: 59_000.0, at_live: false }),
+            ..State::default()
+        };
+        assert!(!worth_emitting(&last, &State { position_ms: Some(1500.0), broadcast_time_ms: Some(1_000_500.0), ..last.clone() }));
+        assert!(worth_emitting(&last, &State { position_ms: Some(2000.0), ..last.clone() }));
+        assert!(worth_emitting(&last, &State { broadcast_time_ms: Some(940_000.0), ..last.clone() }), "a seek back");
+        assert!(worth_emitting(&last, &State { broadcast_time_ms: None, ..last.clone() }));
+        let live = |live_ms| Some(api::Timeshift { oldest_ms: 0.0, live_ms, at_ms: 59_000.0, at_live: false });
+        assert!(!worth_emitting(&last, &State { timeshift: live(60_400.0), ..last.clone() }));
+        assert!(worth_emitting(&last, &State { timeshift: live(61_000.0), ..last.clone() }));
+        assert!(worth_emitting(&last, &State { paused: true, ..last.clone() }));
     }
 
     #[test]

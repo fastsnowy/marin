@@ -3,7 +3,7 @@
 marin plugins are written in TypeScript / TSX and run on Native Shell (`nsh` 0.9.0) QuickJS VMs.
 
 - Host implementation: `crates/marin-plugins`, `crates/marin-shell/src/plugins/`
-- Sample plugins: `plugins/` (`hello`, `delogo`, `syobocal-enricher`)
+- Sample plugin: `plugins/hello`
 - npm SDK: `sdk/` (`marin-plugin-sdk`)
 
 ## Quickstart
@@ -32,15 +32,22 @@ See `sdk/README.md` for plugin directory layout and a minimal example.
 
 ## Architecture
 
-```
-             marin (Rust)                                 one QuickJS VM per entry
-  ┌───────────────────────────────┐  Bridge + Inbox        ┌──────────────────────────────┐
-  │ marin_plugins::Plugin          │  events, commands, ──▶ │ main.js        headless      │
-  │  manifest, settings,           │  provider calls        │ panel.<id>.js  AppView       │
-  │  capabilities, limits,         │ ◀── Outgoing: notify,  │ overlay.<id>.js AppView      │
-  │  shared player state           │  commands, filters     │                (transparent) │
-  └───────────────────────────────┘                         └──────────────────────────────┘
-                                    all import "@marin/host" (nsh #[module] Marin)
+```mermaid
+flowchart TB
+  subgraph marin["marin (Rust)"]
+    shell["marin-shell<br/>player, capture window, filters"]
+    plugin["marin_plugins::Plugin<br/>manifest, settings, capabilities, limits,<br/>shared state and host data"]
+  end
+  subgraph vms["one QuickJS VM per entry, each importing @marin/host"]
+    main["main.js<br/>headless"]
+    panel["panel.&lt;id&gt;.js<br/>AppView in a drawer"]
+    overlay["overlay.&lt;id&gt;.js<br/>transparent AppView"]
+    window["window.&lt;id&gt;.js<br/>AppView in its own window"]
+  end
+  shell -- "state, events, frames" --> plugin
+  plugin -- "Bridge + Inbox: events, commands, provider calls" --> vms
+  vms -- "Outgoing: run, notify, filters, panels, windows, settings" --> plugin
+  plugin -- "actions, filters, UI" --> shell
 ```
 
 - **`@marin/host`**: Native Shell module (`#[native_module("@marin/host")]`) exposing `Marin` alongside `nsh_base::registry()`. TypeScript declarations are generated directly from the Rust doc comments in `crates/marin-plugins/src/{api,host_module}.rs`.
@@ -54,11 +61,12 @@ See `sdk/README.md` for plugin directory layout and a minimal example.
   "id": "dev.marin.hello",
   "name": "Hello",
   "version": "0.2.0",
-  "api": 1,
+  "api": 2,
   "description": "Sample plugin",
   "main": "main.ts",
   "panels": [{ "id": "main", "title": "Hello", "entry": "Panel.tsx" }],
   "overlays": [{ "id": "title", "title": "番組名", "entry": "Overlay.tsx" }],
+  "windows": [{ "id": "tone", "title": "色調補正", "entry": "Tone.tsx", "width": 360, "height": 320 }],
   "capabilities": {
     "network": { "hosts": ["api.example.com"] },
     "clipboard": true,
@@ -72,8 +80,10 @@ Validation rules (`Manifest::parse`, unknown fields rejected):
 
 - `id`: reverse-DNS, 3–64 characters of `a-z 0-9 . -` containing at least one dot.
 - `version`: `major.minor.patch[-pre]`.
-- `api`: must equal `1` (`API_VERSION`).
-- Entries: at least one of `main`, `panels`, or `overlays`. View `id` values are 1–32 characters of `a-z 0-9 -`, unique per kind. Output bundles are `main.js`, `panel.<id>.js`, and `overlay.<id>.js`.
+- `api`: must equal `2` (`API_VERSION`).
+- Entries: at least one of `main`, `panels`, `overlays`, or `windows`. View `id` values are 1–32 characters of `a-z 0-9 -`, unique per kind. Output bundles are `main.js`, `panel.<id>.js`, `overlay.<id>.js`, and `window.<id>.js`.
+- `panels` entries take an optional `place`: `player` (default) or `capture`.
+- `windows` entries take an optional `width` and `height` in points (200–2000, default 420×560).
 - `capabilities` (required; `{}` grants access only to the plugin's own engines and data directory):
   - `network`: `nsh` network rules (`{ "hosts": [...] }` or `{ "http": [...] }`).
   - `clipboard`: boolean.
@@ -97,56 +107,123 @@ Plugins declare a `settings` array in `plugin.json`; marin renders the form in *
 
 Saved values that no longer match the schema after an update fall back to defaults, and removed keys are dropped. JS reads current values via `Marin.settings()` and subscribes to updates via `Marin.on("settings", ...)`.
 
-## `@marin/host` API v1
+## `@marin/host` API v2
 
-| Function | Purpose |
+v2 exposes what marin's windows show and what they let the user do, through a few uniform surfaces instead of one hook per feature. Control, marin's settings, and local IPC need no capability: an enabled plugin is trusted with the player, and the install dialog and the plugin's row on the settings page say so (宣言不要). `setAppSetting` reaches every field of `settings.json`, folders and server URLs included, and the change is saved.
+
+| Surface | Functions |
 | --- | --- |
-| `attach(token)` | Binds a panel or overlay view to its plugin (`host.params.marin`). |
-| `id()`, `player()`, `program()`, `settings()` | Plugin ID, current `PlayerState`, active EPG `Program \| null`, and `SettingValues`. |
-| `notify(text, level?: "info" \| "warn" \| "error")` | Toast notice over the player (truncated at 512 characters). |
-| `registerCommand(spec, run)` | Registers `{ id, label, shortcuts? }` using marin keymap syntax (e.g. `secondary-shift-h`). |
-| `on(event, listener) => () => void` | Subscribes to typed events; returns an unsubscribe callback. |
-| `provideEnricher(program => Enrichment \| null \| Promise<...>)` | Supplies programme metadata (`work`, `episode`, `subtitle`, `tags`, `extra`). |
-| `provideChapters(media => Chapter[] \| Promise<...>)` | Supplies timeline chapters (`main`, `commercial`, `marker`). |
-| `provideSink(file => void \| Promise<void>)` | Receives saved captures (with `Uint8Array` bytes) and finished recordings (path only). |
-| `setFilters(FilterSpec[])` | Configures native whole-frame filters (`delogo`). |
-| `provideRegionProcessor(region, (frame, w, h) => Uint8Array)` | Processes a `yuv420p` crop up to `512×512` pixels in JS. |
+| Binding | `attach(token)` (panels, overlays, windows), `id()` |
+| State | `state(): State`, `on("state", ...)` |
+| Actions | `run(action: Action)`, `commands(): CommandInfo[]` |
+| Data | `services(): Service[]`, `programs(networkId, serviceId): Program[]`, `appSettings()` (marin's `settings.json`, snake_case), `settings()` / `setSettings(values)` (the plugin's own) |
+| Events | `on(name, listener) => stop`, `postMessage(data)` (to the plugin's other engines) |
+| UI | `registerCommand(spec, run)` (palette and keymap), `addButton({ id, label, place }, run)`, `openPanel(id)` / `closePanel(id)`, overlays, `openWindow(id)` / `closeWindow(id)`, `notify(text, level?)` |
+| Capture | `captureImage(): Promise<CaptureImage \| null>` (the capture window's selected frame, as a save renders it) |
+| Frames | `sampleFrames(region, { count?, everyMs?, timeoutMs? }): Promise<FrameSample[]>` (regions of the frames shown, read only) |
+| Pipelines | `provideEnricher`, `provideChapters`, `provideSink`, `setFilters(filters)`, `provideRegionProcessor` |
+| System | `openUrl(url)` (http/https), `ipcConnect(name, onData, onClose)`, `ipcWrite(handle, bytes)`, `ipcClose(handle)`, plus nsh's `fetch` / WebSocket / files / clipboard per `capabilities` |
+
+### State
+
+`State` is everything the player shows: `mode` (`idle` / `live` / `file` / `recorded`), `title`, `paused`, `busy`, `failed`, `positionMs`, `durationMs`, `broadcastTimeMs` (TOT-based Unix ms of the frame on screen), `timeshift` (`oldestMs`, `liveMs`, `atMs`, `atLive`), `chapters`, `tracks` (audio and caption streams, the picks), `service`, `program`, `enrichment` (merged from the enrichers), `recording` (`elapsedMs`, `stopAtMs`, `stopping`), `capturing`, `capture` (the capture window's selected frame while it is open: `index`, `count`, `offsetMs`, `broadcastTimeMs`), `source`, `volume`, `muted` and `alwaysOnTop`.
+
+`state` is emitted when anything but the time fields changes, or when a time field (`positionMs`, `broadcastTimeMs`, `timeshift`, `recording.elapsedMs`) moves by 1 s or more: about once a second while playing.
+
+### Actions (`Marin.run`)
+
+| `type` | Fields | Does |
+| --- | --- | --- |
+| `command` | `command: BuiltinCommand` | Any keymap command (`toggle-pause`, `capture`, `open-guide`, `save-frame`, ... all 31), in the window its context belongs to. `commands()` lists them with labels and current keys. |
+| `command` | `plugin`, `command` | A plugin's command, as `commands()` lists it. |
+| `setPaused` | `paused` | Pause or resume. |
+| `setVolume` | `volume` (0–1) | Set the volume. |
+| `setMuted` | `muted` | Mute or unmute. |
+| `toggleFullscreen` | | Enter or leave full screen. |
+| `retry` | | Tune or open again after a failure. |
+| `seekTo` | `positionMs` | A position of a file or recording; while live, a `timeshift` position. |
+| `seekBy` | `ms` | Relative seek. |
+| `goLive` | | Back to the live edge. |
+| `tune` | `networkId`, `serviceId` | Tune a service of `services()`. |
+| `openFile` | `path` | Open a local TS file. |
+| `selectTracks` | `audioPid?`, `dualMono?`, `captionPid?` (`null`: captions off), `captionLanguage?` | Pick streams. |
+| `setAppSetting` | `key`, `value` | Change one of marin's settings (`appSettings()` keys); a value that does not fit is refused. |
+| `openSettings` | `page?` (`appearance`, `connection`, `playback`, `capture`, `fileName`, `keyboard`, `plugins`) | Open the settings window at a page. |
+
+Settings that `setVolume`, `setMuted` and `setAppSetting` change are saved once they stop changing for 0.5 s.
+
+`run` throws on a malformed action or unknown command; a failure on the host side (no such service, bad setting) shows as an error notice.
 
 ### Events and Delivery
 
 | Event | Payload | Kind |
 | --- | --- | --- |
-| `player` | `PlayerState` (`mode`, `service`, `title`, `paused`, `positionMs`, `durationMs`, `recording`) | state |
-| `program` | `Program \| null` | state |
+| `state` | `State` | state |
 | `settings` | `SettingValues` | state |
-| `recording` | `{ state: "started" \| "stopped", path, durationMs? }` | discrete |
+| `tuned` | `Service` | discrete |
+| `opened` | `{ mode, source }` | discrete |
+| `stopped` | none | discrete |
+| `recordingStarted`, `recordingStopped` | `{ path, durationMs? }` | discrete |
 | `captureSaved` | `{ path, mime, width, height, program? }` | discrete |
-| `tune` | `{ service, networkId?, serviceId? }` | discrete |
+| `caption` | `{ text, broadcastTimeMs? }` (empty `text`: cleared) | discrete |
+| `appSettings` | marin's settings, as `appSettings()` | state |
+| `message` | what another engine of the plugin passed to `postMessage` | discrete |
 
 - `emit` never blocks the player thread and only enqueues to engines listening for that event.
 - Each engine has a FIFO inbox (`DEFAULT_QUEUE = 256`). Each callback runs in its own `call_async` turn with its own call budget; a timeout aborts only that turn.
-- **State events coalesce**: a newer `player`, `program`, or `settings` event replaces an unread event of the same name without consuming queue capacity.
+- Every enabled plugin's engines get them, whether or not it has a `main`.
+- **State events coalesce**: a newer `state`, `settings` or `appSettings` event replaces an unread one without consuming queue capacity.
 - **Discrete events, commands, and calls** are rejected when 256 non-state messages are queued (`Plugin::dropped()`). Provider calls run off the player thread with a 5 s host timeout.
-- Enricher results across enabled plugins merge first-field-wins (`tags` concatenated) and populate capture metadata, filename previews, and programme details.
+- Enricher results across enabled plugins merge first-field-wins (`tags` concatenated) and populate `state.enrichment`, capture metadata, filename previews, and programme details.
+
+### Buttons
+
+`Marin.addButton({ id, label, place }, run)` (a label of 1–32 characters) adds a button to the player's control bar (`place: "player"`, `run(null)`) or the capture window's bottom bar (`"capture"`). A capture button renders the selected frame as **コピーのみ** would (caption burned when the caption mode burns it), encodes it in the capture format, and calls `run` with a `CaptureImage`:
+
+| Field | Meaning |
+| --- | --- |
+| `data`, `mime` | Encoded bytes (`image/png` with the capture metadata, or `image/jpeg`). |
+| `name` | The file name a save would use. |
+| `path` | The same bytes in `<temp>/marin-capture-actions/<unique>/<name>`, for apps that import by path (such as Eagle's `addFromPath`). Removed by a later press once 10 minutes old. |
+| `width`, `height`, `broadcastTimeMs`, `program`, `enrichment` | Image size, the frame's TOT time, and the programme playing with its merged enrichment. |
+
+Nothing is written to the capture folder. The capture window shows the button busy until `run` settles (up to 30 s), then `<label>: 完了` or the error it threw. A player button's error shows as an error notice.
+
+### Local IPC
+
+`ipcConnect(name, onData, onClose)` connects to another app's local socket and returns a handle: on macOS a Unix domain socket `name` in `$XDG_RUNTIME_DIR`, `$TMPDIR`, `$TMP`, `$TEMP` or `/tmp` (the first that accepts), on Windows the named pipe `\\.\pipe\<name>`. `name` is 1–100 of `A-Z a-z 0-9 . _ -`. `onData` gets each chunk read as a `Uint8Array`; `onClose` runs once when either side closes. Connections close with the VM that opened them. Discord Rich Presence (`discord-ipc-0`) is the motivating client.
 
 ## Frame Processing
 
 - **Native filters (`Marin.setFilters`)**:
-  - `delogo` (`{ lgd, logoIndex?, strength?, offsetX?, offsetY? }`) removes AviUtl `.lgd` / `.lgd2` logos in place on `yuv420p` frames before platform presentation.
+  - `delogo` (`{ lgd, logoIndex?, strength?, offsetX?, offsetY? }`) removes AviUtl `.lgd` / `.lgd2` logos in place on `yuv420p` frames before platform presentation. A logo-removal plugin is a `file` setting and two lines of `main`:
+
+    ```ts
+    // plugin.json: "settings": [{ "key": "lgd", "type": "file", "label": ".lgd", "extensions": ["lgd", "lgd2"] }]
+    const apply = (s: SettingValues) => Marin.setFilters(s.lgd ? [{ name: "delogo", params: { lgd: String(s.lgd) } }] : []);
+    apply(Marin.settings());
+    Marin.on("settings", apply);
+    ```
+  - `color` (`{ brightness?: -100..100, contrast?: 0..200, saturation?: 0..200, gamma?: 0.1..10 }`, defaults `0`, `100`, `100`, `1`) adjusts limited-range luma and chroma through lookup tables. A plane whose parameters are neutral is left untouched.
+  - `scope` (`"all"` default, `"playback"`, `"capture"`) picks the frames a spec runs on: the frames shown, or captures and the capture window's preview.
+  - Each engine (`main`, a panel, an overlay, a window) keeps its own filters: `setFilters` replaces only that engine's, and they go when it ends (a window closed, a panel switched away), as its commands and buttons do. A filter that should outlive a window belongs to `main`, which the window can tell with `postMessage` or `setSettings`.
+  - When a plugin changes its filters, the capture window shows the selected frame through the new ones at once (decoded at full resolution once, then filtered again per change), and decodes its session through them again 400 ms after the changes stop.
   - On the playback video thread, filters share an 8.3 ms per-frame budget (`FilterChain::apply_within`). Any filter whose previous execution exceeded the remaining budget is skipped for that frame and its estimated cost halves until retried.
   - Captures build an independent filter chain without a deadline so every capture frame is filtered deterministically.
   - `marin --filters FILE.json` loads a `FilterSpec[]` file directly without a plugin.
+- **Frame samples (`Marin.sampleFrames`)**: copies a region (at most 512×512) of up to 300 of the next frames shown, as decoded and before any filter, as yuv420p `FrameSample`s (`data`, `width`, `height`, `ptsMs`). The video thread only copies; the promise resolves once all are in, or with those in when `timeoutMs` (default 30 s) passes, as it does while paused. For analysis (a logo's `.lgd`, levels) rather than changing the picture.
 - **JS region processor (`Marin.provideRegionProcessor`)**:
   - Restricted to `MAX_REGION_PIXELS` (`512×512`), clipped to even chroma boundaries. Runs after native filters within the remaining frame budget; timeouts or size mismatches leave the frame unchanged.
 
-## Panels and Overlays
+## Panels, Overlays, and Windows
 
 Each view runs in its own `AppView` and QuickJS VM, receiving marin's active light/dark theme as shadcn `cssVars` (`bg-background`, `text-foreground`, `bg-primary`, etc.).
 
-- **Panels**: Mounted in the player's right-hand drawer when the puzzle button is clicked. One panel VM runs at a time; switching tabs or closing the drawer drops the VM, its token, and any commands it registered. The drawer's reload button reloads the bundle from disk.
+- **Panels**: Mounted in the drawer of the window their `place` names, opened by its puzzle button or by `Marin.openPanel(id)`: the player's floats over the video's right side, the capture window's is a column right of the preview. One panel VM runs per drawer; switching tabs, closing the drawer, or closing the capture window drops the VM, its token, and any commands it registered. The drawer's reload button reloads the bundle from disk. A capture panel reads the selected frame with `Marin.captureImage()` and shows it with `URL.createObjectURL(new Blob([image.data], { type: image.mime }))` as an `Image`'s `src`.
 - **Overlays**: Transparent views covering the video area while the plugin is enabled.
   - macOS: hosted inside a transparent `NSView` whose `hitTest:` returns `nil` so clicks pass through to player controls (display-only).
   - Windows: hosted in an owned, frameless, transparent top-level window (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`) tracking the player client rect on `WM_MOVE` / `WM_SIZE`.
+- **Windows**: Top-level marin windows with a standard title bar (the manifest's `title`), opened only by the plugin with `Marin.openWindow(id)`, typically from a command, a button, or a panel. Each open window runs its own VM; it closes when the user closes it, on `Marin.closeWindow(id)`, or when the plugin is turned off or removed. When the plugin is replaced (an update or a `marin-plugin dev` rebuild), open windows close and open again from the new bundle. The hello sample's `tone` window drives a capture-scoped `color` filter with `nsh/base` sliders.
 
 ## Runtime Limits
 

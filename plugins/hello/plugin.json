@@ -2,14 +2,18 @@
   "id": "dev.marin.hello",
   "name": "Hello",
   "version": "0.2.0",
-  "api": 1,
+  "api": 2,
   "description": "@marin/host のすべての拡張点を使うサンプル。",
   "main": "main.ts",
-  "panels": [{ "id": "main", "title": "Hello", "entry": "Panel.tsx" }],
+  "panels": [
+    { "id": "main", "title": "Hello", "entry": "Panel.tsx" },
+    { "id": "frame", "title": "フレーム", "entry": "Frame.tsx", "place": "capture" }
+  ],
   "overlays": [{ "id": "title", "title": "番組名", "entry": "Overlay.tsx" }],
+  "windows": [{ "id": "tone", "title": "色調補正", "entry": "Tone.tsx", "width": 360, "height": 320 }],
   "capabilities": {},
   "settings": [
     { "key": "greeting", "type": "string", "label": "あいさつ", "default": "こんにちは" },
-    { "key": "invert_logo", "type": "boolean", "label": "左上を反転する", "default": false }
+    { "key": "mono_logo", "type": "boolean", "label": "左上を白黒で明るくする", "default": false }
   ]
 }

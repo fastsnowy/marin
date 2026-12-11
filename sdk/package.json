@@ -1,6 +1,6 @@
 {
   "name": "marin-plugin-sdk",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "TypeScript declarations of nsh and @marin/host, and the marin-plugin CLI, for marin's TSX plugins.",
   "license": "MIT",
   "type": "module",
@@ -42,9 +42,9 @@
     "test": "node --test test/*.test.mjs"
   },
   "optionalDependencies": {
-    "@fastsnowy/marin-plugin-darwin-arm64": "0.3.1",
-    "@fastsnowy/marin-plugin-linux-x64": "0.3.1",
-    "@fastsnowy/marin-plugin-win32-x64": "0.3.1"
+    "@fastsnowy/marin-plugin-darwin-arm64": "0.4.0",
+    "@fastsnowy/marin-plugin-linux-x64": "0.4.0",
+    "@fastsnowy/marin-plugin-win32-x64": "0.4.0"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.8"

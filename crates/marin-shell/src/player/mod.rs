@@ -40,7 +40,7 @@ impl PlayerScreen {
 
 impl Screen for PlayerScreen {
     fn spec(&self) -> WindowSpec {
-        WindowSpec { kind: KIND, title: self.title.clone(), size: (1120., 630.), min_size: (480., 270.), keeps_app: true, hidden_title: true }
+        WindowSpec { kind: KIND, title: self.title.clone(), size: (1120., 630.), min_size: (480., 270.), keeps_app: true, hidden_title: true, standard_title_bar: false }
     }
 
     fn load(&self, view: &AppView, host: &HostChannel) {
@@ -48,7 +48,7 @@ impl Screen for PlayerScreen {
         *self.link.lock().unwrap() = Some(video::attach(view, self.core.clone()));
         #[cfg(feature = "js")]
         if let Some(plugins) = crate::plugins::host() {
-            plugins.subscribe(host.clone());
+            plugins.subscribe(KIND, host.clone());
         }
         let host = host.clone();
         self.core.subscribe(move || {
@@ -170,6 +170,11 @@ pub fn Player() -> impl IntoElement {
     on_host_event("core", move |_| ui.snap.set(core().snapshot()));
     #[cfg(feature = "js")]
     on_host_event("plugins", move |_| ui.plugins.set(crate::plugins::drawer::listing()));
+    on_host_event("run", move |e| {
+        if let Ok(key) = serde_json::from_value::<Key>(e.clone()) {
+            ui.run(key);
+        }
+    });
     set_interval(Duration::from_millis(16), move || ui.tick());
 
     let hide_ms = ui.read(|s| s.prefs.hide_ms);

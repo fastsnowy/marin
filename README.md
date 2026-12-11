@@ -22,6 +22,10 @@
 
 ## 機能
 
+- **Plugin-first**: 機能を TSX の[プラグイン](#プラグイン)で拡張できる
+- **キャプチャ**: 再生を止めずに 1 フィールド単位でフレームを選び、保存・コピーできる
+- **ネイティブ UI**: macOS は AppKit + Metal、Windows は Win32 + Direct2D で描画する
+
 | 機能 | 内容 |
 |---|---|
 | 視聴 | ライブ放送、ローカルの `.ts` ファイル、EPGStation / KonomiTV の録画番組 |
@@ -32,7 +36,7 @@
 | 番組表 | 地デジ / BS / CS を別ウィンドウで表示。プリセット・ジャンル絞り込み・検索。EPGStation / KonomiTV への録画予約 |
 | ライブラリ | 録画（ローカル / EPGStation / KonomiTV）とキャプチャをシリーズごとに一覧 |
 | チャプター | KonomiTV の CM 区間、またはローカル `.ts` と同名のチャプターファイル（OGM / `.edl` など）から作成。CM スキップ |
-| プラグイン | TSX で機能を追加（パネル、映像上のオーバーレイ、コマンド、番組情報の補完、ネイティブフィルタ）。GitHub のリポジトリを登録してインストール・更新 |
+| プラグイン | TSX で機能を追加・変更。GitHub のリポジトリを登録してインストール・更新 |
 
 | 番組表 | キャプチャ |
 |---|---|
@@ -102,16 +106,14 @@ marin path/to/recording.ts                    # ローカルの MPEG-TS を再�
 
 プラグインは TSX で書き、Native Shell の QuickJS で動きます。設定の **プラグイン** の「プラグインを追加」にプラグインの GitHub リポジトリ（`owner/repo` か URL）を入力して追加し、スイッチで有効にします。最新のリリースからインストールされ、インストール前にプラグインの ID と要求する権限（ネットワーク、クリップボード、ファイル）が表示されます。新しいリリースが出ると「更新」ボタンが表示されます。プラグインに署名はなく、marin は中身を確認しません。信頼できるリポジトリのものだけを入れてください。ビルド済みのフォルダは開発者モードでのみ読み込めます。
 
-> [!NOTE]
-> 以前の JavaScript プラグイン（`syobocal-enricher`、`lgd-delogo`、`eagle-sink`）は新しい API で作り直す予定です。SDK は npm の [marin-plugin-sdk](https://www.npmjs.com/package/marin-plugin-sdk) で配布しています。
-
 ```bash
 pnpm add -D marin-plugin-sdk typescript   # tsconfig.json は marin-plugin-sdk/tsconfig.base.json を extends する
 pnpm tsc -p .                             # 型チェック
 pnpm marin-plugin build . dist            # バンドル
+pnpm marin-plugin dev .                   # 保存のたびにビルドし、開発者モードの marin に反映
 ```
 
-リポジトリからも試せます。サンプルは [plugins/](plugins) にあります（`hello`、`delogo`、しょぼいカレンダーの試作）。
+リポジトリからも試せます。サンプルは [plugins/hello](plugins/hello) にあります。
 
 ```bash
 cargo run -p marin-plugins --bin marin-plugin -- types sdk/generated            # 型定義を生成
@@ -148,7 +150,6 @@ marin は次のプロジェクトとサービスを利用しています。
 | [l3tnun/EPGStation](https://github.com/l3tnun/EPGStation) | 録画番組の再生、録画予約 |
 | [tsukumijima/KonomiTV](https://github.com/tsukumijima/KonomiTV) | 録画番組の再生、CM 区間のチャプター、録画予約 |
 | [xtne6f/EDCB](https://github.com/xtne6f/EDCB) | KonomiTV 経由の録画予約のバックエンド |
-| [しょぼいカレンダー](https://cal.syoboi.jp/) | サンプルプラグインの番組情報 |
 
 **ライブラリ・素材**
 

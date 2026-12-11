@@ -22,6 +22,10 @@ A desktop DTV app for watching terrestrial, BS and CS broadcasts from a [Mirakur
 
 ## Features
 
+- **Plugin-first**: features can be extended with TSX [plugins](#plugins)
+- **Capture**: pick a frame, field by field, without stopping playback, then save or copy it
+- **Native UI**: drawn with AppKit + Metal on macOS and Win32 + Direct2D on Windows
+
 | Feature | What it does |
 |---|---|
 | Watch | Live TV, local `.ts` files, and recordings on EPGStation / KonomiTV |
@@ -32,7 +36,7 @@ A desktop DTV app for watching terrestrial, BS and CS broadcasts from a [Mirakur
 | Guide | GR / BS / CS in its own window. Presets, genre filter, search. Recording reservations on EPGStation / KonomiTV |
 | Library | Recordings (local / EPGStation / KonomiTV) and captures, grouped by series |
 | Chapters | From KonomiTV's CM sections or a chapter file next to a local `.ts` (OGM, `.edl`, and others). CM skip |
-| Plugins | Add features in TSX (panels, overlays on the video, commands, program data, native filters). Installed and updated from a GitHub repository |
+| Plugins | Add and change features in TSX. Installed and updated from a GitHub repository |
 
 | Guide | Capture |
 |---|---|
@@ -102,16 +106,14 @@ Everything works with the mouse; moving it over the video shows the controls. Ke
 
 Plugins are written in TSX and run on Native Shell's QuickJS. Enter a plugin's GitHub repository (`owner/repo` or its URL) in settings → **プラグイン** → プラグインを追加 (Add plugin) and turn it on with its switch. marin installs the latest release, and first shows the plugin's id and the capabilities it asks for (network, clipboard, files). A newer release shows an Update button. Plugins are not signed and marin does not review them; install only from repositories you trust. Built folders load only in developer mode.
 
-> [!NOTE]
-> The earlier JavaScript plugins (`syobocal-enricher`, `lgd-delogo`, `eagle-sink`) will be rebuilt on the new API. The SDK is on npm as [marin-plugin-sdk](https://www.npmjs.com/package/marin-plugin-sdk).
-
 ```bash
 pnpm add -D marin-plugin-sdk typescript   # tsconfig.json extends marin-plugin-sdk/tsconfig.base.json
 pnpm tsc -p .                             # type check
 pnpm marin-plugin build . dist            # bundle
+pnpm marin-plugin dev .                   # rebuild on each save into marin in developer mode
 ```
 
-You can also try them from the repository. The samples are in [plugins/](plugins) (`hello`, `delogo`, and a しょぼいカレンダー spike).
+You can also try them from the repository. The sample is in [plugins/hello](plugins/hello).
 
 ```bash
 cargo run -p marin-plugins --bin marin-plugin -- types sdk/generated            # declarations
@@ -148,7 +150,6 @@ marin builds on these projects and services.
 | [l3tnun/EPGStation](https://github.com/l3tnun/EPGStation) | Recording playback, reservations |
 | [tsukumijima/KonomiTV](https://github.com/tsukumijima/KonomiTV) | Recording playback, CM-section chapters, reservations |
 | [xtne6f/EDCB](https://github.com/xtne6f/EDCB) | Backend for reservations through KonomiTV |
-| [しょぼいカレンダー](https://cal.syoboi.jp/) | Program data for the sample plugin |
 
 **Libraries and assets**
 

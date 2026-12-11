@@ -12,8 +12,8 @@ use nsh_core::element::EngineContext;
 use nsh_engine::{AppError, Bundle, Engine, EngineConfig, HostChannel, Limits, MountSink};
 use serde_json::Map;
 
-use crate::api::{Chapter, CommandSpec, Enrichment, Event, MediaInfo, PlayerState, Program, SettingValues, SinkFile};
-use crate::bridge::{Bridge, Outgoing, Provides, Shared, ToPlugin};
+use crate::api::{ButtonSpec, CaptureImage, Chapter, CommandSpec, Enrichment, Event, FilterSpec, MediaInfo, Program, SettingValues, SinkFile, State};
+use crate::bridge::{Bridge, HostData, Outgoing, Provides, Shared, ToPlugin};
 use crate::filter::{YuvFrame, clip, crop, paste};
 use crate::host_module::{Bound, offer, withdraw};
 use crate::manifest::{Manifest, Surface};
@@ -100,7 +100,10 @@ impl Plugin {
     }
 
     fn register(&self, token: Option<String>) -> (Arc<Bridge>, Registration) {
-        let bridge = Bridge::new(self.manifest.id.clone(), self.shared.clone(), self.out_tx.clone(), self.queue);
+        let windows = self.manifest.windows.iter().map(|w| w.id.clone()).collect();
+        let panels = self.manifest.panels.iter().map(|p| p.id.clone()).collect();
+        let peers = Arc::downgrade(&self.bridges);
+        let bridge = Bridge::new(self.manifest.id.clone(), windows, panels, peers, self.shared.clone(), self.out_tx.clone(), self.queue);
         self.bridges.lock().unwrap().push(bridge.clone());
         if let Some(token) = &token {
             offer(token.clone(), bridge.clone());
@@ -127,13 +130,14 @@ impl Plugin {
         Ok(Headless { engine, _registration: registration })
     }
 
-    /// What the shell needs to mount the panel or overlay `surface` in an nsh `AppView`. The view's
+    /// What the shell needs to mount the panel, overlay or window `surface` in an nsh `AppView`. The view's
     /// code binds to the plugin with `Marin.attach(host.params.marin)`; dropping the `View`
     /// unbinds it.
     pub fn open_view(&self, surface: Surface) -> Result<View, String> {
         let (kind, id) = match &surface {
             Surface::Panel(id) => ("panel", id.clone()),
             Surface::Overlay(id) => ("overlay", id.clone()),
+            Surface::Window(id) => ("window", id.clone()),
             Surface::Main => return Err("main is not a view".into()),
         };
         let bundle = self.bundle(&surface)?;
@@ -156,16 +160,15 @@ impl Plugin {
         })
     }
 
-    /// Updates what `Marin.player()` returns and emits `player`.
-    pub fn set_player(&self, state: PlayerState) {
-        *self.shared.player.lock().unwrap() = state.clone();
-        self.emit(Event::Player(state));
+    /// Updates what `Marin.state()` returns and emits `state`.
+    pub fn set_state(&self, state: State) {
+        *self.shared.state.lock().unwrap() = state.clone();
+        self.emit(Event::State(Box::new(state)));
     }
 
-    /// Updates what `Marin.program()` returns and emits `program`.
-    pub fn set_program(&self, program: Option<Program>) {
-        *self.shared.program.lock().unwrap() = program.clone();
-        self.emit(Event::Program(program));
+    /// What `Marin.services()`, `programs()`, `commands()` and `appSettings()` answer from.
+    pub fn set_host_data(&self, data: Arc<dyn HostData>) {
+        *self.shared.data.lock().unwrap() = Some(data);
     }
 
     /// Queues `event` for every engine listening to it. Never blocks: a full inbox drops it
@@ -217,6 +220,31 @@ impl Plugin {
             .cloned()
             .ok_or_else(|| format!("{} has no command {id}", self.manifest.id))?;
         if bridge.inbox.push(ToPlugin::Command { id: id.to_owned() }) { Ok(()) } else { Err("the plugin is busy".into()) }
+    }
+
+    /// The native filters the plugin's engines turned on, each engine's in order: an engine's go
+    /// when it ends.
+    pub fn filters(&self) -> Vec<FilterSpec> {
+        self.bridges.lock().unwrap().iter().flat_map(|b| b.filters.lock().unwrap().clone()).collect()
+    }
+
+    /// The buttons the plugin's engines added to marin's windows.
+    pub fn buttons(&self) -> Vec<ButtonSpec> {
+        self.bridges.lock().unwrap().iter().flat_map(|b| b.buttons.lock().unwrap().clone()).collect()
+    }
+
+    /// Runs button `id`'s handler (with the selected frame, for a capture button) and waits until
+    /// it settles. Blocks up to `timeout`.
+    pub fn press_button(&self, id: &str, image: Option<CaptureImage>, timeout: Duration) -> Result<(), String> {
+        let bridge = self
+            .bridges
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|b| b.buttons.lock().unwrap().iter().any(|a| a.id == id))
+            .cloned()
+            .ok_or_else(|| format!("{} has no button {id}", self.manifest.id))?;
+        self.call(&bridge, |reply| ToPlugin::Button { id: id.to_owned(), image, reply }, timeout)
     }
 
     /// The extension points the plugin's engines provide.
@@ -336,8 +364,11 @@ impl Drop for Registration {
         if let Some(bridges) = self.bridges.upgrade() {
             bridges.lock().unwrap().retain(|b| !Arc::ptr_eq(b, &self.bridge));
         }
-        if !self.bridge.commands.lock().unwrap().is_empty() {
+        if !self.bridge.commands.lock().unwrap().is_empty() || !self.bridge.buttons.lock().unwrap().is_empty() {
             self.bridge.send_out(|plugin| Outgoing::Commands { plugin });
+        }
+        if !self.bridge.filters.lock().unwrap().is_empty() {
+            self.bridge.send_out(|plugin| Outgoing::Filters { plugin });
         }
     }
 }

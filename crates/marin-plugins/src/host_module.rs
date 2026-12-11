@@ -9,8 +9,8 @@ use nsh_core::JsonValue;
 use nsh_core::element::{CallCx, Callback, Stop, engine_context, module};
 
 use crate::api::{
-    Chapter, CommandSpec, Enrichment, FilterSpec, MaybeAsync, MediaInfo, NotifyLevel, PlayerState, Program, Region,
-    SettingValues, Settles, SinkFile,
+    Action, BUILTIN_COMMANDS, ButtonSpec, CaptureImage, FrameSample, SampleOptions, Chapter, CommandInfo, CommandSpec, Enrichment, FilterSpec, MaybeAsync, MediaInfo,
+    NotifyLevel, Program, Region, Service, SettingValues, Settles, SinkFile, State,
 };
 use crate::bridge::{Bridge, Outgoing, ToPlugin};
 
@@ -35,6 +35,10 @@ pub(crate) fn withdraw(token: &str) {
 
 /// The most pixels a JS region processor gets per frame.
 pub const MAX_REGION_PIXELS: u32 = 512 * 512;
+/// The most frames one `sampleFrames` call takes.
+pub const MAX_SAMPLES: u32 = 300;
+/// The longest button label, in characters.
+pub const MAX_BUTTON_LABEL_CHARS: usize = 32;
 /// The longest notification text, in characters.
 pub const MAX_NOTIFY_CHARS: usize = 512;
 
@@ -46,6 +50,10 @@ struct Local {
     listeners: Vec<(u64, String, Callback<JsonValue>)>,
     next: u64,
     commands: HashMap<String, Callback>,
+    buttons: HashMap<String, Callback<Option<CaptureImage>, Settles>>,
+    /// Open IPC connections, by handle; dropping one closes it.
+    #[cfg(feature = "runtime")]
+    ipc: HashMap<u32, crate::ipc::Conn>,
     enricher: Option<Callback<Program, MaybeAsync<Option<Enrichment>>>>,
     chapters: Option<Callback<MediaInfo, MaybeAsync<Vec<Chapter>>>>,
     sink: Option<Callback<SinkFile, Settles>>,
@@ -121,6 +129,13 @@ async fn deliver(message: ToPlugin) {
             };
             let _ = reply.send(result);
         }
+        ToPlugin::Button { id, image, reply } => {
+            let result = match LOCAL.with(|l| l.borrow().buttons.get(&id).cloned()) {
+                Some(f) => f.call_async(image).await.map(|_| ()),
+                None => Err(format!("no button {id}")),
+            };
+            let _ = reply.send(result);
+        }
         ToPlugin::Region { data, width, height, reply } => {
             let result = match LOCAL.with(|l| l.borrow().region.clone()) {
                 Some(f) => f.call_async((data, width, height)).await,
@@ -173,16 +188,23 @@ mod lit {
     }
 
     literals!(
-        Player = "player",
-        Program = "program",
-        Recording = "recording",
-        CaptureSaved = "captureSaved",
-        Tune = "tune",
+        State = "state",
         Settings = "settings",
+        Tuned = "tuned",
+        Opened = "opened",
+        Stopped = "stopped",
+        RecordingStarted = "recordingStarted",
+        RecordingStopped = "recordingStopped",
+        CaptureSaved = "captureSaved",
+        Caption = "caption",
+        AppSettings = "appSettings",
+        Message = "message",
     );
 }
 
-/// The player: its state, settings, notifications, commands, events and extension points.
+/// marin to a plugin: everything its windows show (`state`, the events, `services`, `programs`)
+/// and everything they let the user do (`run`), the places a plugin's UI and logic plug in, and
+/// local IPC.
 #[module]
 pub struct Marin;
 
@@ -206,14 +228,118 @@ impl Marin {
         bridge().map(|b| b.plugin_id.clone()).unwrap_or_default()
     }
 
-    /// What the player shows now.
-    pub fn player() -> PlayerState {
-        bridge().map(|b| b.shared.player.lock().unwrap().clone()).unwrap_or_default()
+    /// Everything the player shows now; the `state` event brings changes.
+    pub fn state() -> State {
+        bridge().map(|b| b.shared.state.lock().unwrap().clone()).unwrap_or_default()
     }
 
-    /// The programme on air, as the guide has it; `null` when none is known.
-    pub fn program() -> Option<Program> {
-        bridge().and_then(|b| b.shared.program.lock().unwrap().clone())
+    /// Does what the user could do in marin's windows: a built-in command, a seek, a tune, a
+    /// setting. Throws when the action is malformed; what the player then does shows in `state`.
+    pub fn run(action: Action) -> Result<(), String> {
+        match &action {
+            Action::Command { command, plugin: None } if !BUILTIN_COMMANDS.contains(&command.as_str()) => {
+                return Err(format!("no built-in command `{command}`"));
+            }
+            Action::OpenSettings { page: Some(page) } if !crate::api::SETTINGS_PAGES.iter().any(|p| p.eq_ignore_ascii_case(page)) => {
+                return Err(format!("no settings page `{page}`"));
+            }
+            Action::SetVolume { volume } if !(0.0..=1.0).contains(volume) => return Err(format!("volume {volume} is not 0 to 1")),
+            _ => {}
+        }
+        let b = bridge().ok_or("not attached to a plugin")?;
+        b.send_out(|plugin| Outgoing::Run { plugin, action });
+        Ok(())
+    }
+
+    /// The built-in commands and every enabled plugin's, with the keys bound to them now; run one
+    /// with `run({ type: "command", command, plugin })`.
+    pub fn commands() -> Vec<CommandInfo> {
+        data(|d| d.commands())
+    }
+
+    /// The services of the connected Mirakurun, in guide order.
+    pub fn services() -> Vec<Service> {
+        data(|d| d.services())
+    }
+
+    /// The guide's programmes of a service, oldest first.
+    pub fn programs(network_id: u32, service_id: u32) -> Vec<Program> {
+        data(|d| d.programs(network_id, service_id))
+    }
+
+    /// marin's own settings, as saved (`settings.json`); change one with
+    /// `run({ type: "setAppSetting" })`.
+    pub fn app_settings() -> JsonValue {
+        data(|d| d.app_settings())
+    }
+
+    /// Opens an `http` or `https` URL in the default browser.
+    pub fn open_url(url: String) -> Result<(), String> {
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return Err("only http and https URLs open".into());
+        }
+        let b = bridge().ok_or("not attached to a plugin")?;
+        b.send_out(|plugin| Outgoing::OpenUrl { plugin, url });
+        Ok(())
+    }
+
+    /// Connects to another app's local socket (macOS: a Unix domain socket `name` in the per-user
+    /// temp or runtime folder) or named pipe (Windows: `\\.\pipe\<name>`), such as Discord's
+    /// `discord-ipc-0`. `onData` gets what it sends; `onClose` runs once when either side closes.
+    /// Returns the handle for `ipcWrite` and `ipcClose`.
+    pub fn ipc_connect(
+        name: String,
+        #[args(data)] on_data: Callback<Vec<u8>>,
+        on_close: Callback,
+        cx: CallCx<'_>,
+    ) -> Result<u32, String> {
+        #[cfg(feature = "runtime")]
+        {
+            let (conn, mut data) = crate::ipc::connect(&name)?;
+            let handle = LOCAL.with(|l| {
+                let mut l = l.borrow_mut();
+                l.next += 1;
+                let handle = l.next as u32;
+                l.ipc.insert(handle, conn);
+                handle
+            });
+            cx.start(async move {
+                while let Some(chunk) = data.recv().await {
+                    if let Err(e) = on_data.call_async(chunk).await {
+                        log::warn!("ipc {name}: {e}");
+                    }
+                }
+                LOCAL.with(|l| l.borrow_mut().ipc.remove(&handle));
+                let _ = on_close.call_async(()).await;
+            });
+            Ok(handle)
+        }
+        #[cfg(not(feature = "runtime"))]
+        {
+            let _ = (name, on_data, on_close, cx);
+            Err("no IPC in this build".into())
+        }
+    }
+
+    /// Sends `data` on IPC connection `handle`.
+    pub fn ipc_write(handle: u32, data: Vec<u8>) -> Result<(), String> {
+        #[cfg(feature = "runtime")]
+        {
+            LOCAL.with(|l| l.borrow().ipc.get(&handle).ok_or_else(|| format!("no IPC connection {handle}"))?.write(data))
+        }
+        #[cfg(not(feature = "runtime"))]
+        {
+            let _ = (handle, data);
+            Err("no IPC in this build".into())
+        }
+    }
+
+    /// Closes IPC connection `handle`; its `onClose` runs.
+    pub fn ipc_close(handle: u32) {
+        #[cfg(feature = "runtime")]
+        LOCAL.with(|l| l.borrow_mut().ipc.remove(&handle));
+        #[cfg(not(feature = "runtime"))]
+        let _ = handle;
     }
 
     /// The plugin's settings: what the user saved, over the manifest's defaults. The `settings`
@@ -251,14 +377,47 @@ impl Marin {
         Ok(())
     }
 
+    /// Adds a button to the player's control bar (`place: "player"`) or the capture window's
+    /// bottom bar (`"capture"`). `run` runs when the user presses it; a capture button gets the
+    /// selected frame, rendered as a save would render it (`null` for a player button). A capture
+    /// button shows busy until `run` settles, and an error it throws is shown in the window.
+    /// Adding an id again replaces it.
+    pub fn add_button(
+        spec: ButtonSpec,
+        #[args(image)] run: Callback<Option<CaptureImage>, Settles>,
+        cx: CallCx<'_>,
+    ) -> Result<(), String> {
+        if !valid_command_id(&spec.id) {
+            return Err(format!("button id `{}` is not 1-64 of a-z 0-9 . _ -", spec.id));
+        }
+        if spec.label.trim().is_empty() || spec.label.chars().count() > MAX_BUTTON_LABEL_CHARS {
+            return Err(format!("a button label is 1-{MAX_BUTTON_LABEL_CHARS} characters"));
+        }
+        let Some(b) = bridge() else { return Err("not attached to a plugin".into()) };
+        LOCAL.with(|l| l.borrow_mut().buttons.insert(spec.id.clone(), run));
+        {
+            let mut buttons = b.buttons.lock().unwrap();
+            buttons.retain(|a| a.id != spec.id);
+            buttons.push(spec);
+        }
+        b.send_out(|plugin| Outgoing::Commands { plugin });
+        start_pump(&cx);
+        Ok(())
+    }
+
     /// Calls `listener` with every event of that name the player emits; returns a function that
     /// stops it.
-    #[overload(fn(event: lit::Player, #[args(state)] listener: Callback<PlayerState>) -> Stop)]
-    #[overload(fn(event: lit::Program, #[args(program)] listener: Callback<Option<Program>>) -> Stop)]
-    #[overload(fn(event: lit::Recording, #[args(recording)] listener: Callback<crate::api::Recording>) -> Stop)]
-    #[overload(fn(event: lit::CaptureSaved, #[args(capture)] listener: Callback<crate::api::CaptureSaved>) -> Stop)]
-    #[overload(fn(event: lit::Tune, #[args(tune)] listener: Callback<crate::api::Tune>) -> Stop)]
+    #[overload(fn(event: lit::State, #[args(state)] listener: Callback<State>) -> Stop)]
     #[overload(fn(event: lit::Settings, #[args(settings)] listener: Callback<SettingValues>) -> Stop)]
+    #[overload(fn(event: lit::Tuned, #[args(service)] listener: Callback<Service>) -> Stop)]
+    #[overload(fn(event: lit::Opened, #[args(opened)] listener: Callback<crate::api::Opened>) -> Stop)]
+    #[overload(fn(event: lit::Stopped, listener: Callback) -> Stop)]
+    #[overload(fn(event: lit::RecordingStarted, #[args(recording)] listener: Callback<crate::api::RecordingFile>) -> Stop)]
+    #[overload(fn(event: lit::RecordingStopped, #[args(recording)] listener: Callback<crate::api::RecordingFile>) -> Stop)]
+    #[overload(fn(event: lit::CaptureSaved, #[args(capture)] listener: Callback<crate::api::CaptureSaved>) -> Stop)]
+    #[overload(fn(event: lit::Caption, #[args(caption)] listener: Callback<crate::api::Caption>) -> Stop)]
+    #[overload(fn(event: lit::AppSettings, #[args(settings)] listener: Callback<JsonValue>) -> Stop)]
+    #[overload(fn(event: lit::Message, #[args(data)] listener: Callback<JsonValue>) -> Stop)]
     pub fn on(event: String, listener: Callback<JsonValue>, cx: CallCx<'_>) -> Stop {
         let bound = bridge();
         if let Some(b) = &bound {
@@ -325,13 +484,131 @@ impl Marin {
         Ok(())
     }
 
-    /// Replaces the plugin's native filters with `filters`, applied in order to every frame; `[]`
-    /// turns them off.
+    /// Opens the plugin's window `id` (declared in the manifest's `windows`), or brings it forward
+    /// when it is open. It closes when the user closes it, `closeWindow` runs, or the plugin is
+    /// turned off.
+    pub fn open_window(id: String) -> Result<(), String> {
+        let b = window_bridge(&id)?;
+        b.send_out(|plugin| Outgoing::OpenWindow { plugin, id });
+        Ok(())
+    }
+
+    /// Closes the plugin's window `id` if it is open.
+    pub fn close_window(id: String) -> Result<(), String> {
+        let b = window_bridge(&id)?;
+        b.send_out(|plugin| Outgoing::CloseWindow { plugin, id });
+        Ok(())
+    }
+
+    /// Shows the plugin's panel `id` (declared in the manifest's `panels`) in the drawer of the
+    /// window it is placed in, opening the drawer. A capture panel shows only while the capture
+    /// window is open.
+    pub fn open_panel(id: String) -> Result<(), String> {
+        let b = panel_bridge(&id)?;
+        b.send_out(|plugin| Outgoing::OpenPanel { plugin, id });
+        Ok(())
+    }
+
+    /// Closes the drawer if it shows the plugin's panel `id`.
+    pub fn close_panel(id: String) -> Result<(), String> {
+        let b = panel_bridge(&id)?;
+        b.send_out(|plugin| Outgoing::ClosePanel { plugin, id });
+        Ok(())
+    }
+
+    /// The capture window's selected frame, rendered as a save would render it, as a capture
+    /// button gets it; `null` while the capture window is closed.
+    pub async fn capture_image() -> Result<Option<CaptureImage>, String> {
+        let data = bridge().and_then(|b| b.shared.data.lock().unwrap().clone()).ok_or("not attached to a plugin")?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        data.capture_image(Box::new(move |image| {
+            let _ = tx.send(image);
+        }));
+        rx.await.map_err(|_| "the capture window did not answer".to_owned())?
+    }
+
+    /// Copies `region` (at most 512×512 pixels) of the next frames the player shows, as decoded and
+    /// before any filter, without holding up playback: for analysis such as building a logo's
+    /// `.lgd`. Resolves once `count` are in, or with fewer when `timeoutMs` passes first (nothing
+    /// plays while paused).
+    pub async fn sample_frames(region: Region, options: Option<SampleOptions>) -> Result<Vec<FrameSample>, String> {
+        let o = options.unwrap_or_default();
+        if region.width == 0 || region.height == 0 || region.width.saturating_mul(region.height) > MAX_REGION_PIXELS {
+            return Err(format!("a region is 1 to {MAX_REGION_PIXELS} pixels"));
+        }
+        let count = o.count.unwrap_or(1);
+        if !(1..=MAX_SAMPLES).contains(&count) {
+            return Err(format!("count is 1 to {MAX_SAMPLES}"));
+        }
+        let every = o.every_ms.unwrap_or(0.0);
+        let timeout = o.timeout_ms.unwrap_or(30_000.0);
+        if !every.is_finite() || every < 0.0 || !timeout.is_finite() || !(0.0..=600_000.0).contains(&timeout) {
+            return Err("everyMs is 0 or more and timeoutMs 0 to 600000".into());
+        }
+        let data = bridge().and_then(|b| b.shared.data.lock().unwrap().clone()).ok_or("not attached to a plugin")?;
+        let request = crate::filter::SampleRequest {
+            region,
+            count: count as usize,
+            every: std::time::Duration::from_secs_f64(every / 1000.0),
+            timeout: std::time::Duration::from_secs_f64(timeout / 1000.0),
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        data.sample_frames(request, Box::new(move |samples| {
+            let _ = tx.send(samples);
+        }));
+        rx.await.map_err(|_| "the player did not answer".to_owned())?
+    }
+
+    /// Replaces the native filters this engine (`main`, a panel, an overlay or a window) turned on
+    /// with `filters`, applied in order; `[]` turns them off. Each engine keeps its own, and they
+    /// go when it ends, as its commands and buttons do.
     pub fn set_filters(filters: Vec<FilterSpec>) {
         if let Some(b) = bridge() {
-            b.send_out(|plugin| Outgoing::Filters { plugin, filters });
+            *b.filters.lock().unwrap() = filters;
+            b.send_out(|plugin| Outgoing::Filters { plugin });
         }
     }
+
+    /// Sends `data` to the plugin's other engines (`main`, panels, overlays, windows), as their
+    /// `message` event.
+    pub fn post_message(data: JsonValue) {
+        let Some(b) = bridge() else { return };
+        let Some(peers) = b.peers.upgrade() else { return };
+        for peer in peers.lock().unwrap().iter().filter(|p| !Arc::ptr_eq(p, &b)) {
+            if peer.listens("message") {
+                peer.inbox.push(ToPlugin::Event(crate::api::Event::Message(data.clone())));
+            }
+        }
+    }
+
+    /// Changes the plugin's own settings as the user would in its settings form: the keys given
+    /// replace theirs. Values the manifest's schema refuses are reported as an error notice.
+    pub fn set_settings(values: SettingValues) {
+        if let Some(b) = bridge() {
+            b.send_out(|plugin| Outgoing::SetSettings { plugin, values: values.0 });
+        }
+    }
+}
+
+/// What the host's data answers, or the type's empty value before the host set it.
+fn data<T: Default>(f: impl FnOnce(&dyn crate::bridge::HostData) -> T) -> T {
+    bridge().and_then(|b| b.shared.data.lock().unwrap().clone()).map(|d| f(&*d)).unwrap_or_default()
+}
+
+fn window_bridge(id: &str) -> Result<Arc<Bridge>, String> {
+    let b = bridge().ok_or("not attached to a plugin")?;
+    if !b.windows.iter().any(|w| w == id) {
+        return Err(format!("no window `{id}` in plugin.json"));
+    }
+    Ok(b)
+}
+
+fn panel_bridge(id: &str) -> Result<Arc<Bridge>, String> {
+    let b = bridge().ok_or("not attached to a plugin")?;
+    if !b.panels.iter().any(|p| p == id) {
+        return Err(format!("no panel `{id}` in plugin.json"));
+    }
+    Ok(b)
 }
 
 fn provided(set: impl FnOnce(&mut crate::bridge::Provides)) {
