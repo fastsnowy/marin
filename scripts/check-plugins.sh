@@ -10,9 +10,7 @@
 #      the playing video,
 #   5. its command run by its shortcut (⌘⇧H): the notice carries the new greeting,
 #   6. hello disabled with its switch: its engine stops and its overlay closes,
-#   7. plugins/delogo installed and enabled, its .lgd set in the form: the delogo filter goes
-#      on in the video path,
-#   8. hello published as a GitHub release (a stand-in for the API serves it): --install-plugin
+#   7. hello published as a GitHub release (a stand-in for the API serves it): --install-plugin
 #      o/hello opens its prompt and インストール installs it; a newer release shows 更新 on its
 #      card, and pressing it installs the new version.
 # Usage: scripts/check-plugins.sh [out_dir]   (default target/shell-evidence/plugins)
@@ -21,10 +19,9 @@ cd "$(dirname "$0")/.."
 out="${1:-target/shell-evidence/plugins}"
 mkdir -p "$out"
 [ -f fixtures/sample.ts ] || scripts/make-fixture.sh fixtures/sample.ts
-[ -f fixtures/logo.ts ] || scripts/make-logo-fixture.sh fixtures/logo.ts
 cargo build -q --release -p marin-shell
 built=target/plugins
-for p in hello delogo; do cargo run -q -p marin-plugins --bin marin-plugin -- build "plugins/$p" "$built/$p" > /dev/null; done
+for p in hello; do cargo run -q -p marin-plugins --bin marin-plugin -- build "plugins/$p" "$built/$p" > /dev/null; done
 . scripts/drive.sh
 # A name of its own, so other marin windows on the machine are never captured or clicked.
 bin=target/tools/marin-plugins
@@ -100,23 +97,7 @@ step "$log" "plugins: disabled dev.marin.hello"
 step "$log" "plugins: closed dev.marin.hello Overlay"
 stop
 
-# 7. The delogo sample turns its filter on in the video path.
-log="$out/plugins-delogo.log"
-"$bin" --install-plugin "$built/delogo" --settings plugins fixtures/logo.ts > "$log" 2>&1 & app_pid=$!
-step "$log" "plugins: installed dev.marin.delogo-sample"
-wait_for "$log" "settings: open Plugins" 10; sleep 2; front
-# hello sorts after the sample, so the sample's card is the first.
-settings_click 727 369
-step "$log" "plugins: started dev.marin.delogo-sample"
-sleep 1
-settings_click 654 504; sleep 0.3
-type_text "plugins/delogo/test-logo.lgd"; sleep 0.3; keys 36
-step "$log" 'plugins: filters of dev.marin.delogo-sample: \["delogo"\]'
-step "$log" "filters: set dev.marin.delogo-sample active=\[dev.marin.delogo-sample/delogo\] errors=\[\]"
-sleep 1; capture 880 "$out/settings-plugins-filter.png"
-stop
-
-# 8. A GitHub release: installed from its prompt, then updated to a newer release.
+# 7. A GitHub release: installed from its prompt, then updated to a newer release.
 MARIN_STATE_DIR=$(mktemp -d -t marin-state); export MARIN_STATE_DIR
 srv=$(mktemp -d -t marin-github)
 port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')

@@ -111,7 +111,7 @@ pnpm tsc -p .                             # type check
 pnpm marin-plugin build . dist            # bundle
 ```
 
-You can also try them from the repository. The samples are in [plugins/](plugins) (`hello`, `delogo`, and a しょぼいカレンダー spike).
+You can also try them from the repository. The samples are in [plugins/](plugins) (`hello` and a しょぼいカレンダー spike).
 
 ```bash
 cargo run -p marin-plugins --bin marin-plugin -- types sdk/generated            # declarations

@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Generates fixtures/logo.ts: scripts/make-fixture.sh's stream with a synthetic broadcaster logo
-# burned in at 55 % opacity, the logo plugins/delogo/test-logo.lgd describes, and
+# burned in at 55 % opacity, fixtures/logo.lgd describing that logo, and
 # fixtures/logo-filters.json, which turns delogo on with it (`marin --filters`).
 # Usage: scripts/make-logo-fixture.sh [out.ts] [secs]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out="${1:-fixtures/logo.ts}"
 secs="${2:-10}"
-lgd=plugins/delogo/test-logo.lgd
+lgd="$(dirname "$out")/logo.lgd"
 png="$(dirname "$out")/logo.png"
 mkdir -p "$(dirname "$out")"
 python3 scripts/tools/make-test-logo.py "$lgd" --x 820 --y 60 --width 200 --height 80 --png "$png"
@@ -23,5 +23,5 @@ ffmpeg -hide_banner -loglevel error -y \
   -f mpegts -mpegts_service_id 23608 -mpegts_original_network_id 32391 -mpegts_transport_stream_id 32391 \
   -metadata service_provider="TEST" -metadata service_name="TEST MX1" \
   "$out"
-printf '[{ "name": "delogo", "params": { "lgd": "%s" } }]\n' "$PWD/$lgd" > "$(dirname "$out")/logo-filters.json"
+printf '[{ "name": "delogo", "params": { "lgd": "%s" } }]\n' "$(cd "$(dirname "$lgd")" && pwd)/$(basename "$lgd")" > "$(dirname "$out")/logo-filters.json"
 echo "$out"

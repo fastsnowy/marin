@@ -111,7 +111,7 @@ pnpm tsc -p .                             # 型チェック
 pnpm marin-plugin build . dist            # バンドル
 ```
 
-リポジトリからも試せます。サンプルは [plugins/](plugins) にあります（`hello`、`delogo`、しょぼいカレンダーの試作）。
+リポジトリからも試せます。サンプルは [plugins/](plugins) にあります（`hello`、しょぼいカレンダーの試作）。
 
 ```bash
 cargo run -p marin-plugins --bin marin-plugin -- types sdk/generated            # 型定義を生成

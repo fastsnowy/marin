@@ -3,7 +3,7 @@
 marin plugins are written in TypeScript / TSX and run on Native Shell (`nsh` 0.9.0) QuickJS VMs.
 
 - Host implementation: `crates/marin-plugins`, `crates/marin-shell/src/plugins/`
-- Sample plugins: `plugins/` (`hello`, `delogo`, `syobocal-enricher`)
+- Sample plugins: `plugins/` (`hello`, `syobocal-enricher`)
 - npm SDK: `sdk/` (`marin-plugin-sdk`)
 
 ## Quickstart
@@ -188,7 +188,14 @@ Nothing is written to the capture folder. The capture window shows the button bu
 ## Frame Processing
 
 - **Native filters (`Marin.setFilters`)**:
-  - `delogo` (`{ lgd, logoIndex?, strength?, offsetX?, offsetY? }`) removes AviUtl `.lgd` / `.lgd2` logos in place on `yuv420p` frames before platform presentation.
+  - `delogo` (`{ lgd, logoIndex?, strength?, offsetX?, offsetY? }`) removes AviUtl `.lgd` / `.lgd2` logos in place on `yuv420p` frames before platform presentation. A logo-removal plugin is a `file` setting and two lines of `main`:
+
+    ```ts
+    // plugin.json: "settings": [{ "key": "lgd", "type": "file", "label": ".lgd", "extensions": ["lgd", "lgd2"] }]
+    const apply = (s: SettingValues) => Marin.setFilters(s.lgd ? [{ name: "delogo", params: { lgd: String(s.lgd) } }] : []);
+    apply(Marin.settings());
+    Marin.on("settings", apply);
+    ```
   - `color` (`{ brightness?: -100..100, contrast?: 0..200, saturation?: 0..200, gamma?: 0.1..10 }`, defaults `0`, `100`, `100`, `1`) adjusts limited-range luma and chroma through lookup tables. A plane whose parameters are neutral is left untouched.
   - `scope` (`"all"` default, `"playback"`, `"capture"`) picks the frames a spec runs on: the frames shown, or captures and the capture window's preview.
   - Each engine (`main`, a panel, an overlay, a window) keeps its own filters: `setFilters` replaces only that engine's, and they go when it ends (a window closed, a panel switched away), as its commands and buttons do. A filter that should outlive a window belongs to `main`, which the window can tell with `postMessage` or `setSettings`.

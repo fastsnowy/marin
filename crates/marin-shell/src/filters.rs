@@ -209,11 +209,11 @@ mod tests {
         assert!(run(&|f| filters.play(f)) == frame_of(&input));
         assert!(run(&*capture) == frame_of(&input));
 
-        filters.set("dev.marin.delogo-sample", vec![delogo()]).unwrap();
+        filters.set("dev.example.delogo", vec![delogo()]).unwrap();
         assert!(run(&|f| filters.play(f)) == expected, "on screen");
         assert!(run(&*capture) == expected, "in a capture taken after the plugin turned it on");
 
-        filters.set("dev.marin.delogo-sample", Vec::new()).unwrap();
+        filters.set("dev.example.delogo", Vec::new()).unwrap();
         assert!(run(&*capture) == frame_of(&input), "turned off again");
     }
 
