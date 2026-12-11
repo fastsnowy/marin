@@ -14,8 +14,8 @@ use crate::kit::{icon_button, slider};
 use crate::theme::{ACCENT, ACCENT_SOFT, BAR, BODY, CAPTION, FILL, LIVE, SMALL, TEXT, TEXT_2, TEXT_3, WARN, c};
 use crate::windows;
 
-/// Left padding that clears the traffic lights.
-const TRAFFIC_LIGHTS: f32 = 78.;
+/// Left padding that clears the traffic lights on macOS.
+const LEADING: f32 = if cfg!(target_os = "macos") { 78. } else { 16. };
 const CM_SPAN: u32 = (WARN & 0xFFFFFF00) | 0x59;
 
 pub fn bars(ui: Ui) -> AnyElement {
@@ -43,11 +43,11 @@ fn top_bar(ui: Ui) -> View {
     let status = ui.read(|s| s.status.clone());
     let hover = ui.hover(|h| &mut h.top);
     let leave = hover.clone();
-    windows::moves_window(view())
+    windows::moves_window(view(), super::KIND)
         .flex_none()
         .flex_row()
         .h(px(56.))
-        .pl(px(TRAFFIC_LIGHTS))
+        .pl(px(LEADING))
         .pr(px(16.))
         .gap(px(12.))
         .items_center()
@@ -97,6 +97,7 @@ fn top_bar(ui: Ui) -> View {
                     .child(text(move || status.get().unwrap_or_default()).text_size(px(CAPTION)).text_color(c(TEXT_2)))
             },
         ))
+        .children(windows::window_buttons(super::KIND))
 }
 
 fn bottom_bar(ui: Ui) -> View {

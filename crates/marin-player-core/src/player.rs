@@ -1128,7 +1128,17 @@ impl<F: Send + 'static> PlayerCore<F> {
         self.tune();
     }
 
+    /// Opens a capture session on the frame on screen without waiting for the window after it to
+    /// arrive: for a capture window that is already open, where a wait would only delay it.
+    pub fn capture_immediate(&mut self) {
+        self.start_capture(true);
+    }
+
     fn capture(&mut self) {
+        self.start_capture(false);
+    }
+
+    fn start_capture(&mut self, immediate: bool) {
         if self.opening_capture.is_some() {
             return;
         }
@@ -1140,7 +1150,12 @@ impl<F: Send + 'static> PlayerCore<F> {
         let filter = self.capture_filter.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let session = marin_capture::open_preview_session_with_caption(&bg_buffer, target, capture_window, caption_pid, caption_language, filter.as_ref());
+            let session = if immediate {
+                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                marin_capture::open_preview_session_immediate_with_caption(&bg_buffer, target, capture_window, stop, caption_pid, caption_language, filter.as_ref())
+            } else {
+                marin_capture::open_preview_session_with_caption(&bg_buffer, target, capture_window, caption_pid, caption_language, filter.as_ref())
+            };
             let _ = tx.send(session);
         });
         self.opening_capture = Some(PendingCapture { meta, buffer, caption_pid, caption_language, rx });

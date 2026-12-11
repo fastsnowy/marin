@@ -42,7 +42,7 @@ impl SetupScreen {
 
 impl Screen for SetupScreen {
     fn spec(&self) -> WindowSpec {
-        WindowSpec { kind: KIND, title: "marin 初期設定".into(), size: (540., 420.), min_size: (460., 360.), keeps_app: true, hidden_title: true, standard_title_bar: false }
+        WindowSpec { kind: KIND, title: "marin 初期設定".into(), size: (540., 420.), min_size: (460., 360.), keeps_app: true, hidden_title: true, standard_title_bar: false, own_caption: false }
     }
 
     fn load(&self, view: &AppView, host: &HostChannel) {
@@ -140,7 +140,7 @@ fn Setup() -> impl IntoElement {
     });
     let dimmed = move || if running.get() { 0.5_f32 } else { 1.0 };
 
-    let title_bar = windows::moves_window(view())
+    let title_bar = windows::moves_window(view(), KIND)
         .flex_row()
         .h(px(TITLE_BAR.max(16.) + 16.))
         .pl(px(if cfg!(target_os = "macos") { 84. } else { 16. }))

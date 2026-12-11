@@ -32,6 +32,8 @@ const TICK: Duration = Duration::from_micros(16_667);
 
 pub enum Msg {
     Command(Command),
+    /// Captures the frame on screen without waiting for live frames after it.
+    CaptureImmediate,
     /// `upload` is the time the video thread spent drawing the frame.
     Presented { due: Due<()>, upload: Duration },
     Pick(Pick),
@@ -383,6 +385,7 @@ fn run(mut core: PlayerCore<YuvFrame>, rx: mpsc::Receiver<Msg>, this: &CoreHandl
 fn handle(core: &mut PlayerCore<YuvFrame>, msg: Msg, band: &mut Option<Band>, feed: &Feed) -> bool {
     match msg {
         Msg::Command(command) => core.command(command),
+        Msg::CaptureImmediate => core.capture_immediate(),
         Msg::Presented { due, upload } => {
             core.presented(&due);
             let cell = &core.meter().upload;

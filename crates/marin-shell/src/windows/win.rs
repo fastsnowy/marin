@@ -1,7 +1,7 @@
 //! The Windows windows: top-level Win32 windows without the system's title bar. Each draws its
 //! own caption strip (title, minimize, maximize, close) across the top of its client area and
-//! holds the nsh view as a child below it. Work from other threads reaches the UI thread as a
-//! thread message.
+//! holds the nsh view as a child below it; a screen with its own caption gets no strip. Work
+//! from other threads reaches the UI thread as a thread message.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -24,18 +24,20 @@ use nsh_platform_windows::windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use nsh_platform_windows::windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
 };
-use nsh_platform_windows::windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use nsh_platform_windows::windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_LBUTTON,
+};
 use nsh_platform_windows::windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use nsh_platform_windows::windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
 use nsh_platform_windows::windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_STYLE, GetClientRect, GetCursorPos, GetMessageW,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextW, HTCAPTION, HTCLIENT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
-    IDC_ARROW, IsChild, IsZoomed, LoadCursorW, MINMAXINFO, MSG, MoveWindow, NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage,
+    IDC_ARROW, IsChild, IsZoomed, LoadCursorW, LoadIconW, MINMAXINFO, MSG, MoveWindow, NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage,
     PostThreadMessageW, RegisterClassW, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-    ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SIZE,
-    WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WindowFromPoint,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST,
+    WM_NCLBUTTONDOWN, WM_PAINT, WM_SIZE, WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WindowFromPoint,
 };
 use nsh_platform_windows::windows::core::{HSTRING, PCWSTR, w};
 use nsh_platform_windows::{AppOptions, AppView};
@@ -91,6 +93,7 @@ struct Entry {
     font: u64,
     /// Minimum client area, in points.
     min_size: (f64, f64),
+    own_caption: bool,
     /// Style and frame restored when leaving full screen.
     restore: Option<(isize, RECT)>,
     hover: Option<Button>,
@@ -107,9 +110,12 @@ pub fn init() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         OleInitialize(None).expect("OleInitialize");
+        let instance = GetModuleHandleW(None).expect("module handle").into();
         let wc = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
-            hInstance: GetModuleHandleW(None).expect("module handle").into(),
+            hInstance: instance,
+            // Resource 1 of the exe (assets/marin.rc), shown by the taskbar and Alt+Tab.
+            hIcon: LoadIconW(Some(instance), PCWSTR(1 as _)).unwrap_or_default(),
             hCursor: LoadCursorW(None, IDC_ARROW).expect("cursor"),
             lpszClassName: CLASS,
             ..Default::default()
@@ -179,6 +185,7 @@ pub fn open(screen: impl Screen + 'static) {
             screen: Box::new(screen),
             font: crate::theme::follow_ui_font(&host),
             min_size: spec.min_size,
+            own_caption: spec.own_caption,
             restore: None,
             hover: None,
             pressed: None,
@@ -302,6 +309,53 @@ pub fn hide_cursor_until_moved() {
     });
 }
 
+/// Starts the system's move of the window of `kind` while the primary button is down, as a press
+/// on a caption does; a double click maximizes or restores it instead. Not in full screen.
+pub fn drag_window(kind: &'static str, clicks: u32) {
+    on_main(move || {
+        let Some(window) = WINDOWS.with_borrow(|w| w.iter().find(|e| e.kind == kind && e.restore.is_none()).map(|e| e.window)) else {
+            return;
+        };
+        if clicks >= 2 {
+            toggle_zoom(window);
+            return;
+        }
+        unsafe {
+            if GetKeyState(i32::from(VK_LBUTTON.0)) >= 0 {
+                return;
+            }
+            // The nsh view holds the capture from the press; the move loop takes it.
+            let _ = ReleaseCapture();
+            let mut at = POINT::default();
+            if GetCursorPos(&mut at).is_err() {
+                return;
+            }
+            let lparam = LPARAM(((at.y as u16 as isize) << 16) | at.x as u16 as isize);
+            SendMessageW(window, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(lparam));
+        }
+    });
+}
+
+pub fn minimize(kind: &'static str) {
+    on_main(move || {
+        if let Some(window) = window_of(kind) {
+            let _ = unsafe { ShowWindow(window, SW_MINIMIZE) };
+        }
+    });
+}
+
+pub fn toggle_maximize(kind: &'static str) {
+    on_main(move || {
+        if let Some(window) = window_of(kind) {
+            toggle_zoom(window);
+        }
+    });
+}
+
+fn toggle_zoom(window: HWND) {
+    let _ = unsafe { ShowWindow(window, if IsZoomed(window).as_bool() { SW_RESTORE } else { SW_MAXIMIZE }) };
+}
+
 /// Asks for a `.ts` file; `picked` hears it (on the UI thread) unless the user cancels.
 pub fn pick_ts_file(picked: impl FnOnce(PathBuf) + Send + 'static) {
     on_main(move || {
@@ -333,10 +387,16 @@ fn border(window: HWND) -> i32 {
     unsafe { GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) }
 }
 
+/// The caption strip's height in points: none for a screen with its own caption.
+fn caption_points(window: HWND) -> f64 {
+    let own = WINDOWS.with_borrow(|w| w.iter().find(|e| e.window == window).is_none_or(|e| e.own_caption));
+    if own { 0. } else { CAPTION_H }
+}
+
 /// The caption strip's height in pixels: none in full screen.
 fn caption(window: HWND) -> i32 {
     let full = WINDOWS.with_borrow(|w| w.iter().find(|e| e.window == window).is_none_or(|e| e.restore.is_some()));
-    if full { 0 } else { (CAPTION_H * scale(window)).round() as i32 }
+    if full { 0 } else { (caption_points(window) * scale(window)).round() as i32 }
 }
 
 fn client_rect(window: HWND) -> RECT {
@@ -364,7 +424,7 @@ fn frame_size(window: HWND, size: (f64, f64)) -> (i32, i32) {
     unsafe {
         let dpi = GetDpiForWindow(window);
         let scale = f64::from(dpi) / 96.0;
-        let bottom = ((size.1 + CAPTION_H) * scale).round() as i32;
+        let bottom = ((size.1 + caption_points(window)) * scale).round() as i32;
         let mut rect = RECT { left: 0, top: 0, right: (size.0 * scale).round() as i32, bottom };
         let style = WINDOW_STYLE(GetWindowLongPtrW(window, GWL_STYLE) as u32 & !WS_CAPTION.0);
         let _ = AdjustWindowRectExForDpi(&mut rect, style, false, WINDOW_EX_STYLE::default(), dpi);
@@ -445,9 +505,7 @@ fn press(window: HWND, button: Button) {
             Button::Minimize => {
                 let _ = ShowWindow(window, SW_MINIMIZE);
             }
-            Button::Maximize => {
-                let _ = ShowWindow(window, if IsZoomed(window).as_bool() { SW_RESTORE } else { SW_MAXIMIZE });
-            }
+            Button::Maximize => toggle_zoom(window),
             Button::Close => {
                 let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
