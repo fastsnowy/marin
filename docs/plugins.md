@@ -196,7 +196,7 @@ Each view runs in its own `AppView` and QuickJS VM, receiving marin's active lig
 - **Overlays**: Transparent views covering the video area while the plugin is enabled.
   - macOS: hosted inside a transparent `NSView` whose `hitTest:` returns `nil` so clicks pass through to player controls (display-only).
   - Windows: hosted in an owned, frameless, transparent top-level window (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`) tracking the player client rect on `WM_MOVE` / `WM_SIZE`.
-- **Windows**: Top-level marin windows with a standard title bar (the manifest's `title`), opened only by the plugin with `Marin.openWindow(id)`, typically from a command or a capture action. Each open window runs its own VM; it closes when the user closes it, on `Marin.closeWindow(id)`, or when the plugin is turned off or removed. When the plugin is replaced (an update or a `marin-plugin dev` rebuild), open windows close and open again from the new bundle. The hello sample's `tone` window drives a capture-scoped `color` filter with `nsh/base` sliders.
+- **Windows**: Top-level marin windows with a standard title bar (the manifest's `title`), opened only by the plugin with `Marin.openWindow(id)`, typically from a command, a button, or a panel. Each open window runs its own VM; it closes when the user closes it, on `Marin.closeWindow(id)`, or when the plugin is turned off or removed. When the plugin is replaced (an update or a `marin-plugin dev` rebuild), open windows close and open again from the new bundle. The hello sample's `tone` window drives a capture-scoped `color` filter with `nsh/base` sliders.
 
 ## Runtime Limits
 

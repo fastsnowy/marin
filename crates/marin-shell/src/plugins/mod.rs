@@ -594,8 +594,14 @@ impl Host {
         self.inner.lock().unwrap().entries.iter().filter(|e| e.headless.is_some()).filter_map(|e| e.plugin.clone()).collect()
     }
 
+    /// The enabled plugins, with or without `main`: their views hear the player too.
+    fn enabled(&self) -> Vec<Arc<Plugin>> {
+        let inner = self.inner.lock().unwrap();
+        inner.entries.iter().filter(|e| inner.config.enabled.contains(&e.manifest.id)).filter_map(|e| e.plugin.clone()).collect()
+    }
+
     fn emit(&self, event: Event) {
-        for plugin in self.running() {
+        for plugin in self.enabled() {
             plugin.emit(event.clone());
         }
     }
@@ -687,7 +693,7 @@ impl Host {
             (state, caption)
         };
         if let Some(state) = state {
-            for plugin in self.running() {
+            for plugin in self.enabled() {
                 plugin.set_state(state.clone());
             }
         }
@@ -862,8 +868,7 @@ impl Host {
                     changed = true;
                 }
             }
-            let active = inner.entries.iter().any(|e| e.headless.is_some());
-            self.active.store(active, Ordering::Relaxed);
+            self.active.store(any_enabled(&inner), Ordering::Relaxed);
             let regions: Vec<_> = inner.entries.iter().filter(|e| e.headless.is_some()).filter_map(|e| e.plugin.clone()).filter(|p| p.provides().region.is_some()).collect();
             self.has_regions.store(!regions.is_empty(), Ordering::Relaxed);
             *self.regions.lock().unwrap() = regions;
@@ -899,7 +904,7 @@ impl Host {
     fn publish(&self) {
         let listing = {
             let inner = self.inner.lock().unwrap();
-            self.active.store(inner.entries.iter().any(|e| e.headless.is_some()), Ordering::Relaxed);
+            self.active.store(any_enabled(&inner), Ordering::Relaxed);
             Listing {
                 plugins: inner.entries.iter().map(|e| item(e, &inner)).collect(),
                 dev_mode: inner.config.dev_mode,
@@ -940,6 +945,10 @@ fn newer(installed: &str, latest: &str) -> bool {
         (Ok(a), Ok(b)) => b > a,
         _ => false,
     }
+}
+
+fn any_enabled(inner: &Inner) -> bool {
+    inner.entries.iter().any(|e| e.plugin.is_some() && inner.config.enabled.contains(&e.manifest.id))
 }
 
 fn item(e: &Entry, inner: &Inner) -> Item {

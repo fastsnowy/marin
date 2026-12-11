@@ -6,8 +6,12 @@ const info = signal("まだ読んでいません");
 
 async function read() {
   info.set("読み込み中...");
-  const image = await Marin.captureImage();
-  info.set(image ? `${image.name}: ${image.width}x${image.height} (${image.data.length} bytes)` : "キャプチャウインドウが開いていません");
+  try {
+    const image = await Marin.captureImage();
+    info.set(image ? `${image.name}: ${image.width}x${image.height} (${image.data.length} bytes)` : "キャプチャウインドウが開いていません");
+  } catch (e: any) {
+    info.set(`失敗: ${e.message ?? e}`);
+  }
 }
 
 function Frame() {

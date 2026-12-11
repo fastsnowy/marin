@@ -9,7 +9,7 @@ use marin_capture::{FrameFilter, Meta, Screen as Caption, Session, Target};
 #[cfg(feature = "js")]
 use marin_plugins::api::{CaptureImage, Enrichment, Program};
 
-/// How long a capture action's file is kept for the app it was handed to.
+/// How long a capture image's file is kept for the app it was handed to.
 #[cfg(feature = "js")]
 const ACTION_FILE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 use marin_core::{Plane, VideoFrame};
@@ -213,7 +213,7 @@ impl Job {
 #[cfg(feature = "js")]
 impl Job {
     /// The image a copy would put on the clipboard, encoded as a save would write it, for a
-    /// plugin's capture action. It is also written under `<temp>/marin-capture-actions/` for apps
+    /// plugin's capture button or `Marin.captureImage`. It is also written under `<temp>/marin-capture-actions/` for apps
     /// that import by path; that folder's files go once they are ten minutes old.
     pub fn image(self, program: Option<Program>, enrichment: Option<Enrichment>) -> Result<CaptureImage, String> {
         let frame = self.full_frame();

@@ -373,6 +373,11 @@ pub fn Capture() -> impl IntoElement {
     });
     #[cfg(feature = "js")]
     on_host_event("image", move |_| cap.answer_image());
+    // A request sent while the window was still loading found no listener.
+    #[cfg(feature = "js")]
+    if super::images_waiting() {
+        cap.answer_image();
+    }
     #[cfg(feature = "js")]
     let drawer = {
         let open = computed(move || cap.drawer.get());

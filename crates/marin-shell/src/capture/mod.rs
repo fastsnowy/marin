@@ -100,6 +100,12 @@ pub fn request_image(reply: marin_plugins::CaptureImageReply) {
     let _ = host.send("image", JsonValue::Null);
 }
 
+/// Whether a plugin is waiting for the selected frame.
+#[cfg(feature = "js")]
+fn images_waiting() -> bool {
+    !IMAGE_WAITERS.lock().unwrap().is_empty()
+}
+
 /// Answers every plugin waiting for the selected frame.
 #[cfg(feature = "js")]
 fn answer_image(image: Result<Option<marin_plugins::api::CaptureImage>, String>) {
