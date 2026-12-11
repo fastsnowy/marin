@@ -110,6 +110,7 @@ Plugins are written in TSX and run on Native Shell's QuickJS. Enter a plugin's G
 pnpm add -D marin-plugin-sdk typescript   # tsconfig.json extends marin-plugin-sdk/tsconfig.base.json
 pnpm tsc -p .                             # type check
 pnpm marin-plugin build . dist            # bundle
+pnpm marin-plugin dev .                   # rebuild on each save into marin in developer mode
 ```
 
 You can also try them from the repository. The sample is in [plugins/hello](plugins/hello).

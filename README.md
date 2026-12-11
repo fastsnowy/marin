@@ -110,6 +110,7 @@ marin path/to/recording.ts                    # ローカルの MPEG-TS を再�
 pnpm add -D marin-plugin-sdk typescript   # tsconfig.json は marin-plugin-sdk/tsconfig.base.json を extends する
 pnpm tsc -p .                             # 型チェック
 pnpm marin-plugin build . dist            # バンドル
+pnpm marin-plugin dev .                   # 保存のたびにビルドし、開発者モードの marin に反映
 ```
 
 リポジトリからも試せます。サンプルは [plugins/hello](plugins/hello) にあります。
