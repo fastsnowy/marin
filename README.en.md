@@ -20,11 +20,11 @@ A desktop DTV app for watching terrestrial, BS and CS broadcasts from a [Mirakur
 
 ![Player](docs/assets/screenshots/player.png)
 
-## Plugin-first
-
-marin's features can be extended with plugins ([Plugins](#plugins)).
-
 ## Features
+
+- **Plugin-first**: features can be extended with TSX [plugins](#plugins)
+- **Capture**: pick a frame, field by field, without stopping playback, then save or copy it
+- **Native UI**: drawn with AppKit + Metal on macOS and Win32 + Direct2D on Windows
 
 | Feature | What it does |
 |---|---|
@@ -104,10 +104,7 @@ Everything works with the mouse; moving it over the video shows the controls. Ke
 
 ## Plugins
 
-Plugins are written in TSX and run on Native Shell's QuickJS. Enter a plugin's GitHub repository (`owner/repo` or its URL) in settings → **プラグイン** → プラグインを追加 (Add plugin) and turn it on with its switch. marin installs the latest release, and first shows the plugin's id and the capabilities it asks for (network, clipboard, files). Controlling the player, reading and changing marin's settings, and local IPC need no declaration. A newer release shows an Update button. Plugins are not signed and marin does not review them; install only from repositories you trust. Built folders load only in developer mode.
-
-> [!NOTE]
-> The earlier JavaScript plugins (`syobocal-enricher`, `lgd-delogo`, `eagle-sink`) will be rebuilt on the new API. The SDK is on npm as [marin-plugin-sdk](https://www.npmjs.com/package/marin-plugin-sdk).
+Plugins are written in TSX and run on Native Shell's QuickJS. Enter a plugin's GitHub repository (`owner/repo` or its URL) in settings → **プラグイン** → プラグインを追加 (Add plugin) and turn it on with its switch. marin installs the latest release, and first shows the plugin's id and the capabilities it asks for (network, clipboard, files). A newer release shows an Update button. Plugins are not signed and marin does not review them; install only from repositories you trust. Built folders load only in developer mode.
 
 ```bash
 pnpm add -D marin-plugin-sdk typescript   # tsconfig.json extends marin-plugin-sdk/tsconfig.base.json
