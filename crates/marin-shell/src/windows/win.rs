@@ -32,7 +32,7 @@ use nsh_platform_windows::windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenD
 use nsh_platform_windows::windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_STYLE, GetClientRect, GetCursorPos, GetMessageW,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextW, HTCAPTION, HTCLIENT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
-    IDC_ARROW, IsChild, IsZoomed, LoadCursorW, MINMAXINFO, MSG, MoveWindow, NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage,
+    IDC_ARROW, IsChild, IsZoomed, LoadCursorW, LoadIconW, MINMAXINFO, MSG, MoveWindow, NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage,
     PostThreadMessageW, RegisterClassW, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
     SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
@@ -110,9 +110,12 @@ pub fn init() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         OleInitialize(None).expect("OleInitialize");
+        let instance = GetModuleHandleW(None).expect("module handle").into();
         let wc = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
-            hInstance: GetModuleHandleW(None).expect("module handle").into(),
+            hInstance: instance,
+            // Resource 1 of the exe (assets/marin.rc), shown by the taskbar and Alt+Tab.
+            hIcon: LoadIconW(Some(instance), PCWSTR(1 as _)).unwrap_or_default(),
             hCursor: LoadCursorW(None, IDC_ARROW).expect("cursor"),
             lpszClassName: CLASS,
             ..Default::default()
