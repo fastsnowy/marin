@@ -14,6 +14,6 @@
   "capabilities": {},
   "settings": [
     { "key": "greeting", "type": "string", "label": "あいさつ", "default": "こんにちは" },
-    { "key": "invert_logo", "type": "boolean", "label": "左上を反転する", "default": false }
+    { "key": "mono_logo", "type": "boolean", "label": "左上を白黒で明るくする", "default": false }
   ]
 }

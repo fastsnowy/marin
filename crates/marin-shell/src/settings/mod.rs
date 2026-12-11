@@ -71,7 +71,7 @@ impl Screen for SettingsScreen {
         *CONTEXT.lock().unwrap() = Some(Context { core: self.core.clone(), host: host.clone(), page: self.page });
         #[cfg(feature = "js")]
         if let Some(plugins) = crate::plugins::host() {
-            plugins.subscribe(host.clone());
+            plugins.subscribe(KIND, host.clone());
         }
         let events = host.clone();
         self.core.subscribe(move || {

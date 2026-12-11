@@ -78,7 +78,7 @@ impl HostData for Data {
     }
 
     fn app_settings(&self) -> serde_json::Value {
-        serde_json::to_value(&self.core.settings().settings).unwrap_or_default()
+        convert::app_settings(&self.core.settings().settings)
     }
 }
 
@@ -87,13 +87,31 @@ fn command_id(command: Key) -> String {
 }
 
 /// Does `action` for plugin `plugin`, as the user would in marin's windows.
-pub fn run(core: &CoreHandle, data: &Data, mode: PlaybackMode, action: Action) -> Result<(), String> {
+pub fn run(core: &CoreHandle, data: &Data, mode: PlaybackMode, plugin: &str, action: Action) -> Result<(), String> {
     match action {
-        Action::Command { command } => {
+        Action::Command { command, plugin: Some(plugin) } => {
+            let p = host().and_then(|h| h.plugin(&plugin)).ok_or_else(|| format!("no plugin `{plugin}`"))?;
+            p.run_command(&command)?;
+        }
+        Action::Command { command, plugin: None } => {
             let key: Key = serde_json::from_value(serde_json::Value::String(command.clone())).map_err(|_| format!("no built-in command `{command}`"))?;
-            run_key(key);
+            run_key(plugin, key);
         }
         Action::SetPaused { paused } => core.command(Command::SetPaused(paused)),
+        Action::SetVolume { volume } => {
+            let volume = volume.clamp(0.0, 1.0) as f32;
+            core.edit(false, move |s| {
+                s.volume = volume;
+                s.muted = volume <= 0.001;
+            });
+            save_soon(core);
+        }
+        Action::SetMuted { muted } => {
+            core.edit(false, move |s| s.muted = muted);
+            save_soon(core);
+        }
+        Action::ToggleFullscreen => crate::windows::toggle_fullscreen(crate::player::KIND),
+        Action::Retry => core.command(Command::Retry),
         Action::SeekTo { position_ms } if mode == PlaybackMode::Live => core.command(Command::SeekTimeshift(Goal::At((position_ms * 90.0) as i64))),
         Action::SeekTo { position_ms } => core.command(Command::SeekTo(position_ms.max(0.0) as u64)),
         Action::SeekBy { ms } => core.command(Command::SeekRelativeMs(ms as i64)),
@@ -129,11 +147,12 @@ pub fn run(core: &CoreHandle, data: &Data, mode: PlaybackMode, action: Action) -
         Action::SetAppSetting { key, value } => {
             let current = core.settings().settings.clone();
             with_setting(&current, &key, value.clone())?;
-            core.edit(true, move |s| {
+            core.edit(false, move |s| {
                 if let Ok(next) = with_setting(s, &key, value) {
                     *s = next;
                 }
             });
+            save_soon(core);
         }
         Action::OpenSettings { page } => {
             let page = page.as_deref().map_or(Some(Category::Appearance), Category::parse).ok_or("no such settings page")?;
@@ -141,6 +160,20 @@ pub fn run(core: &CoreHandle, data: &Data, mode: PlaybackMode, action: Action) -
         }
     }
     Ok(())
+}
+
+/// Saves the settings once plugins stop changing them for a moment, so a plugin's volume slider
+/// writes `settings.json` once rather than on every step.
+fn save_soon(core: &CoreHandle) {
+    static LATEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let me = LATEST.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let core = core.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        if LATEST.load(std::sync::atomic::Ordering::SeqCst) == me {
+            core.send(Msg::SaveSettings);
+        }
+    });
 }
 
 /// `settings` with `key` set to `value`, when `key` is one of its fields and `value` fits it.
@@ -153,7 +186,9 @@ fn with_setting(settings: &Settings, key: &str, value: serde_json::Value) -> Res
 }
 
 /// Runs built-in command `key` in the window whose context it belongs to.
-fn run_key(key: Key) {
+/// Runs `key` in the window its context belongs to; while that window is closed, says so as a
+/// notice rather than doing nothing, as a key press would.
+fn run_key(plugin: &str, key: Key) {
     let context = keymap::spec(key).context;
     let kind = if context.starts_with("Capture") {
         crate::capture::KIND
@@ -163,9 +198,15 @@ fn run_key(key: Key) {
         crate::player::KIND
     };
     let name = command_id(key);
-    crate::windows::on_main(move || {
-        if let Some(view) = crate::windows::view_of(kind) {
+    let plugin = plugin.to_owned();
+    crate::windows::on_main(move || match crate::windows::view_of(kind) {
+        Some(view) => {
             let _ = view.host().send("run", serde_json::Value::String(name));
+        }
+        None => {
+            if let Some(h) = host() {
+                h.notice(&plugin, format!("{name}: そのウインドウが開いていません"), marin_plugins::api::NotifyLevel::Warn);
+            }
         }
     });
 }
@@ -178,6 +219,10 @@ mod tests {
     fn every_builtin_command_is_offered_to_plugins_by_its_keymap_id() {
         let ids: Vec<String> = COMMANDS.iter().map(|s| command_id(s.command)).collect();
         assert_eq!(ids, marin_plugins::api::BUILTIN_COMMANDS);
+        for spec in COMMANDS {
+            let back: Key = serde_json::from_value(serde_json::Value::String(command_id(spec.command))).unwrap();
+            assert_eq!(back, spec.command, "a window's `run` handler reads the id back");
+        }
     }
 
     #[test]

@@ -65,6 +65,20 @@ Marin.openWindow("tone");
 // @ts-expect-error a window id is a string
 Marin.openWindow(1);
 Marin.openPanel("frame");
+Marin.setFilters([{ name: "color", params: { saturation: 0 } }]);
+Marin.postMessage({ any: ["json"] });
+Marin.on("message", (data) => data);
+Marin.on("appSettings", (settings) => settings);
+Marin.setSettings({ greeting: "hi" });
+Marin.run({ type: "command", plugin: "dev.example.other", command: "other.go" });
+Marin.run({ type: "setVolume", volume: 0.5 });
+Marin.run({ type: "openSettings", page: "fileName" });
+// @ts-expect-error the settings pages are appearance, connection, playback, capture, fileName, keyboard and plugins
+Marin.run({ type: "openSettings", page: "general" });
+// @ts-expect-error a built-in command needs no plugin, and a plugin's needs its plugin
+Marin.run({ type: "command", command: "other.go" });
+const sel = Marin.state().capture;
+if (sel) sel.offsetMs satisfies number;
 Marin.closePanel("frame");
 Marin.captureImage().then((image) => image?.width satisfies number | undefined);
 // @ts-expect-error captureImage resolves to an image or null, not bytes

@@ -5,13 +5,16 @@ use marin_plugins::api::{
     ButtonSpec, CaptureImage, Chapter, ChapterKind, CommandInfo, CommandSpec, Enrichment, MediaInfo, NotifyLevel, Place, Program,
     RecordingFile, Region, Service, SinkFile, SinkKind,
 };
-use marin_plugins::filter::{FilterChain, NativeFilters, StubFilters, YuvFrame};
+use marin_plugins::filter::{FilterChain, NativeFilters, YuvFrame};
 use marin_plugins::{Event, HostData, Outgoing, Plugin, State, Surface};
 use nsh_engine::{Engine, EngineConfig, Limits};
 use serde_json::json;
 
+/// Builds `src` into a folder of its own: tests running at once never share one.
 fn built(name: &str, src: &Path) -> PathBuf {
-    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{n}"));
     marin_plugins::build::build(src, &out, false).unwrap();
     out
 }
@@ -99,7 +102,7 @@ fn settings_are_validated_saved_per_plugin_and_delivered() {
     let _ = std::fs::remove_dir_all(&data);
     let mut plugin = Plugin::open(&hello("hello-settings")).unwrap();
     plugin.set_data_dir(data.clone());
-    assert_eq!(plugin.settings(), json!({ "greeting": "こんにちは", "invert_logo": false }).as_object().unwrap().clone());
+    assert_eq!(plugin.settings(), json!({ "greeting": "こんにちは", "mono_logo": false }).as_object().unwrap().clone());
     let _engine = plugin.start_headless().unwrap();
     started(&plugin, "hello.greet");
 
@@ -235,15 +238,25 @@ fn a_plugin_reads_the_state_and_the_host_data_and_runs_actions() {
     plugin.set_host_data(std::sync::Arc::new(Data));
     plugin.set_state(State { title: "テスト番組".into(), paused: true, ..Default::default() });
     let _engine = plugin.start_headless().unwrap();
-    let out = wait_outgoing(&plugin, 5);
+    let out = wait_outgoing(&plugin, 8);
     let runs: Vec<_> = out.iter().filter_map(|o| if let Outgoing::Run { action, .. } = o { Some(serde_json::to_value(action).unwrap()) } else { None }).collect();
-    assert_eq!(runs, [json!({ "type": "command", "command": "toggle-pause" }), json!({ "type": "seekBy", "ms": -10000.0 })]);
+    assert_eq!(
+        runs,
+        [
+            json!({ "type": "command", "command": "toggle-pause" }),
+            json!({ "type": "seekBy", "ms": -10000.0 }),
+            json!({ "type": "command", "command": "other.go", "plugin": "dev.test.other" })
+        ]
+    );
+    assert!(out.iter().any(|o| matches!(o, Outgoing::Filters { .. })));
+    assert_eq!(plugin.filters()[0].name, "color");
+    assert!(out.iter().any(|o| matches!(o, Outgoing::SetSettings { values, .. } if values["greeting"] == "hi")));
     assert!(out.contains(&Outgoing::OpenUrl { plugin: "dev.test.control".into(), url: "https://example.com/".into() }));
     assert!(out.contains(&Outgoing::OpenPanel { plugin: "dev.test.control".into(), id: "side".into() }));
     let report = notices(out).pop().expect("a report");
     assert_eq!(
         report,
-        r#"{"title":"テスト番組","paused":true,"services":["TOKYO MX1"],"programs":"32391/23608","commands":["toggle-pause"],"format":"png","image":"a.png 1920x1080","bad":["no built-in command `jump`","only http and https URLs open","no panel `nope` in plugin.json"]}"#
+        r#"{"title":"テスト番組","paused":true,"services":["TOKYO MX1"],"programs":"32391/23608","commands":["toggle-pause"],"format":"png","image":"a.png 1920x1080","bad":["no built-in command `jump`","no settings page `general`","volume 2 is not 0 to 1","only http and https URLs open","no panel `nope` in plugin.json"]}"#
     );
 }
 
@@ -264,32 +277,30 @@ fn a_plugin_selects_native_filters_and_processes_a_small_region_in_js() {
     let _engine = plugin.start_headless().unwrap();
     started(&plugin, "hello.greet");
     let _ = plugin.take_outgoing();
-    plugin.set_settings(json!({ "invert_logo": true }).as_object().unwrap().clone()).unwrap();
-    let filters = loop {
-        let out = wait_outgoing(&plugin, 1);
-        if let Some(Outgoing::Filters { filters, .. }) = out.into_iter().find(|o| matches!(o, Outgoing::Filters { .. })) {
-            break filters;
-        }
-    };
+    plugin.set_settings(json!({ "mono_logo": true }).as_object().unwrap().clone()).unwrap();
+    let filters = filters_out(&plugin);
     assert_eq!(filters[0].region, Some(Region { x: 0, y: 0, width: 320, height: 120 }));
 
     let (w, h) = (640usize, 360usize);
-    let mut y = vec![10u8; w * h];
+    let mut y = vec![16u8; w * h];
     let (mut u, mut v) = (vec![128u8; w * h / 4], vec![128u8; w * h / 4]);
     let mut frame = YuvFrame { width: w as u32, height: h as u32, y: &mut y, u: &mut u, v: &mut v, y_stride: w, uv_stride: w / 2 };
     let mut chain = FilterChain::default();
-    chain.set("dev.marin.hello", &filters, &StubFilters).unwrap();
+    chain.set("dev.marin.hello", &filters, &NativeFilters).unwrap();
     chain.apply(&mut frame);
     assert!(plugin.process_region(&mut frame, Duration::from_secs(5)).unwrap());
-    // Native invert over the logo box, then the JS processor's region (16,16 64x32) back again.
-    assert_eq!((y[0], y[319], y[320], y[120 * w]), (245, 245, 10, 10));
-    assert_eq!((y[16 * w + 16], y[47 * w + 79], y[48 * w + 16]), (10, 10, 245));
+    // Native color brightens the black logo box to mid grey; the JS processor inverts its region
+    // (16,16 64x32) of that.
+    let grey = y[0];
+    assert!((120..=130).contains(&grey), "{grey}");
+    assert_eq!((y[319], y[320], y[120 * w]), (grey, 16, 16));
+    assert_eq!((y[16 * w + 16], y[47 * w + 79], y[48 * w + 16]), (255 - grey, 255 - grey, grey));
 }
 
 fn filters_out(plugin: &Plugin) -> Vec<marin_plugins::api::FilterSpec> {
     for _ in 0..300 {
-        if let Some(Outgoing::Filters { filters, .. }) = plugin.take_outgoing().into_iter().rfind(|o| matches!(o, Outgoing::Filters { .. })) {
-            return filters;
+        if plugin.take_outgoing().iter().any(|o| matches!(o, Outgoing::Filters { .. })) {
+            return plugin.filters();
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -370,7 +381,9 @@ struct Report {
     players: u32,
     #[serde(rename = "lastPosition")]
     last_position: f64,
-    recordings: Vec<f64>,
+    recordings: u64,
+    #[serde(rename = "inOrder")]
+    in_order: bool,
 }
 
 #[test]
@@ -393,8 +406,8 @@ fn a_slow_listener_gets_the_newest_state_and_discrete_events_in_order_up_to_the_
     let report: Report = serde_json::from_str(&wait_notice(&plugin)).unwrap();
     assert_eq!(report.last_position, 9999.0);
     assert!(report.players < 300, "{} player events were delivered", report.players);
-    assert!(report.recordings.windows(2).all(|w| w[0] < w[1]), "out of order: {:?}", report.recordings);
-    assert_eq!(report.recordings.len() as u64 + plugin.dropped(), 300);
+    assert!(report.in_order);
+    assert_eq!(report.recordings + plugin.dropped(), 300);
     assert!(plugin.dropped() > 0);
 }
 
@@ -417,13 +430,14 @@ fn a_view_attaches_reloads_and_detaches_with_its_view() {
     started(&plugin, "panel.ping");
     plugin.run_command("panel.ping").unwrap();
     assert_eq!(wait_notice(&plugin), "panel/side attached=true");
+    assert_eq!(plugin.commands().len(), 3, "ping, post and filter");
     drop(first);
 
     let reloaded = start(view.host.clone());
     std::thread::sleep(Duration::from_millis(300));
     plugin.run_command("panel.ping").unwrap();
     assert_eq!(wait_notice(&plugin), "panel/side attached=true");
-    assert_eq!(plugin.commands().len(), 1);
+    assert_eq!(plugin.commands().len(), 3);
 
     let host = view.host.clone();
     drop(view);
@@ -432,6 +446,47 @@ fn a_view_attaches_reloads_and_detaches_with_its_view() {
     let _closed = start(host);
     std::thread::sleep(Duration::from_millis(300));
     assert!(plugin.commands().is_empty());
+}
+
+#[test]
+fn an_engines_filters_go_when_it_ends() {
+    let plugin = Plugin::open(&fixture("views")).unwrap();
+    let _main = plugin.start_headless().unwrap();
+    started(&plugin, "main.ready");
+    let view = plugin.open_view(Surface::Panel("side".into())).unwrap();
+    let config = EngineConfig {
+        ui_sets: marin_plugins::ui_sets(),
+        host: view.host.clone(),
+        ..EngineConfig::new(plugin.bundle(&Surface::Panel("side".into())).unwrap())
+    };
+    let panel = Engine::start(config, || nsh_core::ApproxTextEngine, Discard).unwrap();
+    started(&plugin, "panel.filter");
+    plugin.run_command("main.filter").unwrap();
+    filters_out(&plugin);
+    plugin.run_command("panel.filter").unwrap();
+    let names = |f: Vec<marin_plugins::api::FilterSpec>| f.into_iter().map(|f| f.params["brightness"].as_f64()).collect::<Vec<_>>();
+    assert_eq!(names(filters_out(&plugin)), [Some(10.0), Some(20.0)], "main's, then the panel's");
+    drop(view);
+    drop(panel);
+    assert_eq!(names(filters_out(&plugin)), [Some(10.0)], "the panel's went with it");
+}
+
+#[test]
+fn a_message_reaches_the_plugins_other_engines_only() {
+    let plugin = Plugin::open(&fixture("views")).unwrap();
+    let _main = plugin.start_headless().unwrap();
+    started(&plugin, "main.ready");
+    let view = plugin.open_view(Surface::Panel("side".into())).unwrap();
+    let config = EngineConfig {
+        ui_sets: marin_plugins::ui_sets(),
+        host: view.host.clone(),
+        ..EngineConfig::new(plugin.bundle(&Surface::Panel("side".into())).unwrap())
+    };
+    let _panel = Engine::start(config, || nsh_core::ApproxTextEngine, Discard).unwrap();
+    started(&plugin, "panel.post");
+    plugin.run_command("panel.post").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(notices(plugin.take_outgoing()), [r#"main got {"from":"panel"}"#]);
 }
 
 struct Discard;

@@ -102,23 +102,23 @@ Saved values that no longer match the schema after an update fall back to defaul
 
 ## `@marin/host` API v2
 
-v2 exposes what marin's windows show and what they let the user do, through a few uniform surfaces instead of one hook per feature. Control and local IPC need no capability.
+v2 exposes what marin's windows show and what they let the user do, through a few uniform surfaces instead of one hook per feature. Control, marin's settings, and local IPC need no capability: an enabled plugin is trusted with the player, and the install dialog and the plugin's row on the settings page say so (宣言不要). `setAppSetting` reaches every field of `settings.json`, folders and server URLs included, and the change is saved.
 
 | Surface | Functions |
 | --- | --- |
 | Binding | `attach(token)` (panels, overlays, windows), `id()` |
 | State | `state(): State`, `on("state", ...)` |
 | Actions | `run(action: Action)`, `commands(): CommandInfo[]` |
-| Data | `services(): Service[]`, `programs(networkId, serviceId): Program[]`, `appSettings()`, `settings()` (the plugin's own) |
-| Events | `on(name, listener) => stop` |
+| Data | `services(): Service[]`, `programs(networkId, serviceId): Program[]`, `appSettings()` (marin's `settings.json`, snake_case), `settings()` / `setSettings(values)` (the plugin's own) |
+| Events | `on(name, listener) => stop`, `postMessage(data)` (to the plugin's other engines) |
 | UI | `registerCommand(spec, run)` (palette and keymap), `addButton({ id, label, place }, run)`, `openPanel(id)` / `closePanel(id)`, overlays, `openWindow(id)` / `closeWindow(id)`, `notify(text, level?)` |
 | Capture | `captureImage(): Promise<CaptureImage \| null>` (the capture window's selected frame, as a save renders it) |
-| Pipelines | `provideEnricher`, `provideChapters`, `provideSink`, `setFilters`, `provideRegionProcessor` |
+| Pipelines | `provideEnricher`, `provideChapters`, `provideSink`, `setFilters(filters)`, `provideRegionProcessor` |
 | System | `openUrl(url)` (http/https), `ipcConnect(name, onData, onClose)`, `ipcWrite(handle, bytes)`, `ipcClose(handle)`, plus nsh's `fetch` / WebSocket / files / clipboard per `capabilities` |
 
 ### State
 
-`State` is everything the player shows: `mode` (`idle` / `live` / `file` / `recorded`), `title`, `paused`, `busy`, `failed`, `positionMs`, `durationMs`, `broadcastTimeMs` (TOT-based Unix ms of the frame on screen), `timeshift` (`oldestMs`, `liveMs`, `atMs`, `atLive`), `chapters`, `tracks` (audio and caption streams, the picks), `service`, `program`, `enrichment` (merged from the enrichers), `recording` (`elapsedMs`, `stopAtMs`, `stopping`) and `capturing`.
+`State` is everything the player shows: `mode` (`idle` / `live` / `file` / `recorded`), `title`, `paused`, `busy`, `failed`, `positionMs`, `durationMs`, `broadcastTimeMs` (TOT-based Unix ms of the frame on screen), `timeshift` (`oldestMs`, `liveMs`, `atMs`, `atLive`), `chapters`, `tracks` (audio and caption streams, the picks), `service`, `program`, `enrichment` (merged from the enrichers), `recording` (`elapsedMs`, `stopAtMs`, `stopping`), `capturing`, `capture` (the capture window's selected frame while it is open: `index`, `count`, `offsetMs`, `broadcastTimeMs`), `source`, `volume`, `muted` and `alwaysOnTop`.
 
 `state` is emitted when anything but the time fields changes, or when a time field (`positionMs`, `broadcastTimeMs`, `timeshift`, `recording.elapsedMs`) moves by 1 s or more: about once a second while playing.
 
@@ -127,7 +127,12 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 | `type` | Fields | Does |
 | --- | --- | --- |
 | `command` | `command: BuiltinCommand` | Any keymap command (`toggle-pause`, `capture`, `open-guide`, `save-frame`, ... all 31), in the window its context belongs to. `commands()` lists them with labels and current keys. |
+| `command` | `plugin`, `command` | A plugin's command, as `commands()` lists it. |
 | `setPaused` | `paused` | Pause or resume. |
+| `setVolume` | `volume` (0–1) | Set the volume. |
+| `setMuted` | `muted` | Mute or unmute. |
+| `toggleFullscreen` | | Enter or leave full screen. |
+| `retry` | | Tune or open again after a failure. |
 | `seekTo` | `positionMs` | A position of a file or recording; while live, a `timeshift` position. |
 | `seekBy` | `ms` | Relative seek. |
 | `goLive` | | Back to the live edge. |
@@ -135,7 +140,9 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 | `openFile` | `path` | Open a local TS file. |
 | `selectTracks` | `audioPid?`, `dualMono?`, `captionPid?` (`null`: captions off), `captionLanguage?` | Pick streams. |
 | `setAppSetting` | `key`, `value` | Change one of marin's settings (`appSettings()` keys); a value that does not fit is refused. |
-| `openSettings` | `page?` | Open the settings window at a page. |
+| `openSettings` | `page?` (`appearance`, `connection`, `playback`, `capture`, `fileName`, `keyboard`, `plugins`) | Open the settings window at a page. |
+
+Settings that `setVolume`, `setMuted` and `setAppSetting` change are saved once they stop changing for 0.5 s.
 
 `run` throws on a malformed action or unknown command; a failure on the host side (no such service, bad setting) shows as an error notice.
 
@@ -151,16 +158,19 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 | `recordingStarted`, `recordingStopped` | `{ path, durationMs? }` | discrete |
 | `captureSaved` | `{ path, mime, width, height, program? }` | discrete |
 | `caption` | `{ text, broadcastTimeMs? }` (empty `text`: cleared) | discrete |
+| `appSettings` | marin's settings, as `appSettings()` | state |
+| `message` | what another engine of the plugin passed to `postMessage` | discrete |
 
 - `emit` never blocks the player thread and only enqueues to engines listening for that event.
 - Each engine has a FIFO inbox (`DEFAULT_QUEUE = 256`). Each callback runs in its own `call_async` turn with its own call budget; a timeout aborts only that turn.
-- **State events coalesce**: a newer `state` or `settings` event replaces an unread one without consuming queue capacity.
+- Every enabled plugin's engines get them, whether or not it has a `main`.
+- **State events coalesce**: a newer `state`, `settings` or `appSettings` event replaces an unread one without consuming queue capacity.
 - **Discrete events, commands, and calls** are rejected when 256 non-state messages are queued (`Plugin::dropped()`). Provider calls run off the player thread with a 5 s host timeout.
 - Enricher results across enabled plugins merge first-field-wins (`tags` concatenated) and populate `state.enrichment`, capture metadata, filename previews, and programme details.
 
 ### Buttons
 
-`Marin.addButton({ id, label, place }, run)` adds a button to the player's control bar (`place: "player"`, `run(null)`) or the capture window's bottom bar (`"capture"`). A capture button renders the selected frame as **コピーのみ** would (caption burned when the caption mode burns it), encodes it in the capture format, and calls `run` with a `CaptureImage`:
+`Marin.addButton({ id, label, place }, run)` (a label of 1–32 characters) adds a button to the player's control bar (`place: "player"`, `run(null)`) or the capture window's bottom bar (`"capture"`). A capture button renders the selected frame as **コピーのみ** would (caption burned when the caption mode burns it), encodes it in the capture format, and calls `run` with a `CaptureImage`:
 
 | Field | Meaning |
 | --- | --- |
@@ -169,7 +179,7 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 | `path` | The same bytes in `<temp>/marin-capture-actions/<unique>/<name>`, for apps that import by path (such as Eagle's `addFromPath`). Removed by a later press once 10 minutes old. |
 | `width`, `height`, `broadcastTimeMs`, `program`, `enrichment` | Image size, the frame's TOT time, and the programme playing with its merged enrichment. |
 
-Nothing is written to the capture folder. The capture window shows the button busy until `run` settles (up to 30 s), then `<label>: 完了` or the error it threw.
+Nothing is written to the capture folder. The capture window shows the button busy until `run` settles (up to 30 s), then `<label>: 完了` or the error it threw. A player button's error shows as an error notice.
 
 ### Local IPC
 
@@ -181,6 +191,7 @@ Nothing is written to the capture folder. The capture window shows the button bu
   - `delogo` (`{ lgd, logoIndex?, strength?, offsetX?, offsetY? }`) removes AviUtl `.lgd` / `.lgd2` logos in place on `yuv420p` frames before platform presentation.
   - `color` (`{ brightness?: -100..100, contrast?: 0..200, saturation?: 0..200, gamma?: 0.1..10 }`, defaults `0`, `100`, `100`, `1`) adjusts limited-range luma and chroma through lookup tables. A plane whose parameters are neutral is left untouched.
   - `scope` (`"all"` default, `"playback"`, `"capture"`) picks the frames a spec runs on: the frames shown, or captures and the capture window's preview.
+  - Each engine (`main`, a panel, an overlay, a window) keeps its own filters: `setFilters` replaces only that engine's, and they go when it ends (a window closed, a panel switched away), as its commands and buttons do. A filter that should outlive a window belongs to `main`, which the window can tell with `postMessage` or `setSettings`.
   - When a plugin changes its filters, the capture window shows the selected frame through the new ones at once (decoded at full resolution once, then filtered again per change), and decodes its session through them again 400 ms after the changes stop.
   - On the playback video thread, filters share an 8.3 ms per-frame budget (`FilterChain::apply_within`). Any filter whose previous execution exceeded the remaining budget is skipped for that frame and its estimated cost halves until retried.
   - Captures build an independent filter chain without a deadline so every capture frame is filtered deterministically.

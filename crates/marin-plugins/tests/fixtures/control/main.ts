@@ -12,6 +12,11 @@ const attempt = (f: () => void) => {
 Marin.run({ type: "command", command: "toggle-pause" });
 Marin.run({ type: "seekBy", ms: -10000 });
 attempt(() => Marin.run({ type: "command", command: "jump" as any }));
+Marin.run({ type: "command", plugin: "dev.test.other", command: "other.go" });
+attempt(() => Marin.run({ type: "openSettings", page: "general" as any }));
+attempt(() => Marin.run({ type: "setVolume", volume: 2 }));
+Marin.setFilters([{ name: "color", params: { saturation: 0 } }]);
+Marin.setSettings({ greeting: "hi" });
 Marin.openUrl("https://example.com/");
 attempt(() => Marin.openUrl("file:///etc/passwd"));
 Marin.openPanel("side");

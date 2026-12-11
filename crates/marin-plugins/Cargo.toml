@@ -7,7 +7,7 @@ publish.workspace = true
 
 [features]
 default = ["runtime", "tooling"]
-runtime = ["dep:nsh-engine"]
+runtime = ["dep:nsh-engine", "tokio/rt-multi-thread", "tokio/net", "tokio/io-util"]
 # Bundling plugins and generating their TypeScript declarations; hosts that only run plugins
 # leave it off.
 tooling = ["dep:nsh-bundler", "dep:nsh-js", "nsh-core/declarations"]
@@ -49,7 +49,7 @@ nsh-engine = { version = "=0.9.0", default-features = false, features = ["js-cor
 nsh-js = { version = "=0.9.0", default-features = false, optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-tokio = { version = "1.54.1", features = ["sync", "rt-multi-thread", "net", "io-util"] }
+tokio = { version = "1.54.1", features = ["sync"] }
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["macros", "rt"] }

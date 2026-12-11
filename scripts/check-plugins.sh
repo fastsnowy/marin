@@ -4,7 +4,7 @@
 #   1. developer mode turned on with its switch on the プラグイン page,
 #   2. plugins/hello installed from its built folder (--install-plugin) and enabled with its
 #      switch; it starts and registers its command,
-#   3. two settings changed in the schema-rendered form (あいさつ, 左上を反転する); the plugin
+#   3. two settings changed in the schema-rendered form (あいさつ, 左上を白黒で明るくする); the plugin
 #      receives each (its `settings` listener sets its filters again),
 #   4. the panel opened in the player's drawer (button in the bottom bar), with the overlay over
 #      the playing video,
@@ -70,8 +70,8 @@ settings_click 702 527; sleep 0.3
 type_text "やあ"; sleep 0.3; keys 36
 step "$log" 'plugins: setting dev.marin.hello greeting="こんにちはやあ"'
 settings_click 816 573
-step "$log" "plugins: setting dev.marin.hello invert_logo=true"
-step "$log" 'plugins: filters of dev.marin.hello: \["invert"\]'
+step "$log" "plugins: setting dev.marin.hello mono_logo=true"
+step "$log" 'plugins: filters of dev.marin.hello: \["color"\]'
 sleep 1; capture 880 "$out/settings-plugins-form.png"
 stop
 

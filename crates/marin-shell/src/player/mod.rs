@@ -48,7 +48,7 @@ impl Screen for PlayerScreen {
         *self.link.lock().unwrap() = Some(video::attach(view, self.core.clone()));
         #[cfg(feature = "js")]
         if let Some(plugins) = crate::plugins::host() {
-            plugins.subscribe(host.clone());
+            plugins.subscribe(KIND, host.clone());
         }
         let host = host.clone();
         self.core.subscribe(move || {

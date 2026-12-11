@@ -37,6 +37,9 @@ static INBOX: Mutex<Option<Scene>> = Mutex::new(None);
 static OPEN: Mutex<Option<(HostChannel, Arc<Preview>)>> = Mutex::new(None);
 /// Bumped by every scene load the window starts; a load delivers only while it is the latest.
 static LOADS: AtomicU64 = AtomicU64::new(0);
+/// The selected frame while the window is open, for plugins (`State.capture`).
+#[cfg(feature = "js")]
+static SELECTION: Mutex<Option<marin_plugins::api::CaptureSelection>> = Mutex::new(None);
 /// Plugins waiting for the selected frame (`Marin.captureImage`).
 #[cfg(feature = "js")]
 static IMAGE_WAITERS: Mutex<Vec<marin_plugins::CaptureImageReply>> = Mutex::new(Vec::new());
@@ -100,6 +103,17 @@ pub fn request_image(reply: marin_plugins::CaptureImageReply) {
     let _ = host.send("image", JsonValue::Null);
 }
 
+/// The open window's selected frame.
+#[cfg(feature = "js")]
+pub fn selection() -> Option<marin_plugins::api::CaptureSelection> {
+    SELECTION.lock().unwrap().clone()
+}
+
+#[cfg(feature = "js")]
+fn set_selection(selection: Option<marin_plugins::api::CaptureSelection>) {
+    *SELECTION.lock().unwrap() = selection;
+}
+
 /// Whether a plugin is waiting for the selected frame.
 #[cfg(feature = "js")]
 fn images_waiting() -> bool {
@@ -149,7 +163,7 @@ impl Screen for CaptureScreen {
         *OPEN.lock().unwrap() = Some((host.clone(), preview));
         #[cfg(feature = "js")]
         if let Some(plugins) = crate::plugins::host() {
-            plugins.subscribe(host.clone());
+            plugins.subscribe(KIND, host.clone());
         }
         static SUBSCRIBED: std::sync::Once = std::sync::Once::new();
         SUBSCRIBED.call_once(|| core().subscribe(|| send("core", JsonValue::Null)));
@@ -162,6 +176,7 @@ impl Screen for CaptureScreen {
         INBOX.lock().unwrap().take();
         #[cfg(feature = "js")]
         {
+            set_selection(None);
             answer_image(Ok(None));
             crate::plugins::close_panel(marin_plugins::api::Place::Capture);
         }

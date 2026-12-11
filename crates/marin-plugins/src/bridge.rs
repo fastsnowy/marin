@@ -35,8 +35,10 @@ pub enum Outgoing {
     /// The plugin's commands or buttons changed: bind their shortcuts and show their buttons
     /// again (`Plugin::commands`, `Plugin::buttons`).
     Commands { plugin: String },
-    /// Replace the plugin's native filters with these.
-    Filters { plugin: String, filters: Vec<FilterSpec> },
+    /// The plugin's native filters changed: apply them again (`Plugin::filters`).
+    Filters { plugin: String },
+    /// Merge these into the plugin's own settings, as the user's.
+    SetSettings { plugin: String, values: Map<String, serde_json::Value> },
     /// Open the plugin's window `id`, or bring it forward.
     OpenWindow { plugin: String, id: String },
     /// Close the plugin's window `id` if it is open.
@@ -151,6 +153,8 @@ pub struct Bridge {
     pub(crate) windows: Vec<String>,
     /// The ids of the panels the manifest declares.
     pub(crate) panels: Vec<String>,
+    /// Every engine of the plugin, this one included.
+    pub(crate) peers: std::sync::Weak<Mutex<Vec<Arc<Bridge>>>>,
     pub shared: Arc<Shared>,
     pub(crate) inbox: Inbox,
     /// Bumped each time a VM binds to the bridge (a view's reload), retiring the old VM's pump.
@@ -158,6 +162,7 @@ pub struct Bridge {
     pub(crate) provides: Mutex<Provides>,
     pub(crate) commands: Mutex<Vec<CommandSpec>>,
     pub(crate) buttons: Mutex<Vec<ButtonSpec>>,
+    pub(crate) filters: Mutex<Vec<FilterSpec>>,
     /// Listeners per event name: events nobody listens to are not queued.
     pub(crate) listening: Mutex<HashMap<String, usize>>,
     out: std::sync::mpsc::Sender<Outgoing>,
@@ -168,6 +173,7 @@ impl Bridge {
         plugin_id: String,
         windows: Vec<String>,
         panels: Vec<String>,
+        peers: std::sync::Weak<Mutex<Vec<Arc<Bridge>>>>,
         shared: Arc<Shared>,
         out: std::sync::mpsc::Sender<Outgoing>,
         capacity: usize,
@@ -176,12 +182,14 @@ impl Bridge {
             plugin_id,
             windows,
             panels,
+            peers,
             shared,
             inbox: Inbox::new(capacity),
             generation: AtomicU64::new(0),
             provides: Mutex::default(),
             commands: Mutex::default(),
             buttons: Mutex::default(),
+            filters: Mutex::default(),
             listening: Mutex::default(),
             out,
         })
@@ -209,6 +217,9 @@ impl Bridge {
         let had_buttons = !std::mem::take(&mut *self.buttons.lock().unwrap()).is_empty();
         if had_commands || had_buttons {
             self.send_out(|plugin| Outgoing::Commands { plugin });
+        }
+        if !std::mem::take(&mut *self.filters.lock().unwrap()).is_empty() {
+            self.send_out(|plugin| Outgoing::Filters { plugin });
         }
     }
 }

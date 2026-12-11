@@ -404,6 +404,8 @@ pub fn Capture() -> impl IntoElement {
         cap.generation.get();
         let selected = cap.selected.get();
         let _ = (caption_mode.get(), font.get());
+        #[cfg(feature = "js")]
+        super::set_selection(cap.with_scene(|s| s.selection(selected)));
         let Some(p) = preview() else { return };
         super::refilter::cancel();
         cap.with_scene(|s| p.show(&s.session.frames[selected], overlay(s, selected)));

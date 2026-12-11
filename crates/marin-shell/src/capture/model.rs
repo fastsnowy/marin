@@ -12,6 +12,9 @@ use marin_plugins::api::{CaptureImage, Enrichment, Program};
 /// How long a capture image's file is kept for the app it was handed to.
 #[cfg(feature = "js")]
 const ACTION_FILE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+/// The most capture image files kept at once: full-size images add up when pressed often.
+#[cfg(feature = "js")]
+const ACTION_FILES_KEPT: usize = 8;
 use marin_core::{Plane, VideoFrame};
 use marin_player_core::keymap::{self, COMMANDS, Command as Key};
 use marin_player_core::picker::{SECOND_TICKS, build_burn_options, burns_caption, copy_note, save_note};
@@ -71,6 +74,18 @@ impl Scene {
         let mut meta = self.meta.clone();
         meta.broadcast_time = self.session.broadcast_time(index).or(meta.broadcast_time);
         meta
+    }
+
+    /// Frame `index` as plugins see it (`State.capture`).
+    #[cfg(feature = "js")]
+    pub fn selection(&self, index: usize) -> marin_plugins::api::CaptureSelection {
+        let info = self.info(index);
+        marin_plugins::api::CaptureSelection {
+            index: info.index as u32,
+            count: info.total as u32,
+            offset_ms: info.rel as f64 / 90.0,
+            broadcast_time_ms: self.meta_at(index).broadcast_time.map(|t| t.as_millisecond() as f64),
+        }
     }
 
     /// The buffer around frame `index`, for the timeshift bar.
@@ -240,11 +255,18 @@ impl Job {
 #[cfg(feature = "js")]
 fn write_action_file(name: &str, data: &[u8]) -> Result<PathBuf, String> {
     let root = std::env::temp_dir().join("marin-capture-actions");
+    let mut kept: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
     for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
-        let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > ACTION_FILE_TTL);
-        if old {
+        let modified = entry.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+        if modified.elapsed().is_ok_and(|age| age > ACTION_FILE_TTL) {
             let _ = std::fs::remove_dir_all(entry.path());
+        } else {
+            kept.push((modified, entry.path()));
         }
+    }
+    kept.sort();
+    for (_, old) in kept.iter().rev().skip(ACTION_FILES_KEPT - 1) {
+        let _ = std::fs::remove_dir_all(old);
     }
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     let dir = root.join(format!("{nanos:x}"));

@@ -46,6 +46,9 @@ const GUIDE_EVERY: Duration = Duration::from_secs(1);
 const PUMP_EVERY: Duration = Duration::from_millis(50);
 const DEV_EVERY: Duration = Duration::from_millis(500);
 const PROGRAM_EVERY: Duration = Duration::from_millis(500);
+/// How often the state is looked at without a player event: its time fields are reported once a
+/// second, and anything else may wait this long.
+const STATE_EVERY: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
@@ -155,6 +158,10 @@ struct Observed {
     caption: Option<Arc<marin_media::Screen>>,
     /// The guide generation copied into `data`, and when.
     guide: Option<(u64, Instant)>,
+    /// marin's settings last reported (`appSettings`).
+    settings: Option<Settings>,
+    /// When the state was last looked at.
+    state_checked: Option<Instant>,
 }
 
 struct Inner {
@@ -174,7 +181,8 @@ pub struct Host {
     layout: Layout,
     inner: Mutex<Inner>,
     listing: Mutex<Arc<Listing>>,
-    listeners: Mutex<Vec<HostChannel>>,
+    /// The window of each kind that hears `plugins`.
+    listeners: Mutex<Vec<(&'static str, HostChannel)>>,
     core: CoreHandle,
     /// What plugins' queries are answered from.
     data: Arc<control::Data>,
@@ -245,9 +253,12 @@ impl Host {
         self.listing.lock().unwrap().clone()
     }
 
-    /// Sends `plugins` on `channel` whenever the listing changes.
-    pub fn subscribe(&self, channel: HostChannel) {
-        self.listeners.lock().unwrap().push(channel);
+    /// Sends `plugins` on `channel` whenever the listing changes, in place of the channel of an
+    /// earlier window of `kind`.
+    pub fn subscribe(&self, kind: &'static str, channel: HostChannel) {
+        let mut listeners = self.listeners.lock().unwrap();
+        listeners.retain(|(k, _)| *k != kind);
+        listeners.push((kind, channel));
     }
 
     pub fn plugin(&self, id: &str) -> Option<Arc<Plugin>> {
@@ -553,13 +564,26 @@ impl Host {
 
     /// Saves one field of plugin `id`'s settings and hands them to its engines.
     pub fn set_setting(&self, id: &str, key: &str, value: JsonValue) -> Result<(), Vec<String>> {
+        self.merge_settings(id, Map::from_iter([(key.to_owned(), value)]))
+    }
+
+    /// Saves `values` over plugin `id`'s settings and hands them to its engines.
+    fn merge_settings(&self, id: &str, values: Map<String, JsonValue>) -> Result<(), Vec<String>> {
         let plugin = self.plugin(id).ok_or_else(|| vec![format!("no plugin {id}")])?;
-        let mut values = plugin.settings();
-        values.insert(key.to_owned(), value.clone());
-        plugin.set_settings(values)?;
-        println!("plugins: setting {id} {key}={value}");
+        let mut all = plugin.settings();
+        all.extend(values.clone());
+        plugin.set_settings(all)?;
+        for (key, value) in &values {
+            println!("plugins: setting {id} {key}={value}");
+        }
         self.publish();
         Ok(())
+    }
+
+    /// Shows `text` from plugin `plugin` over the player.
+    pub fn notice(&self, plugin: &str, text: String, level: api::NotifyLevel) {
+        println!("plugins: notify {plugin} {level:?}: {text}");
+        self.core.command(Command::Notify { text, level: convert::level(level) });
     }
 
     /// Runs command `command` of plugin `plugin` (its shortcut was pressed).
@@ -677,14 +701,15 @@ impl Host {
         }
         let (state, caption) = {
             let mut inner = self.inner.lock().unwrap();
-            let program = inner.observed.program.clone();
-            let enrichment = inner.enrichment.as_ref().filter(|(p, _)| Some(p) == program.as_ref()).map(|(_, e)| e.clone());
-            let state = convert::state(core, program, enrichment);
-            let o = &mut inner.observed;
-            let state = convert::worth_emitting(&o.state, &state).then(|| {
-                o.state = state.clone();
-                state
+            let due = !events.is_empty() || inner.observed.state_checked.is_none_or(|t| now.duration_since(t) >= STATE_EVERY);
+            let state = due.then(|| {
+                inner.observed.state_checked = Some(now);
+                let program = inner.observed.program.clone();
+                let enrichment = inner.enrichment.as_ref().filter(|(p, _)| Some(p) == program.as_ref()).map(|(_, e)| e.clone());
+                convert::state(core, program, enrichment)
             });
+            let o = &mut inner.observed;
+            let state = state.filter(|state| convert::worth_emitting(&o.state, state)).inspect(|state| o.state = state.clone());
             let shown = core.frame_source().and_then(|tap| tap.caption());
             let caption = (!same(&o.caption, &shown)).then(|| {
                 o.caption = shown.clone();
@@ -699,6 +724,18 @@ impl Host {
         }
         if let Some(caption) = caption {
             self.emit(Event::Caption(caption));
+        }
+        let settings = {
+            let mut inner = self.inner.lock().unwrap();
+            let o = &mut inner.observed;
+            (o.settings.as_ref() != Some(core.settings())).then(|| {
+                let first = o.settings.is_none();
+                o.settings = Some(core.settings().clone());
+                (!first).then(|| convert::app_settings(core.settings()))
+            })
+        };
+        if let Some(Some(settings)) = settings {
+            self.emit(Event::AppSettings(settings));
         }
         for event in events {
             match event {
@@ -824,6 +861,7 @@ impl Host {
         let mut new_providers = (false, false);
         let mut notices = Vec::new();
         let mut runs = Vec::new();
+        let mut settings = Vec::new();
         let mode = {
             let mut inner = self.inner.lock().unwrap();
             for entry in &mut inner.entries {
@@ -847,12 +885,14 @@ impl Host {
                         Outgoing::CloseWindow { plugin, id } => window::close(plugin, id),
                         Outgoing::OpenPanel { plugin, id } => drawer::request(&entry.manifest, plugin, id, true),
                         Outgoing::ClosePanel { plugin, id } => drawer::request(&entry.manifest, plugin, id, false),
-                        Outgoing::Filters { plugin, filters } => {
+                        Outgoing::Filters { plugin } => {
+                            let filters = entry.plugin.as_ref().map(|p| p.filters()).unwrap_or_default();
                             println!("plugins: filters of {plugin}: {:?}", filters.iter().map(|f| f.name.as_str()).collect::<Vec<_>>());
                             entry.filter_errors = self.core.set_filters(&plugin, filters.clone()).err().unwrap_or_default();
                             entry.filters = filters;
                             changed = true;
                         }
+                        Outgoing::SetSettings { plugin, values } => settings.push((plugin, values)),
                     }
                 }
                 if entry.headless.is_some() {
@@ -874,17 +914,22 @@ impl Host {
             *self.regions.lock().unwrap() = regions;
             inner.observed.state.mode
         };
+        for (plugin, values) in settings {
+            let result = self.merge_settings(&plugin, values);
+            if let Err(e) = result {
+                notices.push((plugin, e.join("; "), api::NotifyLevel::Error));
+            }
+        }
         for (plugin, action) in runs {
             let what = format!("{action:?}");
-            let result = control::run(&self.core, &self.data, mode, action);
+            let result = control::run(&self.core, &self.data, mode, &plugin, action);
             println!("plugins: run {plugin} {what} {result:?}");
             if let Err(e) = result {
                 notices.push((plugin, e, api::NotifyLevel::Error));
             }
         }
         for (plugin, text, level) in notices {
-            println!("plugins: notify {plugin} {level:?}: {text}");
-            self.core.command(Command::Notify { text, level: convert::level(level) });
+            self.notice(&plugin, text, level);
         }
         if new_providers.0 {
             let program = self.inner.lock().unwrap().observed.program.clone();
@@ -921,7 +966,7 @@ impl Host {
             }
             *current = Arc::new(listing);
         }
-        for channel in self.listeners.lock().unwrap().iter() {
+        for (_, channel) in self.listeners.lock().unwrap().iter() {
             let _ = channel.send("plugins", JsonValue::Null);
         }
         crate::windows::on_main(|| {

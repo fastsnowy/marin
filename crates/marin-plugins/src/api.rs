@@ -137,13 +137,34 @@ pub struct State {
     pub recording: Option<RecordingInfo>,
     /// A capture session is being decoded.
     pub capturing: bool,
+    /// The frame selected in the capture window while it is open.
+    pub capture: Option<CaptureSelection>,
+    /// The URL or path of what plays.
+    pub source: Option<String>,
+    /// The volume, 0 to 1.
+    pub volume: f64,
+    pub muted: bool,
+    pub always_on_top: bool,
+}
+
+/// The capture window's selected frame.
+#[derive(Debug, Clone, Default, PartialEq, JsObject, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureSelection {
+    /// Its place among the session's frames, from 0.
+    pub index: u32,
+    pub count: u32,
+    /// How far it is from the frame the capture was taken at, ms (negative: before it).
+    pub offset_ms: f64,
+    /// When it went on air, Unix ms from the stream's TOT.
+    pub broadcast_time_ms: Option<f64>,
 }
 
 /// A built-in or plugin command, as `Marin.commands()` lists it.
 #[derive(Debug, Clone, Default, PartialEq, JsObject, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommandInfo {
-    /// A built-in command's id for `Marin.run({ type: "command" })`, or a plugin command's id.
+    /// The command's id for `Marin.run({ type: "command" })`, with `plugin` for a plugin's.
     pub id: String,
     pub label: String,
     /// The settings group, for a built-in command.
@@ -154,6 +175,9 @@ pub struct CommandInfo {
     #[prop(default)]
     pub shortcuts: Vec<String>,
 }
+
+/// The pages of marin's settings window, for `Marin.run({ type: "openSettings" })`.
+pub const SETTINGS_PAGES: &[&str] = &["appearance", "connection", "playback", "capture", "fileName", "keyboard", "plugins"];
 
 /// The ids of the built-in commands, as the keymap names them.
 pub const BUILTIN_COMMANDS: &[&str] = &[
@@ -194,9 +218,19 @@ pub const BUILTIN_COMMANDS: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum Action {
-    /// A built-in command, as its key would run it.
-    Command { command: String },
+    /// A built-in command, as its key would run it, or with `plugin` that plugin's command.
+    Command {
+        command: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plugin: Option<String>,
+    },
     SetPaused { paused: bool },
+    /// 0 to 1.
+    SetVolume { volume: f64 },
+    SetMuted { muted: bool },
+    ToggleFullscreen,
+    /// Tunes or opens again after a failure.
+    Retry,
     /// To a position of a file or recording, or of the timeshift buffer while live.
     SeekTo { position_ms: f64 },
     /// Forward (positive) or back.
@@ -243,6 +277,7 @@ impl JsValue for Action {
         let dual = DualMono::ts_type(types);
         types.declare("Action", |_| {
             let commands = BUILTIN_COMMANDS.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>().join(" | ");
+            let pages = SETTINGS_PAGES.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>().join(" | ");
             format!(
                 "/** A built-in command's id, as the keymap names it. */\n\
                  export type BuiltinCommand = {commands};\n\
@@ -250,7 +285,15 @@ impl JsValue for Action {
                  export type Action =\n\
                  \x20 /** A built-in command, as its key would run it. */\n\
                  \x20 | {{ type: \"command\"; command: BuiltinCommand }}\n\
+                 \x20 /** A plugin's command, as `Marin.commands()` lists it. */\n\
+                 \x20 | {{ type: \"command\"; plugin: string; command: string }}\n\
                  \x20 | {{ type: \"setPaused\"; paused: boolean }}\n\
+                 \x20 /** 0 to 1. */\n\
+                 \x20 | {{ type: \"setVolume\"; volume: number }}\n\
+                 \x20 | {{ type: \"setMuted\"; muted: boolean }}\n\
+                 \x20 | {{ type: \"toggleFullscreen\" }}\n\
+                 \x20 /** Tunes or opens again after a failure. */\n\
+                 \x20 | {{ type: \"retry\" }}\n\
                  \x20 /** To a position of a file or recording, or of the timeshift buffer while live (`Timeshift` ms). */\n\
                  \x20 | {{ type: \"seekTo\"; positionMs: number }}\n\
                  \x20 /** Forward (positive) or back, in ms. */\n\
@@ -262,8 +305,10 @@ impl JsValue for Action {
                  \x20 | {{ type: \"selectTracks\"; audioPid?: number; dualMono?: {dual}; captionPid?: number | null; captionLanguage?: number }}\n\
                  \x20 /** Changes one of marin's own settings (`Marin.appSettings()`). */\n\
                  \x20 | {{ type: \"setAppSetting\"; key: string; value: unknown }}\n\
-                 \x20 /** Opens marin's settings window, at a page (`\"general\"`, `\"playback\"`, `\"capture\"`, `\"keyboard\"`, `\"plugins\"`...). */\n\
-                 \x20 | {{ type: \"openSettings\"; page?: string }};"
+                 \x20 /** Opens marin's settings window, at a page (the first without one). */\n\
+                 \x20 | {{ type: \"openSettings\"; page?: SettingsPage }};\n\
+                 /** A page of marin's settings window. */\n\
+                 export type SettingsPage = {pages};"
             )
         })
     }
@@ -541,7 +586,7 @@ impl JsValue for FilterSpec {
             format!(
                 "/** A native filter a plugin turns on: which one, its parameters, where it applies \
                  (`null`: the whole frame) and which frames it runs on (default `\"all\"`). */\n\
-                 export type FilterSpec = DelogoFilter | ColorFilter | InvertFilter;\n\
+                 export type FilterSpec = DelogoFilter | ColorFilter;\n\
                  /** `\"playback\"`: only the frames shown; `\"capture\"`: only captures and the capture window's preview. */\n\
                  export type FilterScope = \"all\" | \"playback\" | \"capture\";\n\
                  /** Removes a semi-transparent logo described by an AviUtl `.lgd` / `.lgd2` file. */\n\
@@ -568,9 +613,7 @@ impl JsValue for FilterSpec {
                  \x20 saturation?: number;\n\
                  \x20 /** 0.1 to 10 (default 1): above 1 lifts the mid tones. */\n\
                  \x20 gamma?: number;\n\
-                 }}\n\
-                 /** Test filter: inverts the luma of its region. */\n\
-                 export interface InvertFilter {{ name: \"invert\"; params?: null; region?: {region} | null; scope?: FilterScope }}"
+                 }}"
             )
         })
     }
@@ -621,6 +664,10 @@ pub enum Event {
     RecordingStopped(RecordingFile),
     CaptureSaved(Box<CaptureSaved>),
     Caption(Caption),
+    /// marin's own settings changed (`Marin.appSettings()`).
+    AppSettings(JsonValue),
+    /// Another engine of the same plugin posted it (`Marin.postMessage`).
+    Message(JsonValue),
 }
 
 impl Event {
@@ -636,12 +683,14 @@ impl Event {
             Event::RecordingStopped(_) => "recordingStopped",
             Event::CaptureSaved(_) => "captureSaved",
             Event::Caption(_) => "caption",
+            Event::AppSettings(_) => "appSettings",
+            Event::Message(_) => "message",
         }
     }
 
     /// A state event: a newer one replaces one still queued.
     pub fn coalesces(&self) -> bool {
-        matches!(self, Event::State(_) | Event::Settings(_))
+        matches!(self, Event::State(_) | Event::Settings(_) | Event::AppSettings(_))
     }
 
     /// Its payload, as the listener gets it.
@@ -655,6 +704,7 @@ impl Event {
             Event::RecordingStarted(v) | Event::RecordingStopped(v) => serde_json::to_value(v),
             Event::CaptureSaved(v) => serde_json::to_value(v),
             Event::Caption(v) => serde_json::to_value(v),
+            Event::AppSettings(v) | Event::Message(v) => Ok(v.clone()),
         };
         value.unwrap_or_default()
     }

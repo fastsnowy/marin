@@ -380,11 +380,14 @@ fn plugin_buttons(ui: Ui) -> AnyElement {
             buttons
                 .into_iter()
                 .map(|(plugin, spec)| {
-                    crate::kit::button(&spec.label, None, false, move || {
-                        let (plugin, id) = (plugin.clone(), spec.id.clone());
+                    let shown = spec.label.clone();
+                    crate::kit::button(&shown, None, false, move || {
+                        let (plugin, id, label) = (plugin.clone(), spec.id.clone(), spec.label.clone());
                         std::thread::spawn(move || {
-                            if let Some(host) = crate::plugins::host() {
-                                let _ = host.press_button(&plugin, &id, None);
+                            if let Some(host) = crate::plugins::host()
+                                && let Err(e) = host.press_button(&plugin, &id, None)
+                            {
+                                host.notice(&plugin, format!("{label}: 失敗: {e}"), marin_plugins::api::NotifyLevel::Error);
                             }
                         });
                     })

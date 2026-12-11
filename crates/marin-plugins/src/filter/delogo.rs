@@ -123,8 +123,7 @@ impl Delogo {
 impl NativeFilter for Delogo {
     fn configure(&mut self, params: &JsonValue) -> Result<(), String> {
         let p = Params::deserialize(params).map_err(|e| e.to_string())?;
-        let data = std::fs::read(&p.lgd).map_err(|e| format!("{}: {e}", p.lgd.display()))?;
-        let logo = parse_lgd(&data, p.logo_index.max(0.0) as usize)?;
+        let logo = read_logo(&p.lgd, p.logo_index.max(0.0) as usize)?;
         *self = Delogo::new(logo, p.strength.trunc().clamp(0.0, 100.0) / 100.0, p.offset_x as i32, p.offset_y as i32);
         Ok(())
     }
@@ -136,6 +135,27 @@ impl NativeFilter for Delogo {
         }
         remove(frame, region, logo, self.strength, (logo.x + self.offset_x, logo.y + self.offset_y));
     }
+}
+
+/// Logo `index` of the `.lgd` file at `path`. The last few files read are kept, by path, size
+/// and modification time, so a plugin setting its filters often (a slider) parses each once.
+fn read_logo(path: &std::path::Path, index: usize) -> Result<Logo, String> {
+    type Key = (PathBuf, u64, Option<std::time::SystemTime>, usize);
+    static READ: std::sync::Mutex<Vec<(Key, Logo)>> = std::sync::Mutex::new(Vec::new());
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let key = (path.to_path_buf(), meta.len(), meta.modified().ok(), index);
+    if let Some((_, logo)) = READ.lock().unwrap().iter().find(|(k, _)| *k == key) {
+        return Ok(logo.clone());
+    }
+    let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let logo = parse_lgd(&data, index)?;
+    let mut read = READ.lock().unwrap();
+    read.retain(|(k, _)| k.0 != key.0 || k.3 != key.3);
+    read.push((key, logo.clone()));
+    if read.len() > 4 {
+        read.remove(0);
+    }
+    Ok(logo)
 }
 
 fn y8_to_yc48(y: u8) -> f64 {

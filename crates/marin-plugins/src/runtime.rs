@@ -12,7 +12,7 @@ use nsh_core::element::EngineContext;
 use nsh_engine::{AppError, Bundle, Engine, EngineConfig, HostChannel, Limits, MountSink};
 use serde_json::Map;
 
-use crate::api::{ButtonSpec, CaptureImage, Chapter, CommandSpec, Enrichment, Event, MediaInfo, Program, SettingValues, SinkFile, State};
+use crate::api::{ButtonSpec, CaptureImage, Chapter, CommandSpec, Enrichment, Event, FilterSpec, MediaInfo, Program, SettingValues, SinkFile, State};
 use crate::bridge::{Bridge, HostData, Outgoing, Provides, Shared, ToPlugin};
 use crate::filter::{YuvFrame, clip, crop, paste};
 use crate::host_module::{Bound, offer, withdraw};
@@ -102,7 +102,8 @@ impl Plugin {
     fn register(&self, token: Option<String>) -> (Arc<Bridge>, Registration) {
         let windows = self.manifest.windows.iter().map(|w| w.id.clone()).collect();
         let panels = self.manifest.panels.iter().map(|p| p.id.clone()).collect();
-        let bridge = Bridge::new(self.manifest.id.clone(), windows, panels, self.shared.clone(), self.out_tx.clone(), self.queue);
+        let peers = Arc::downgrade(&self.bridges);
+        let bridge = Bridge::new(self.manifest.id.clone(), windows, panels, peers, self.shared.clone(), self.out_tx.clone(), self.queue);
         self.bridges.lock().unwrap().push(bridge.clone());
         if let Some(token) = &token {
             offer(token.clone(), bridge.clone());
@@ -219,6 +220,12 @@ impl Plugin {
             .cloned()
             .ok_or_else(|| format!("{} has no command {id}", self.manifest.id))?;
         if bridge.inbox.push(ToPlugin::Command { id: id.to_owned() }) { Ok(()) } else { Err("the plugin is busy".into()) }
+    }
+
+    /// The native filters the plugin's engines turned on, each engine's in order: an engine's go
+    /// when it ends.
+    pub fn filters(&self) -> Vec<FilterSpec> {
+        self.bridges.lock().unwrap().iter().flat_map(|b| b.filters.lock().unwrap().clone()).collect()
     }
 
     /// The buttons the plugin's engines added to marin's windows.
@@ -359,6 +366,9 @@ impl Drop for Registration {
         }
         if !self.bridge.commands.lock().unwrap().is_empty() || !self.bridge.buttons.lock().unwrap().is_empty() {
             self.bridge.send_out(|plugin| Outgoing::Commands { plugin });
+        }
+        if !self.bridge.filters.lock().unwrap().is_empty() {
+            self.bridge.send_out(|plugin| Outgoing::Filters { plugin });
         }
     }
 }

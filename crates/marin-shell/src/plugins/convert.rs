@@ -44,6 +44,11 @@ pub fn state<F: Send + 'static>(core: &PlayerCore<F>, program: Option<Program>, 
             stopping: r.stopping,
         }),
         capturing: view.capturing,
+        capture: crate::capture::selection(),
+        source: core.media_source(),
+        volume: decimal(core.settings().volume),
+        muted: core.settings().muted,
+        always_on_top: core.settings().always_on_top,
     }
 }
 
@@ -118,6 +123,17 @@ fn without_time(s: &State) -> State {
         r.elapsed_ms = 0.0;
     }
     s
+}
+
+/// `value` as the decimal it is written as (`0.3`, not `0.30000001192092896`).
+fn decimal(value: f32) -> f64 {
+    value.to_string().parse().unwrap_or_default()
+}
+
+/// marin's settings as plugins read them (`Marin.appSettings()`): `settings.json`, with each `f32`
+/// as the decimal it is saved as.
+pub fn app_settings(settings: &marin_player_core::state::Settings) -> serde_json::Value {
+    serde_json::to_string(settings).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
 }
 
 /// The programme playing, as the guide or the recorder has it; `None` for a file.
@@ -268,6 +284,13 @@ pub fn level(level: api::NotifyLevel) -> NotifyLevel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugins_read_the_volume_as_it_is_saved() {
+        let settings = marin_player_core::state::Settings { volume: 0.3, ..Default::default() };
+        assert_eq!(app_settings(&settings)["volume"], serde_json::json!(0.3));
+        assert_eq!(decimal(0.3), 0.3);
+    }
 
     #[test]
     fn the_state_event_follows_changes_but_time_only_once_a_second() {

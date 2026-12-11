@@ -35,6 +35,8 @@ pub(crate) fn withdraw(token: &str) {
 
 /// The most pixels a JS region processor gets per frame.
 pub const MAX_REGION_PIXELS: u32 = 512 * 512;
+/// The longest button label, in characters.
+pub const MAX_BUTTON_LABEL_CHARS: usize = 32;
 /// The longest notification text, in characters.
 pub const MAX_NOTIFY_CHARS: usize = 512;
 
@@ -193,6 +195,8 @@ mod lit {
         RecordingStopped = "recordingStopped",
         CaptureSaved = "captureSaved",
         Caption = "caption",
+        AppSettings = "appSettings",
+        Message = "message",
     );
 }
 
@@ -230,17 +234,23 @@ impl Marin {
     /// Does what the user could do in marin's windows: a built-in command, a seek, a tune, a
     /// setting. Throws when the action is malformed; what the player then does shows in `state`.
     pub fn run(action: Action) -> Result<(), String> {
-        if let Action::Command { command } = &action
-            && !BUILTIN_COMMANDS.contains(&command.as_str())
-        {
-            return Err(format!("no built-in command `{command}`"));
+        match &action {
+            Action::Command { command, plugin: None } if !BUILTIN_COMMANDS.contains(&command.as_str()) => {
+                return Err(format!("no built-in command `{command}`"));
+            }
+            Action::OpenSettings { page: Some(page) } if !crate::api::SETTINGS_PAGES.iter().any(|p| p.eq_ignore_ascii_case(page)) => {
+                return Err(format!("no settings page `{page}`"));
+            }
+            Action::SetVolume { volume } if !(0.0..=1.0).contains(volume) => return Err(format!("volume {volume} is not 0 to 1")),
+            _ => {}
         }
         let b = bridge().ok_or("not attached to a plugin")?;
         b.send_out(|plugin| Outgoing::Run { plugin, action });
         Ok(())
     }
 
-    /// The built-in commands and every enabled plugin's, with the keys bound to them now.
+    /// The built-in commands and every enabled plugin's, with the keys bound to them now; run one
+    /// with `run({ type: "command", command, plugin })`.
     pub fn commands() -> Vec<CommandInfo> {
         data(|d| d.commands())
     }
@@ -378,6 +388,9 @@ impl Marin {
         if !valid_command_id(&spec.id) {
             return Err(format!("button id `{}` is not 1-64 of a-z 0-9 . _ -", spec.id));
         }
+        if spec.label.trim().is_empty() || spec.label.chars().count() > MAX_BUTTON_LABEL_CHARS {
+            return Err(format!("a button label is 1-{MAX_BUTTON_LABEL_CHARS} characters"));
+        }
         let Some(b) = bridge() else { return Err("not attached to a plugin".into()) };
         LOCAL.with(|l| l.borrow_mut().buttons.insert(spec.id.clone(), run));
         {
@@ -401,6 +414,8 @@ impl Marin {
     #[overload(fn(event: lit::RecordingStopped, #[args(recording)] listener: Callback<crate::api::RecordingFile>) -> Stop)]
     #[overload(fn(event: lit::CaptureSaved, #[args(capture)] listener: Callback<crate::api::CaptureSaved>) -> Stop)]
     #[overload(fn(event: lit::Caption, #[args(caption)] listener: Callback<crate::api::Caption>) -> Stop)]
+    #[overload(fn(event: lit::AppSettings, #[args(settings)] listener: Callback<JsonValue>) -> Stop)]
+    #[overload(fn(event: lit::Message, #[args(data)] listener: Callback<JsonValue>) -> Stop)]
     pub fn on(event: String, listener: Callback<JsonValue>, cx: CallCx<'_>) -> Stop {
         let bound = bridge();
         if let Some(b) = &bound {
@@ -510,11 +525,33 @@ impl Marin {
         rx.await.map_err(|_| "the capture window did not answer".to_owned())?
     }
 
-    /// Replaces the plugin's native filters with `filters`, applied in order to every frame; `[]`
-    /// turns them off.
+    /// Replaces the native filters this engine (`main`, a panel, an overlay or a window) turned on
+    /// with `filters`, applied in order; `[]` turns them off. Each engine keeps its own, and they
+    /// go when it ends, as its commands and buttons do.
     pub fn set_filters(filters: Vec<FilterSpec>) {
         if let Some(b) = bridge() {
-            b.send_out(|plugin| Outgoing::Filters { plugin, filters });
+            *b.filters.lock().unwrap() = filters;
+            b.send_out(|plugin| Outgoing::Filters { plugin });
+        }
+    }
+
+    /// Sends `data` to the plugin's other engines (`main`, panels, overlays, windows), as their
+    /// `message` event.
+    pub fn post_message(data: JsonValue) {
+        let Some(b) = bridge() else { return };
+        let Some(peers) = b.peers.upgrade() else { return };
+        for peer in peers.lock().unwrap().iter().filter(|p| !Arc::ptr_eq(p, &b)) {
+            if peer.listens("message") {
+                peer.inbox.push(ToPlugin::Event(crate::api::Event::Message(data.clone())));
+            }
+        }
+    }
+
+    /// Changes the plugin's own settings as the user would in its settings form: the keys given
+    /// replace theirs. Values the manifest's schema refuses are reported as an error notice.
+    pub fn set_settings(values: SettingValues) {
+        if let Some(b) = bridge() {
+            b.send_out(|plugin| Outgoing::SetSettings { plugin, values: values.0 });
         }
     }
 }

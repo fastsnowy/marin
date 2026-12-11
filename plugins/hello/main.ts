@@ -11,7 +11,7 @@ Marin.on("tuned", (service) => Marin.notify(`hello: ${service.name} を選局し
 Marin.on("recordingStopped", (recording) => Marin.notify(`録画を保存しました: ${recording.path}`));
 
 function applySettings(settings: SettingValues) {
-  Marin.setFilters(settings.invert_logo ? [{ name: "invert", params: null, region: LOGO }] : []);
+  Marin.setFilters(settings.mono_logo ? [{ name: "color", params: { saturation: 0, brightness: 50 }, region: LOGO }] : []);
 }
 applySettings(Marin.settings());
 Marin.on("settings", applySettings);

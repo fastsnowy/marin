@@ -31,16 +31,19 @@ impl Filters {
     /// Replaces `plugin`'s filters with `specs`. Specs naming no filter, or whose parameters their
     /// filter refuses, are left out and returned as errors.
     pub fn set(&self, plugin: &str, specs: Vec<FilterSpec>) -> Result<(), Vec<String>> {
+        let (shown, captured): (Vec<FilterSpec>, Vec<FilterSpec>) = specs.iter().cloned().partition(|s| s.scope.covers(FilterScope::Playback));
         let mut all = self.specs.lock().unwrap();
         all.retain(|(p, _)| p != plugin);
         if !specs.is_empty() {
             all.push((plugin.to_owned(), specs));
         }
-        let errors = build(&all, plugin, None).1;
-        let chain = build(&all, plugin, Some(FilterScope::Playback)).0;
-        let on = !chain.is_empty();
+        let mut playing = self.playing.lock().unwrap();
+        let mut errors = playing.set(plugin, &shown, &NativeFilters).err().unwrap_or_default();
+        // Specs that skip playback are configured here only to report their errors.
+        errors.extend(FilterChain::default().set(plugin, &captured, &NativeFilters).err().unwrap_or_default());
+        let on = !playing.is_empty();
+        drop(playing);
         let capture_on = all.iter().flat_map(|(_, s)| s).any(|s| s.scope.covers(FilterScope::Capture));
-        *self.playing.lock().unwrap() = chain;
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.on.store(on, Ordering::Release);
         self.capture_on.store(capture_on, Ordering::Release);
@@ -84,7 +87,7 @@ impl Filters {
             let mut chain = chain.lock().unwrap();
             let generation = filters.generation.load(Ordering::Acquire);
             if chain.0 != generation {
-                *chain = (generation, build(&filters.specs.lock().unwrap(), "", Some(FilterScope::Capture)).0);
+                *chain = (generation, build(&filters.specs.lock().unwrap(), FilterScope::Capture));
             }
             chain.1.apply(&mut yuv(frame));
         })
@@ -97,20 +100,14 @@ pub fn load(path: &Path) -> Result<Vec<FilterSpec>, String> {
     serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// The chain of `all` that runs on frames of `stage` (every spec when `None`), and the errors of
-/// `plugin`'s specs.
-fn build(all: &[(String, Vec<FilterSpec>)], plugin: &str, stage: Option<FilterScope>) -> (FilterChain, Vec<String>) {
+/// The chain of `all` that runs on frames of `stage`.
+fn build(all: &[(String, Vec<FilterSpec>)], stage: FilterScope) -> FilterChain {
     let mut chain = FilterChain::default();
-    let mut errors = Vec::new();
     for (p, specs) in all {
-        let specs: Vec<FilterSpec> = specs.iter().filter(|s| stage.is_none_or(|stage| s.scope.covers(stage))).cloned().collect();
-        if let Err(e) = chain.set(p, &specs, &NativeFilters)
-            && p == plugin
-        {
-            errors = e;
-        }
+        let specs: Vec<FilterSpec> = specs.iter().filter(|s| s.scope.covers(stage)).cloned().collect();
+        let _ = chain.set(p, &specs, &NativeFilters);
     }
-    (chain, errors)
+    chain
 }
 
 fn yuv(frame: &mut VideoFrame) -> YuvFrame<'_> {
