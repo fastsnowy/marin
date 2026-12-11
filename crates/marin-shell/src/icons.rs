@@ -6,9 +6,9 @@ use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
 macro_rules! icons {
-    ($($variant:ident => $file:literal),* $(,)?) => {
+    ($($(#[$meta:meta])* $variant:ident => $file:literal),* $(,)?) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub enum Icon { $($variant),* }
+        pub enum Icon { $($(#[$meta])* $variant),* }
 
         impl Icon {
             pub fn markup(self) -> &'static str {
@@ -34,6 +34,8 @@ icons! {
     Maximize => "maximize",
     Pin => "pin",
     Close => "x",
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Minimize => "minus",
     Square => "square",
     Check => "check",
     Info => "info",

@@ -56,6 +56,7 @@ impl Screen for PluginWindow {
             keeps_app: false,
             hidden_title: false,
             standard_title_bar: true,
+            own_caption: false,
         }
     }
 

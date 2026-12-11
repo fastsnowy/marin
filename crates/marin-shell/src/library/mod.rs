@@ -75,7 +75,7 @@ struct LibraryScreen {
 
 impl Screen for LibraryScreen {
     fn spec(&self) -> WindowSpec {
-        WindowSpec { kind: KIND, title: "ライブラリ".into(), size: (1120., 700.), min_size: (760., 480.), keeps_app: false, hidden_title: true, standard_title_bar: false }
+        WindowSpec { kind: KIND, title: "ライブラリ".into(), size: (1120., 700.), min_size: (760., 480.), keeps_app: false, hidden_title: true, standard_title_bar: false, own_caption: false }
     }
 
     fn load(&self, view: &AppView, host: &HostChannel) {
@@ -447,7 +447,7 @@ fn title_bar(st: State) -> View {
         let (line, warn) = model::status(loading, st.note.get().as_deref(), tab, st.errors.get().as_deref())?;
         Some(text(line).truncate().text_size(px(CAPTION)).text_color(c(if warn { WARN } else { TEXT_3 })))
     });
-    crate::windows::moves_window(view())
+    crate::windows::moves_window(view(), KIND)
         .flex_none()
         .flex_row()
         .h(px(BAR_H))

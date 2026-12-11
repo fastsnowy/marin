@@ -507,7 +507,7 @@ fn top_bar(cap: Cap) -> View {
         })
         .unwrap_or_default()
     });
-    windows::moves_window(view())
+    windows::moves_window(view(), super::KIND)
         .flex_none()
         .flex_row()
         .h(px(44.))
