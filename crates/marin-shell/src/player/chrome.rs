@@ -4,6 +4,7 @@
 use marin_player_core::keymap::Command as Key;
 use marin_player_core::playback::clock_label;
 use marin_player_core::player::Command;
+use marin_player_core::state::ToolbarItem;
 use marin_player_core::timeshift::Goal;
 use nsh_core::prelude::*;
 
@@ -307,52 +308,98 @@ fn pill(
 }
 
 fn right_controls(ui: Ui) -> View {
-    let has_tracks = ui.read(|s| !s.tracks.is_empty());
-    let mirakurun = ui.read(|s| s.has_mirakurun);
-    let live = ui.read(|s| s.live_source);
-    let recording = ui.read(|s| s.record_label.is_some());
-    let on_top = ui.read(|s| s.prefs.always_on_top);
-    let panel = ui.panel;
+    let toolbar = ui.read(|s| s.prefs.toolbar.clone());
     view()
         .flex_row()
         .items_center()
         .gap(px(4.))
-        .child(when(
-            move || has_tracks.get(),
-            move || icon_button(32., || Icon::Sliders, move || panel.get() == Panel::Tracks, move || ui.toggle(Panel::Tracks)),
-        ))
-        .child(when(
-            move || mirakurun.get(),
-            move || {
-                view()
-                    .flex_row()
-                    .gap(px(4.))
-                    .child(icon_button(32., || Icon::Channels, move || panel.get() == Panel::Channels, move || ui.toggle(Panel::Channels)))
-                    .child(icon_button(32., || Icon::Guide, || false, move || ui.run(Key::OpenGuide)))
-            },
-        ))
-        .child(icon_button(32., || Icon::Storage, || false, move || ui.run(Key::OpenLibrary)))
-        .child(icon_button(32., || Icon::FolderOpen, || false, open_file))
-        .child(icon_button(32., || Icon::Info, move || panel.get() == Panel::Info, move || ui.toggle(Panel::Info)))
-        .child(plugin_button(ui))
-        .child(plugin_buttons(ui))
-        .child(when(
-            move || live.get(),
-            move || {
-                icon_button(
-                    32.,
-                    move || if recording.get() { Icon::Square } else { Icon::Record },
-                    move || recording.get(),
-                    move || ui.run(Key::ToggleRecording),
-                )
-            },
-        ))
-        .child(icon_button(32., || Icon::Camera, || false, move || ui.run(Key::Capture)))
-        .child(icon_button(32., || Icon::Settings, || false, || crate::settings::open(core().clone(), crate::settings::model::Category::Appearance)))
-        .child(icon_button(32., || Icon::Pin, move || on_top.get(), move || ui.run(Key::ToggleAlwaysOnTop)))
-        .child(icon_button(32., || Icon::Maximize, || false, || {
-            windows::toggle_fullscreen(super::KIND);
+        .child(dynamic(move || {
+            toolbar
+                .get()
+                .into_iter()
+                .flat_map(|item| toolbar_controls(ui, item))
+                .collect::<Vec<_>>()
         }))
+}
+
+fn toolbar_controls(ui: Ui, item: ToolbarItem) -> Vec<AnyElement> {
+    let panel = ui.panel;
+    match item {
+        ToolbarItem::Tracks => {
+            let has_tracks = ui.read(|s| !s.tracks.is_empty());
+            vec![
+                when(
+                    move || has_tracks.get(),
+                    move || icon_button(32., || Icon::Sliders, move || panel.get() == Panel::Tracks, move || ui.toggle(Panel::Tracks)),
+                )
+                .into_element(),
+            ]
+        }
+        ToolbarItem::Channels => {
+            let mirakurun = ui.read(|s| s.has_mirakurun);
+            vec![
+                when(
+                    move || mirakurun.get(),
+                    move || icon_button(32., || Icon::Channels, move || panel.get() == Panel::Channels, move || ui.toggle(Panel::Channels)),
+                )
+                .into_element(),
+            ]
+        }
+        ToolbarItem::Guide => {
+            let mirakurun = ui.read(|s| s.has_mirakurun);
+            vec![
+                when(
+                    move || mirakurun.get(),
+                    move || icon_button(32., || Icon::Guide, || false, move || ui.run(Key::OpenGuide)),
+                )
+                .into_element(),
+            ]
+        }
+        ToolbarItem::Library => vec![icon_button(32., || Icon::Storage, || false, move || ui.run(Key::OpenLibrary)).into_element()],
+        ToolbarItem::OpenFile => vec![icon_button(32., || Icon::FolderOpen, || false, open_file).into_element()],
+        ToolbarItem::Info => vec![icon_button(32., || Icon::Info, move || panel.get() == Panel::Info, move || ui.toggle(Panel::Info)).into_element()],
+        ToolbarItem::Plugins => plugin_controls(ui),
+        ToolbarItem::Record => {
+            let live = ui.read(|s| s.live_source);
+            let recording = ui.read(|s| s.record_label.is_some());
+            vec![
+                when(
+                    move || live.get(),
+                    move || {
+                        icon_button(
+                            32.,
+                            move || if recording.get() { Icon::Square } else { Icon::Record },
+                            move || recording.get(),
+                            move || ui.run(Key::ToggleRecording),
+                        )
+                    },
+                )
+                .into_element(),
+            ]
+        }
+        ToolbarItem::Capture => vec![icon_button(32., || Icon::Camera, || false, move || ui.run(Key::Capture)).into_element()],
+        ToolbarItem::Settings => vec![icon_button(32., || Icon::Settings, || false, move || ui.run(Key::OpenSettings)).into_element()],
+        ToolbarItem::AlwaysOnTop => {
+            let on_top = ui.read(|s| s.prefs.always_on_top);
+            vec![icon_button(32., || Icon::Pin, move || on_top.get(), move || ui.run(Key::ToggleAlwaysOnTop)).into_element()]
+        }
+        ToolbarItem::Fullscreen => vec![
+            icon_button(32., || Icon::Maximize, || false, || {
+                windows::toggle_fullscreen(super::KIND);
+            })
+            .into_element(),
+        ],
+    }
+}
+
+#[cfg(feature = "js")]
+fn plugin_controls(ui: Ui) -> Vec<AnyElement> {
+    vec![plugin_button(ui), plugin_buttons(ui)]
+}
+
+#[cfg(not(feature = "js"))]
+fn plugin_controls(_: Ui) -> Vec<AnyElement> {
+    Vec::new()
 }
 
 /// Opens the plugin panel drawer, while an enabled plugin has a panel.
@@ -366,34 +413,31 @@ fn plugin_button(ui: Ui) -> AnyElement {
     .into_element()
 }
 
-#[cfg(not(feature = "js"))]
-fn plugin_button(_: Ui) -> Option<AnyElement> {
-    None
-}
-
 /// The enabled plugins' player buttons; a press runs the plugin's handler off the UI thread.
 #[cfg(feature = "js")]
 fn plugin_buttons(ui: Ui) -> AnyElement {
     dynamic(move || {
         let buttons = ui.plugins.with(|l| l.buttons(marin_plugins::api::Place::Player));
-        view().flex_row().gap(px(4.)).child(
-            buttons
-                .into_iter()
-                .map(|(plugin, spec)| {
-                    let shown = spec.label.clone();
-                    crate::kit::button(&shown, None, false, move || {
-                        let (plugin, id, label) = (plugin.clone(), spec.id.clone(), spec.label.clone());
-                        std::thread::spawn(move || {
-                            if let Some(host) = crate::plugins::host()
-                                && let Err(e) = host.press_button(&plugin, &id, None)
-                            {
-                                host.notice(&plugin, format!("{label}: 失敗: {e}"), marin_plugins::api::NotifyLevel::Error);
-                            }
-                        });
+        (!buttons.is_empty()).then(|| {
+            view().flex_row().gap(px(4.)).child(
+                buttons
+                    .into_iter()
+                    .map(|(plugin, spec)| {
+                        let shown = spec.label.clone();
+                        crate::kit::button(&shown, None, false, move || {
+                            let (plugin, id, label) = (plugin.clone(), spec.id.clone(), spec.label.clone());
+                            std::thread::spawn(move || {
+                                if let Some(host) = crate::plugins::host()
+                                    && let Err(e) = host.press_button(&plugin, &id, None)
+                                {
+                                    host.notice(&plugin, format!("{label}: 失敗: {e}"), marin_plugins::api::NotifyLevel::Error);
+                                }
+                            });
+                        })
                     })
-                })
-                .collect::<Vec<_>>(),
-        )
+                    .collect::<Vec<_>>(),
+            )
+        })
     })
     .into_element()
 }

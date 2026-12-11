@@ -134,7 +134,7 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 
 | `type` | Fields | Does |
 | --- | --- | --- |
-| `command` | `command: BuiltinCommand` | Any keymap command (`toggle-pause`, `capture`, `open-guide`, `save-frame`, ... all 31), in the window its context belongs to. `commands()` lists them with labels and current keys. |
+| `command` | `command: BuiltinCommand` | Any keymap command (`toggle-pause`, `capture`, `open-guide`, `save-frame`, ... all 32), in the window its context belongs to. `commands()` lists them with labels and current keys. |
 | `command` | `plugin`, `command` | A plugin's command, as `commands()` lists it. |
 | `setPaused` | `paused` | Pause or resume. |
 | `setVolume` | `volume` (0–1) | Set the volume. |

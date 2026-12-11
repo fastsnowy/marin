@@ -10,7 +10,7 @@ use marin_media::{DualMono, Pid, Selection, Tracks};
 use marin_player_core::jst::{self, now_ms};
 use marin_player_core::playback::{self, PlaybackOrigin};
 use marin_player_core::player::{GuideState, NotifyLevel, PlayerCore};
-use marin_player_core::state::Settings;
+use marin_player_core::state::{Settings, ToolbarItem};
 use marin_player_core::{record, timeshift, tracks};
 use marin_source::{Program, ServiceItemId};
 
@@ -73,6 +73,7 @@ pub struct Prefs {
     pub seek_step: i64,
     pub hide_ms: u64,
     pub keys: Vec<(String, marin_player_core::keymap::Command)>,
+    pub toolbar: Vec<ToolbarItem>,
 }
 
 impl Prefs {
@@ -86,6 +87,7 @@ impl Prefs {
             seek_step: i64::from(s.clamped_seek_step_secs()),
             hide_ms: u64::from(s.clamped_controls_hide_ms()),
             keys: crate::keys::player_bindings(s),
+            toolbar: s.visible_toolbar_items(),
         }
     }
 
@@ -551,5 +553,18 @@ mod tests {
         assert_eq!(seek.at, 0.125);
         assert_eq!(seek.commercials, vec![(0.25, 0.5)]);
         assert_eq!(seek.ticks, vec![0.25]);
+    }
+
+    #[test]
+    fn prefs_reflect_visible_reordered_toolbar_items() {
+        let mut s = Settings::default();
+        assert_eq!(Prefs::of(&s).toolbar, ToolbarItem::ALL);
+        s.move_toolbar_item(ToolbarItem::Capture, -1);
+        s.set_toolbar_item_visible(ToolbarItem::OpenFile, false);
+        let toolbar = Prefs::of(&s).toolbar;
+        assert!(!toolbar.contains(&ToolbarItem::OpenFile));
+        let rec = toolbar.iter().position(|&i| i == ToolbarItem::Record).unwrap();
+        let cap = toolbar.iter().position(|&i| i == ToolbarItem::Capture).unwrap();
+        assert_eq!(cap + 1, rec);
     }
 }

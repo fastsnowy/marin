@@ -14,6 +14,7 @@ pub enum Command {
     OpenGuide,
     OpenLibrary,
     OpenFile,
+    OpenSettings,
     ToggleProgramInfo,
     PrevChapter,
     NextChapter,

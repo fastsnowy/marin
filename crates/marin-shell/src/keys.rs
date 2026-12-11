@@ -55,6 +55,8 @@ mod tests {
         assert_eq!(translate("up").as_deref(), Some("up"));
         let secondary = if cfg!(target_os = "macos") { "cmd+o" } else { "ctrl+o" };
         assert_eq!(translate("secondary-o").as_deref(), Some(secondary));
+        let settings_key = if cfg!(target_os = "macos") { "cmd+," } else { "ctrl+," };
+        assert_eq!(translate("secondary-,").as_deref(), Some(settings_key));
         assert_eq!(translate("[").as_deref(), Some("["));
         assert_eq!(translate("shift-escape").as_deref(), Some("shift+escape"));
         let quit = if cfg!(target_os = "macos") { "cmd-q" } else { "alt-f4" };
@@ -67,6 +69,8 @@ mod tests {
         let bindings = player_bindings(&settings);
         assert!(bindings.contains(&("space".into(), Command::TogglePause)));
         assert!(bindings.contains(&("down".into(), Command::NextChannel)));
+        let settings_key = if cfg!(target_os = "macos") { "cmd+," } else { "ctrl+," };
+        assert!(bindings.contains(&(settings_key.into(), Command::OpenSettings)));
         assert!(!bindings.iter().any(|(_, c)| *c == Command::GuideUp));
         keymap::set_keys(&mut settings, Command::TogglePause, vec!["k".into()]);
         let bindings = player_bindings(&settings);

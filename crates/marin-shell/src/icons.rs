@@ -1,6 +1,7 @@
 //! Lucide icons (ISC, assets/icons/LICENSE) compiled into the binary, drawn in the element's text
 //! colour (`currentColor`).
 
+use marin_player_core::state::ToolbarItem;
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
@@ -47,6 +48,7 @@ icons! {
     Image => "image",
     RadioTower => "radio-tower",
     FilePlus => "file-plus",
+    ChevronUp => "chevron-up",
     ChevronDown => "chevron-down",
     Search => "search",
     Copy => "copy",
@@ -57,4 +59,21 @@ icons! {
 
 pub fn icon(icon: Icon, size: f32, color: u32) -> impl IntoElement {
     svg(ImageSrc::svg_markup(icon.markup())).w(px(size)).h(px(size)).flex_none().text_color(crate::theme::c(color))
+}
+
+pub fn toolbar_icon(item: ToolbarItem) -> Icon {
+    match item {
+        ToolbarItem::Tracks => Icon::Sliders,
+        ToolbarItem::Channels => Icon::Channels,
+        ToolbarItem::Guide => Icon::Guide,
+        ToolbarItem::Library => Icon::Storage,
+        ToolbarItem::OpenFile => Icon::FolderOpen,
+        ToolbarItem::Info => Icon::Info,
+        ToolbarItem::Plugins => Icon::Plugin,
+        ToolbarItem::Record => Icon::Record,
+        ToolbarItem::Capture => Icon::Camera,
+        ToolbarItem::Settings => Icon::Settings,
+        ToolbarItem::AlwaysOnTop => Icon::Pin,
+        ToolbarItem::Fullscreen => Icon::Maximize,
+    }
 }
