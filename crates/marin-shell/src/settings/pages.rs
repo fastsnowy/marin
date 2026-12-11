@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use marin_capture::{DEFAULT_TEMPLATE, Meta, NameTemplate, Timestamp};
 use marin_core::Pts90k;
 use marin_player_core::prefs;
-use marin_player_core::state::{Format, MAX_JPEG_QUALITY, MIN_JPEG_QUALITY, Settings, SinkCaptionMode};
+use marin_player_core::state::{self, Format, MAX_JPEG_QUALITY, MIN_JPEG_QUALITY, Settings, SinkCaptionMode, ToolbarItem};
 use marin_source::{BaseUrl, RecorderClient, RecorderKind};
 use nsh_core::element::scroll;
 use nsh_core::prelude::*;
@@ -15,8 +15,8 @@ use nsh_core::prelude::*;
 use super::model::{self, FontTarget};
 use super::rows::{self, Probe, block, group_heading, item, note, probe_note, segmented};
 use super::{CAPTURE_DIR, State, Test, edit, fonts, probe};
-use crate::icons::{Icon, icon};
-use crate::kit::{Action, button, switch, text_input};
+use crate::icons::{Icon, icon, toolbar_icon};
+use crate::kit::{Action, button, icon_button, switch, text_input};
 use crate::theme::{ACCENT, ACCENT_SOFT, BODY, BORDER, CAPTION, FILL, FILL_ACTIVE, FILL_HOVER, R_MD, SMALL, TEXT, TEXT_2, TEXT_3, WARN, c};
 
 const CAPTION_PREVIEW_TEXT: &str = "「字幕フォントのプレビュー ABC 123」";
@@ -87,7 +87,115 @@ pub fn appearance(s: State) -> AnyElement {
         .child(item("字幕フォント", Some("ARIB 字幕の表示に使うフォント"), font_button(s, FontTarget::Caption, caption_label, effective_caption)))
         .child(font_picker(s, FontTarget::Caption, caption_font))
         .child(block("字幕プレビュー", Some(note(move || preview_note.get()).into_element()), caption_preview(effective_caption)))
+        .child(toolbar_editor(s))
         .into_element()
+}
+
+fn toolbar_editor(s: State) -> View {
+    let entries = s.read(|st| {
+        st.effective_toolbar_order()
+            .into_iter()
+            .map(|item| (item, st.is_toolbar_item_visible(item)))
+            .collect::<Vec<_>>()
+    });
+    let customized = s.read(Settings::is_toolbar_customized);
+    let shortcut = if cfg!(target_os = "macos") { "⌘," } else { "Ctrl+," };
+    view()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .pt(px(22.))
+                .pb(px(6.))
+                .child(text("下部ツールバー").text_size(px(CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT_3)))
+                .child(when(
+                    move || customized.get(),
+                    || button("デフォルトに戻す", Some(Icon::Back), false, || edit(Settings::reset_toolbar)).h(px(28.)).px(px(10.)),
+                )),
+        )
+        .child(note(format!(
+            "視聴ウインドウ右下のアイコンの並び順（上が左・下が右）と表示を切り替えます。設定アイコンを非表示にしても {shortcut} で開けます。"
+        )))
+        .child(
+            view()
+                .mt(px(10.))
+                .rounded(px(R_MD))
+                .bg(c(FILL))
+                .border_1()
+                .border_color(c(BORDER))
+                .overflow_hidden()
+                .child(dynamic(move || {
+                    let list = entries.get();
+                    let len = list.len();
+                    list.into_iter()
+                        .enumerate()
+                        .map(|(idx, (item, visible))| toolbar_row(item, visible, idx == 0, idx + 1 == len))
+                        .collect::<Vec<_>>()
+                })),
+        )
+}
+
+fn toolbar_row(item: ToolbarItem, visible: bool, is_first: bool, is_last: bool) -> View {
+    let fg = if visible { TEXT } else { TEXT_3 };
+    let up = icon_button(26., || Icon::ChevronUp, || false, move || {
+        if !is_first {
+            edit(move |st| st.move_toolbar_item(item, -1));
+        }
+    })
+    .opacity(if is_first { 0.25 } else { 1.0 });
+    let down = icon_button(26., || Icon::ChevronDown, || false, move || {
+        if !is_last {
+            edit(move |st| st.move_toolbar_item(item, 1));
+        }
+    })
+    .opacity(if is_last { 0.25 } else { 1.0 });
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .px(px(12.))
+        .py(px(8.))
+        .map(|v| if is_last { v } else { v.border_b_1().border_color(c(BORDER)) })
+        .child(
+            view()
+                .flex_1()
+                .min_w_0()
+                .flex_row()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    view()
+                        .flex_none()
+                        .w(px(28.))
+                        .h(px(28.))
+                        .rounded_full()
+                        .bg(c(0xFFFFFF10))
+                        .items_center()
+                        .justify_center()
+                        .child(icon(toolbar_icon(item), 15., fg)),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(1.))
+                        .child(text(item.label()).text_size(px(BODY)).font_weight(FontWeight::MEDIUM).text_color(c(fg)))
+                        .child(text(item.description()).truncate().text_size(px(CAPTION)).text_color(c(TEXT_3))),
+                ),
+        )
+        .child(
+            view()
+                .flex_none()
+                .flex_row()
+                .items_center()
+                .gap(px(4.))
+                .child(up)
+                .child(down)
+                .child(view().w(px(4.)))
+                .child(switch(visible, move || edit(move |st| st.set_toolbar_item_visible(item, !visible)))),
+        )
 }
 
 /// The button that shows the chosen font, in that font, and opens the picker under its row.
@@ -379,6 +487,20 @@ pub fn playback(s: State) -> AnyElement {
             seg(s, model::CONTROLS_HIDE_PRESETS, |st| st.clamped_controls_hide_ms(), |st, v| st.controls_hide_ms = v),
         ))
         .child(item("常に最前面に表示", None, toggle(s, |st| st.always_on_top, |st| st.always_on_top = !st.always_on_top)))
+        .child(group_heading("診断ログ"))
+        .child(block(
+            "ログ保存先",
+            Some(
+                note(format!(
+                    "実行ログ (marin.log) とエラー・クラッシュログ (crash.log) の出力先: {}",
+                    state::logs_dir().display()
+                ))
+                .into_element(),
+            ),
+            view()
+                .flex_row()
+                .child(button("ログフォルダを開く", Some(Icon::FolderOpen), false, crate::log::open_logs_dir)),
+        ))
         .into_element()
 }
 

@@ -4,7 +4,7 @@
 //! `MARIN_STATE_DIR` overrides the folder, so check scripts start from a known channel and
 //! default settings, and find plugins in `$MARIN_STATE_DIR/plugins`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{OnceLock, mpsc};
 
@@ -28,6 +28,11 @@ pub fn dir() -> Option<PathBuf> {
     } else {
         std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).or_else(|| home().map(|h| h.join(".local/state"))).map(|d| d.join("marin"))
     }
+}
+
+/// Where session (`marin.log`) and crash (`crash.log`) logs are written.
+pub fn logs_dir() -> PathBuf {
+    dir().unwrap_or_else(|| std::env::temp_dir().join("marin")).join("logs")
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +119,85 @@ impl From<CaptureSize> for marin_capture::OutputSize {
     }
 }
 
+/// Customizable action buttons on the right side of the player window's bottom bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolbarItem {
+    Tracks,
+    Channels,
+    Guide,
+    Library,
+    OpenFile,
+    Info,
+    Plugins,
+    Record,
+    Capture,
+    Settings,
+    AlwaysOnTop,
+    Fullscreen,
+}
+
+impl ToolbarItem {
+    pub const ALL: [ToolbarItem; 12] = [
+        ToolbarItem::Tracks,
+        ToolbarItem::Channels,
+        ToolbarItem::Guide,
+        ToolbarItem::Library,
+        ToolbarItem::OpenFile,
+        ToolbarItem::Info,
+        ToolbarItem::Plugins,
+        ToolbarItem::Record,
+        ToolbarItem::Capture,
+        ToolbarItem::Settings,
+        ToolbarItem::AlwaysOnTop,
+        ToolbarItem::Fullscreen,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ToolbarItem::Tracks => "トラック切替",
+            ToolbarItem::Channels => "チャンネル",
+            ToolbarItem::Guide => "番組表",
+            ToolbarItem::Library => "ライブラリ",
+            ToolbarItem::OpenFile => "ファイルを開く",
+            ToolbarItem::Info => "番組情報",
+            ToolbarItem::Plugins => "プラグイン",
+            ToolbarItem::Record => "録画",
+            ToolbarItem::Capture => "キャプチャ",
+            ToolbarItem::Settings => "設定",
+            ToolbarItem::AlwaysOnTop => "最前面に固定",
+            ToolbarItem::Fullscreen => "フルスクリーン",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            ToolbarItem::Tracks => "映像・音声・字幕の切替メニュー（切替可能な番組で表示）",
+            ToolbarItem::Channels => "チャンネル一覧ドロワー（Mirakurun 接続時に表示）",
+            ToolbarItem::Guide => "番組表ウインドウを開く（Mirakurun 接続時に表示）",
+            ToolbarItem::Library => "録画ライブラリウインドウを開く",
+            ToolbarItem::OpenFile => "ローカルの TS ファイルを開く",
+            ToolbarItem::Info => "番組情報・チャプター一覧ドロワー",
+            ToolbarItem::Plugins => "有効なプラグインのパネルとボタン",
+            ToolbarItem::Record => "視聴中ストリームの録画開始・停止（ライブ視聴時に表示）",
+            ToolbarItem::Capture => "現在のフレームをキャプチャ",
+            ToolbarItem::Settings => "設定ウインドウを開く（ショートカットでも開けます）",
+            ToolbarItem::AlwaysOnTop => "プレーヤーを常に最前面に表示",
+            ToolbarItem::Fullscreen => "フルスクリーン表示を切り替え",
+        }
+    }
+}
+
+fn deserialize_toolbar_vec<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<ToolbarItem>, D::Error> {
+    let raw = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(raw.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
+}
+
+fn deserialize_toolbar_set<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BTreeSet<ToolbarItem>, D::Error> {
+    let raw = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(raw.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
+}
+
 pub const DEFAULT_TIMESHIFT_BUFFER_MB: u32 = 1024;
 pub const MIN_TIMESHIFT_BUFFER_MB: u32 = 256;
 pub const MAX_TIMESHIFT_BUFFER_MB: u32 = 8192;
@@ -196,6 +280,12 @@ pub struct Settings {
     /// Shortcuts the user gave TSX plugin commands, keyed `plugin-id/command-id`; absent commands
     /// use the shortcuts the plugin registered, an empty list unbinds.
     pub plugin_command_keys: BTreeMap<String, Vec<String>>,
+    /// Ordered list of player bottom-bar action icons; empty uses [`ToolbarItem::ALL`].
+    #[serde(default, deserialize_with = "deserialize_toolbar_vec")]
+    pub toolbar_order: Vec<ToolbarItem>,
+    /// Player bottom-bar action icons hidden by the user.
+    #[serde(default, deserialize_with = "deserialize_toolbar_set")]
+    pub toolbar_hidden: BTreeSet<ToolbarItem>,
 }
 
 impl Settings {
@@ -295,6 +385,64 @@ impl Settings {
     pub fn effective_sink_caption_mode(&self) -> CaptureCaptionMode {
         self.sink_caption_mode.resolve(self.capture_caption_mode)
     }
+
+    pub fn effective_toolbar_order(&self) -> Vec<ToolbarItem> {
+        let mut out = Vec::with_capacity(ToolbarItem::ALL.len());
+        for &item in &self.toolbar_order {
+            if !out.contains(&item) {
+                out.push(item);
+            }
+        }
+        for item in ToolbarItem::ALL {
+            if !out.contains(&item) {
+                out.push(item);
+            }
+        }
+        out
+    }
+
+    pub fn visible_toolbar_items(&self) -> Vec<ToolbarItem> {
+        self.effective_toolbar_order()
+            .into_iter()
+            .filter(|item| !self.toolbar_hidden.contains(item))
+            .collect()
+    }
+
+    pub fn is_toolbar_item_visible(&self, item: ToolbarItem) -> bool {
+        !self.toolbar_hidden.contains(&item)
+    }
+
+    pub fn set_toolbar_item_visible(&mut self, item: ToolbarItem, visible: bool) {
+        if visible {
+            self.toolbar_hidden.remove(&item);
+        } else {
+            self.toolbar_hidden.insert(item);
+        }
+    }
+
+    pub fn move_toolbar_item(&mut self, item: ToolbarItem, delta: isize) {
+        let mut order = self.effective_toolbar_order();
+        let Some(pos) = order.iter().position(|&i| i == item) else { return };
+        let next = pos as isize + delta;
+        if !(0..order.len() as isize).contains(&next) {
+            return;
+        }
+        order.swap(pos, next as usize);
+        if order == ToolbarItem::ALL {
+            self.toolbar_order.clear();
+        } else {
+            self.toolbar_order = order;
+        }
+    }
+
+    pub fn is_toolbar_customized(&self) -> bool {
+        !self.toolbar_hidden.is_empty() || self.effective_toolbar_order() != ToolbarItem::ALL
+    }
+
+    pub fn reset_toolbar(&mut self) {
+        self.toolbar_order.clear();
+        self.toolbar_hidden.clear();
+    }
 }
 
 impl Default for Settings {
@@ -330,6 +478,8 @@ impl Default for Settings {
             capture_window_ms: DEFAULT_CAPTURE_WINDOW_MS,
             keys: BTreeMap::new(),
             plugin_command_keys: BTreeMap::new(),
+            toolbar_order: Vec::new(),
+            toolbar_hidden: BTreeSet::new(),
         }
     }
 }
@@ -519,5 +669,59 @@ mod tests {
 
         let bad_tpl = Settings { file_name_template: "{bad".into(), ..Settings::default() };
         assert_eq!(bad_tpl.parsed_template(), marin_capture::NameTemplate::default());
+    }
+
+    #[test]
+    fn toolbar_order_and_visibility_customize_roundtrip_and_tolerate_unknown_items() {
+        let mut s = Settings::default();
+        assert_eq!(s.effective_toolbar_order(), ToolbarItem::ALL);
+        assert_eq!(s.visible_toolbar_items(), ToolbarItem::ALL);
+        assert!(!s.is_toolbar_customized());
+
+        // Moving past the ends is a no-op.
+        s.move_toolbar_item(ToolbarItem::Tracks, -1);
+        s.move_toolbar_item(ToolbarItem::Fullscreen, 1);
+        assert!(!s.is_toolbar_customized());
+
+        // Move Capture one slot earlier (ahead of Record), then back to default.
+        s.move_toolbar_item(ToolbarItem::Capture, -1);
+        assert!(s.is_toolbar_customized());
+        let order = s.effective_toolbar_order();
+        let rec_idx = order.iter().position(|&i| i == ToolbarItem::Record).unwrap();
+        let cap_idx = order.iter().position(|&i| i == ToolbarItem::Capture).unwrap();
+        assert_eq!(cap_idx + 1, rec_idx);
+
+        s.move_toolbar_item(ToolbarItem::Capture, 1);
+        assert!(!s.is_toolbar_customized());
+        assert!(s.toolbar_order.is_empty());
+
+        // Hide OpenFile and Pin: effective order keeps their positions while visible omits them.
+        s.set_toolbar_item_visible(ToolbarItem::OpenFile, false);
+        s.set_toolbar_item_visible(ToolbarItem::AlwaysOnTop, false);
+        assert!(s.is_toolbar_customized());
+        assert!(!s.is_toolbar_item_visible(ToolbarItem::OpenFile));
+        assert!(s.is_toolbar_item_visible(ToolbarItem::Settings));
+        assert_eq!(s.effective_toolbar_order().len(), ToolbarItem::ALL.len());
+        assert_eq!(s.visible_toolbar_items().len(), ToolbarItem::ALL.len() - 2);
+        assert!(!s.visible_toolbar_items().contains(&ToolbarItem::OpenFile));
+
+        // Partial saved order + unknown future slugs append remaining known items without failing.
+        let loaded: Settings = serde_json::from_str(
+            r#"{
+                "toolbar_order": ["fullscreen", "unknown-future-icon", "capture", "fullscreen"],
+                "toolbar_hidden": ["open-file", "removed-icon"]
+            }"#,
+        )
+        .unwrap();
+        let eff = loaded.effective_toolbar_order();
+        assert_eq!(eff[0], ToolbarItem::Fullscreen);
+        assert_eq!(eff[1], ToolbarItem::Capture);
+        assert_eq!(eff[2], ToolbarItem::Tracks);
+        assert_eq!(eff.len(), ToolbarItem::ALL.len());
+        assert!(!loaded.is_toolbar_item_visible(ToolbarItem::OpenFile));
+
+        s.reset_toolbar();
+        assert!(!s.is_toolbar_customized());
+        assert_eq!(s.visible_toolbar_items(), ToolbarItem::ALL);
     }
 }

@@ -190,6 +190,7 @@ pub const BUILTIN_COMMANDS: &[&str] = &[
     "open-guide",
     "open-library",
     "open-file",
+    "open-settings",
     "toggle-program-info",
     "prev-chapter",
     "next-chapter",

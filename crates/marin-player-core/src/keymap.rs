@@ -276,6 +276,7 @@ pub const COMMANDS: &[Spec] = &[
     Spec { command: Command::OpenGuide, context: "Player && !Search", group: "再生", label: "番組表を開く", defaults: &["g"] },
     Spec { command: Command::OpenLibrary, context: "Player && !Search", group: "再生", label: "ライブラリを開く", defaults: &["l"] },
     Spec { command: Command::OpenFile, context: "Player && !Search", group: "再生", label: "TS ファイルを開く", defaults: &["secondary-o"] },
+    Spec { command: Command::OpenSettings, context: "Player && !Search", group: "再生", label: "設定を開く", defaults: &["secondary-,"] },
     Spec { command: Command::ToggleProgramInfo, context: "Player && !Search", group: "再生", label: "番組情報を表示", defaults: &["i"] },
     Spec { command: Command::PrevChapter, context: "Player && !Search", group: "再生", label: "前のチャプター", defaults: &["["] },
     Spec { command: Command::NextChapter, context: "Player && !Search", group: "再生", label: "次のチャプター", defaults: &["]"] },
@@ -462,11 +463,12 @@ mod tests {
         for os in [Os::Mac, Os::Windows, Os::Linux] {
             assert!(conflicts(&settings, os).is_empty(), "{os:?}");
             let player: Vec<_> = valid_entries(&settings, os).into_iter().filter(|(_, ctx, _)| *ctx == "Player && !Search").collect();
-            for command in [Command::OpenFile, Command::OpenLibrary, Command::ToggleProgramInfo, Command::PrevChapter, Command::NextChapter] {
+            for command in [Command::OpenFile, Command::OpenSettings, Command::OpenLibrary, Command::ToggleProgramInfo, Command::PrevChapter, Command::NextChapter] {
                 assert!(player.iter().any(|(c, _, _)| *c == command), "{command:?} has a valid Player binding on {os:?}");
             }
         }
         assert_eq!(effective_keys(&settings, Command::OpenFile), vec!["secondary-o"]);
+        assert_eq!(effective_keys(&settings, Command::OpenSettings), vec!["secondary-,"]);
         assert_eq!(normalize_key("secondary-o", Os::Mac), normalize_key("cmd-o", Os::Mac));
         assert_eq!(normalize_key("secondary-o", Os::Windows), normalize_key("ctrl-o", Os::Windows));
         assert_eq!(effective_keys(&settings, Command::OpenLibrary), vec!["l"]);

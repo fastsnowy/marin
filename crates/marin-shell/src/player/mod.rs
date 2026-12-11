@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use marin_player_core::keymap::Command as Key;
 use marin_player_core::model::{Chrome, HoverZones};
 use marin_player_core::player::Command;
+use marin_player_core::state::ToolbarItem;
 use nsh_core::prelude::*;
 use nsh_engine::{HostChannel, Root};
 
@@ -138,6 +139,7 @@ impl Ui {
             Key::ToggleRecording => core.command(Command::ToggleRecording { series_hint: None }),
             Key::ToggleAlwaysOnTop => core.edit(true, |s| s.always_on_top = !s.always_on_top),
             Key::OpenFile => open_file(),
+            Key::OpenSettings => crate::settings::open(core.clone(), crate::settings::model::Category::Appearance),
             Key::ToggleProgramInfo => self.toggle(Panel::Info),
             Key::PrevChapter => core.command(Command::JumpChapter { forward: false }),
             Key::NextChapter => core.command(Command::JumpChapter { forward: true }),
@@ -191,6 +193,20 @@ pub fn Player() -> impl IntoElement {
         let on_top = on_top.get();
         println!("window: always_on_top={on_top}");
         windows::set_on_top(KIND, on_top);
+    });
+    let toolbar = ui.read(|s| s.prefs.toolbar.clone());
+    effect(move || {
+        let shown = toolbar.get();
+        let stale = match ui.panel.get_untracked() {
+            Panel::Tracks => !shown.contains(&ToolbarItem::Tracks),
+            Panel::Channels => !shown.contains(&ToolbarItem::Channels),
+            Panel::Info => !shown.contains(&ToolbarItem::Info),
+            Panel::Plugins => !shown.contains(&ToolbarItem::Plugins),
+            Panel::None => false,
+        };
+        if stale {
+            ui.panel.set(Panel::None);
+        }
     });
     let keys = ui.read(|s| s.prefs.keys.clone());
 
