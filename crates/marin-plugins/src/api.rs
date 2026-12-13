@@ -954,3 +954,23 @@ impl nsh_core::element::CallbackRet for Settles {
         Ok(Settles)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{Action, RecordingSource};
+
+    #[test]
+    fn play_recording_takes_new_window_and_leaves_it_out_when_false() {
+        let new = json!({ "type": "playRecording", "source": "konomitv", "id": "3", "newWindow": true });
+        let action: Action = serde_json::from_value(new.clone()).unwrap();
+        assert_eq!(action, Action::PlayRecording { source: RecordingSource::Konomitv, id: "3".into(), new_window: true });
+        assert_eq!(serde_json::to_value(&action).unwrap(), new);
+
+        let here = json!({ "type": "playRecording", "source": "epgstation", "id": "12" });
+        let action: Action = serde_json::from_value(here.clone()).unwrap();
+        assert_eq!(action, Action::PlayRecording { source: RecordingSource::Epgstation, id: "12".into(), new_window: false });
+        assert_eq!(serde_json::to_value(&action).unwrap(), here);
+    }
+}

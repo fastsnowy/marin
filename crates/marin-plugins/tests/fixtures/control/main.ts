@@ -14,7 +14,6 @@ Marin.run({ type: "seekBy", ms: -10000 });
 attempt(() => Marin.run({ type: "command", command: "jump" as any }));
 Marin.run({ type: "command", plugin: "dev.test.other", command: "other.go" });
 Marin.run({ type: "playRecording", source: "epgstation", id: "12" });
-Marin.run({ type: "playRecording", source: "konomitv", id: "3", newWindow: true });
 Marin.run({ type: "captureNow" });
 Marin.run({ type: "selectCaptureFrame", index: 3 });
 Marin.run({ type: "seekCapture", positionMs: 1234 });
