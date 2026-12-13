@@ -237,7 +237,8 @@ fn recording_row(st: State, entry: RecordingEntry) -> View {
         .child(badge(entry.source.label(), TEXT_2, FILL))
         .child(chapter_badge(&entry))
         .child(play_button)
-        .child(reveal)
+        // Every row keeps the folder button's slot, so the play buttons line up.
+        .child(view().flex_none().w(px(30.)).child(reveal))
 }
 
 /// The listed recordings, newest first. Only the rows on screen are made, so only their
