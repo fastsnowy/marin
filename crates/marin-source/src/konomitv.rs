@@ -74,6 +74,16 @@ pub(crate) async fn recorded(
     Ok(programs)
 }
 
+pub(crate) async fn recorded_program(
+    client: &RecorderClient,
+    id: &str,
+) -> Result<RecordedProgram, RecorderError> {
+    let url = client.endpoint(&["api", "videos", id]);
+    let body = client.get_json(url.clone()).await?;
+    parse_recorded(client, &body)
+        .ok_or_else(|| RecorderError::Decode(format!("{url}: not a recorded program")))
+}
+
 pub(crate) async fn reserves(client: &RecorderClient) -> Result<Vec<Reservation>, RecorderError> {
     let (url, body) =
         reservation_request(client, None, |url| client.http_client().get(url)).await?;

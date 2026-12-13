@@ -190,6 +190,16 @@ fn epgstation_handler(request: &Request) -> Response {
         ("POST", "/api/reserves") => json_response(201, json!({ "reserveId": 9 })),
         ("GET", "/api/reserves/9") => json_response(200, reserve("id", json!(9), Value::Null)),
         ("DELETE", "/api/reserves/1") => empty(200),
+        ("GET", "/api/recorded/101") => json_response(
+            200,
+            json!({
+                "id": 101,
+                "name": "アニメ テスト作品 第12話[終]",
+                "startAt": 1_796_000_000_000i64,
+                "endAt": 1_796_001_440_000i64,
+                "videoFiles": [{ "id": 12, "name": "TS", "type": "ts", "size": 300 }],
+            }),
+        ),
         ("GET", "/api/recorded") => json_response(
             200,
             json!({
@@ -423,9 +433,39 @@ fn konomitv_handler(
                     json!({ "total": KONOMI_TOTAL, "recorded_programs": items }),
                 )
             }
+            ("GET", "/api/videos/3") => json_response(200, konomitv_video(3)),
             _ => json_response(404, json!({ "detail": "Not Found" })),
         }
     }
+}
+
+#[tokio::test]
+async fn epgstation_recorded_program_by_id() {
+    let mock = serve(epgstation_handler).await;
+    let client = RecorderClient::new(RecorderKind::EpgStation, &mock.base).unwrap();
+    let program = client.recorded_program("101").await.unwrap();
+    assert!(
+        mock.find("GET", "/api/recorded/101")
+            .query
+            .contains("isHalfWidth=true")
+    );
+    assert_eq!(program.id, "101");
+    assert_eq!(program.stream_url, format!("{}/api/videos/12", mock.base));
+    assert!(program.is_mpeg_ts);
+    assert!(matches!(
+        client.recorded_program("999").await,
+        Err(RecorderError::Status(404, _))
+    ));
+}
+
+#[tokio::test]
+async fn konomitv_recorded_program_by_id() {
+    let mock = serve(konomitv_handler("/api/recording/reservations", 200)).await;
+    let client = RecorderClient::new(RecorderKind::KonomiTv, &mock.base).unwrap();
+    let program = client.recorded_program("3").await.unwrap();
+    assert_eq!(program.id, "3");
+    assert_eq!(program.backend, RecorderKind::KonomiTv);
+    assert!(client.recorded_program("99").await.is_err());
 }
 
 #[tokio::test]
