@@ -43,6 +43,9 @@ Marin.recordings("local").then((list) => list.filter((r) => r.playable).map((r) 
 Marin.reservations().then((list) => list.map((r) => Marin.cancelReservation(r.id)));
 // @ts-expect-error reserve takes the programme's three ids
 Marin.reserve(32391, 23608);
+Marin.checkUpdate().then((u) => (u.available ? Marin.openUrl(u.url) : u.current));
+// @ts-expect-error `available` is a boolean
+Marin.checkUpdate().then((u): string => u.available);
 
 // Extension points.
 // @ts-expect-error an enricher returns an Enrichment, not a string

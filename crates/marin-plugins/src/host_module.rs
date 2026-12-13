@@ -9,7 +9,7 @@ use nsh_core::JsonValue;
 use nsh_core::element::{CallCx, Callback, Stop, engine_context, module};
 
 use crate::api::{
-    Action, BUILTIN_COMMANDS, ButtonSpec, CaptureFile, CaptureImage, FrameSample, SampleOptions, Chapter, CommandInfo, CommandSpec, Enrichment, FilterSpec,
+    Action, AppUpdate, BUILTIN_COMMANDS, ButtonSpec, CaptureFile, CaptureImage, FrameSample, SampleOptions, Chapter, CommandInfo, CommandSpec, Enrichment, FilterSpec,
     MaybeAsync, MediaInfo, NotifyLevel, Program, Recording, RecordingSource, Region, Reservation, Service, SettingValues, Settles, SinkFile, State,
 };
 use crate::bridge::{Bridge, HostData, HostReply, Outgoing, ToPlugin};
@@ -549,6 +549,12 @@ impl Marin {
     /// Cancels reservation `id` of `reservations()`, as the guide's 予約を取り消す button does.
     pub async fn cancel_reservation(id: String) -> Result<(), String> {
         ask(move |d, reply| d.cancel_reservation(id, reply)).await
+    }
+
+    /// Asks GitHub for marin's latest release and compares it with the running version, as the
+    /// settings' 情報 page does. Rejects when GitHub does not answer.
+    pub async fn check_update() -> Result<AppUpdate, String> {
+        ask(|d, reply| d.check_update(reply)).await
     }
 
     /// Copies `region` (at most 512×512 pixels) of the next frames the player shows, as decoded and

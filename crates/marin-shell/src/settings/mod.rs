@@ -90,6 +90,7 @@ enum Test {
     Mirakurun,
     EpgStation,
     KonomiTv,
+    Update,
 }
 
 impl Test {
@@ -98,6 +99,7 @@ impl Test {
             Test::Mirakurun => "mirakurun",
             Test::EpgStation => "epgstation",
             Test::KonomiTv => "konomitv",
+            Test::Update => "update",
         }
     }
 }
@@ -124,6 +126,7 @@ pub struct State {
     connection: Signal<Probe>,
     epgstation: (Signal<String>, Signal<Probe>),
     konomitv: (Signal<String>, Signal<Probe>),
+    update: Signal<Probe>,
     buffer_dir: Signal<String>,
     record_dir: Signal<String>,
     capture_dir: Signal<String>,
@@ -155,6 +158,7 @@ impl State {
             Test::Mirakurun => self.connection,
             Test::EpgStation => self.epgstation.1,
             Test::KonomiTv => self.konomitv.1,
+            Test::Update => self.update,
         }
     }
 }
@@ -176,6 +180,7 @@ fn SettingsRoot() -> impl IntoElement {
         connection: signal(Probe::Idle),
         epgstation: (signal(s.effective_epgstation_url().unwrap_or_default().to_owned()), signal(Probe::Idle)),
         konomitv: (signal(s.effective_konomitv_url().unwrap_or_default().to_owned()), signal(Probe::Idle)),
+        update: signal(Probe::Idle),
         buffer_dir: signal(path_text(s.buffer_dir.as_ref())),
         record_dir: signal(path_text(s.record_dir.as_ref())),
         capture_dir: signal(path_text(s.capture_dir.as_ref())),
@@ -199,6 +204,7 @@ fn SettingsRoot() -> impl IntoElement {
         let test = match e[0].as_str() {
             Some("mirakurun") => Test::Mirakurun,
             Some("epgstation") => Test::EpgStation,
+            Some("update") => Test::Update,
             _ => Test::KonomiTv,
         };
         let msg = e[2].as_str().unwrap_or_default().to_owned();
@@ -247,8 +253,10 @@ fn SettingsRoot() -> impl IntoElement {
                 Category::Keyboard => keyboard::page(state),
                 #[cfg(feature = "js")]
                 Category::Plugins => plugins::page(state),
+                #[cfg(feature = "js")]
+                Category::About => pages::about(state),
                 #[cfg(not(feature = "js"))]
-                Category::Plugins => view().into_element(),
+                Category::Plugins | Category::About => view().into_element(),
             })),
     );
 

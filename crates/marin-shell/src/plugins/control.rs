@@ -12,7 +12,7 @@ use marin_player_core::library::{RecordingEntry, RecordingTarget, scan_captures,
 use marin_player_core::player::Command;
 use marin_player_core::state::Settings;
 use marin_player_core::timeshift::Goal;
-use marin_plugins::api::{Action, CaptureFile, CommandInfo, NotifyLevel, PlaybackMode, Program, Recording, RecordingSource, Reservation, Service};
+use marin_plugins::api::{Action, AppUpdate, CaptureFile, CommandInfo, NotifyLevel, PlaybackMode, Program, Recording, RecordingSource, Reservation, Service};
 use marin_plugins::{HostData, HostReply};
 use marin_source::{EventId, NetworkId, ProgramId, RecorderClient, ServiceId};
 
@@ -210,6 +210,10 @@ impl HostData for Data {
             }),
             Err(e) => reply(Err(e)),
         }
+    }
+
+    fn check_update(&self, reply: HostReply<AppUpdate>) {
+        answer(reply, crate::update::check);
     }
 
     fn cancel_reservation(&self, id: String, reply: HostReply<()>) {

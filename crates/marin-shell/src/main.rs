@@ -54,6 +54,8 @@ mod video;
 #[cfg(windows)]
 #[path = "win/video.rs"]
 mod video;
+#[cfg(all(any(target_os = "macos", windows), feature = "js"))]
+mod update;
 #[cfg(any(target_os = "macos", windows))]
 mod windows;
 

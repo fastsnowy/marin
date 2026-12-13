@@ -119,6 +119,7 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 | Data | `services(): Service[]`, `programs(networkId, serviceId): Program[]`, `appSettings()` (marin's `settings.json`, snake_case), `settings()` / `setSettings(values)` (the plugin's own) |
 | Library | `recordings(source): Promise<Recording[]>`, `captures(): Promise<CaptureFile[]>` |
 | Reservations | `reservations(): Promise<Reservation[]>`, `reserve(networkId, serviceId, eventId): Promise<Reservation>`, `cancelReservation(id)` |
+| Updates | `checkUpdate(): Promise<AppUpdate>` (the settings' 情報 page) |
 | Events | `on(name, listener) => stop`, `postMessage(data)` (to the plugin's other engines) |
 | UI | `registerCommand(spec, run)` (palette and keymap), `addButton({ id, label, place }, run)`, `openPanel(id)` / `closePanel(id)`, overlays, `openWindow(id)` / `closeWindow(id)`, `notify(text, level?)` |
 | Capture | `captureImage(): Promise<CaptureImage \| null>` (the capture window's selected frame, as a save renders it) |
@@ -153,17 +154,19 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 | `captureNow` | | Open a capture session on the frame on screen without waiting for the frames after it (the capture window's 現在の再生位置). |
 | `selectCaptureFrame` | `index` | Select a frame of the open capture window's session (`state.capture.count` frames). |
 | `setAppSetting` | `key`, `value` | Change one of marin's settings (`appSettings()` keys); a value that does not fit is refused. |
-| `openSettings` | `page?` (`appearance`, `connection`, `playback`, `capture`, `fileName`, `keyboard`, `plugins`) | Open the settings window at a page. |
+| `openSettings` | `page?` (`appearance`, `connection`, `playback`, `capture`, `fileName`, `keyboard`, `plugins`, `about`) | Open the settings window at a page. |
 
 Settings that `setVolume`, `setMuted` and `setAppSetting` change are saved once they stop changing for 0.5 s.
 
 `run` throws on a malformed action or unknown command; a failure on the host side (no such service, bad setting) shows as an error notice.
 
-### Library and Reservations
+### Library, Reservations and Updates
 
 `recordings(source)` lists what the library window lists for one source, newest first: `local` scans the recording folder (`id` is the file's path), `epgstation` and `konomitv` ask the recorder for its latest 200 (`id` is the recorder's). It rejects when that recorder is not set up or does not answer. `playable` is false for a recorder's encoded (non MPEG-TS) recordings, which `playRecording` refuses with an error notice. `captures()` lists the capture folder's images with the metadata marin wrote into them.
 
 `reservations()`, `reserve` and `cancelReservation` use the recorder the guide reserves with (EPGStation, else KonomiTV) and reject with its error. After `reserve` or `cancelReservation`, an open guide fetches its reservations again.
+
+`checkUpdate()` asks GitHub for marin's latest release, as the 情報 page's 最新版を確認 button does, and resolves with `current`, `latest`, `available` and `url` (the release page). Release builds compare their tag with the latest one; a build made outside a release reports `current` ending in `-dev` and `available: false`. It rejects when GitHub does not answer.
 
 ### Events and Delivery
 
