@@ -117,6 +117,8 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 | State | `state(): State`, `on("state", ...)` |
 | Actions | `run(action: Action)`, `commands(): CommandInfo[]` |
 | Data | `services(): Service[]`, `programs(networkId, serviceId): Program[]`, `appSettings()` (marin's `settings.json`, snake_case), `settings()` / `setSettings(values)` (the plugin's own) |
+| Library | `recordings(source): Promise<Recording[]>`, `captures(): Promise<CaptureFile[]>` |
+| Reservations | `reservations(): Promise<Reservation[]>`, `reserve(networkId, serviceId, eventId): Promise<Reservation>`, `cancelReservation(id)` |
 | Events | `on(name, listener) => stop`, `postMessage(data)` (to the plugin's other engines) |
 | UI | `registerCommand(spec, run)` (palette and keymap), `addButton({ id, label, place }, run)`, `openPanel(id)` / `closePanel(id)`, overlays, `openWindow(id)` / `closeWindow(id)`, `notify(text, level?)` |
 | Capture | `captureImage(): Promise<CaptureImage \| null>` (the capture window's selected frame, as a save renders it) |
@@ -126,7 +128,7 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 
 ### State
 
-`State` is everything the player shows: `mode` (`idle` / `live` / `file` / `recorded`), `title`, `paused`, `busy`, `failed`, `positionMs`, `durationMs`, `broadcastTimeMs` (TOT-based Unix ms of the frame on screen), `timeshift` (`oldestMs`, `liveMs`, `atMs`, `atLive`), `chapters`, `tracks` (audio and caption streams, the picks), `service`, `program`, `enrichment` (merged from the enrichers), `recording` (`elapsedMs`, `stopAtMs`, `stopping`), `capturing`, `capture` (the capture window's selected frame while it is open: `index`, `count`, `offsetMs`, `broadcastTimeMs`), `source`, `volume`, `muted` and `alwaysOnTop`.
+`State` is everything the player shows: `mode` (`idle` / `live` / `file` / `recorded`), `title`, `paused`, `busy`, `failed`, `positionMs`, `durationMs`, `broadcastTimeMs` (TOT-based Unix ms of the frame on screen), `timeshift` (`oldestMs`, `liveMs`, `atMs`, `atLive`), `chapters`, `tracks` (video, audio and caption streams, the picks), `service`, `program`, `enrichment` (merged from the enrichers), `recording` (`elapsedMs`, `stopAtMs`, `stopping`), `capturing`, `capture` (the capture window's selected frame while it is open: `index`, `count`, `offsetMs`, `broadcastTimeMs`), `source`, `volume`, `muted` and `alwaysOnTop`.
 
 `state` is emitted when anything but the time fields changes, or when a time field (`positionMs`, `broadcastTimeMs`, `timeshift`, `recording.elapsedMs`) moves by 1 s or more: about once a second while playing.
 
@@ -146,13 +148,22 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 | `goLive` | | Back to the live edge. |
 | `tune` | `networkId`, `serviceId` | Tune a service of `services()`. |
 | `openFile` | `path` | Open a local TS file. |
-| `selectTracks` | `audioPid?`, `dualMono?`, `captionPid?` (`null`: captions off), `captionLanguage?` | Pick streams. |
+| `selectTracks` | `videoPid?`, `audioPid?`, `dualMono?`, `captionPid?` (`null`: captions off), `captionLanguage?` | Pick streams. |
+| `playRecording` | `source` (`local`, `epgstation`, `konomitv`), `id` | Play a recording of `recordings(source)`, as the library does. |
+| `captureNow` | | Open a capture session on the frame on screen without waiting for the frames after it (the capture window's 現在の再生位置). |
+| `selectCaptureFrame` | `index` | Select a frame of the open capture window's session (`state.capture.count` frames). |
 | `setAppSetting` | `key`, `value` | Change one of marin's settings (`appSettings()` keys); a value that does not fit is refused. |
 | `openSettings` | `page?` (`appearance`, `connection`, `playback`, `capture`, `fileName`, `keyboard`, `plugins`) | Open the settings window at a page. |
 
 Settings that `setVolume`, `setMuted` and `setAppSetting` change are saved once they stop changing for 0.5 s.
 
 `run` throws on a malformed action or unknown command; a failure on the host side (no such service, bad setting) shows as an error notice.
+
+### Library and Reservations
+
+`recordings(source)` lists what the library window lists for one source, newest first: `local` scans the recording folder (`id` is the file's path), `epgstation` and `konomitv` ask the recorder for its latest 200 (`id` is the recorder's). It rejects when that recorder is not set up or does not answer. `playable` is false for a recorder's encoded (non MPEG-TS) recordings, which `playRecording` refuses with an error notice. `captures()` lists the capture folder's images with the metadata marin wrote into them.
+
+`reservations()`, `reserve` and `cancelReservation` use the recorder the guide reserves with (EPGStation, else KonomiTV) and reject with its error. After `reserve` or `cancelReservation`, an open guide fetches its reservations again.
 
 ### Events and Delivery
 

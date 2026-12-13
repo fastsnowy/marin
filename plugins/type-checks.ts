@@ -30,10 +30,19 @@ Marin.run({ type: "command", command: "jump" });
 Marin.run({ type: "seekTo", ms: 0 });
 // @ts-expect-error not an action
 Marin.run({ type: "explode" });
+Marin.run({ type: "playRecording", source: "epgstation", id: "12" });
+// @ts-expect-error not a recording source
+Marin.run({ type: "playRecording", source: "nas", id: "12" });
+// @ts-expect-error selectCaptureFrame takes an index
+Marin.run({ type: "selectCaptureFrame" });
 
 // Data.
 Marin.services().map((s) => Marin.programs(s.networkId, s.serviceId));
 Marin.commands().filter((c) => c.plugin == null);
+Marin.recordings("local").then((list) => list.filter((r) => r.playable).map((r) => r.startAtMs));
+Marin.reservations().then((list) => list.map((r) => Marin.cancelReservation(r.id)));
+// @ts-expect-error reserve takes the programme's three ids
+Marin.reserve(32391, 23608);
 
 // Extension points.
 // @ts-expect-error an enricher returns an Enrichment, not a string

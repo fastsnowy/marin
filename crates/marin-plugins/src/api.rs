@@ -33,7 +33,7 @@ pub struct Service {
     pub channel_type: Option<String>,
 }
 
-/// An audio or caption stream of what plays.
+/// A video, audio or caption stream of what plays.
 #[derive(Debug, Clone, Default, PartialEq, JsObject, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Track {
@@ -65,9 +65,13 @@ pub enum DualMono {
 #[serde(rename_all = "camelCase", default)]
 pub struct Tracks {
     #[prop(default)]
+    pub video: Vec<Track>,
+    #[prop(default)]
     pub audio: Vec<Track>,
     #[prop(default)]
     pub captions: Vec<Track>,
+    /// The video PID picked; `null`: the first.
+    pub video_pid: Option<u32>,
     /// The audio PID picked; `null`: the first.
     pub audio_pid: Option<u32>,
     #[prop(default)]
@@ -160,6 +164,73 @@ pub struct CaptureSelection {
     pub broadcast_time_ms: Option<f64>,
 }
 
+/// Where the library's recordings come from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PropEnum, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RecordingSource {
+    /// `.ts` files in the recording folder.
+    #[default]
+    Local,
+    Epgstation,
+    Konomitv,
+}
+
+/// A recording the library lists (`Marin.recordings()`).
+#[derive(Debug, Clone, Default, PartialEq, JsObject, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Recording {
+    /// For `run({ type: "playRecording", source, id })`: the file's path, or the recorder's id.
+    pub id: String,
+    pub source: RecordingSource,
+    pub title: String,
+    /// The series the library groups it under.
+    pub series_title: String,
+    pub channel: Option<String>,
+    /// When it went on air (else the file's modification time), Unix ms.
+    pub start_at_ms: f64,
+    pub duration_ms: Option<f64>,
+    pub size_bytes: Option<f64>,
+    /// How many chapters it has.
+    pub chapters: u32,
+    /// Whether marin's player can play it: local files always, a recorder's only as MPEG-TS.
+    pub playable: bool,
+}
+
+/// A saved capture the library lists (`Marin.captures()`), with the metadata marin wrote into it.
+#[derive(Debug, Clone, Default, PartialEq, JsObject, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureFile {
+    pub path: String,
+    /// The series the library groups it under.
+    pub series_title: String,
+    pub modified_ms: f64,
+    pub work: Option<String>,
+    pub episode: Option<String>,
+    pub program: Option<String>,
+    pub service: Option<String>,
+    /// As written into the file (RFC 3339).
+    pub captured_at: Option<String>,
+}
+
+/// A recording reservation on the recorder the guide reserves with (EPGStation, else KonomiTV).
+#[derive(Debug, Clone, Default, PartialEq, JsObject, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Reservation {
+    /// For `Marin.cancelReservation(id)`.
+    pub id: String,
+    /// The programme reserved, when the recorder names it.
+    pub network_id: Option<u32>,
+    pub service_id: Option<u32>,
+    pub event_id: Option<u32>,
+    pub channel: String,
+    pub title: String,
+    /// Unix ms.
+    pub start_at_ms: f64,
+    pub end_at_ms: f64,
+    /// Made by a recorder's rule rather than by hand.
+    pub by_rule: bool,
+}
+
 /// A built-in or plugin command, as `Marin.commands()` lists it.
 #[derive(Debug, Clone, Default, PartialEq, JsObject, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -243,6 +314,8 @@ pub enum Action {
     /// Picks streams; a field left out keeps its pick. `captionPid: null` turns captions off.
     SelectTracks {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        video_pid: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         audio_pid: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dual_mono: Option<DualMono>,
@@ -259,6 +332,13 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         page: Option<String>,
     },
+    /// Plays a recording of `Marin.recordings()`, as the library's play button does.
+    PlayRecording { source: RecordingSource, id: String },
+    /// Opens a capture session on the frame on screen without waiting for the frames after it, as
+    /// the capture window's 現在の再生位置 button does.
+    CaptureNow,
+    /// Selects frame `index` of the open capture window's session (`state.capture`).
+    SelectCaptureFrame { index: u32 },
 }
 
 mod double_option {
@@ -276,6 +356,7 @@ mod double_option {
 impl JsValue for Action {
     fn ts_type(types: &mut TsTypes) -> String {
         let dual = DualMono::ts_type(types);
+        let source = RecordingSource::ts_type(types);
         types.declare("Action", |_| {
             let commands = BUILTIN_COMMANDS.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>().join(" | ");
             let pages = SETTINGS_PAGES.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>().join(" | ");
@@ -303,11 +384,17 @@ impl JsValue for Action {
                  \x20 | {{ type: \"tune\"; networkId: number; serviceId: number }}\n\
                  \x20 | {{ type: \"openFile\"; path: string }}\n\
                  \x20 /** Picks streams; a field left out keeps its pick. `captionPid: null` turns captions off. */\n\
-                 \x20 | {{ type: \"selectTracks\"; audioPid?: number; dualMono?: {dual}; captionPid?: number | null; captionLanguage?: number }}\n\
+                 \x20 | {{ type: \"selectTracks\"; videoPid?: number; audioPid?: number; dualMono?: {dual}; captionPid?: number | null; captionLanguage?: number }}\n\
                  \x20 /** Changes one of marin's own settings (`Marin.appSettings()`). */\n\
                  \x20 | {{ type: \"setAppSetting\"; key: string; value: unknown }}\n\
                  \x20 /** Opens marin's settings window, at a page (the first without one). */\n\
-                 \x20 | {{ type: \"openSettings\"; page?: SettingsPage }};\n\
+                 \x20 | {{ type: \"openSettings\"; page?: SettingsPage }}\n\
+                 \x20 /** Plays a recording of `Marin.recordings()`, as the library's play button does. */\n\
+                 \x20 | {{ type: \"playRecording\"; source: {source}; id: string }}\n\
+                 \x20 /** Opens a capture session on the frame on screen without waiting for the frames after it. */\n\
+                 \x20 | {{ type: \"captureNow\" }}\n\
+                 \x20 /** Selects frame `index` of the open capture window's session (`state.capture`). */\n\
+                 \x20 | {{ type: \"selectCaptureFrame\"; index: number }};\n\
                  /** A page of marin's settings window. */\n\
                  export type SettingsPage = {pages};"
             )

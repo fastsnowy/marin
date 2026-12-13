@@ -37,7 +37,7 @@ const BAR_H: f32 = 44.;
 const SERIES_PANE_W: f32 = 260.;
 const CONTENT_PAD: f32 = 20.;
 /// Remote recordings asked for in one go.
-const REMOTE_LIMIT: usize = 200;
+pub(crate) const REMOTE_LIMIT: usize = 200;
 
 /// What a background scan or fetch brought back, with the generation it was started with.
 enum Loaded {

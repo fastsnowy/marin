@@ -614,7 +614,9 @@ impl<F: Send + 'static> PlayerCore<F> {
             return Some((held.min(duration), duration));
         }
         let base = self.tuned.as_ref()?.base_elapsed_ms;
-        let at = self.current_timeline().map_or(0, |t| playback::ticks_to_ms(t.at));
+        // Until its first frame shows, the player is where its buffer starts; the timeline's
+        // fallback, the newest data, is only how far the file was read ahead.
+        let at = self.current_timeline().map_or(0, |t| playback::ticks_to_ms(if self.has_shown() { t.at } else { t.oldest }));
         Some(((base + at).min(duration), duration))
     }
 
@@ -1282,6 +1284,27 @@ mod tests {
         assert_eq!(view.status, None);
         assert_eq!(view.title, "late.ts - marin");
         assert!(core.frame_source().is_some());
+    }
+
+    #[test]
+    fn a_file_is_at_its_start_until_its_first_frame_shows_however_far_it_was_read() {
+        let scratch = Scratch::new("start");
+        let mut core = player(&scratch);
+        core.command(Command::OpenFile(fixture_path()));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let events = core.tick(Instant::now());
+            if events.iter().any(|e| matches!(e, CoreEvent::TuneFailed(e) if e.contains("audio output:"))) {
+                return;
+            }
+            if core.current_timeline().is_some_and(|t| t.live > 2 * timeshift::SECOND) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the file was not read; status {:?}", core.status());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!core.has_shown());
+        assert_eq!(core.playback_position_ms().map(|(at, _)| at), Some(0));
     }
 
     #[test]
