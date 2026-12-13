@@ -150,7 +150,7 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 | `tune` | `networkId`, `serviceId` | Tune a service of `services()`. |
 | `openFile` | `path` | Open a local TS file. |
 | `selectTracks` | `videoPid?`, `audioPid?`, `dualMono?`, `captionPid?` (`null`: captions off), `captionLanguage?` | Pick streams. |
-| `playRecording` | `source` (`local`, `epgstation`, `konomitv`), `id` | Play a recording of `recordings(source)`, as the library does. |
+| `playRecording` | `source` (`local`, `epgstation`, `konomitv`), `id`, `newWindow?` | Play a recording of `recordings(source)`, as the library does. With `newWindow: true` it plays in a new player window, as the library's 新しいウインドウ button does: a separate marin process that plays only that recording. |
 | `captureNow` | | Open a capture session on the frame on screen without waiting for the frames after it (the capture window's 現在の再生位置). |
 | `selectCaptureFrame` | `index` | Select a frame of the open capture window's session (`state.capture.count` frames). |
 | `seekCapture` | `positionMs` | Open the capture window's session around a position: a file or recording's time, or `Timeshift` ms while live (`state.capture.positionMs` is the selected frame's place in a file or recording). |

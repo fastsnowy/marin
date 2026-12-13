@@ -283,7 +283,7 @@ fn a_plugin_reads_the_state_and_the_host_data_and_runs_actions() {
     plugin.set_host_data(std::sync::Arc::new(Data));
     plugin.set_state(State { title: "テスト番組".into(), paused: true, ..Default::default() });
     let _engine = plugin.start_headless().unwrap();
-    let out = wait_outgoing(&plugin, 13);
+    let out = wait_outgoing(&plugin, 14);
     let runs: Vec<_> = out.iter().filter_map(|o| if let Outgoing::Run { action, .. } = o { Some(serde_json::to_value(action).unwrap()) } else { None }).collect();
     assert_eq!(
         runs,
@@ -292,6 +292,7 @@ fn a_plugin_reads_the_state_and_the_host_data_and_runs_actions() {
             json!({ "type": "seekBy", "ms": -10000.0 }),
             json!({ "type": "command", "command": "other.go", "plugin": "dev.test.other" }),
             json!({ "type": "playRecording", "source": "epgstation", "id": "12" }),
+            json!({ "type": "playRecording", "source": "konomitv", "id": "3", "newWindow": true }),
             json!({ "type": "captureNow" }),
             json!({ "type": "selectCaptureFrame", "index": 3 }),
             json!({ "type": "seekCapture", "positionMs": 1234.0 }),

@@ -353,8 +353,14 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         page: Option<String>,
     },
-    /// Plays a recording of `Marin.recordings()`, as the library's play button does.
-    PlayRecording { source: RecordingSource, id: String },
+    /// Plays a recording of `Marin.recordings()`, as the library's play button does; with
+    /// `new_window`, in a new player window as its 新しいウインドウ button does.
+    PlayRecording {
+        source: RecordingSource,
+        id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        new_window: bool,
+    },
     /// Opens a capture session on the frame on screen without waiting for the frames after it, as
     /// the capture window's 現在の再生位置 button does.
     CaptureNow,
@@ -413,8 +419,8 @@ impl JsValue for Action {
                  \x20 | {{ type: \"setAppSetting\"; key: string; value: unknown }}\n\
                  \x20 /** Opens marin's settings window, at a page (the first without one). */\n\
                  \x20 | {{ type: \"openSettings\"; page?: SettingsPage }}\n\
-                 \x20 /** Plays a recording of `Marin.recordings()`, as the library's play button does. */\n\
-                 \x20 | {{ type: \"playRecording\"; source: {source}; id: string }}\n\
+                 \x20 /** Plays a recording of `Marin.recordings()`, as the library's play button does; with `newWindow`, in a new player window. */\n\
+                 \x20 | {{ type: \"playRecording\"; source: {source}; id: string; newWindow?: boolean }}\n\
                  \x20 /** Opens a capture session on the frame on screen without waiting for the frames after it. */\n\
                  \x20 | {{ type: \"captureNow\" }}\n\
                  \x20 /** Selects frame `index` of the open capture window's session (`state.capture`). */\n\
