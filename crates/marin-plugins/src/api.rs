@@ -354,7 +354,7 @@ pub enum Action {
         page: Option<String>,
     },
     /// Plays a recording of `Marin.recordings()`, as the library's play button does; with
-    /// `new_window`, in a new player window as its 新しいウインドウ button does.
+    /// `new_window`, in a new player window as its 新しいウインドウで再生 does.
     PlayRecording {
         source: RecordingSource,
         id: String,

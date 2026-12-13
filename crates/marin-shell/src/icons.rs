@@ -57,7 +57,6 @@ icons! {
     Save => "save",
     ChevronLeft => "chevron-left",
     ChevronRight => "chevron-right",
-    ExternalLink => "external-link",
 }
 
 pub fn icon(icon: Icon, size: f32, color: u32) -> impl IntoElement {
