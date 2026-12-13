@@ -35,7 +35,7 @@ impl RecordingSource {
 }
 
 /// Which recordings the 録画 tab lists. A programme both servers recorded would show twice, so
-/// 自動 takes one server: KonomiTV when it is set up (it has CM chapters), else EPGStation.
+/// すべて (Auto) takes one server: KonomiTV when it is set up (it has CM chapters), else EPGStation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RecordingSourceFilter {
     #[default]
@@ -50,7 +50,7 @@ impl RecordingSourceFilter {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Auto => "自動（重複なし）",
+            Self::Auto => "すべて",
             Self::KonomiTv => "KonomiTV",
             Self::EpgStation => "EPGStation",
             Self::Local => "ローカル",
