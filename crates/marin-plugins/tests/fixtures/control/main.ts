@@ -27,6 +27,8 @@ Marin.openPanel("side");
 attempt(() => Marin.openPanel("nope"));
 const state = Marin.state();
 const image = await Marin.captureImage();
+const imageBurned = await Marin.captureImage({ caption: "burned" });
+const images = await Marin.captureImages({ caption: "both" });
 const samples = await Marin.sampleFrames({ x: 0, y: 0, width: 64, height: 32 }, { count: 3, everyMs: 100 });
 const recordings = await Marin.recordings("epgstation");
 const captures = await Marin.captures();
@@ -62,3 +64,4 @@ Marin.notify(
     bad,
   }),
 );
+Marin.notify(JSON.stringify({ imageBurned: imageBurned?.captioned, images: images.map((i) => `${i.name}:${i.captioned ? "sub" : "clean"}`) }));

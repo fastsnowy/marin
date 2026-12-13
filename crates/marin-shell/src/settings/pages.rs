@@ -622,14 +622,18 @@ fn jpeg_quality(s: State) -> View {
 fn preview_meta(s: State) -> Meta {
     let (service, program, time) = s.view.with(|v| v.meta.clone());
     if program.is_some() || service.is_some() {
-        let mut meta = Meta { program: program.clone(), service, broadcast_time: time.or_else(|| Some(Timestamp::now())), ..Meta::default() };
+        let mut meta = Meta {
+            work: program.as_deref().map(marin_core::chapter::extract_series_title),
+            episode: program.as_deref().and_then(marin_core::chapter::extract_episode),
+            program,
+            service,
+            broadcast_time: time.or_else(|| Some(Timestamp::now())),
+            ..Meta::default()
+        };
         #[cfg(feature = "js")]
         if let Some(enrichment) = s.plugins.listing.with(|l| l.enrichment.clone()) {
             crate::plugins::convert::fill_meta(&mut meta, &enrichment);
-            return meta;
         }
-        meta.work = program;
-        meta.episode = Some("1".into());
         return meta;
     }
     Meta {

@@ -42,9 +42,16 @@ static LOAD_STOP: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 /// The selected frame while the window is open, for plugins (`State.capture`).
 #[cfg(feature = "js")]
 static SELECTION: Mutex<Option<marin_plugins::api::CaptureSelection>> = Mutex::new(None);
-/// Plugins waiting for the selected frame (`Marin.captureImage`).
 #[cfg(feature = "js")]
-static IMAGE_WAITERS: Mutex<Vec<marin_plugins::CaptureImageReply>> = Mutex::new(Vec::new());
+struct ImageWaiter {
+    caption: Option<marin_plugins::api::CaptureCaption>,
+    single: bool,
+    reply: marin_plugins::CaptureImagesReply,
+}
+
+/// Plugins waiting for the selected frame (`Marin.captureImage` / `Marin.captureImages`).
+#[cfg(feature = "js")]
+static IMAGE_WAITERS: Mutex<Vec<ImageWaiter>> = Mutex::new(Vec::new());
 
 /// Supersedes the load under way, which stops decoding and delivers nothing. Returns the new
 /// load's number and its stop flag.
@@ -102,16 +109,16 @@ pub fn open(core: &CoreHandle, ready: CaptureReady) {
     deliver(Scene::from_ready(ready, core.filter_generation()));
 }
 
-/// Answers `reply` with the selected frame, rendered as a save would render it, or `None` while
-/// the window is closed.
+/// Answers `reply` with the selected frame rendered per `caption` (or the window's current
+/// setting when `None`), or `[]` while the window is closed.
 #[cfg(feature = "js")]
-pub fn request_image(reply: marin_plugins::CaptureImageReply) {
+pub fn request_images(caption: Option<marin_plugins::api::CaptureCaption>, single: bool, reply: marin_plugins::CaptureImagesReply) {
     let open = OPEN.lock().unwrap();
     let Some((host, _)) = open.as_ref() else {
         drop(open);
-        return reply(Ok(None));
+        return reply(Ok(Vec::new()));
     };
-    IMAGE_WAITERS.lock().unwrap().push(reply);
+    IMAGE_WAITERS.lock().unwrap().push(ImageWaiter { caption, single, reply });
     let _ = host.send("image", JsonValue::Null);
 }
 
@@ -132,16 +139,17 @@ fn images_waiting() -> bool {
     !IMAGE_WAITERS.lock().unwrap().is_empty()
 }
 
-/// Answers every plugin waiting for the selected frame.
+/// Takes every queued image waiter.
 #[cfg(feature = "js")]
-fn answer_image(image: Result<Option<marin_plugins::api::CaptureImage>, String>) {
-    match &image {
-        Ok(Some(i)) => println!("capture: image for plugins {} {}x{}", i.name, i.width, i.height),
-        Ok(None) => println!("capture: image for plugins none"),
-        Err(e) => println!("capture: image for plugins failed: {e}"),
-    }
-    for reply in std::mem::take(&mut *IMAGE_WAITERS.lock().unwrap()) {
-        reply(image.clone());
+fn take_waiters() -> Vec<ImageWaiter> {
+    std::mem::take(&mut *IMAGE_WAITERS.lock().unwrap())
+}
+
+/// Answers every waiting plugin with an empty list when the capture window closes.
+#[cfg(feature = "js")]
+fn close_waiters() {
+    for waiter in take_waiters() {
+        (waiter.reply)(Ok(Vec::new()));
     }
 }
 
@@ -189,7 +197,7 @@ impl Screen for CaptureScreen {
         #[cfg(feature = "js")]
         {
             set_selection(None);
-            answer_image(Ok(None));
+            close_waiters();
             crate::plugins::close_panel(marin_plugins::api::Place::Capture);
         }
         println!("capture: closed");

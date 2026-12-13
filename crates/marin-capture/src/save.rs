@@ -270,6 +270,32 @@ pub fn save_with_caption(
     caption: Option<&Screen>,
     burn: &CaptionBurnOptions,
 ) -> Result<Vec<Saved>, Error> {
+    let (captured, variants) = render_variants(frame, meta, options, caption, burn)?;
+    let out = Output {
+        frame,
+        options,
+        captured,
+    };
+    variants
+        .into_iter()
+        .map(|variant| out.save(dir, &variant.rel, variant.meta, variant.image, variant.captioned))
+        .collect()
+}
+
+struct Variant {
+    rel: PathBuf,
+    meta: Meta,
+    image: RgbImage,
+    captioned: bool,
+}
+
+fn render_variants(
+    frame: &VideoFrame,
+    meta: &Meta,
+    options: &SaveOptions,
+    caption: Option<&Screen>,
+    burn: &CaptionBurnOptions,
+) -> Result<(Timestamp, Vec<Variant>), Error> {
     let image = render_with(frame, options)?;
     let captured = Timestamp::now();
     let rel = file_name(
@@ -279,28 +305,30 @@ pub fn save_with_caption(
         options.format,
         &options.template,
     );
-    let out = Output {
-        frame,
-        options,
-        captured,
-    };
     let font = burn.font_family.as_deref();
-    Ok(match Plan::new(caption, burn.mode) {
-        Plan::Clean => vec![out.save(dir, &rel, meta.clone(), image, false)?],
+    let captioned_meta = || {
+        let mut m = meta.clone();
+        tag_captioned(&mut m);
+        m
+    };
+    let variants = match Plan::new(caption, burn.mode) {
+        Plan::Clean => vec![Variant { rel, meta: meta.clone(), image, captioned: false }],
         Plan::Burned(screen) => {
             let mut image = image;
             burn_caption(&mut image, screen, font);
-            vec![out.save(dir, &rel, meta.clone(), image, true)?]
+            vec![Variant { rel, meta: captioned_meta(), image, captioned: true }]
         }
         Plan::Both(screen) => {
             let mut burned = image.clone();
             burn_caption(&mut burned, screen, font);
             let sub_rel = with_suffix(&rel, &burn.file_suffix(), options.format.extension());
-            let clean = out.save(dir, &rel, meta.clone(), image, false)?;
-            let captioned = out.save(dir, &sub_rel, meta.clone(), burned, true)?;
-            vec![clean, captioned]
+            vec![
+                Variant { rel, meta: meta.clone(), image, captioned: false },
+                Variant { rel: sub_rel, meta: captioned_meta(), image: burned, captioned: true },
+            ]
         }
-    })
+    };
+    Ok((captured, variants))
 }
 
 /// [`render_with`], then `caption` burned on top in `font_family`, the way a TV draws captions
@@ -327,6 +355,8 @@ pub struct Encoded {
     pub name: String,
     pub width: u32,
     pub height: u32,
+    /// Whether an ARIB caption was burned into this image.
+    pub captioned: bool,
 }
 
 /// [`render_with_caption`], encoded as [`save_with_caption`] would write it, without writing it.
@@ -337,18 +367,37 @@ pub fn encode_with_caption(
     caption: Option<&Screen>,
     font_family: Option<&str>,
 ) -> Result<Encoded, Error> {
-    let caption = caption.filter(|s| !s.runs.is_empty());
-    let image = render_with_caption(frame, options, caption, font_family)?;
-    let mut meta = meta.clone();
-    if caption.is_some() {
-        tag_captioned(&mut meta);
-    }
-    let captured = Timestamp::now();
+    let burn = CaptionBurnOptions {
+        mode: if caption.is_some() { CaptionBurnMode::Burned } else { CaptionBurnMode::None },
+        font_family: font_family.map(str::to_owned),
+        ..Default::default()
+    };
+    let encoded = encode_all_with_caption(frame, meta, options, caption, &burn)?;
+    Ok(encoded.into_iter().next().expect("encode_all_with_caption returns at least one variant"))
+}
+
+/// Encodes one or two variants (`None`, `Burned`, or `Both`) as [`save_with_caption`] would write
+/// them, without writing to the capture folder.
+pub fn encode_all_with_caption(
+    frame: &VideoFrame,
+    meta: &Meta,
+    options: &SaveOptions,
+    caption: Option<&Screen>,
+    burn: &CaptionBurnOptions,
+) -> Result<Vec<Encoded>, Error> {
+    let (captured, variants) = render_variants(frame, meta, options, caption, burn)?;
     let out = Output { frame, options, captured };
-    let data = out.encode(&meta, &image, caption.is_some())?;
-    let rel = file_name(&meta, frame.pts, captured, options.format, &options.template);
-    let name = rel.file_name().map_or_else(|| format!("capture.{}", options.format.extension()), |n| n.to_string_lossy().into_owned());
-    Ok(Encoded { data, name, width: image.width, height: image.height })
+    variants
+        .into_iter()
+        .map(|variant| {
+            let data = out.encode(&variant.meta, &variant.image, variant.captioned)?;
+            let name = variant
+                .rel
+                .file_name()
+                .map_or_else(|| format!("capture.{}", options.format.extension()), |n| n.to_string_lossy().into_owned());
+            Ok(Encoded { data, name, width: variant.image.width, height: variant.image.height, captioned: variant.captioned })
+        })
+        .collect()
 }
 
 /// `path` with `suffix` inserted before `.ext`.
@@ -370,10 +419,7 @@ struct Output<'a> {
 
 impl Output<'_> {
     /// Writes one image at `dir/rel`.
-    fn save(&self, dir: &Path, rel: &Path, mut meta: Meta, image: RgbImage, captioned: bool) -> Result<Saved, Error> {
-        if captioned {
-            tag_captioned(&mut meta);
-        }
+    fn save(&self, dir: &Path, rel: &Path, meta: Meta, image: RgbImage, captioned: bool) -> Result<Saved, Error> {
         let path = std::path::absolute(dir.join(rel)).map_err(Error::Io)?;
         let data = self.encode(&meta, &image, captioned)?;
         if let Some(parent) = path.parent() {

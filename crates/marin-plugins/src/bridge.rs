@@ -9,8 +9,9 @@ use serde_json::Map;
 use tokio::sync::Notify;
 
 use crate::api::{
-    Action, AppUpdate, ButtonSpec, CaptureFile, CaptureImage, Chapter, CommandInfo, CommandSpec, Enrichment, Event, FilterSpec,
-    MediaInfo, NotifyLevel, Program, Recording, RecordingSource, Region, Reservation, Service, SinkFile, State,
+    Action, AppUpdate, ButtonSpec, CaptureCaption, CaptureFile, CaptureImage, Chapter, CommandInfo, CommandSpec, Enrichment,
+    Event, FilterSpec, MediaInfo, NotifyLevel, Program, Recording, RecordingSource, Region, Reservation, Service, SinkFile,
+    State,
 };
 
 pub(crate) type Reply<T> = std::sync::mpsc::Sender<Result<T, String>>;
@@ -130,9 +131,10 @@ pub trait HostData: Send + Sync {
     fn commands(&self) -> Vec<CommandInfo>;
     /// marin's own settings as their JSON.
     fn app_settings(&self) -> serde_json::Value;
-    /// Calls `reply`, from any thread, with the capture window's selected frame rendered as a save
-    /// would render it; `None` while the window is closed.
-    fn capture_image(&self, reply: CaptureImageReply);
+    /// Calls `reply`, from any thread, with the capture window's selected frame rendered per
+    /// `caption` (or the window's current setting when `None`); `single` caps at one image
+    /// (treating `Both` setting as `Burned` for `captureImage`); empty while the window is closed.
+    fn capture_images(&self, caption: Option<CaptureCaption>, single: bool, reply: CaptureImagesReply);
     /// Calls `reply`, from any thread, with samples of the frames the player shows next.
     fn sample_frames(&self, request: crate::filter::SampleRequest, reply: crate::filter::SampleReply);
     /// The library's recordings of `source`, newest first.
@@ -152,8 +154,8 @@ pub trait HostData: Send + Sync {
 /// How the host answers a query, from any thread.
 pub type HostReply<T> = Box<dyn FnOnce(Result<T, String>) + Send>;
 
-/// What `HostData::capture_image` answers with.
-pub type CaptureImageReply = HostReply<Option<CaptureImage>>;
+/// What `HostData::capture_images` answers with.
+pub type CaptureImagesReply = HostReply<Vec<CaptureImage>>;
 
 /// State every engine of a plugin reads.
 #[derive(Default)]

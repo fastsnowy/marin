@@ -24,7 +24,8 @@ pub use marin_caption::Screen;
 pub use save::{
     CAPTION_TAG, CaptionBurnMode, CaptionBurnOptions, DEFAULT_CAPTION_SUFFIX, DEFAULT_JPEG_QUALITY, Encoded, Format,
     MAX_JPEG_QUALITY, MIN_JPEG_QUALITY, Meta, OutputSize, SaveOptions, Saved, copy_to_clipboard, default_dir,
-    encode_with_caption, file_name, render_with, render_with_caption, sanitize, save, save_with, save_with_caption,
+    encode_all_with_caption, encode_with_caption, file_name, render_with, render_with_caption, sanitize, save, save_with,
+    save_with_caption,
 };
 pub use template::{DEFAULT_TEMPLATE, DEFAULT_TIME_FMT, NameTemplate, TemplateError};
 

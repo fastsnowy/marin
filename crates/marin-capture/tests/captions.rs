@@ -378,3 +378,44 @@ fn save_with_caption_writes_clean_burned_or_both() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn encode_all_with_caption_produces_variants_in_memory() {
+    let (_w, buf, len) = buffer("encode-all");
+    let s = open_session(&buf, target(&buf, len, 60), WINDOW).unwrap();
+    let frame = &s.frames[s.selected];
+    let caption = s.caption_at(s.selected);
+    assert!(caption.is_some());
+    let meta = Meta {
+        service: Some("マリンテレビ".into()),
+        broadcast_time: Some("2026-12-05T12:00:01Z".parse().unwrap()),
+        ..Meta::default()
+    };
+    let options = SaveOptions::default();
+
+    let encode = |c: Option<&Screen>, mode| {
+        let burn = CaptionBurnOptions { mode, ..Default::default() };
+        marin_capture::encode_all_with_caption(frame, &meta, &options, c, &burn).unwrap()
+    };
+
+    let none = encode(caption, CaptionBurnMode::None);
+    assert_eq!(none.len(), 1);
+    assert!(!none[0].captioned);
+
+    let burned = encode(caption, CaptionBurnMode::Burned);
+    assert_eq!(burned.len(), 1);
+    assert!(burned[0].captioned);
+    assert_eq!(burned[0].name, none[0].name);
+    assert_ne!(burned[0].data, none[0].data);
+
+    let both = encode(caption, CaptionBurnMode::Both);
+    assert_eq!(both.len(), 2);
+    assert!(!both[0].captioned);
+    assert!(both[1].captioned);
+    assert_eq!(both[0].name, none[0].name);
+    assert_eq!(both[1].name, none[0].name.replace(".png", "_sub.png"));
+
+    let empty = encode(None, CaptionBurnMode::Both);
+    assert_eq!(empty.len(), 1);
+    assert!(!empty[0].captioned);
+}

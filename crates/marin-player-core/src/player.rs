@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use marin_buffer::RingBuffer;
 use marin_capture::{Meta, Session, Target};
 use marin_core::Pts90k;
-use marin_core::chapter::Chapter;
+use marin_core::chapter::{Chapter, extract_episode, extract_series_title};
 use marin_guide::{Guide, Millis};
 use marin_media::{Due, FrameTap, Pid, Selection, Startup, Tracks, VideoFrame};
 use marin_source::{BaseUrl, Client, HttpRangeReader, Program, RecordedProgram, Service};
@@ -627,27 +627,49 @@ impl<F: Send + 'static> PlayerCore<F> {
         tuned.buffer.with_index(|index| index.broadcast_time(pts)).map(|t| t.as_millisecond())
     }
 
-    /// Service, programme and broadcast time (the fallback for a stream without TOT) for capture
-    /// metadata. A file has none of these; its name stands in for the programme.
+    /// Service, programme, extracted work/episode, and broadcast time (the fallback for a stream
+    /// without TOT) for capture metadata. A file has none of these; its name stands in for the
+    /// programme.
     pub fn capture_meta(&self) -> Meta {
-        let (service, program, broadcast_time) = match &self.playback {
-            PlaybackOrigin::File(f) => (None, f.path.file_stem().map(|s| s.to_string_lossy().into_owned()), None),
-            PlaybackOrigin::Recorded(r) => {
-                let p = &r.program;
-                (p.channel_name.clone(), Some(p.title.clone()), marin_capture::Timestamp::from_millisecond(p.start_at).ok())
+        let (service, program, work, episode, broadcast_time) = match &self.playback {
+            PlaybackOrigin::File(f) => {
+                let program = f.path.file_stem().map(|s| s.to_string_lossy().into_owned());
+                let (work, episode) = program.as_deref().map_or((None, None), Self::extract_work_and_episode);
+                (None, program, work, episode, None)
             }
+            PlaybackOrigin::Recorded(r) => return Self::recorded_capture_meta(&r.program, self.media_source().unwrap_or_default()),
             PlaybackOrigin::Live => match self.live() {
                 Some(live) => {
                     let on = live.on_air_program(&live.service);
                     let prog = on.and_then(|p| p.name.clone());
+                    let (work, episode) = prog.as_deref().map_or((None, None), Self::extract_work_and_episode);
                     let time = on.and_then(|p| marin_capture::Timestamp::from_millisecond(p.start_at).ok());
-                    (Some(live.service.name.clone()), prog, time)
+                    (Some(live.service.name.clone()), prog, work, episode, time)
                 }
-                None => (None, None, None),
+                None => (None, None, None, None, None),
             },
         };
         let source = self.media_source().unwrap_or_default();
-        Meta { service, program, broadcast_time, source, ..Meta::default() }
+        Meta { work, episode, service, program, broadcast_time, source, ..Meta::default() }
+    }
+
+    fn extract_work_and_episode(title: &str) -> (Option<String>, Option<String>) {
+        (Some(extract_series_title(title)), extract_episode(title))
+    }
+
+    fn recorded_capture_meta(p: &RecordedProgram, source: String) -> Meta {
+        let series = p.series_title.trim();
+        let work = Some(if series.is_empty() { extract_series_title(&p.title) } else { series.to_owned() });
+        let episode = p.episode.clone().or_else(|| extract_episode(&p.title));
+        Meta {
+            work,
+            episode,
+            service: p.channel_name.clone(),
+            program: Some(p.title.clone()),
+            broadcast_time: marin_capture::Timestamp::from_millisecond(p.start_at).ok(),
+            source,
+            ..Meta::default()
+        }
     }
 
     /// What is playing as capture metadata and plugins name it: a file path or a Mirakurun stream
@@ -1353,5 +1375,45 @@ mod tests {
     fn file_window_title_includes_file_name_and_app_name() {
         assert_eq!(file_window_title(Path::new("/tmp/recording.ts")), "recording.ts - marin");
         assert_eq!(file_window_title(Path::new("")), "marin");
+    }
+
+    #[test]
+    fn capture_meta_extracts_work_and_episode_from_file_and_program() {
+        let scratch = Scratch::new("capture-meta");
+        let ts_path = scratch.0.join("[新]灯台守のマリン #01「はじまりの光」[字].ts");
+        std::fs::copy(fixture_path(), &ts_path).unwrap();
+        let mut core = player(&scratch);
+        core.command(Command::OpenFile(ts_path));
+        if run_until_opened(&mut core).is_some() {
+            let meta = core.capture_meta();
+            assert_eq!(meta.program.as_deref(), Some("[新]灯台守のマリン #01「はじまりの光」[字]"));
+            assert_eq!(meta.work.as_deref(), Some("灯台守のマリン"));
+            assert_eq!(meta.episode.as_deref(), Some("#01「はじまりの光」"));
+        }
+
+        let (work, episode) = PlayerCore::<()>::extract_work_and_episode("[新]灯台守のマリン #01「はじまりの光」[字]");
+        assert_eq!(work.as_deref(), Some("灯台守のマリン"));
+        assert_eq!(episode.as_deref(), Some("#01「はじまりの光」"));
+
+        let recorded = RecordedProgram {
+            id: "1".into(),
+            title: "[新]別作品 #02".into(),
+            series_title: "公式シリーズ名".into(),
+            episode: None,
+            description: None,
+            extended: None,
+            channel_name: Some("BS11".into()),
+            start_at: 1_700_000_000_000,
+            duration_ms: 1_800_000,
+            size_bytes: None,
+            stream_url: String::new(),
+            is_mpeg_ts: true,
+            thumbnail_url: None,
+            chapters: Vec::new(),
+            backend: marin_source::RecorderKind::EpgStation,
+        };
+        let rec_meta = PlayerCore::<()>::recorded_capture_meta(&recorded, "epgstation:1".into());
+        assert_eq!(rec_meta.work.as_deref(), Some("公式シリーズ名"));
+        assert_eq!(rec_meta.episode.as_deref(), Some("#02"));
     }
 }

@@ -7,7 +7,9 @@ use std::sync::Arc;
 use marin_buffer::RingBuffer;
 use marin_capture::{FrameFilter, Meta, Screen as Caption, Session, Target};
 #[cfg(feature = "js")]
-use marin_plugins::api::{CaptureImage, Enrichment, Program};
+use marin_player_core::state::CaptureCaptionMode;
+#[cfg(feature = "js")]
+use marin_plugins::api::{CaptureCaption, CaptureImage, Enrichment, Program};
 
 /// How long a capture image's file is kept for the app it was handed to.
 #[cfg(feature = "js")]
@@ -226,28 +228,68 @@ impl Job {
 }
 
 #[cfg(feature = "js")]
+pub struct PreparedJob {
+    frame: VideoFrame,
+    caption: Option<Arc<Caption>>,
+    meta: Meta,
+    settings: Settings,
+}
+
+#[cfg(feature = "js")]
+impl PreparedJob {
+    pub fn images(&self, program: Option<Program>, enrichment: Option<Enrichment>, mode: CaptureCaptionMode) -> Result<Vec<CaptureImage>, String> {
+        let s = &self.settings;
+        let options = s.save_options();
+        let burn = build_burn_options(mode, s);
+        let encoded = marin_capture::encode_all_with_caption(&self.frame, &self.meta, &options, self.caption.as_deref(), &burn).map_err(|e| e.to_string())?;
+        let broadcast_time_ms = self.meta.broadcast_time.map(|t| t.as_millisecond() as f64);
+        encoded
+            .into_iter()
+            .map(|item| {
+                let path = write_action_file(&item.name, &item.data)?;
+                Ok(CaptureImage {
+                    data: item.data,
+                    mime: options.format.mime().into(),
+                    name: item.name,
+                    path: path.display().to_string(),
+                    width: item.width,
+                    height: item.height,
+                    captioned: item.captioned,
+                    broadcast_time_ms,
+                    program: program.clone(),
+                    enrichment: enrichment.clone(),
+                })
+            })
+            .collect()
+    }
+}
+
+#[cfg(feature = "js")]
+pub fn resolve_caption_mode(caption: Option<CaptureCaption>, single: bool, default: CaptureCaptionMode) -> CaptureCaptionMode {
+    match caption {
+        Some(CaptureCaption::None) => CaptureCaptionMode::None,
+        Some(CaptureCaption::Burned) => CaptureCaptionMode::Burned,
+        Some(CaptureCaption::Both) => CaptureCaptionMode::Both,
+        None if single && default == CaptureCaptionMode::Both => CaptureCaptionMode::Burned,
+        None => default,
+    }
+}
+
+#[cfg(feature = "js")]
 impl Job {
+    /// Decodes the full-resolution frame once so multiple image variants can be encoded from it.
+    pub fn prepare(self) -> PreparedJob {
+        let frame = self.full_frame();
+        PreparedJob { frame, caption: self.caption, meta: self.meta, settings: self.settings }
+    }
+
     /// The image a copy would put on the clipboard, encoded as a save would write it, for a
-    /// plugin's capture button or `Marin.captureImage`. It is also written under `<temp>/marin-capture-actions/` for apps
+    /// plugin's capture button. It is also written under `<temp>/marin-capture-actions/` for apps
     /// that import by path; that folder's files go once they are ten minutes old.
     pub fn image(self, program: Option<Program>, enrichment: Option<Enrichment>) -> Result<CaptureImage, String> {
-        let frame = self.full_frame();
-        let s = &self.settings;
-        let caption = self.caption.as_deref().filter(|c| burns_caption(s.capture_caption_mode.into(), Some(c)));
-        let options = s.save_options();
-        let encoded = marin_capture::encode_with_caption(&frame, &self.meta, &options, caption, effective_caption_font(s)).map_err(|e| e.to_string())?;
-        let path = write_action_file(&encoded.name, &encoded.data)?;
-        Ok(CaptureImage {
-            data: encoded.data,
-            mime: options.format.mime().into(),
-            name: encoded.name,
-            path: path.display().to_string(),
-            width: encoded.width,
-            height: encoded.height,
-            broadcast_time_ms: self.meta.broadcast_time.map(|t| t.as_millisecond() as f64),
-            program,
-            enrichment,
-        })
+        let mode = resolve_caption_mode(None, true, self.settings.capture_caption_mode);
+        let images = self.prepare().images(program, enrichment, mode)?;
+        images.into_iter().next().ok_or_else(|| "no capture image encoded".to_owned())
     }
 }
 
@@ -366,5 +408,17 @@ mod tests {
             }
             assert_eq!(px[3], 255);
         }
+    }
+
+    #[cfg(feature = "js")]
+    #[test]
+    fn resolve_caption_mode_keeps_capture_image_backwards_compatible() {
+        assert_eq!(resolve_caption_mode(None, true, CaptureCaptionMode::Both), CaptureCaptionMode::Burned);
+        assert_eq!(resolve_caption_mode(None, false, CaptureCaptionMode::Both), CaptureCaptionMode::Both);
+        assert_eq!(resolve_caption_mode(None, true, CaptureCaptionMode::None), CaptureCaptionMode::None);
+        assert_eq!(resolve_caption_mode(None, true, CaptureCaptionMode::Burned), CaptureCaptionMode::Burned);
+        assert_eq!(resolve_caption_mode(Some(CaptureCaption::None), true, CaptureCaptionMode::Both), CaptureCaptionMode::None);
+        assert_eq!(resolve_caption_mode(Some(CaptureCaption::Burned), true, CaptureCaptionMode::None), CaptureCaptionMode::Burned);
+        assert_eq!(resolve_caption_mode(Some(CaptureCaption::Both), false, CaptureCaptionMode::None), CaptureCaptionMode::Both);
     }
 }

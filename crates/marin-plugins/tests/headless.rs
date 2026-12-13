@@ -229,10 +229,17 @@ impl HostData for Data {
         let sample = |i: usize| marin_plugins::api::FrameSample { data: vec![i as u8; (w * h * 3 / 2) as usize], width: w, height: h, pts_ms: i as f64 * 33.0 };
         reply(Ok((0..request.count).map(sample).collect()));
     }
-    fn capture_image(&self, reply: marin_plugins::CaptureImageReply) {
+    fn capture_images(&self, caption: Option<marin_plugins::api::CaptureCaption>, _single: bool, reply: marin_plugins::CaptureImagesReply) {
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
-            reply(Ok(Some(CaptureImage { name: "a.png".into(), width: 1920, height: 1080, ..Default::default() })));
+            let clean = CaptureImage { name: "a.png".into(), width: 1920, height: 1080, captioned: false, ..Default::default() };
+            let burned = CaptureImage { name: "a_sub.png".into(), width: 1920, height: 1080, captioned: true, ..Default::default() };
+            let out = match caption {
+                Some(marin_plugins::api::CaptureCaption::Burned) => vec![burned],
+                Some(marin_plugins::api::CaptureCaption::Both) => vec![clean, burned],
+                _ => vec![clean],
+            };
+            reply(Ok(out));
         });
     }
     fn recordings(&self, source: RecordingSource, reply: HostReply<Vec<Recording>>) {
@@ -265,7 +272,7 @@ fn a_plugin_reads_the_state_and_the_host_data_and_runs_actions() {
     plugin.set_host_data(std::sync::Arc::new(Data));
     plugin.set_state(State { title: "テスト番組".into(), paused: true, ..Default::default() });
     let _engine = plugin.start_headless().unwrap();
-    let out = wait_outgoing(&plugin, 12);
+    let out = wait_outgoing(&plugin, 13);
     let runs: Vec<_> = out.iter().filter_map(|o| if let Outgoing::Run { action, .. } = o { Some(serde_json::to_value(action).unwrap()) } else { None }).collect();
     assert_eq!(
         runs,
@@ -284,11 +291,13 @@ fn a_plugin_reads_the_state_and_the_host_data_and_runs_actions() {
     assert!(out.iter().any(|o| matches!(o, Outgoing::SetSettings { values, .. } if values["greeting"] == "hi")));
     assert!(out.contains(&Outgoing::OpenUrl { plugin: "dev.test.control".into(), url: "https://example.com/".into() }));
     assert!(out.contains(&Outgoing::OpenPanel { plugin: "dev.test.control".into(), id: "side".into() }));
-    let report = notices(out).pop().expect("a report");
+    let all_notices = notices(out);
+    assert_eq!(all_notices.len(), 2);
     assert_eq!(
-        report,
+        all_notices[0],
         r#"{"title":"テスト番組","paused":true,"services":["TOKYO MX1"],"programs":"32391/23608","commands":["toggle-pause"],"format":"png","image":"a.png 1920x1080","samples":"3 64x32 66ms","recordings":["epgstation:12 録画"],"captures":["/c/a.png"],"reserved":"32391-23608-7 7","reservations":[],"update":"2","bad":["no built-in command `jump`","no settings page `general`","volume 2 is not 0 to 1","only http and https URLs open","no panel `nope` in plugin.json","Konomitv is not set up","a region is 1 to 262144 pixels"]}"#
     );
+    assert_eq!(all_notices[1], r#"{"imageBurned":true,"images":["a.png:clean","a_sub.png:sub"]}"#);
 }
 
 #[test]

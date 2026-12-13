@@ -240,16 +240,16 @@ pub fn merge(into: &mut Enrichment, from: Enrichment) {
     }
 }
 
-/// Fills the fields of capture metadata an enricher knows and the guide does not.
+/// Applies metadata an enricher plugin provides over the capture's extracted defaults.
 pub fn fill_meta(meta: &mut Meta, enrichment: &Enrichment) {
-    if meta.work.is_none() {
-        meta.work = enrichment.work.clone();
+    if let Some(work) = &enrichment.work {
+        meta.work = Some(work.clone());
     }
-    if meta.episode.is_none() {
-        meta.episode = enrichment.episode.clone();
+    if let Some(episode) = &enrichment.episode {
+        meta.episode = Some(episode.clone());
     }
-    if meta.subtitle.is_none() {
-        meta.subtitle = enrichment.subtitle.clone();
+    if let Some(subtitle) = &enrichment.subtitle {
+        meta.subtitle = Some(subtitle.clone());
     }
     for tag in &enrichment.tags {
         if !meta.tags.contains(tag) {
@@ -378,13 +378,16 @@ mod tests {
     }
 
     #[test]
-    fn enrichers_merge_first_wins_and_fill_only_what_the_capture_lacks() {
+    fn enrichers_merge_first_wins_and_override_extracted_meta() {
         let mut all = Enrichment { work: Some("A".into()), tags: vec!["x".into()], ..Enrichment::default() };
         merge(&mut all, Enrichment { work: Some("B".into()), episode: Some("3".into()), tags: vec!["x".into(), "y".into()], ..Enrichment::default() });
         assert_eq!((all.work.as_deref(), all.episode.as_deref(), all.tags.clone()), (Some("A"), Some("3"), vec!["x".to_owned(), "y".to_owned()]));
-        let mut meta = Meta { episode: Some("1".into()), ..Meta::default() };
+        let mut meta = Meta { work: Some("extracted".into()), episode: Some("1".into()), ..Meta::default() };
         fill_meta(&mut meta, &all);
-        assert_eq!((meta.work.as_deref(), meta.episode.as_deref(), meta.tags.len()), (Some("A"), Some("1"), 2));
+        assert_eq!((meta.work.as_deref(), meta.episode.as_deref(), meta.tags.len()), (Some("A"), Some("3"), 2));
+        let partial = Enrichment { work: Some("C".into()), ..Enrichment::default() };
+        fill_meta(&mut meta, &partial);
+        assert_eq!((meta.work.as_deref(), meta.episode.as_deref()), (Some("C"), Some("3")));
     }
 
     #[test]
