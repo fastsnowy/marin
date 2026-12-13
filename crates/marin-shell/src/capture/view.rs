@@ -19,7 +19,7 @@ use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
 use super::model::{FILMSTRIP_COUNT, Info, Job, Move, Scene, bindings, thumbnail};
-use super::{INBOX, KIND, LOADS, core, deliver, out, preview, send};
+use super::{INBOX, KIND, LOADS, core, deliver, out, preview, send, supersede};
 use crate::core::SettingsView;
 use crate::icons::{Icon, icon};
 use crate::kit::{button, icon_button};
@@ -120,7 +120,7 @@ impl Cap {
 
     fn cancel_load(self) {
         if self.loading.get_untracked() || self.pending.get_untracked().is_some() {
-            LOADS.fetch_add(1, Ordering::AcqRel);
+            supersede();
             self.loading.set(false);
             self.pending.set(None);
         }
@@ -210,9 +210,8 @@ impl Cap {
     fn open_at(self, target: Target) {
         let Some((buffer, meta, caption)) = self.with_scene(|s| (s.buffer.clone(), s.meta.clone(), s.caption_track)) else { return };
         let window = Duration::from_millis(u64::from(self.settings.with_untracked(|v| v.settings.clamped_capture_window_ms())));
-        let load = LOADS.fetch_add(1, Ordering::AcqRel) + 1;
+        let (load, cancel) = supersede();
         std::thread::spawn(move || {
-            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let filters = core().filter_generation();
             let filter = core().capture_filter();
             let result = marin_capture::open_preview_session_immediate_with_caption(&buffer, target, window, cancel, caption.0, caption.1, filter.as_ref());

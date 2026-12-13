@@ -13,7 +13,7 @@ mod scrub;
 mod view;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use marin_buffer::RingBuffer;
@@ -37,12 +37,24 @@ static INBOX: Mutex<Option<Scene>> = Mutex::new(None);
 static OPEN: Mutex<Option<(HostChannel, Arc<Preview>)>> = Mutex::new(None);
 /// Bumped by every scene load the window starts; a load delivers only while it is the latest.
 static LOADS: AtomicU64 = AtomicU64::new(0);
+/// Stops the decode of the latest load the window started.
+static LOAD_STOP: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 /// The selected frame while the window is open, for plugins (`State.capture`).
 #[cfg(feature = "js")]
 static SELECTION: Mutex<Option<marin_plugins::api::CaptureSelection>> = Mutex::new(None);
 /// Plugins waiting for the selected frame (`Marin.captureImage`).
 #[cfg(feature = "js")]
 static IMAGE_WAITERS: Mutex<Vec<marin_plugins::CaptureImageReply>> = Mutex::new(Vec::new());
+
+/// Supersedes the load under way, which stops decoding and delivers nothing. Returns the new
+/// load's number and its stop flag.
+fn supersede() -> (u64, Arc<AtomicBool>) {
+    let stop = Arc::new(AtomicBool::new(false));
+    if let Some(old) = LOAD_STOP.lock().unwrap().replace(stop.clone()) {
+        old.store(true, Ordering::Release);
+    }
+    (LOADS.fetch_add(1, Ordering::AcqRel) + 1, stop)
+}
 
 fn core() -> &'static CoreHandle {
     CORE.get().expect("capture::open sets the core")
@@ -86,7 +98,7 @@ pub fn set_out(out: Option<PathBuf>) {
 /// Shows `ready` in the capture window, opening it or bringing the open one forward.
 pub fn open(core: &CoreHandle, ready: CaptureReady) {
     let _ = CORE.set(core.clone());
-    LOADS.fetch_add(1, Ordering::AcqRel);
+    supersede();
     deliver(Scene::from_ready(ready, core.filter_generation()));
 }
 
@@ -171,7 +183,7 @@ impl Screen for CaptureScreen {
     }
 
     fn closed(&self) {
-        LOADS.fetch_add(1, Ordering::AcqRel);
+        supersede();
         OPEN.lock().unwrap().take();
         INBOX.lock().unwrap().take();
         #[cfg(feature = "js")]
