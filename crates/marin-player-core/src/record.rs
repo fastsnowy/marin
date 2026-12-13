@@ -252,7 +252,7 @@ pub fn file_path(dir: &Path, by_series: bool, series_hint: Option<&str>, start: 
 /// The first of `series_hint`, the programme's series title and `service` that is still a name
 /// once made safe for the file system.
 fn series_folder(series_hint: Option<&str>, service: Option<&str>, program: Option<&str>) -> Option<String> {
-    let from_program = program.map(marin_core::chapter::extract_series_title);
+    let from_program = program.map(marin_core::title::extract_series_title);
     [series_hint, from_program.as_deref(), service].into_iter().flatten().map(marin_capture::sanitize).find(|s| !s.is_empty())
 }
 

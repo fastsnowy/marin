@@ -69,9 +69,14 @@ impl Data {
         let recorded = self.recorded.clone();
         Ok(move || {
             let mut entries = match client {
-                None => scan_local_recordings(&record_dir),
+                None => {
+                    let mut found = scan_local_recordings(&record_dir);
+                    super::titles::apply_to_recordings(&mut found);
+                    found
+                }
                 Some(client) => {
-                    let programs = marin_player_core::tokio_runtime().block_on(client.recorded(crate::library::REMOTE_LIMIT, 0)).map_err(|e| e.to_string())?;
+                    let mut programs = marin_player_core::tokio_runtime().block_on(client.recorded(crate::library::REMOTE_LIMIT, 0)).map_err(|e| e.to_string())?;
+                    super::titles::apply_to_programs(&mut programs);
                     let entries: Vec<_> = programs.into_iter().map(RecordingEntry::from_recorded).collect();
                     let mut kept = recorded.lock().unwrap();
                     kept.retain(|(s, _), _| *s != source);
@@ -181,6 +186,7 @@ impl HostData for Data {
         let dir = self.core.settings().settings.capture_dir.clone().unwrap_or_else(marin_capture::default_dir);
         answer(reply, move || {
             let mut found = scan_captures(&dir);
+            super::titles::apply_to_captures(&mut found);
             found.sort_by_key(|c| std::cmp::Reverse(c.modified_ms));
             Ok(found.iter().map(convert::capture_file).collect())
         });

@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use marin_plugins::api::{
     AppUpdate, ButtonSpec, CaptureFile, CaptureImage, Chapter, ChapterKind, CommandInfo, CommandSpec, Enrichment, MediaInfo, NotifyLevel, Place,
-    Program, Recording, RecordingFile, RecordingSource, Region, Reservation, Service, SinkFile, SinkKind,
+    Program, Recording, RecordingFile, RecordingSource, Region, Reservation, Service, SinkFile, SinkKind, TitleParts,
 };
 use marin_plugins::filter::{FilterChain, NativeFilters, YuvFrame};
 use marin_plugins::{Event, HostData, HostReply, Outgoing, Plugin, State, Surface};
@@ -127,6 +127,17 @@ fn the_enricher_gets_a_programme_and_returns_typed_metadata() {
     let program = Program { name: "【新】作品名 #1".into(), ..Default::default() };
     let enriched = plugin.enrich(&program, Duration::from_secs(5)).unwrap();
     assert_eq!(enriched, Some(Enrichment { work: Some("作品名 #1".into()), tags: vec!["hello".into()], ..Default::default() }));
+}
+
+#[test]
+fn the_title_normalizer_reads_titles_in_order_and_leaves_others_to_marin() {
+    let plugin = Plugin::open(&hello("hello-titles")).unwrap();
+    let _engine = plugin.start_headless().unwrap();
+    started(&plugin, "hello.greet");
+    assert!(plugin.provides().titles);
+    let titles = vec!["作品名 特別編 ＃１２".to_owned(), "ニュース7".to_owned()];
+    let parts = plugin.normalize_titles(titles, Duration::from_secs(5)).unwrap();
+    assert_eq!(parts, vec![Some(TitleParts { series: Some("作品名".into()), episode: None }), None]);
 }
 
 #[test]

@@ -11,8 +11,8 @@ use nsh_core::element::{CallCx, Callback, Stop, engine_context, module};
 use crate::api::{
     Action, AppUpdate, BUILTIN_COMMANDS, ButtonSpec, CaptureCaption, CaptureFile, CaptureImage, CaptureImageOptions,
     CaptureImagesOptions, Chapter, CommandInfo, CommandSpec, Enrichment, FilterSpec, FrameSample, MaybeAsync, MediaInfo,
-    NotifyLevel, Program, Recording, RecordingSource, Region, Reservation, SampleOptions, Service, SettingValues, Settles,
-    SinkFile, State,
+    NormalizedTitle, NotifyLevel, Program, Recording, RecordingSource, Region, Reservation, SampleOptions, Service,
+    SettingValues, Settles, SinkFile, State, TitleParts,
 };
 use crate::bridge::{Bridge, HostData, HostReply, Outgoing, ToPlugin};
 
@@ -58,6 +58,7 @@ struct Local {
     ipc: HashMap<u32, crate::ipc::Conn>,
     enricher: Option<Callback<Program, MaybeAsync<Option<Enrichment>>>>,
     chapters: Option<Callback<MediaInfo, MaybeAsync<Vec<Chapter>>>>,
+    titles: Option<Callback<String, MaybeAsync<Option<TitleParts>>>>,
     sink: Option<Callback<SinkFile, Settles>>,
     region: Option<RegionProcessor>,
     pumping: bool,
@@ -114,6 +115,25 @@ async fn deliver(message: ToPlugin) {
             let result = match LOCAL.with(|l| l.borrow().enricher.clone()) {
                 Some(f) => f.call_async(program).await.map(|r| r.0),
                 None => Err("no enricher".into()),
+            };
+            let _ = reply.send(result);
+        }
+        ToPlugin::Titles { titles, reply } => {
+            let result = match LOCAL.with(|l| l.borrow().titles.clone()) {
+                Some(f) => {
+                    let mut parts = Vec::with_capacity(titles.len());
+                    for title in titles {
+                        match f.call_async(title).await {
+                            Ok(p) => parts.push(p.0),
+                            Err(e) => {
+                                log::warn!("title normalizer: {e}");
+                                parts.push(None);
+                            }
+                        }
+                    }
+                    Ok(parts)
+                }
+                None => Err("no title normalizer".into()),
             };
             let _ = reply.send(result);
         }
@@ -452,6 +472,31 @@ impl Marin {
         LOCAL.with(|l| l.borrow_mut().enricher = Some(enrich));
         provided(|p| p.enricher = true);
         start_pump(&cx);
+    }
+
+    /// Makes `normalize` the plugin's title normalizer: given an EPG title, it returns the series
+    /// and episode marin should read from it, or `null` to leave it to marin's own rules. Its
+    /// series wins over folder names and recorders' series titles in the library and names the
+    /// folder a recording is saved in; enrichers' `work` and `episode` win over it for the
+    /// programme playing. Enabled normalizers are asked in turn until one answers.
+    pub fn provide_title_normalizer(
+        #[args(title)] normalize: Callback<String, MaybeAsync<Option<TitleParts>>>,
+        cx: CallCx<'_>,
+    ) {
+        LOCAL.with(|l| l.borrow_mut().titles = Some(normalize));
+        provided(|p| p.titles = true);
+        start_pump(&cx);
+    }
+
+    /// Reads an EPG title as marin's own rules do, without asking title normalizers: the series
+    /// name, the episode part and the key the library groups series by.
+    pub fn normalize_title(title: String) -> NormalizedTitle {
+        let series = marin_core::title::extract_series_title(&title);
+        NormalizedTitle {
+            episode: marin_core::title::extract_episode(&title),
+            key: marin_core::title::series_key(&series),
+            series,
+        }
     }
 
     /// Makes `provide` the plugin's chapter provider: given a file, it returns chapters for the

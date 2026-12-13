@@ -623,8 +623,8 @@ fn preview_meta(s: State) -> Meta {
     let (service, program, time) = s.view.with(|v| v.meta.clone());
     if program.is_some() || service.is_some() {
         let mut meta = Meta {
-            work: program.as_deref().map(marin_core::chapter::extract_series_title),
-            episode: program.as_deref().and_then(marin_core::chapter::extract_episode),
+            work: program.as_deref().map(marin_core::title::extract_series_title),
+            episode: program.as_deref().and_then(marin_core::title::extract_episode),
             program,
             service,
             broadcast_time: time.or_else(|| Some(Timestamp::now())),

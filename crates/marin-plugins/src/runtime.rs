@@ -12,7 +12,10 @@ use nsh_core::element::EngineContext;
 use nsh_engine::{AppError, Bundle, Engine, EngineConfig, HostChannel, Limits, MountSink};
 use serde_json::Map;
 
-use crate::api::{ButtonSpec, CaptureImage, Chapter, CommandSpec, Enrichment, Event, FilterSpec, MediaInfo, Program, SettingValues, SinkFile, State};
+use crate::api::{
+    ButtonSpec, CaptureImage, Chapter, CommandSpec, Enrichment, Event, FilterSpec, MediaInfo, Program, SettingValues, SinkFile, State,
+    TitleParts,
+};
 use crate::bridge::{Bridge, HostData, Outgoing, Provides, Shared, ToPlugin};
 use crate::filter::{YuvFrame, clip, crop, paste};
 use crate::host_module::{Bound, offer, withdraw};
@@ -255,6 +258,7 @@ impl Plugin {
             all.enricher |= p.enricher;
             all.chapters |= p.chapters;
             all.sink |= p.sink;
+            all.titles |= p.titles;
             all.region = all.region.or(p.region);
         }
         all
@@ -283,6 +287,18 @@ impl Plugin {
     pub fn enrich(&self, program: &Program, timeout: Duration) -> Result<Option<Enrichment>, String> {
         let bridge = self.provider("enricher", |p| p.enricher)?;
         self.call(&bridge, |reply| ToPlugin::Enrich { program: program.clone(), reply }, timeout)
+    }
+
+    /// Asks the plugin's title normalizer about each of `titles`, in one message. Blocks up to
+    /// `timeout`.
+    pub fn normalize_titles(&self, titles: Vec<String>, timeout: Duration) -> Result<Vec<Option<TitleParts>>, String> {
+        let bridge = self.provider("title normalizer", |p| p.titles)?;
+        let count = titles.len();
+        let parts = self.call(&bridge, |reply| ToPlugin::Titles { titles, reply }, timeout)?;
+        if parts.len() != count {
+            return Err(format!("{} titles answered for {count}", parts.len()));
+        }
+        Ok(parts)
     }
 
     /// Asks the plugin's chapter provider for chapters of `media`. Blocks up to `timeout`.

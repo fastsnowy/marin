@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use marin_core::chapter::{extract_episode, extract_series_title};
+use marin_core::title::{extract_episode, extract_series_title};
 use serde_json::{Value, json};
 
 use crate::ProgramId;

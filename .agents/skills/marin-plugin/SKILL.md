@@ -40,6 +40,7 @@ Use `--no-default-features --features tooling` when running `marin-plugin` so Ca
      cargo run -q -p marin-plugins --no-default-features --features tooling --bin marin-plugin -- dev plugins/hello
      ```
    - `dev` polls every 300 ms and atomically swaps `<state>/plugins-dev/<id>/`; marin reloads engines, overlays, and open panels every 500 ms (`MARIN_STATE_DIR` overrides `<state>` for both).
+   - Monorepos: `build <dir> <out>` and `dev [<dir>...]` on a folder without `plugin.json` take every plugin under it (`<out>/<folder name>/`), and `dev` also watches workspace packages a plugin imports. A monorepo releases each plugin under tags `<folder name>@v1.2.0`, installed as `owner/repo/<folder name>`.
 
 4. **Test headless or in the app**:
    ```bash

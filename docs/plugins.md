@@ -116,7 +116,7 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 | Binding | `attach(token)` (panels, overlays, windows), `id()` |
 | State | `state(): State`, `on("state", ...)` |
 | Actions | `run(action: Action)`, `commands(): CommandInfo[]` |
-| Data | `services(): Service[]`, `programs(networkId, serviceId): Program[]`, `appSettings()` (marin's `settings.json`, snake_case), `settings()` / `setSettings(values)` (the plugin's own) |
+| Data | `services(): Service[]`, `programs(networkId, serviceId): Program[]`, `normalizeTitle(title): NormalizedTitle`, `appSettings()` (marin's `settings.json`, snake_case), `settings()` / `setSettings(values)` (the plugin's own) |
 | Library | `recordings(source): Promise<Recording[]>`, `captures(): Promise<CaptureFile[]>` |
 | Reservations | `reservations(): Promise<Reservation[]>`, `reserve(networkId, serviceId, eventId): Promise<Reservation>`, `cancelReservation(id)` |
 | Updates | `checkUpdate(): Promise<AppUpdate>` (the settings' 情報 page) |
@@ -124,7 +124,7 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 | UI | `registerCommand(spec, run)` (palette and keymap), `addButton({ id, label, place }, run)`, `openPanel(id)` / `closePanel(id)`, overlays, `openWindow(id)` / `closeWindow(id)`, `notify(text, level?)` |
 | Capture | `captureImage(options?): Promise<CaptureImage \| null>`, `captureImages(options?): Promise<CaptureImage[]>` (`options.caption`: `"none"` / `"burned"` for `captureImage` (1 image), plus `"both"` for `captureImages` (1–2 images); omit to follow the capture window's setting) |
 | Frames | `sampleFrames(region, { count?, everyMs?, timeoutMs? }): Promise<FrameSample[]>` (regions of the frames shown, read only) |
-| Pipelines | `provideEnricher`, `provideChapters`, `provideSink`, `setFilters(filters)`, `provideRegionProcessor` |
+| Pipelines | `provideEnricher`, `provideTitleNormalizer`, `provideChapters`, `provideSink`, `setFilters(filters)`, `provideRegionProcessor` |
 | System | `openUrl(url)` (http/https), `ipcConnect(name, onData, onClose)`, `ipcWrite(handle, bytes)`, `ipcClose(handle)`, plus nsh's `fetch` / WebSocket / files / clipboard per `capabilities` |
 
 ### State
@@ -168,6 +168,17 @@ Settings that `setVolume`, `setMuted` and `setAppSetting` change are saved once 
 `reservations()`, `reserve` and `cancelReservation` use the recorder the guide reserves with (EPGStation, else KonomiTV) and reject with its error. After `reserve` or `cancelReservation`, an open guide fetches its reservations again.
 
 `checkUpdate()` asks GitHub for marin's latest release, as the 情報 page's 最新版を確認 button does, and resolves with `current`, `latest`, `available` and `url` (the release page). Release builds compare their tag with the latest one; a build made outside a release reports `current` ending in `-dev` and `available: false`. It rejects when GitHub does not answer.
+
+### Programme Titles
+
+marin reads the series and episode of an EPG title with its own rules (`normalizeTitle(title)` returns them, with the `key` the library groups by): characters fold as KonomiTV's `formatString` folds them (full-width ASCII and the ideographic space to half width except `！？＊～`, `♯` to `#`, `〜` to `～`) and half-width katakana to full width; broadcast markers go as EPGStation and EDCB remove them (every `[...]`, the enclosed characters `🈑` `㊙` ..., and `(再)`, `〈吹〉`, `【字】`); `アニメ「作品」` / `金曜ロードショー「作品」` are `作品` (a frame name before a plain title, `アニメ　作品`, stays); the episode part (`#12`, `♯12`, `第12話`, `「subtitle」`, `▽`, `◆`) goes; and a season (`第2期`, `Season 2`) stays part of the series. The library groups series names whose keys match (spaces, punctuation and case aside, `第2期` / `第二期` / `Season 2` / `2nd Season` as one season) and names the group as its newest entry does.
+
+`provideTitleNormalizer((title) => TitleParts | null)` replaces those rules for the titles it answers: `series` and `episode` it leaves out stay marin's, and `null` leaves the title to marin. Enabled normalizers are asked in turn until one answers. Its series:
+
+- groups recordings (by their title) and captures (by their metadata's `program`) in the library window and in `recordings()` / `captures()`, over folder names and recorders' series titles;
+- fills `state.enrichment.work` / `episode` where no enricher names them, so the series folder a recording is saved in and capture metadata match the library.
+
+The library asks once per scan with every title in one message; an open library window applies a newly enabled normalizer on its next 更新.
 
 ### Events and Delivery
 
@@ -256,7 +267,7 @@ Under `MARIN_STATE_DIR` (or the OS application data directory):
 | Path | Contents |
 | --- | --- |
 | `plugins/<id>/bundle/` | Installed `plugin.json` and JS bundles from GitHub Releases. |
-| `plugins/<id>/source.json` | Source `owner/repo` and release tag for update checks. |
+| `plugins/<id>/source.json` | Source `owner/repo` (or `owner/repo/<name>` for a monorepo's plugin) and release tag for update checks. |
 | `plugins/<id>/settings.json`, `data/` | User settings and plugin storage (preserved across updates). |
 | `plugins-dev/<id>/` | Unsigned built folders loaded when developer mode is enabled. |
 | `plugins/host.json` | Enabled plugin IDs and developer mode state. |
@@ -270,12 +281,21 @@ marin-plugin build . dist --release
 gh release create v1.0.0 dist/*
 ```
 
+A monorepo publishes each plugin under tags of its name, `<name>@v1.2.0` (or `<name>@1.2.0`, `<name>-v1.2.0`), with the same flat assets; users add it as `owner/repo/<name>`, a link to its folder (`https://github.com/owner/repo/tree/main/plugins/<name>`) or to one of its releases. marin lists the repository's latest 100 releases (`GET /repos/{owner}/{repo}/releases`) and installs the highest version tagged with that name that is neither a draft nor a pre-release:
+
+```sh
+marin-plugin build . dist --release   # dist/<name>/ for each plugin
+gh release create hello@v1.0.0 dist/hello/*
+```
+
 Before installing or applying an update that adds capabilities, marin displays the plugin ID, source repository, and requested capabilities for confirmation. `MARIN_GITHUB_API` overrides the GitHub API base URL for testing.
 
 ### CLI (`marin-plugin`) and SDK Release
 
-- `marin-plugin build <src> <out> [--release]`: Validates `plugin.json`, bundles all entries via `nsh-bundler`, and writes the output directory.
+- `marin-plugin build <src> <out> [--release]`: Validates `plugin.json`, bundles all entries via `nsh-bundler`, and writes the output directory. When `<src>` has no `plugin.json`, builds every plugin found under it (skipping `node_modules`, `dist`, `target`, dotfolders, `<out>` and built copies) into `<out>/<folder name>/`, and fails if two plugin folders share a name.
 - `marin-plugin types <dir>`: Emits `nsh` and `@marin/host` `.d.ts` files plus `tsconfig.base.json`.
-- `marin-plugin dev [<src>]`: Polls source files (300 ms, ignoring dotfiles, `node_modules`, `dist`, `target`), builds into a temporary directory, and atomically swaps `plugins-dev/<id>/` for marin's 500 ms dev watcher to hot-reload.
+- `marin-plugin dev [<src>...]`: Watches each plugin at or under each `<src>` (default `.`). Polls its folder (300 ms, ignoring dotfiles, `node_modules`, `dist`, `target`) and the files its last build read outside it (a workspace package it imports through `node_modules`), builds into a temporary directory, and atomically swaps `plugins-dev/<id>/` for marin's 500 ms dev watcher to hot-reload.
+
+Imports resolve from a `node_modules` folder above the importing file, so a pnpm, npm or Yarn workspace works as is: workspace packages (linked into `node_modules`) and hoisted dependencies are bundled into each plugin.
 
 To publish a new `marin-plugin-sdk` release to npm: bump `version` across `sdk/package.json` (`version` and `optionalDependencies`) and `sdk/npm/*/package.json` (verified by `node sdk/scripts/stage-cli.mjs --check`), then push tag `sdk-v<version>` to trigger `.github/workflows/publish-sdk.yml`.

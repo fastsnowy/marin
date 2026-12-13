@@ -8,7 +8,8 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use marin_core::chapter::{Chapter, ChapterKind, extract_series_title, load_sidecar_chapters};
+use marin_core::chapter::{Chapter, ChapterKind, load_sidecar_chapters};
+use marin_core::title::{extract_series_title, fold_width, series_key};
 use marin_guide::Millis;
 use marin_source::{RecordedProgram, RecorderKind};
 
@@ -187,7 +188,7 @@ pub trait LibraryItem {
 }
 
 fn contains(haystack: &str, needle: &str) -> bool {
-    haystack.to_lowercase().contains(needle)
+    fold_width(haystack).to_lowercase().contains(needle)
 }
 
 impl LibraryItem for RecordingEntry {
@@ -229,23 +230,26 @@ pub struct SeriesGroup {
 }
 
 /// Groups `items` by series, newest series first, after the search: a series whose name matches
-/// `query` keeps every entry, otherwise only the entries that match are kept. Case is ignored and
-/// a blank query keeps everything.
+/// `query` keeps every entry, otherwise only the entries that match are kept. Case is ignored,
+/// full and half widths match, and a blank query keeps everything. Series names with one
+/// [`series_key`] (`ＳＴＥＰ　ＵＰ` and `STEP UP`, `第2期` and `Season 2`) are one group, named as
+/// its newest entry names it.
 pub fn group_by_series<T: LibraryItem>(items: &[T], query: &str) -> Vec<SeriesGroup> {
-    let needle = query.trim().to_lowercase();
-    let mut by_title: HashMap<&str, Vec<usize>> = HashMap::new();
+    let needle = fold_width(query.trim()).to_lowercase();
+    let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, item) in items.iter().enumerate() {
-        by_title.entry(item.series_title()).or_default().push(i);
+        by_key.entry(series_key(item.series_title())).or_default().push(i);
     }
-    let mut groups: Vec<SeriesGroup> = by_title
-        .into_iter()
-        .filter_map(|(title, mut indices)| {
-            if !needle.is_empty() && !contains(title, &needle) {
+    let mut groups: Vec<SeriesGroup> = by_key
+        .into_values()
+        .filter_map(|mut indices| {
+            indices.sort_by_key(|&i| std::cmp::Reverse(items[i].sort_key()));
+            let title = items[*indices.first()?].series_title().to_owned();
+            if !needle.is_empty() && !indices.iter().any(|&i| contains(items[i].series_title(), &needle)) {
                 indices.retain(|&i| items[i].matches(&needle));
             }
-            indices.sort_by_key(|&i| std::cmp::Reverse(items[i].sort_key()));
             let latest = items[*indices.first()?].sort_key();
-            Some(SeriesGroup { title: title.to_owned(), items: indices, latest })
+            Some(SeriesGroup { title, items: indices, latest })
         })
         .collect();
     groups.sort_by(|a, b| b.latest.cmp(&a.latest).then_with(|| a.title.cmp(&b.title)));
@@ -634,6 +638,17 @@ mod tests {
         let summary: Vec<(&str, &[usize], Millis)> = groups.iter().map(|g| (g.title.as_str(), g.items.as_slice(), g.latest)).collect();
         assert_eq!(summary, [("B", &[1][..], 30), ("A", &[2, 0][..], 20), ("C", &[3][..], 5)]);
         assert_eq!(all_items(&items, &groups), [1, 2, 0, 3]);
+    }
+
+    #[test]
+    fn spellings_of_one_series_are_one_group_named_by_its_newest_entry() {
+        let items = [local("ＳＴＥＰ　ＵＰ", "#1", 10), local("STEP UP", "#2", 30), local("作品 第2期", "#3", 20), local("作品 Season 2", "#4", 5), local("作品", "#1", 1)];
+        let groups = group_by_series(&items, "");
+        let summary: Vec<(&str, &[usize])> = groups.iter().map(|g| (g.title.as_str(), g.items.as_slice())).collect();
+        assert_eq!(summary, [("STEP UP", &[1, 0][..]), ("作品 第2期", &[2, 3][..]), ("作品", &[4][..])]);
+        // Any spelling of the series name finds the whole group.
+        assert_eq!(group_by_series(&items, "ｓｔｅｐ").len(), 1);
+        assert_eq!(group_by_series(&items, "season 2")[0].items, [2, 3]);
     }
 
     #[test]

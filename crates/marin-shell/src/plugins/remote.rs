@@ -1,5 +1,7 @@
-//! Plugins published as GitHub Releases: a repository's latest release carries `plugin.json` and
-//! the bundles it lists (`marin-plugin build` output) as separate assets.
+//! Plugins published as GitHub Releases: a release carries `plugin.json` and the bundles it lists
+//! (`marin-plugin build` output) as separate assets. A repository holds one plugin, released as
+//! its latest release, or several (a monorepo), each released under tags `<name>@v1.2.0` or
+//! `<name>-v1.2.0` and named `owner/repo/<name>`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -9,36 +11,86 @@ use std::time::Duration;
 use marin_plugins::Manifest;
 
 const MAX_ASSET: usize = 16 << 20;
+/// Releases a monorepo's plugin is looked for in, newest first.
+const RELEASES_PAGE: usize = 100;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Repo {
     pub owner: String,
     pub name: String,
+    /// The plugin of a monorepo: its releases' tag prefix.
+    pub package: Option<String>,
+}
+
+impl Repo {
+    pub fn new(owner: &str, name: &str) -> Repo {
+        Repo { owner: owner.to_owned(), name: name.to_owned(), package: None }
+    }
 }
 
 impl fmt::Display for Repo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.owner, self.name)
+        write!(f, "{}/{}", self.owner, self.name)?;
+        match &self.package {
+            Some(package) => write!(f, "/{package}"),
+            None => Ok(()),
+        }
     }
 }
 
-/// Reads `owner/repo`, `github.com/owner/repo` or any `https://github.com/owner/repo/...` link.
+/// Reads `owner/repo`, `owner/repo/<plugin>` (a monorepo's plugin), `github.com/...`, or a link
+/// to the repository (`https://github.com/owner/repo/...`), to a folder in it
+/// (`.../tree/main/plugins/<plugin>`: the folder names the plugin) or to a plugin's release
+/// (`.../releases/tag/<plugin>@v1.0.0`).
 pub fn parse_repo(input: &str) -> Result<Repo, String> {
     let input = input.trim().trim_end_matches('/');
     let rest = input.strip_prefix("https://").or_else(|| input.strip_prefix("http://")).unwrap_or(input);
     let mut parts: Vec<&str> = rest.split('/').collect();
-    if matches!(parts.first(), Some(&"github.com") | Some(&"www.github.com")) {
+    let link = matches!(parts.first(), Some(&"github.com") | Some(&"www.github.com"));
+    if link {
         parts.remove(0);
-    } else if parts.len() != 2 || rest != input {
-        return Err("GitHub のリポジトリ（owner/repo または https://github.com/owner/repo）を入力してください".into());
+    } else if !(2..=3).contains(&parts.len()) || rest != input {
+        return Err("GitHub のリポジトリ（owner/repo、owner/repo/<プラグイン名> または https://github.com/owner/repo）を入力してください".into());
     }
     let valid = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
-    match parts.as_slice() {
-        [owner, name, ..] if valid(owner) && valid(name.trim_end_matches(".git")) => {
-            Ok(Repo { owner: (*owner).to_owned(), name: name.trim_end_matches(".git").to_owned() })
-        }
-        _ => Err(format!("{input} は GitHub のリポジトリではありません")),
+    // GitHub account names have no `.`, so `example.com/a/b` is no `owner/repo/plugin`.
+    let account = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    let (owner, name, more) = match parts.as_slice() {
+        [owner, name, more @ ..] if account(owner) && valid(name.trim_end_matches(".git")) => (*owner, name.trim_end_matches(".git"), more),
+        _ => return Err(format!("{input} は GitHub のリポジトリではありません")),
+    };
+    let package = match more {
+        [] => None,
+        [package] if !link => Some(*package),
+        ["tree", _, .., folder] => Some(*folder),
+        ["releases", "tag", tag] => split_tag(tag).map(|(package, _)| package),
+        _ if link => None,
+        _ => return Err(format!("{input} は GitHub のリポジトリではありません")),
+    };
+    if let Some(package) = package.filter(|p| !valid(p)) {
+        return Err(format!("{package} はプラグイン名として使えません（英数字と - _ .）"));
     }
+    Ok(Repo { package: package.map(str::to_owned), ..Repo::new(owner, name) })
+}
+
+/// A monorepo release tag as `(plugin, version)`: `<plugin>@v1.2.0`, `<plugin>@1.2.0` or
+/// `<plugin>-v1.2.0`. A plain `v1.2.0` names no plugin.
+fn split_tag(tag: &str) -> Option<(&str, &str)> {
+    let starts_version = |v: &str| v.trim_start_matches('v').starts_with(|c: char| c.is_ascii_digit());
+    if let Some((package, version)) = tag.rsplit_once('@')
+        && !package.is_empty()
+        && starts_version(version)
+    {
+        return Some((package, version));
+    }
+    let at = tag.rmatch_indices("-v").map(|(i, _)| i).find(|&i| tag[i + 2..].starts_with(|c: char| c.is_ascii_digit()))?;
+    (at > 0).then(|| (&tag[..at], &tag[at + 1..]))
+}
+
+/// `1.2.3` (a leading `v`, and anything after a `-` or `+`, aside) as numbers to compare.
+fn version_key(version: &str) -> Vec<u64> {
+    let core = version.trim_start_matches('v').split(['-', '+']).next().unwrap_or_default();
+    core.split('.').map(|n| n.parse().unwrap_or(0)).collect()
 }
 
 /// GitHub's API, or `MARIN_GITHUB_API` for a stand-in.
@@ -83,17 +135,38 @@ fn get(url: &str) -> Result<Vec<u8>, String> {
     })
 }
 
-/// The repository's latest release (GitHub leaves out drafts and pre-releases).
+/// The plugin's latest release (GitHub leaves out drafts and pre-releases): the repository's, or
+/// for a monorepo's plugin, the release of the highest version among those tagged with its name.
 pub fn latest(api: &str, repo: &Repo) -> Result<Release, String> {
-    let body = get(&format!("{api}/repos/{repo}/releases/latest")).map_err(|e| format!("{repo}: {e}"))?;
-    let v: serde_json::Value = serde_json::from_slice(&body).map_err(|e| format!("{repo}: {e}"))?;
+    let base = format!("{api}/repos/{}/{}/releases", repo.owner, repo.name);
+    let Some(package) = &repo.package else {
+        let body = get(&format!("{base}/latest")).map_err(|e| format!("{repo}: {e}"))?;
+        let v: serde_json::Value = serde_json::from_slice(&body).map_err(|e| format!("{repo}: {e}"))?;
+        return Ok(release_of(&v));
+    };
+    let body = get(&format!("{base}?per_page={RELEASES_PAGE}")).map_err(|e| format!("{repo}: {e}"))?;
+    let list: Vec<serde_json::Value> = serde_json::from_slice(&body).map_err(|e| format!("{repo}: {e}"))?;
+    let published = list.iter().filter(|r| !r["draft"].as_bool().unwrap_or(false) && !r["prerelease"].as_bool().unwrap_or(false));
+    let mut best: Option<(Vec<u64>, &serde_json::Value)> = None;
+    for r in published {
+        let Some((name, version)) = r["tag_name"].as_str().and_then(split_tag) else { continue };
+        let key = version_key(version);
+        // Newest first: an equal version keeps the newer release.
+        if name == package && best.as_ref().is_none_or(|(k, _)| key > *k) {
+            best = Some((key, r));
+        }
+    }
+    best.map(|(_, r)| release_of(r)).ok_or_else(|| format!("{repo}: {package}@v… のリリースが見つかりません"))
+}
+
+fn release_of(v: &serde_json::Value) -> Release {
     let assets = v["assets"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|a| Some((a["name"].as_str()?.to_owned(), a["browser_download_url"].as_str()?.to_owned())))
         .collect();
-    Ok(Release { tag: v["tag_name"].as_str().unwrap_or_default().to_owned(), assets })
+    Release { tag: v["tag_name"].as_str().unwrap_or_default().to_owned(), assets }
 }
 
 fn asset(release: &Release, name: &str) -> Result<Vec<u8>, String> {
@@ -126,6 +199,9 @@ pub mod fake {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
+
+    /// A tag, whether it is a pre-release, and its assets as `(name, body)`.
+    pub type FakeRelease<'a> = (&'a str, bool, &'a [(&'a str, &'a str)]);
 
     pub struct Github {
         pub api: String,
@@ -176,6 +252,26 @@ pub mod fake {
             let release = serde_json::json!({ "tag_name": tag, "assets": list });
             files.insert(format!("/repos/{repo}/releases/latest"), release.to_string().into_bytes());
         }
+
+        /// Publishes a monorepo's `releases` of `repo`, newest first, each `(tag, prerelease,
+        /// assets)`; `/repos/<repo>/releases` lists them.
+        pub fn releases(&self, repo: &str, releases: &[FakeRelease<'_>]) {
+            let mut files = self.files.lock().unwrap();
+            let list: Vec<serde_json::Value> = releases
+                .iter()
+                .map(|(tag, prerelease, assets)| {
+                    let assets: Vec<serde_json::Value> = assets
+                        .iter()
+                        .map(|(name, body)| {
+                            files.insert(format!("/dl/{repo}/{tag}/{name}"), body.as_bytes().to_vec());
+                            serde_json::json!({ "name": name, "browser_download_url": format!("{}/dl/{repo}/{tag}/{name}", self.api) })
+                        })
+                        .collect();
+                    serde_json::json!({ "tag_name": tag, "draft": false, "prerelease": prerelease, "assets": assets })
+                })
+                .collect();
+            files.insert(format!("/repos/{repo}/releases?per_page={}", super::RELEASES_PAGE), serde_json::Value::from(list).to_string().into_bytes());
+        }
     }
 }
 
@@ -185,19 +281,70 @@ mod tests {
 
     #[test]
     fn a_repository_is_read_from_its_name_or_any_github_link() {
-        let repo = Repo { owner: "fastsnowy".into(), name: "marin-hello".into() };
+        let repo = Repo::new("fastsnowy", "marin-hello");
         for input in [
             "fastsnowy/marin-hello",
             " github.com/fastsnowy/marin-hello ",
             "https://github.com/fastsnowy/marin-hello",
             "https://github.com/fastsnowy/marin-hello.git",
             "https://www.github.com/fastsnowy/marin-hello/releases/tag/v1.0.0",
+            "https://github.com/fastsnowy/marin-hello/issues/3",
         ] {
             assert_eq!(parse_repo(input), Ok(repo.clone()), "{input}");
         }
-        for input in ["", "marin-hello", "https://gitlab.com/a/b", "example.com/a/b", "a/b/c", "https://github.com/a", "a/b c"] {
+        for input in ["", "marin-hello", "https://gitlab.com/a/b", "example.com/a/b", "a/b/c/d", "https://github.com/a", "a/b c", "a/b/c d"] {
             assert!(parse_repo(input).is_err(), "{input}");
         }
+    }
+
+    #[test]
+    fn a_monorepo_plugin_is_named_after_the_repository_or_read_from_a_link() {
+        let repo = Repo { package: Some("hello".into()), ..Repo::new("o", "plugins") };
+        for input in [
+            "o/plugins/hello",
+            "github.com/o/plugins/tree/main/packages/hello",
+            "https://github.com/o/plugins/tree/feat/x/hello/",
+            "https://github.com/o/plugins/releases/tag/hello@v1.2.0",
+            "https://github.com/o/plugins/releases/tag/hello-v1.2.0",
+        ] {
+            assert_eq!(parse_repo(input), Ok(repo.clone()), "{input}");
+        }
+        assert_eq!(repo.to_string(), "o/plugins/hello");
+        assert_eq!(parse_repo(&repo.to_string()), Ok(repo));
+    }
+
+    #[test]
+    fn monorepo_tags_split_into_plugin_and_version() {
+        assert_eq!(split_tag("hello@v1.2.0"), Some(("hello", "v1.2.0")));
+        assert_eq!(split_tag("hello@1.2.0"), Some(("hello", "1.2.0")));
+        assert_eq!(split_tag("my-plugin-v1.2.0"), Some(("my-plugin", "v1.2.0")));
+        assert_eq!(split_tag("v-viewer-v2.0.0"), Some(("v-viewer", "v2.0.0")));
+        for tag in ["v1.2.0", "hello", "hello@next", "-v1.0.0"] {
+            assert_eq!(split_tag(tag), None, "{tag}");
+        }
+        assert!(version_key("v1.10.0") > version_key("1.9.3"));
+        assert_eq!(version_key("2.0.0-beta.1"), version_key("v2.0.0"));
+    }
+
+    #[test]
+    fn a_monorepo_plugin_installs_from_the_highest_version_tagged_with_its_name() {
+        let github = fake::Github::start();
+        let manifest = |v: &str| format!(r#"{{ "id": "dev.example.a", "name": "A", "version": "{v}", "api": 2, "main": "main.ts", "capabilities": {{}} }}"#);
+        let (m3, m2, m1) = (manifest("3.0.0"), manifest("1.10.0"), manifest("1.9.0"));
+        github.releases(
+            "o/mono",
+            &[
+                ("a@v3.0.0", true, &[("plugin.json", &m3)]),
+                ("b@v9.0.0", false, &[]),
+                ("a@v1.9.0", false, &[("plugin.json", &m1)]),
+                ("a-v1.10.0", false, &[("plugin.json", &m2), ("main.js", "export {};")]),
+                ("v5.0.0", false, &[]),
+            ],
+        );
+        let release = latest(&github.api, &parse_repo("o/mono/a").unwrap()).unwrap();
+        assert_eq!(release.tag, "a-v1.10.0", "pre-releases, other plugins and lower versions are passed over");
+        assert_eq!(super::manifest(&release).unwrap().version, "1.10.0");
+        assert!(latest(&github.api, &parse_repo("o/mono/c").unwrap()).unwrap_err().contains("c@v"));
     }
 
     #[test]

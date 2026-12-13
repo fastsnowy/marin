@@ -80,7 +80,7 @@ fn top_bar(ui: Ui) -> View {
                     .border_1()
                     .border_color(c(0xFFFFFF1A))
                     .cursor(Cursor::Pointer)
-                    .on_press(|| core().command(Command::ToggleRecording { series_hint: None }))
+                    .on_press(|| core().command(Command::ToggleRecording { series_hint: crate::plugins::recording_series() }))
                     .child(view().w(px(8.)).h(px(8.)).rounded_full().bg(c(LIVE)))
                     .child(text(move || record.get().unwrap_or_default()).text_size(px(SMALL)).text_color(c(TEXT)))
             },

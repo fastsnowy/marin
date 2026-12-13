@@ -12,6 +12,7 @@ mod thumbs;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+use marin_core::title::series_key;
 use marin_player_core::library::{
     CaptureEntry, RecordingEntry, RecordingSource, RecordingSourceFilter, RecordingTarget, SeriesGroup, all_items, group_by_series, scan_captures,
     scan_local_recordings, sources_label,
@@ -110,14 +111,16 @@ fn run(job: Job) {
     match job {
         Job::ScanLocal(generation, dir) => {
             std::thread::spawn(move || {
-                let found = scan_local_recordings(&dir);
+                let mut found = scan_local_recordings(&dir);
+                crate::plugins::titles::apply_to_recordings(&mut found);
                 println!("library: local recordings={}", found.len());
                 deliver(Loaded::Local(generation, found));
             });
         }
         Job::ScanCaptures(generation, dir) => {
             std::thread::spawn(move || {
-                let found = scan_captures(&dir);
+                let mut found = scan_captures(&dir);
+                crate::plugins::titles::apply_to_captures(&mut found);
                 println!("library: captures={}", found.len());
                 deliver(Loaded::Captures(generation, found));
             });
@@ -128,10 +131,13 @@ fn run(job: Job) {
                 return;
             };
             std::thread::spawn(move || {
-                let result = marin_player_core::tokio_runtime().block_on(client.recorded(REMOTE_LIMIT, 0)).map_err(|e| {
+                let mut result = marin_player_core::tokio_runtime().block_on(client.recorded(REMOTE_LIMIT, 0)).map_err(|e| {
                     eprintln!("marin: library: {}: {e}", source.label());
                     format!("{} に接続できません", source.label())
                 });
+                if let Ok(programs) = &mut result {
+                    crate::plugins::titles::apply_to_programs(programs);
+                }
                 println!("library: {} recordings={}", source.label(), result.as_ref().map_or(0, Vec::len));
                 deliver(Loaded::Remote(source, generation, result));
             });
@@ -327,7 +333,8 @@ impl State {
                     (groups, all, Vec::new())
                 }),
             };
-            let selected = wanted.filter(|s| groups.iter().any(|g| g.title == *s));
+            // By key: a rescan may name the group after a newer entry spelled another way.
+            let selected = wanted.and_then(|s| groups.iter().find(|g| series_key(&g.title) == series_key(&s)).map(|g| g.title.clone()));
             let indices = match &selected {
                 Some(title) => groups.iter().find(|g| g.title == *title).map(|g| g.items.clone()).unwrap_or_default(),
                 None => all.clone(),
