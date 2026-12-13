@@ -372,6 +372,86 @@ fn run_key(plugin: &str, key: Key) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::model::Category;
+
+    /// How a plugin does what a message to the core does: the `Action` that does it, or why no
+    /// plugin needs one. The matches have no wildcard, so a new message or command does not
+    /// compile until it is placed here, and an `Action` that is gone does not compile either.
+    enum Reach {
+        By(Action),
+        Internal(&'static str),
+    }
+
+    fn builtin(command: &str) -> Reach {
+        Reach::By(Action::Command { command: command.into(), plugin: None })
+    }
+
+    fn reach_msg(msg: &Msg) -> Reach {
+        match msg {
+            Msg::Command(command) => reach_command(command),
+            Msg::CaptureImmediate => Reach::By(Action::CaptureNow),
+            Msg::Presented { .. } => Reach::Internal("the video thread's report of a frame drawn"),
+            Msg::Pick(pick) => reach_pick(pick),
+            Msg::SelectService(_) => Reach::By(Action::Tune { network_id: 0, service_id: 0 }),
+            Msg::Band(_) => Reach::Internal("the band the player's channel list shows; `services()` lists every band"),
+            Msg::SeekChapter(_) => Reach::By(Action::SeekTo { position_ms: 0.0 }),
+            Msg::Settings { .. } => Reach::By(Action::SetAppSetting { key: String::new(), value: serde_json::Value::Null }),
+            Msg::SaveSettings => Reach::Internal("`setAppSetting` saves on its own"),
+        }
+    }
+
+    fn reach_command(command: &Command) -> Reach {
+        match command {
+            Command::TogglePause => builtin("toggle-pause"),
+            Command::SetPaused(_) => Reach::By(Action::SetPaused { paused: false }),
+            Command::SeekRelative(_) | Command::SeekRelativeMs(_) => Reach::By(Action::SeekBy { ms: 0.0 }),
+            Command::SeekTo(_) | Command::SeekFraction(_) | Command::SeekChapter(_) => Reach::By(Action::SeekTo { position_ms: 0.0 }),
+            Command::SeekTimeshift(_) => Reach::By(Action::GoLive),
+            Command::JumpChapter { .. } => builtin("next-chapter"),
+            Command::StepChannel(_) => builtin("next-channel"),
+            Command::SelectService(_) | Command::Tune => Reach::By(Action::Tune { network_id: 0, service_id: 0 }),
+            Command::OpenFile(_) => Reach::By(Action::OpenFile { path: String::new() }),
+            Command::OpenRecorded(_) => Reach::By(Action::PlayRecording { source: RecordingSource::Epgstation, id: String::new() }),
+            Command::Retry => Reach::By(Action::Retry),
+            Command::ToggleRecording { .. } => builtin("toggle-recording"),
+            Command::Capture => builtin("capture"),
+            Command::SelectTracks(_) => Reach::By(Action::SelectTracks { video_pid: None, audio_pid: None, dual_mono: None, caption_pid: None, caption_language: None }),
+            Command::Reconnect(_) => Reach::By(Action::SetAppSetting { key: "mirakurun".into(), value: serde_json::Value::Null }),
+            Command::SetChapters { .. } => Reach::Internal("what a plugin's `provideChapters` answers"),
+            Command::Notify { .. } => Reach::Internal("what a plugin's `notify` shows"),
+            Command::ResetAutoCmSkip => Reach::By(Action::SetAppSetting { key: "auto_skip_cm".into(), value: serde_json::Value::Null }),
+        }
+    }
+
+    fn reach_pick(pick: &Pick) -> Reach {
+        let tracks = |video_pid, audio_pid, dual_mono, caption_pid, caption_language| {
+            Reach::By(Action::SelectTracks { video_pid, audio_pid, dual_mono, caption_pid, caption_language })
+        };
+        match pick {
+            Pick::Video(_) => tracks(Some(0), None, None, None, None),
+            Pick::Audio(_) => tracks(None, Some(0), None, None, None),
+            Pick::DualMono(_) => tracks(None, None, Some(marin_plugins::api::DualMono::Main), None, None),
+            Pick::Caption(_) => tracks(None, None, None, Some(Some(0)), None),
+            Pick::CaptionLanguage(_) => tracks(None, None, None, None, Some(0)),
+        }
+    }
+
+    #[test]
+    fn every_message_a_window_sends_the_core_has_a_plugin_action_or_a_reason() {
+        let pid = marin_ts::Pid::new(0x111);
+        for msg in [Msg::CaptureImmediate, Msg::Pick(Pick::Video(pid)), Msg::Command(Command::OpenFile(PathBuf::new())), Msg::SaveSettings] {
+            match reach_msg(&msg) {
+                Reach::By(action) => assert!(serde_json::to_value(&action).is_ok()),
+                Reach::Internal(why) => assert!(!why.is_empty()),
+            }
+        }
+    }
+
+    #[test]
+    fn every_settings_page_opens_from_plugins() {
+        let pages: Vec<_> = marin_plugins::api::SETTINGS_PAGES.iter().map(|p| Category::parse(p)).collect();
+        assert_eq!(pages, Category::ALL.map(Some));
+    }
 
     #[test]
     fn every_builtin_command_is_offered_to_plugins_by_its_keymap_id() {

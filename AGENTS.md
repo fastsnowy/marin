@@ -76,5 +76,9 @@ Integration tests in `marin-ts`, `marin-media`, and `marin-capture` read gitigno
 3. **Workflows & licensing**:
    - Whenever editing `.github/workflows/*.yml`, run `gh actions-lock` and verify with `gh actions-lock --verify` (and `actionlint` if installed).
    - Release builds must link only LGPL-2.1-or-later FFmpeg libraries (`scripts/check-release-licenses.sh`) and accepted crate licenses in `about.toml` (`scripts/generate-notices.sh`).
-4. **Git & PR conventions**:
+4. **Plugin parity (whatever the UI can do, a plugin can do)**:
+   - Every user operation and every value a window shows must be reachable through `@marin/host`: `state`, `Marin.run` actions, events, data queries, or UI contribution points. Extend these generic surfaces instead of adding a per-feature hook, and update `docs/plugins.md`.
+   - A new `player::Command`, `core::Msg` or `present::Pick` variant does not compile until the `reach_*` functions in `crates/marin-shell/src/plugins/control.rs` tests map it to the `Action` that does it or give the reason no plugin needs one. Keymap commands must match `api::BUILTIN_COMMANDS`, and settings pages must match `api::SETTINGS_PAGES`. The Windows CI job enforces both through `cargo test -p marin-shell`.
+   - Window-local operations that skip the core (recorder calls in `guide/`, scans in `library/`, signals in `capture/view.rs`) escape that check: add their action or query by hand, with a case in `crates/marin-plugins/tests/fixtures/control/main.ts` and `plugins/type-checks.ts`.
+5. **Git & PR conventions**:
    - Use Conventional Commits (`feat:`, `fix:`, `refactor:`, `docs:`, `ci:`, `chore:`), keeping unrelated concerns in separate atomic commits.
