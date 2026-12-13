@@ -122,7 +122,7 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 | Updates | `checkUpdate(): Promise<AppUpdate>` (the settings' 情報 page) |
 | Events | `on(name, listener) => stop`, `postMessage(data)` (to the plugin's other engines) |
 | UI | `registerCommand(spec, run)` (palette and keymap), `addButton({ id, label, place }, run)`, `openPanel(id)` / `closePanel(id)`, overlays, `openWindow(id)` / `closeWindow(id)`, `notify(text, level?)` |
-| Capture | `captureImage(options?): Promise<CaptureImage \| null>`, `captureImages(options?): Promise<CaptureImage[]>` (the capture window's selected frame, as a save renders it or per `caption`) |
+| Capture | `captureImage(options?): Promise<CaptureImage \| null>`, `captureImages(options?): Promise<CaptureImage[]>` (`options.caption`: `"none"` / `"burned"` for `captureImage` (1 image), plus `"both"` for `captureImages` (1–2 images); omit to follow the capture window's setting) |
 | Frames | `sampleFrames(region, { count?, everyMs?, timeoutMs? }): Promise<FrameSample[]>` (regions of the frames shown, read only) |
 | Pipelines | `provideEnricher`, `provideChapters`, `provideSink`, `setFilters(filters)`, `provideRegionProcessor` |
 | System | `openUrl(url)` (http/https), `ipcConnect(name, onData, onClose)`, `ipcWrite(handle, bytes)`, `ipcClose(handle)`, plus nsh's `fetch` / WebSocket / files / clipboard per `capabilities` |
@@ -188,7 +188,7 @@ Settings that `setVolume`, `setMuted` and `setAppSetting` change are saved once 
 - Every enabled plugin's engines get them, whether or not it has a `main`.
 - **State events coalesce**: a newer `state`, `settings` or `appSettings` event replaces an unread one without consuming queue capacity.
 - **Discrete events, commands, and calls** are rejected when 256 non-state messages are queued (`Plugin::dropped()`). Provider calls run off the player thread with a 5 s host timeout.
-- Enricher results across enabled plugins merge first-field-wins (`tags` concatenated) and populate `state.enrichment`, capture metadata, filename previews, and programme details.
+- Enricher results across enabled plugins merge first-field-wins (`tags` concatenated) and populate `state.enrichment`, capture metadata (overriding marin's title-extracted `work` / `episode` defaults), filename previews, and programme details.
 
 ### Buttons
 

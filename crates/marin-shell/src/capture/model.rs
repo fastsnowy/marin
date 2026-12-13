@@ -8,6 +8,8 @@ use marin_buffer::RingBuffer;
 use marin_capture::{FrameFilter, Meta, Screen as Caption, Session, Target};
 #[cfg(feature = "js")]
 use marin_player_core::state::CaptureCaptionMode;
+#[cfg(feature = "js")]
+use marin_plugins::api::{CaptureCaption, CaptureImage, Enrichment, Program};
 
 /// How long a capture image's file is kept for the app it was handed to.
 #[cfg(feature = "js")]
@@ -226,9 +228,6 @@ impl Job {
 }
 
 #[cfg(feature = "js")]
-use marin_plugins::api::{CaptureCaption, CaptureImage, Enrichment, Program};
-
-#[cfg(feature = "js")]
 pub struct PreparedJob {
     frame: VideoFrame,
     caption: Option<Arc<Caption>>,
@@ -289,8 +288,8 @@ impl Job {
     /// that import by path; that folder's files go once they are ten minutes old.
     pub fn image(self, program: Option<Program>, enrichment: Option<Enrichment>) -> Result<CaptureImage, String> {
         let mode = resolve_caption_mode(None, true, self.settings.capture_caption_mode);
-        let mut images = self.prepare().images(program, enrichment, mode)?;
-        images.drain(..).next().ok_or_else(|| "no capture image encoded".to_owned())
+        let images = self.prepare().images(program, enrichment, mode)?;
+        images.into_iter().next().ok_or_else(|| "no capture image encoded".to_owned())
     }
 }
 
@@ -409,5 +408,17 @@ mod tests {
             }
             assert_eq!(px[3], 255);
         }
+    }
+
+    #[cfg(feature = "js")]
+    #[test]
+    fn resolve_caption_mode_keeps_capture_image_backwards_compatible() {
+        assert_eq!(resolve_caption_mode(None, true, CaptureCaptionMode::Both), CaptureCaptionMode::Burned);
+        assert_eq!(resolve_caption_mode(None, false, CaptureCaptionMode::Both), CaptureCaptionMode::Both);
+        assert_eq!(resolve_caption_mode(None, true, CaptureCaptionMode::None), CaptureCaptionMode::None);
+        assert_eq!(resolve_caption_mode(None, true, CaptureCaptionMode::Burned), CaptureCaptionMode::Burned);
+        assert_eq!(resolve_caption_mode(Some(CaptureCaption::None), true, CaptureCaptionMode::Both), CaptureCaptionMode::None);
+        assert_eq!(resolve_caption_mode(Some(CaptureCaption::Burned), true, CaptureCaptionMode::None), CaptureCaptionMode::Burned);
+        assert_eq!(resolve_caption_mode(Some(CaptureCaption::Both), false, CaptureCaptionMode::None), CaptureCaptionMode::Both);
     }
 }

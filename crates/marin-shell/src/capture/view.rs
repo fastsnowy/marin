@@ -189,13 +189,21 @@ impl Cap {
         std::thread::spawn(move || {
             let (program, enrichment) = crate::plugins::host().map(|h| h.now_playing()).unwrap_or_default();
             let prepared = job.prepare();
+            let mut cached: Vec<(marin_player_core::state::CaptureCaptionMode, Result<Vec<marin_plugins::api::CaptureImage>, String>)> = Vec::new();
             for waiter in waiters {
                 let mode = super::model::resolve_caption_mode(waiter.caption, waiter.single, default_mode);
-                let result = prepared.images(program.clone(), enrichment.clone(), mode);
-                match &result {
-                    Ok(list) => println!("capture: {} image(s) for plugins ({mode:?})", list.len()),
-                    Err(e) => println!("capture: image for plugins failed: {e}"),
-                }
+                let result = match cached.iter().find(|(m, _)| *m == mode) {
+                    Some((_, res)) => res.clone(),
+                    None => {
+                        let res = prepared.images(program.clone(), enrichment.clone(), mode);
+                        match &res {
+                            Ok(list) => println!("capture: {} image(s) for plugins ({mode:?})", list.len()),
+                            Err(e) => println!("capture: image for plugins failed: {e}"),
+                        }
+                        cached.push((mode, res.clone()));
+                        res
+                    }
+                };
                 (waiter.reply)(result);
             }
         });

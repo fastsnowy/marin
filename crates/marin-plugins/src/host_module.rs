@@ -523,8 +523,8 @@ impl Marin {
     /// capture window is closed.
     pub async fn capture_image(options: Option<CaptureImageOptions>) -> Result<Option<CaptureImage>, String> {
         let caption = options.and_then(|o| o.caption).map(CaptureCaption::from);
-        let mut images = ask(move |d, reply| d.capture_images(caption, true, reply)).await?;
-        Ok(images.drain(..).next())
+        let images = ask(move |d, reply| d.capture_images(caption, true, reply)).await?;
+        Ok(images.into_iter().next())
     }
 
     /// One or two images of the capture window's selected frame (`caption: "both"` returns both

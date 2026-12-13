@@ -644,7 +644,6 @@ pub struct CaptureImage {
     pub width: u32,
     pub height: u32,
     /// Whether an ARIB caption was burned into this image.
-    #[prop(default)]
     pub captioned: bool,
     /// When the frame went on air, in Unix milliseconds from the stream's TOT.
     pub broadcast_time_ms: Option<f64>,

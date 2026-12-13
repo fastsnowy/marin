@@ -278,18 +278,13 @@ pub fn save_with_caption(
     };
     variants
         .into_iter()
-        .map(|variant| {
-            let mut m = meta.clone();
-            if variant.captioned {
-                tag_captioned(&mut m);
-            }
-            out.save(dir, &variant.rel, m, variant.image, variant.captioned)
-        })
+        .map(|variant| out.save(dir, &variant.rel, variant.meta, variant.image, variant.captioned))
         .collect()
 }
 
 struct Variant {
     rel: PathBuf,
+    meta: Meta,
     image: RgbImage,
     captioned: bool,
 }
@@ -311,20 +306,25 @@ fn render_variants(
         &options.template,
     );
     let font = burn.font_family.as_deref();
+    let captioned_meta = || {
+        let mut m = meta.clone();
+        tag_captioned(&mut m);
+        m
+    };
     let variants = match Plan::new(caption, burn.mode) {
-        Plan::Clean => vec![Variant { rel, image, captioned: false }],
+        Plan::Clean => vec![Variant { rel, meta: meta.clone(), image, captioned: false }],
         Plan::Burned(screen) => {
             let mut image = image;
             burn_caption(&mut image, screen, font);
-            vec![Variant { rel, image, captioned: true }]
+            vec![Variant { rel, meta: captioned_meta(), image, captioned: true }]
         }
         Plan::Both(screen) => {
             let mut burned = image.clone();
             burn_caption(&mut burned, screen, font);
             let sub_rel = with_suffix(&rel, &burn.file_suffix(), options.format.extension());
             vec![
-                Variant { rel, image, captioned: false },
-                Variant { rel: sub_rel, image: burned, captioned: true },
+                Variant { rel, meta: meta.clone(), image, captioned: false },
+                Variant { rel: sub_rel, meta: captioned_meta(), image: burned, captioned: true },
             ]
         }
     };
@@ -372,8 +372,8 @@ pub fn encode_with_caption(
         font_family: font_family.map(str::to_owned),
         ..Default::default()
     };
-    let mut encoded = encode_all_with_caption(frame, meta, options, caption, &burn)?;
-    Ok(encoded.remove(0))
+    let encoded = encode_all_with_caption(frame, meta, options, caption, &burn)?;
+    Ok(encoded.into_iter().next().expect("encode_all_with_caption returns at least one variant"))
 }
 
 /// Encodes one or two variants (`None`, `Burned`, or `Both`) as [`save_with_caption`] would write
@@ -390,11 +390,7 @@ pub fn encode_all_with_caption(
     variants
         .into_iter()
         .map(|variant| {
-            let mut m = meta.clone();
-            if variant.captioned {
-                tag_captioned(&mut m);
-            }
-            let data = out.encode(&m, &variant.image, variant.captioned)?;
+            let data = out.encode(&variant.meta, &variant.image, variant.captioned)?;
             let name = variant
                 .rel
                 .file_name()
@@ -423,10 +419,7 @@ struct Output<'a> {
 
 impl Output<'_> {
     /// Writes one image at `dir/rel`.
-    fn save(&self, dir: &Path, rel: &Path, mut meta: Meta, image: RgbImage, captioned: bool) -> Result<Saved, Error> {
-        if captioned {
-            tag_captioned(&mut meta);
-        }
+    fn save(&self, dir: &Path, rel: &Path, meta: Meta, image: RgbImage, captioned: bool) -> Result<Saved, Error> {
         let path = std::path::absolute(dir.join(rel)).map_err(Error::Io)?;
         let data = self.encode(&meta, &image, captioned)?;
         if let Some(parent) = path.parent() {

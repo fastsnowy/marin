@@ -42,7 +42,6 @@ static LOAD_STOP: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 /// The selected frame while the window is open, for plugins (`State.capture`).
 #[cfg(feature = "js")]
 static SELECTION: Mutex<Option<marin_plugins::api::CaptureSelection>> = Mutex::new(None);
-/// A plugin waiting for the selected frame (`Marin.captureImage` / `Marin.captureImages`).
 #[cfg(feature = "js")]
 struct ImageWaiter {
     caption: Option<marin_plugins::api::CaptureCaption>,
