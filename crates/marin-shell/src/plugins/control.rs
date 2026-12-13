@@ -2,16 +2,19 @@
 //! they ask it to do (`Marin.run`): each action goes where the user's own would, the core thread
 //! for playback and the window of a built-in command for the rest.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use marin_guide::Guide;
 use marin_player_core::keymap::{self, COMMANDS, Command as Key};
+use marin_player_core::library::{RecordingEntry, RecordingTarget, scan_captures, scan_local_recordings};
 use marin_player_core::player::Command;
 use marin_player_core::state::Settings;
 use marin_player_core::timeshift::Goal;
-use marin_plugins::HostData;
-use marin_plugins::api::{Action, CommandInfo, PlaybackMode, Program, Service};
+use marin_plugins::api::{Action, CaptureFile, CommandInfo, NotifyLevel, PlaybackMode, Program, Recording, RecordingSource, Reservation, Service};
+use marin_plugins::{HostData, HostReply};
+use marin_source::{EventId, NetworkId, ProgramId, RecorderClient, ServiceId};
 
 use super::{convert, host};
 use crate::core::{CoreHandle, Msg};
@@ -23,11 +26,13 @@ use crate::settings::model::Category;
 pub struct Data {
     core: CoreHandle,
     guide: Mutex<Option<Arc<Guide>>>,
+    /// The recorders' recordings `recordings()` last listed, by source and id, for `playRecording`.
+    recorded: Arc<Mutex<HashMap<(RecordingSource, String), RecordingEntry>>>,
 }
 
 impl Data {
     pub fn new(core: CoreHandle) -> Arc<Data> {
-        Arc::new(Data { core, guide: Mutex::default() })
+        Arc::new(Data { core, guide: Mutex::default(), recorded: Arc::default() })
     }
 
     pub fn set_guide(&self, guide: Arc<Guide>) {
@@ -42,6 +47,85 @@ impl Data {
         let guide = self.guide()?;
         guide.services().iter().find(|s| u32::from(s.network_id.0) == network_id && u32::from(s.service_id.0) == service_id).cloned()
     }
+
+    /// The recorder `source` lists from; `None` for the recording folder.
+    fn recorder(&self, source: RecordingSource) -> Result<Option<RecorderClient>, String> {
+        let settings = &self.core.settings().settings;
+        match source {
+            RecordingSource::Local => Ok(None),
+            RecordingSource::Epgstation => settings.epgstation_client().map(Some).ok_or("EPGStation が設定されていません".to_owned()),
+            RecordingSource::Konomitv => settings.konomitv_client().map(Some).ok_or("KonomiTV が設定されていません".to_owned()),
+        }
+    }
+
+    fn reservation_client(&self) -> Result<RecorderClient, String> {
+        self.core.settings().settings.reservation_client().ok_or("録画予約できるサーバーが設定されていません".to_owned())
+    }
+
+    /// The library entries of `source`, newest first; a recorder's are kept for `playRecording`.
+    fn list(&self, source: RecordingSource) -> Result<impl FnOnce() -> Result<Vec<RecordingEntry>, String> + Send + 'static, String> {
+        let record_dir = self.core.settings().settings.resolved_record_dir();
+        let client = self.recorder(source)?;
+        let recorded = self.recorded.clone();
+        Ok(move || {
+            let mut entries = match client {
+                None => scan_local_recordings(&record_dir),
+                Some(client) => {
+                    let programs = marin_player_core::tokio_runtime().block_on(client.recorded(crate::library::REMOTE_LIMIT, 0)).map_err(|e| e.to_string())?;
+                    let entries: Vec<_> = programs.into_iter().map(RecordingEntry::from_recorded).collect();
+                    let mut kept = recorded.lock().unwrap();
+                    kept.retain(|(s, _), _| *s != source);
+                    kept.extend(entries.iter().map(|e| ((source, convert::recording(e).id), e.clone())));
+                    entries
+                }
+            };
+            entries.sort_by_key(|e| std::cmp::Reverse(e.at));
+            Ok(entries)
+        })
+    }
+
+    /// Plays recording `id` of `source`, listing the recorder's recordings first when
+    /// `recordings()` has not listed it.
+    fn play(&self, plugin: &str, source: RecordingSource, id: String) -> Result<(), String> {
+        if source == RecordingSource::Local {
+            self.core.command(Command::OpenFile(PathBuf::from(id)));
+            return Ok(());
+        }
+        let list = self.list(source)?;
+        let (core, recorded, plugin) = (self.core.clone(), self.recorded.clone(), plugin.to_owned());
+        std::thread::spawn(move || {
+            let known = || recorded.lock().unwrap().get(&(source, id.clone())).cloned();
+            let entry = known().or_else(|| list().ok().and_then(|_| known()));
+            let command = match entry {
+                Some(RecordingEntry { playable: true, target: RecordingTarget::Remote(program), .. }) => Ok(Command::OpenRecorded(program)),
+                Some(_) => Err(format!("{id}: marin で再生できない形式です")),
+                None => Err(format!("{id}: その録画はありません")),
+            };
+            match command {
+                Ok(command) => core.command(command),
+                Err(e) => {
+                    if let Some(h) = host() {
+                        h.notice(&plugin, e, NotifyLevel::Error);
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+}
+
+/// Runs `work` on a thread of its own, where it may block on the Tokio runtime, and answers with it.
+fn answer<T: Send + 'static>(reply: HostReply<T>, work: impl FnOnce() -> Result<T, String> + Send + 'static) {
+    std::thread::spawn(move || reply(work()));
+}
+
+/// Has the guide, when it is open, fetch its reservations again after a plugin changed them.
+fn refresh_reservations() {
+    crate::windows::on_main(|| {
+        if let Some(view) = crate::windows::view_of(crate::guide::KIND) {
+            let _ = view.host().send("reserves", serde_json::Value::Null);
+        }
+    });
 }
 
 impl HostData for Data {
@@ -85,6 +169,60 @@ impl HostData for Data {
     fn app_settings(&self) -> serde_json::Value {
         convert::app_settings(&self.core.settings().settings)
     }
+
+    fn recordings(&self, source: RecordingSource, reply: HostReply<Vec<Recording>>) {
+        match self.list(source) {
+            Ok(list) => answer(reply, move || Ok(list()?.iter().map(convert::recording).collect())),
+            Err(e) => reply(Err(e)),
+        }
+    }
+
+    fn captures(&self, reply: HostReply<Vec<CaptureFile>>) {
+        let dir = self.core.settings().settings.capture_dir.clone().unwrap_or_else(marin_capture::default_dir);
+        answer(reply, move || {
+            let mut found = scan_captures(&dir);
+            found.sort_by_key(|c| std::cmp::Reverse(c.modified_ms));
+            Ok(found.iter().map(convert::capture_file).collect())
+        });
+    }
+
+    fn reservations(&self, reply: HostReply<Vec<Reservation>>) {
+        match self.reservation_client() {
+            Ok(client) => answer(reply, move || {
+                let list = marin_player_core::tokio_runtime().block_on(client.reserves()).map_err(|e| e.to_string())?;
+                Ok(list.iter().map(convert::reservation).collect())
+            }),
+            Err(e) => reply(Err(e)),
+        }
+    }
+
+    fn reserve(&self, network_id: u32, service_id: u32, event_id: u32, reply: HostReply<Reservation>) {
+        let (Ok(n), Ok(s), Ok(e)) = (u16::try_from(network_id), u16::try_from(service_id), u16::try_from(event_id)) else {
+            return reply(Err(format!("no programme {network_id}/{service_id}/{event_id}")));
+        };
+        let program = ProgramId::new(NetworkId(n), ServiceId(s), EventId(e));
+        match self.reservation_client() {
+            Ok(client) => answer(reply, move || {
+                let made = marin_player_core::tokio_runtime().block_on(client.add_reserve(program)).map_err(|e| e.to_string())?;
+                println!("plugins: reserved program {program} as {}", made.id);
+                refresh_reservations();
+                Ok(convert::reservation(&made))
+            }),
+            Err(e) => reply(Err(e)),
+        }
+    }
+
+    fn cancel_reservation(&self, id: String, reply: HostReply<()>) {
+        match self.reservation_client() {
+            Ok(client) => answer(reply, move || {
+                marin_player_core::tokio_runtime().block_on(client.delete_reserve(&id)).map_err(|e| e.to_string())?;
+                println!("plugins: cancelled reservation {id}");
+                refresh_reservations();
+                Ok(())
+            }),
+            Err(e) => reply(Err(e)),
+        }
+    }
 }
 
 fn command_id(command: Key) -> String {
@@ -126,7 +264,10 @@ pub fn run(core: &CoreHandle, data: &Data, mode: PlaybackMode, plugin: &str, act
             core.send(Msg::SelectService(service.id));
         }
         Action::OpenFile { path } => core.command(Command::OpenFile(PathBuf::from(path))),
-        Action::SelectTracks { audio_pid, dual_mono, caption_pid, caption_language } => {
+        Action::SelectTracks { video_pid, audio_pid, dual_mono, caption_pid, caption_language } => {
+            if let Some(pid) = video_pid {
+                core.send(Msg::Pick(Pick::Video(marin_ts::Pid::new(pid as u16))));
+            }
             if let Some(pid) = audio_pid {
                 core.send(Msg::Pick(Pick::Audio(marin_ts::Pid::new(pid as u16))));
             }
@@ -163,6 +304,19 @@ pub fn run(core: &CoreHandle, data: &Data, mode: PlaybackMode, plugin: &str, act
             let page = page.as_deref().map_or(Some(Category::Appearance), Category::parse).ok_or("no such settings page")?;
             crate::settings::open(core.clone(), page);
         }
+        Action::PlayRecording { source, id } => data.play(plugin, source, id)?,
+        Action::CaptureNow => core.send(Msg::CaptureImmediate),
+        Action::SelectCaptureFrame { index } => {
+            let count = crate::capture::selection().ok_or("キャプチャウインドウが開いていません")?.count;
+            if index >= count {
+                return Err(format!("frame {index} of {count}"));
+            }
+            crate::windows::on_main(move || {
+                if let Some(view) = crate::windows::view_of(crate::capture::KIND) {
+                    let _ = view.host().send("select", serde_json::json!(index));
+                }
+            });
+        }
     }
     Ok(())
 }
@@ -190,7 +344,6 @@ fn with_setting(settings: &Settings, key: &str, value: serde_json::Value) -> Res
     Ok(next)
 }
 
-/// Runs built-in command `key` in the window whose context it belongs to.
 /// Runs `key` in the window its context belongs to; while that window is closed, says so as a
 /// notice rather than doing nothing, as a key press would.
 fn run_key(plugin: &str, key: Key) {

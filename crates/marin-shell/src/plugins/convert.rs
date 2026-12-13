@@ -69,6 +69,12 @@ fn tracks(view: &PlayerView, captions_on: bool) -> api::Tracks {
     let tracks = view.tracks.clone().unwrap_or_default();
     let sel = &view.selection;
     api::Tracks {
+        video: tracks
+            .video
+            .iter()
+            .map(|v| api::Track { pid: u32::from(v.pid.value()), component_tag: v.component_tag.map(u32::from), dual_mono: false, languages: Vec::new() })
+            .collect(),
+        video_pid: sel.video.map(|p| u32::from(p.value())),
         audio: tracks
             .audio
             .iter()
@@ -278,6 +284,66 @@ pub fn level(level: api::NotifyLevel) -> NotifyLevel {
         api::NotifyLevel::Info => NotifyLevel::Info,
         api::NotifyLevel::Warn => NotifyLevel::Warn,
         api::NotifyLevel::Error => NotifyLevel::Error,
+    }
+}
+
+pub fn recording_source(source: marin_player_core::library::RecordingSource) -> api::RecordingSource {
+    use marin_player_core::library::RecordingSource as S;
+    match source {
+        S::Local => api::RecordingSource::Local,
+        S::EpgStation => api::RecordingSource::Epgstation,
+        S::KonomiTv => api::RecordingSource::Konomitv,
+    }
+}
+
+/// A library entry as `Marin.recordings()` lists it: a local file by its path, a recorder's by
+/// the recorder's id.
+pub fn recording(entry: &marin_player_core::library::RecordingEntry) -> api::Recording {
+    use marin_player_core::library::RecordingTarget;
+    let id = match &entry.target {
+        RecordingTarget::Local(path) => path.display().to_string(),
+        RecordingTarget::Remote(program) => program.id.clone(),
+    };
+    api::Recording {
+        id,
+        source: recording_source(entry.source),
+        title: entry.title.clone(),
+        series_title: entry.series_title.clone(),
+        channel: entry.channel.clone(),
+        start_at_ms: entry.at as f64,
+        duration_ms: entry.duration_ms.map(|d| d as f64),
+        size_bytes: entry.size_bytes.map(|b| b as f64),
+        chapters: entry.chapter_count as u32,
+        playable: entry.playable,
+    }
+}
+
+pub fn capture_file(entry: &marin_player_core::library::CaptureEntry) -> api::CaptureFile {
+    let meta = &entry.meta;
+    api::CaptureFile {
+        path: entry.path.display().to_string(),
+        series_title: entry.series_title.clone(),
+        modified_ms: entry.modified_ms as f64,
+        work: meta.work.clone(),
+        episode: meta.episode.clone(),
+        program: meta.program.clone(),
+        service: meta.service.clone(),
+        captured_at: meta.captured_at.clone(),
+    }
+}
+
+pub fn reservation(r: &marin_source::Reservation) -> api::Reservation {
+    let parts = r.program_id.map(marin_source::ProgramId::parts);
+    api::Reservation {
+        id: r.id.clone(),
+        network_id: parts.map(|(n, _, _)| u32::from(n.0)),
+        service_id: parts.map(|(_, s, _)| u32::from(s.0)),
+        event_id: parts.map(|(_, _, e)| u32::from(e.0)),
+        channel: r.channel_name.clone(),
+        title: r.title.clone(),
+        start_at_ms: r.start_at as f64,
+        end_at_ms: r.end_at as f64,
+        by_rule: r.is_rule,
     }
 }
 

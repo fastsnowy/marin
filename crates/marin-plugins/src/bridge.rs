@@ -9,8 +9,8 @@ use serde_json::Map;
 use tokio::sync::Notify;
 
 use crate::api::{
-    Action, ButtonSpec, CaptureImage, Chapter, CommandInfo, CommandSpec, Enrichment, Event, FilterSpec, MediaInfo,
-    NotifyLevel, Program, Region, Service, SinkFile, State,
+    Action, ButtonSpec, CaptureFile, CaptureImage, Chapter, CommandInfo, CommandSpec, Enrichment, Event, FilterSpec,
+    MediaInfo, NotifyLevel, Program, Recording, RecordingSource, Region, Reservation, Service, SinkFile, State,
 };
 
 pub(crate) type Reply<T> = std::sync::mpsc::Sender<Result<T, String>>;
@@ -135,10 +135,23 @@ pub trait HostData: Send + Sync {
     fn capture_image(&self, reply: CaptureImageReply);
     /// Calls `reply`, from any thread, with samples of the frames the player shows next.
     fn sample_frames(&self, request: crate::filter::SampleRequest, reply: crate::filter::SampleReply);
+    /// The library's recordings of `source`, newest first.
+    fn recordings(&self, source: RecordingSource, reply: HostReply<Vec<Recording>>);
+    /// The library's captures, from the capture folder.
+    fn captures(&self, reply: HostReply<Vec<CaptureFile>>);
+    /// The reservations of the recorder the guide reserves with.
+    fn reservations(&self, reply: HostReply<Vec<Reservation>>);
+    /// Reserves a programme of the guide, as its 録画予約 button does.
+    fn reserve(&self, network_id: u32, service_id: u32, event_id: u32, reply: HostReply<Reservation>);
+    /// Cancels reservation `id`, as the guide's 予約取消 button does.
+    fn cancel_reservation(&self, id: String, reply: HostReply<()>);
 }
 
+/// How the host answers a query, from any thread.
+pub type HostReply<T> = Box<dyn FnOnce(Result<T, String>) + Send>;
+
 /// What `HostData::capture_image` answers with.
-pub type CaptureImageReply = Box<dyn FnOnce(Result<Option<CaptureImage>, String>) + Send>;
+pub type CaptureImageReply = HostReply<Option<CaptureImage>>;
 
 /// State every engine of a plugin reads.
 #[derive(Default)]

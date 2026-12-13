@@ -487,6 +487,10 @@ pub fn Guide() -> impl IntoElement {
                     g.key(key);
                 }
             });
+            on_host_event("reserves", move |_| {
+                g.recorder.with(|r| r.fetch());
+                g.rec.update(|v| *v += 1);
+            });
             view()
         })
         .child(parts::title_row(g))

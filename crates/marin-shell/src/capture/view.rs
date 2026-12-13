@@ -387,6 +387,12 @@ pub fn Capture() -> impl IntoElement {
             cap.run_key(key);
         }
     });
+    on_host_event("select", move |e| {
+        let count = cap.with_scene(|s| s.session.frames.len()).unwrap_or_default();
+        if let Some(index) = e.as_u64().map(|i| i as usize).filter(|i| *i < count) {
+            cap.select(index);
+        }
+    });
 
     let caption_mode = cap.read(|s| s.capture_caption_mode);
     let font = cap.read(|s| effective_caption_font(s).map(str::to_owned));

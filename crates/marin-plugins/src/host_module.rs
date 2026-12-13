@@ -9,10 +9,10 @@ use nsh_core::JsonValue;
 use nsh_core::element::{CallCx, Callback, Stop, engine_context, module};
 
 use crate::api::{
-    Action, BUILTIN_COMMANDS, ButtonSpec, CaptureImage, FrameSample, SampleOptions, Chapter, CommandInfo, CommandSpec, Enrichment, FilterSpec, MaybeAsync, MediaInfo,
-    NotifyLevel, Program, Region, Service, SettingValues, Settles, SinkFile, State,
+    Action, BUILTIN_COMMANDS, ButtonSpec, CaptureFile, CaptureImage, FrameSample, SampleOptions, Chapter, CommandInfo, CommandSpec, Enrichment, FilterSpec,
+    MaybeAsync, MediaInfo, NotifyLevel, Program, Recording, RecordingSource, Region, Reservation, Service, SettingValues, Settles, SinkFile, State,
 };
-use crate::bridge::{Bridge, Outgoing, ToPlugin};
+use crate::bridge::{Bridge, HostData, HostReply, Outgoing, ToPlugin};
 
 /// The engine's link to its plugin, given in its `EngineContext`.
 #[cfg_attr(not(feature = "runtime"), allow(dead_code))]
@@ -519,12 +519,36 @@ impl Marin {
     /// The capture window's selected frame, rendered as a save would render it, as a capture
     /// button gets it; `null` while the capture window is closed.
     pub async fn capture_image() -> Result<Option<CaptureImage>, String> {
-        let data = bridge().and_then(|b| b.shared.data.lock().unwrap().clone()).ok_or("not attached to a plugin")?;
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        data.capture_image(Box::new(move |image| {
-            let _ = tx.send(image);
-        }));
-        rx.await.map_err(|_| "the capture window did not answer".to_owned())?
+        ask(|d, reply| d.capture_image(reply)).await
+    }
+
+    /// The library's recordings of `source`, newest first: the recording folder's files, or what
+    /// the recorder lists. Rejects when the recorder is not set up or does not answer. Play one
+    /// with `run({ type: "playRecording", source, id })`.
+    pub async fn recordings(source: RecordingSource) -> Result<Vec<Recording>, String> {
+        ask(move |d, reply| d.recordings(source, reply)).await
+    }
+
+    /// The library's captures: the image files of the capture folder, newest first.
+    pub async fn captures() -> Result<Vec<CaptureFile>, String> {
+        ask(|d, reply| d.captures(reply)).await
+    }
+
+    /// The reservations of the recorder the guide reserves with (EPGStation, else KonomiTV).
+    /// Rejects when none is set up or it does not answer.
+    pub async fn reservations() -> Result<Vec<Reservation>, String> {
+        ask(|d, reply| d.reservations(reply)).await
+    }
+
+    /// Reserves a programme of `programs()` on that recorder, as the guide's 録画予約 button
+    /// does; resolves with the reservation it made.
+    pub async fn reserve(network_id: u32, service_id: u32, event_id: u32) -> Result<Reservation, String> {
+        ask(move |d, reply| d.reserve(network_id, service_id, event_id, reply)).await
+    }
+
+    /// Cancels reservation `id` of `reservations()`, as the guide's 予約を取り消す button does.
+    pub async fn cancel_reservation(id: String) -> Result<(), String> {
+        ask(move |d, reply| d.cancel_reservation(id, reply)).await
     }
 
     /// Copies `region` (at most 512×512 pixels) of the next frames the player shows, as decoded and
@@ -545,18 +569,13 @@ impl Marin {
         if !every.is_finite() || every < 0.0 || !timeout.is_finite() || !(0.0..=600_000.0).contains(&timeout) {
             return Err("everyMs is 0 or more and timeoutMs 0 to 600000".into());
         }
-        let data = bridge().and_then(|b| b.shared.data.lock().unwrap().clone()).ok_or("not attached to a plugin")?;
         let request = crate::filter::SampleRequest {
             region,
             count: count as usize,
             every: std::time::Duration::from_secs_f64(every / 1000.0),
             timeout: std::time::Duration::from_secs_f64(timeout / 1000.0),
         };
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        data.sample_frames(request, Box::new(move |samples| {
-            let _ = tx.send(samples);
-        }));
-        rx.await.map_err(|_| "the player did not answer".to_owned())?
+        ask(move |d, reply| d.sample_frames(request, reply)).await
     }
 
     /// Replaces the native filters this engine (`main`, a panel, an overlay or a window) turned on
@@ -590,8 +609,18 @@ impl Marin {
     }
 }
 
+/// Asks the host's data and waits for its answer.
+async fn ask<T: Send + 'static>(f: impl FnOnce(&dyn HostData, HostReply<T>)) -> Result<T, String> {
+    let data = bridge().and_then(|b| b.shared.data.lock().unwrap().clone()).ok_or("not attached to a plugin")?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    f(&*data, Box::new(move |answer| {
+        let _ = tx.send(answer);
+    }));
+    rx.await.map_err(|_| "marin did not answer".to_owned())?
+}
+
 /// What the host's data answers, or the type's empty value before the host set it.
-fn data<T: Default>(f: impl FnOnce(&dyn crate::bridge::HostData) -> T) -> T {
+fn data<T: Default>(f: impl FnOnce(&dyn HostData) -> T) -> T {
     bridge().and_then(|b| b.shared.data.lock().unwrap().clone()).map(|d| f(&*d)).unwrap_or_default()
 }
 

@@ -2,11 +2,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use marin_plugins::api::{
-    ButtonSpec, CaptureImage, Chapter, ChapterKind, CommandInfo, CommandSpec, Enrichment, MediaInfo, NotifyLevel, Place, Program,
-    RecordingFile, Region, Service, SinkFile, SinkKind,
+    ButtonSpec, CaptureFile, CaptureImage, Chapter, ChapterKind, CommandInfo, CommandSpec, Enrichment, MediaInfo, NotifyLevel, Place,
+    Program, Recording, RecordingFile, RecordingSource, Region, Reservation, Service, SinkFile, SinkKind,
 };
 use marin_plugins::filter::{FilterChain, NativeFilters, YuvFrame};
-use marin_plugins::{Event, HostData, Outgoing, Plugin, State, Surface};
+use marin_plugins::{Event, HostData, HostReply, Outgoing, Plugin, State, Surface};
 use nsh_engine::{Engine, EngineConfig, Limits};
 use serde_json::json;
 
@@ -235,6 +235,25 @@ impl HostData for Data {
             reply(Ok(Some(CaptureImage { name: "a.png".into(), width: 1920, height: 1080, ..Default::default() })));
         });
     }
+    fn recordings(&self, source: RecordingSource, reply: HostReply<Vec<Recording>>) {
+        reply(match source {
+            RecordingSource::Epgstation => Ok(vec![Recording { id: "12".into(), source, title: "録画".into(), playable: true, ..Default::default() }]),
+            _ => Err(format!("{source:?} is not set up")),
+        });
+    }
+    fn captures(&self, reply: HostReply<Vec<CaptureFile>>) {
+        reply(Ok(vec![CaptureFile { path: "/c/a.png".into(), ..Default::default() }]));
+    }
+    fn reservations(&self, reply: HostReply<Vec<Reservation>>) {
+        reply(Ok(Vec::new()));
+    }
+    fn reserve(&self, network_id: u32, service_id: u32, event_id: u32, reply: HostReply<Reservation>) {
+        let id = format!("{network_id}-{service_id}-{event_id}");
+        std::thread::spawn(move || reply(Ok(Reservation { id, event_id: Some(event_id), ..Default::default() })));
+    }
+    fn cancel_reservation(&self, _id: String, reply: HostReply<()>) {
+        reply(Ok(()));
+    }
 }
 
 #[test]
@@ -243,14 +262,18 @@ fn a_plugin_reads_the_state_and_the_host_data_and_runs_actions() {
     plugin.set_host_data(std::sync::Arc::new(Data));
     plugin.set_state(State { title: "テスト番組".into(), paused: true, ..Default::default() });
     let _engine = plugin.start_headless().unwrap();
-    let out = wait_outgoing(&plugin, 8);
+    let out = wait_outgoing(&plugin, 12);
     let runs: Vec<_> = out.iter().filter_map(|o| if let Outgoing::Run { action, .. } = o { Some(serde_json::to_value(action).unwrap()) } else { None }).collect();
     assert_eq!(
         runs,
         [
             json!({ "type": "command", "command": "toggle-pause" }),
             json!({ "type": "seekBy", "ms": -10000.0 }),
-            json!({ "type": "command", "command": "other.go", "plugin": "dev.test.other" })
+            json!({ "type": "command", "command": "other.go", "plugin": "dev.test.other" }),
+            json!({ "type": "playRecording", "source": "epgstation", "id": "12" }),
+            json!({ "type": "captureNow" }),
+            json!({ "type": "selectCaptureFrame", "index": 3 }),
+            json!({ "type": "selectTracks", "videoPid": 273 })
         ]
     );
     assert!(out.iter().any(|o| matches!(o, Outgoing::Filters { .. })));
@@ -261,7 +284,7 @@ fn a_plugin_reads_the_state_and_the_host_data_and_runs_actions() {
     let report = notices(out).pop().expect("a report");
     assert_eq!(
         report,
-        r#"{"title":"テスト番組","paused":true,"services":["TOKYO MX1"],"programs":"32391/23608","commands":["toggle-pause"],"format":"png","image":"a.png 1920x1080","samples":"3 64x32 66ms","bad":["no built-in command `jump`","no settings page `general`","volume 2 is not 0 to 1","only http and https URLs open","no panel `nope` in plugin.json","a region is 1 to 262144 pixels"]}"#
+        r#"{"title":"テスト番組","paused":true,"services":["TOKYO MX1"],"programs":"32391/23608","commands":["toggle-pause"],"format":"png","image":"a.png 1920x1080","samples":"3 64x32 66ms","recordings":["epgstation:12 録画"],"captures":["/c/a.png"],"reserved":"32391-23608-7 7","reservations":[],"bad":["no built-in command `jump`","no settings page `general`","volume 2 is not 0 to 1","only http and https URLs open","no panel `nope` in plugin.json","Konomitv is not set up","a region is 1 to 262144 pixels"]}"#
     );
 }
 

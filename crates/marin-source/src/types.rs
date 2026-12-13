@@ -48,6 +48,15 @@ impl ProgramId {
                 + u64::from(event.0),
         )
     }
+
+    /// The network, service and event ids `new` combined.
+    pub fn parts(self) -> (NetworkId, ServiceId, EventId) {
+        (
+            NetworkId((self.0 / 10_000_000_000) as u16),
+            ServiceId((self.0 / 100_000 % 100_000) as u16),
+            EventId((self.0 % 100_000) as u16),
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -316,6 +325,7 @@ mod tests {
         assert_eq!(p.shared_with(), Some(ProgramId(40023145294)));
         assert_eq!(p.service_item_id(), ServiceItemId(400232));
         assert_eq!(ProgramId::new(p.network_id, p.service_id, p.event_id), p.id);
+        assert_eq!(p.id.parts(), (p.network_id, p.service_id, p.event_id));
         // The main channel's copy lists itself and the subchannel: it shares with nothing.
         let main: Program = serde_json::from_str(
             r#"{"id":327360102425407,"eventId":25407,"serviceId":1024,"networkId":32736,"startAt":0,"duration":1,"isFree":true,"name":"気象情報","relatedItems":[{"type":"shared","serviceId":1024,"eventId":25407},{"type":"shared","serviceId":1025,"eventId":25407}]}"#,
