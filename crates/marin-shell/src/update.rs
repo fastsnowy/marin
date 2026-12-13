@@ -13,7 +13,7 @@ pub fn version() -> String {
 }
 
 fn repo() -> Repo {
-    Repo { owner: "fastsnowy".into(), name: "marin".into() }
+    Repo::new("fastsnowy", "marin")
 }
 
 /// Asks GitHub for the latest release. Blocks on the network.

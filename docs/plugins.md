@@ -267,7 +267,7 @@ Under `MARIN_STATE_DIR` (or the OS application data directory):
 | Path | Contents |
 | --- | --- |
 | `plugins/<id>/bundle/` | Installed `plugin.json` and JS bundles from GitHub Releases. |
-| `plugins/<id>/source.json` | Source `owner/repo` and release tag for update checks. |
+| `plugins/<id>/source.json` | Source `owner/repo` (or `owner/repo/<name>` for a monorepo's plugin) and release tag for update checks. |
 | `plugins/<id>/settings.json`, `data/` | User settings and plugin storage (preserved across updates). |
 | `plugins-dev/<id>/` | Unsigned built folders loaded when developer mode is enabled. |
 | `plugins/host.json` | Enabled plugin IDs and developer mode state. |
@@ -281,12 +281,21 @@ marin-plugin build . dist --release
 gh release create v1.0.0 dist/*
 ```
 
+A monorepo publishes each plugin under tags of its name, `<name>@v1.2.0` (or `<name>@1.2.0`, `<name>-v1.2.0`), with the same flat assets; users add it as `owner/repo/<name>`, a link to its folder (`https://github.com/owner/repo/tree/main/plugins/<name>`) or to one of its releases. marin lists the repository's latest 100 releases (`GET /repos/{owner}/{repo}/releases`) and installs the highest version tagged with that name that is neither a draft nor a pre-release:
+
+```sh
+marin-plugin build . dist --release   # dist/<name>/ for each plugin
+gh release create hello@v1.0.0 dist/hello/*
+```
+
 Before installing or applying an update that adds capabilities, marin displays the plugin ID, source repository, and requested capabilities for confirmation. `MARIN_GITHUB_API` overrides the GitHub API base URL for testing.
 
 ### CLI (`marin-plugin`) and SDK Release
 
-- `marin-plugin build <src> <out> [--release]`: Validates `plugin.json`, bundles all entries via `nsh-bundler`, and writes the output directory.
+- `marin-plugin build <src> <out> [--release]`: Validates `plugin.json`, bundles all entries via `nsh-bundler`, and writes the output directory. When `<src>` has no `plugin.json`, builds every plugin found under it (skipping `node_modules`, `dist`, `target`, dotfolders, `<out>` and built copies) into `<out>/<folder name>/`, and fails if two plugin folders share a name.
 - `marin-plugin types <dir>`: Emits `nsh` and `@marin/host` `.d.ts` files plus `tsconfig.base.json`.
-- `marin-plugin dev [<src>]`: Polls source files (300 ms, ignoring dotfiles, `node_modules`, `dist`, `target`), builds into a temporary directory, and atomically swaps `plugins-dev/<id>/` for marin's 500 ms dev watcher to hot-reload.
+- `marin-plugin dev [<src>...]`: Watches each plugin at or under each `<src>` (default `.`). Polls its folder (300 ms, ignoring dotfiles, `node_modules`, `dist`, `target`) and the files its last build read outside it (a workspace package it imports through `node_modules`), builds into a temporary directory, and atomically swaps `plugins-dev/<id>/` for marin's 500 ms dev watcher to hot-reload.
+
+Imports resolve from a `node_modules` folder above the importing file, so a pnpm, npm or Yarn workspace works as is: workspace packages (linked into `node_modules`) and hoisted dependencies are bundled into each plugin.
 
 To publish a new `marin-plugin-sdk` release to npm: bump `version` across `sdk/package.json` (`version` and `optionalDependencies`) and `sdk/npm/*/package.json` (verified by `node sdk/scripts/stage-cli.mjs --check`), then push tag `sdk-v<version>` to trigger `.github/workflows/publish-sdk.yml`.

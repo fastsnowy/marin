@@ -1,5 +1,6 @@
 //! Built plugin folders under `<marin state>/plugins-dev/<id>/`, which marin loads in developer
-//! mode, and `marin-plugin dev`, which rebuilds a plugin into its folder on each change.
+//! mode, and `marin-plugin dev`, which rebuilds each plugin it watches into its folder on each
+//! change.
 
 use std::path::{Path, PathBuf};
 
@@ -49,23 +50,34 @@ mod tooling {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime};
 
+    use crate::build::{Built, SKIPPED};
     use crate::manifest::Manifest;
 
     /// How often `watch` looks at the sources.
     const POLL_EVERY: Duration = Duration::from_millis(300);
-    /// Folders in a plugin's source that are not its sources.
-    const SKIPPED: [&str; 3] = ["node_modules", "dist", "target"];
 
-    /// Every source file under a plugin folder with its size and modification time, so a save
-    /// shows as a different value.
+    /// Every source file under a plugin folder, and the files its last build read elsewhere, with
+    /// their sizes and modification times, so a save shows as a different value.
     #[derive(Debug, PartialEq, Eq)]
     pub struct Fingerprint(Vec<(PathBuf, u64, Option<SystemTime>)>);
 
     impl Fingerprint {
         pub fn of(src: &Path) -> Fingerprint {
+            Fingerprint::with(src, &[])
+        }
+
+        /// The folder `src` and `read`: the files a build of it read (a workspace package it
+        /// imports lies outside it, behind a `node_modules` link the walk skips).
+        pub fn with(src: &Path, read: &[PathBuf]) -> Fingerprint {
             let mut files = Vec::new();
             walk(src, &mut files);
+            for path in read {
+                if let Ok(meta) = std::fs::metadata(path) {
+                    files.push((path.clone(), meta.len(), meta.modified().ok()));
+                }
+            }
             files.sort();
+            files.dedup_by(|a, b| a.0 == b.0);
             Fingerprint(files)
         }
     }
@@ -90,38 +102,60 @@ mod tooling {
 
     /// Builds the plugin in `src` and makes the result `<dev_root>/<id>/` in one move.
     pub fn publish(src: &Path, dev_root: &Path) -> Result<Manifest, String> {
+        publish_sources(src, dev_root).map(|b| b.manifest)
+    }
+
+    /// [`publish`], also giving the files the build read.
+    pub fn publish_sources(src: &Path, dev_root: &Path) -> Result<Built, String> {
         let id = Manifest::read(&src.join("plugin.json"))?.id;
         let tmp = dev_root.join(format!(".{id}.tmp"));
         let _ = std::fs::remove_dir_all(&tmp);
-        let built = crate::build::build(src, &tmp, false).and_then(|m| {
-            if m.id == id {
-                Ok(m)
+        let built = crate::build::build_sources(src, &tmp, false).and_then(|b| {
+            if b.manifest.id == id {
+                Ok(b)
             } else {
-                Err(format!("plugin.json changed during the build ({id} -> {})", m.id))
+                Err(format!("plugin.json changed during the build ({id} -> {})", b.manifest.id))
             }
         });
-        let manifest = match built {
-            Ok(m) => m,
+        let built = match built {
+            Ok(b) => b,
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&tmp);
                 return Err(e);
             }
         };
-        super::replace_dir(&tmp, &dev_root.join(&manifest.id))?;
-        Ok(manifest)
+        super::replace_dir(&tmp, &dev_root.join(&built.manifest.id))?;
+        Ok(built)
     }
 
-    /// Publishes the plugin in `src` to `dev_root` now and again after each change, until killed.
-    pub fn watch(src: &Path, dev_root: &Path) -> ! {
-        let mut seen = None;
+    /// Publishes each plugin of `srcs` to `dev_root` now and again after each change to its
+    /// folder or to a file its last good build read, until killed.
+    pub fn watch(srcs: &[PathBuf], dev_root: &Path) -> ! {
+        struct Watched {
+            src: PathBuf,
+            read: Vec<PathBuf>,
+            seen: Option<Fingerprint>,
+        }
+        let mut plugins: Vec<Watched> = srcs.iter().map(|src| Watched { src: src.clone(), read: Vec::new(), seen: None }).collect();
         loop {
-            let now = Fingerprint::of(src);
-            if seen.as_ref() != Some(&now) {
-                match publish(src, dev_root) {
-                    Ok(m) => println!("built {} {} -> {}", m.id, m.version, dev_root.join(&m.id).display()),
-                    Err(e) => eprintln!("build failed: {e}"),
+            for p in &mut plugins {
+                // Taken before the build, so a save during it builds again.
+                let now = Fingerprint::with(&p.src, &p.read);
+                if p.seen.as_ref() == Some(&now) {
+                    continue;
                 }
-                seen = Some(now);
+                p.seen = Some(now);
+                match publish_sources(&p.src, dev_root) {
+                    Ok(b) => {
+                        println!("built {} {} -> {}", b.manifest.id, b.manifest.version, dev_root.join(&b.manifest.id).display());
+                        if b.sources != p.read {
+                            // A new import: what it read is seen from now on, not changed.
+                            p.read = b.sources;
+                            p.seen = Some(Fingerprint::with(&p.src, &p.read));
+                        }
+                    }
+                    Err(e) => eprintln!("{}: build failed: {e}", p.src.display()),
+                }
             }
             std::thread::sleep(POLL_EVERY);
         }

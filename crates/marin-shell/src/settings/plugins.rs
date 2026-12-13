@@ -77,7 +77,7 @@ pub fn page(s: State) -> AnyElement {
     let install = view()
         .flex_row()
         .gap(px(8.))
-        .child(view().flex_1().child(text_input(p.repo, "owner/repo または https://github.com/owner/repo", add)))
+        .child(view().flex_1().child(text_input(p.repo, "owner/repo、owner/repo/<プラグイン名> または GitHub の URL", add)))
         .child(button("追加", Some(Icon::FilePlus), true, add))
         .child(dynamic(move || {
             let on = dev_mode.get();
@@ -87,7 +87,7 @@ pub fn page(s: State) -> AnyElement {
         .child(group_heading("インストール"))
         .child(block(
             "プラグインを追加",
-            Some(note("GitHub リポジトリの最新リリースからインストールします。ビルド済みのフォルダは開発者モードでのみ読み込めます").into_element()),
+            Some(note("GitHub リポジトリの最新リリースからインストールします。モノレポのプラグインは owner/repo/<プラグイン名> と入力すると、タグ <プラグイン名>@v1.0.0 の最新版から入ります。ビルド済みのフォルダは開発者モードでのみ読み込めます").into_element()),
             view().gap(px(10.)).child(install).child(busy_note(p)).child(result_note(p)).child(preview_prompt(p)),
         ))
         .child(item(

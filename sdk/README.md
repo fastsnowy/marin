@@ -72,6 +72,57 @@ jobs:
 
 Pin the actions to commit SHAs in your own repository.
 
+## Several plugins in one repository
+
+In a pnpm (or npm, Yarn) workspace, keep each plugin in a folder of its own. Imports resolve from
+the `node_modules` folders above each file, so workspace packages and hoisted dependencies are
+bundled into every plugin that imports them.
+
+```
+my-plugins/
+  pnpm-workspace.yaml   packages: ["plugins/*", "packages/*"]
+  packages/shared/      a workspace package the plugins import
+  plugins/hello/        plugin.json, main.ts, ...
+  plugins/recap/        plugin.json, Panel.tsx, ...
+```
+
+```sh
+pnpm marin-plugin build . dist   # every plugin under . into dist/<folder name>/
+pnpm marin-plugin dev            # watches them all, and the workspace packages they import
+```
+
+Release each plugin under tags of its folder name, `<name>@v1.2.0`. Users enter
+`owner/repo/<name>` (or a link to its folder) in marin's プラグイン settings; marin installs the
+highest version tagged with that name, leaving out drafts and pre-releases.
+
+```sh
+gh release create hello@v1.2.0 dist/hello/*
+```
+
+With GitHub Actions, a tag `hello@v1.2.0` can build and release only that plugin:
+
+```yaml
+on:
+  push:
+    tags: ["*@v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 22
+      - run: corepack enable
+      - run: pnpm install
+      - run: pnpm marin-plugin build "plugins/${GITHUB_REF_NAME%@*}" dist --release
+      - run: gh release create "$GITHUB_REF_NAME" dist/*
+        env:
+          GH_TOKEN: ${{ github.token }}
+```
+
 ## Layout of a plugin
 
 ```
