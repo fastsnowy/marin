@@ -50,7 +50,7 @@ icons! {
     Image => "image",
     RadioTower => "radio-tower",
     FilePlus => "file-plus",
-    ChevronUp => "chevron-up",
+    Grip => "grip-vertical",
     ChevronDown => "chevron-down",
     Search => "search",
     Copy => "copy",

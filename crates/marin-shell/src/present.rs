@@ -559,12 +559,10 @@ mod tests {
     fn prefs_reflect_visible_reordered_toolbar_items() {
         let mut s = Settings::default();
         assert_eq!(Prefs::of(&s).toolbar, ToolbarItem::ALL);
-        s.move_toolbar_item(ToolbarItem::Capture, -1);
+        s.move_toolbar_item(ToolbarItem::Capture, 0);
         s.set_toolbar_item_visible(ToolbarItem::OpenFile, false);
         let toolbar = Prefs::of(&s).toolbar;
         assert!(!toolbar.contains(&ToolbarItem::OpenFile));
-        let rec = toolbar.iter().position(|&i| i == ToolbarItem::Record).unwrap();
-        let cap = toolbar.iter().position(|&i| i == ToolbarItem::Capture).unwrap();
-        assert_eq!(cap + 1, rec);
+        assert_eq!(toolbar[0], ToolbarItem::Capture);
     }
 }
