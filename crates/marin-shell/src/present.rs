@@ -11,7 +11,7 @@ use marin_player_core::jst::{self, now_ms};
 use marin_player_core::playback::{self, PlaybackOrigin};
 use marin_player_core::player::{GuideState, NotifyLevel, PlayerCore};
 use marin_player_core::state::{Settings, ToolbarItem};
-use marin_player_core::{record, timeshift, tracks};
+use marin_player_core::{keymap, record, timeshift, tracks};
 use marin_source::{Program, ServiceItemId};
 
 pub type LogoUris = Arc<HashMap<ServiceItemId, Arc<str>>>;
@@ -73,6 +73,8 @@ pub struct Prefs {
     pub seek_step: i64,
     pub hide_ms: u64,
     pub keys: Vec<(String, marin_player_core::keymap::Command)>,
+    /// The first key the settings give each player command, as they write it.
+    pub shortcuts: Vec<(marin_player_core::keymap::Command, String)>,
     pub toolbar: Vec<ToolbarItem>,
 }
 
@@ -87,6 +89,11 @@ impl Prefs {
             seek_step: i64::from(s.clamped_seek_step_secs()),
             hide_ms: u64::from(s.clamped_controls_hide_ms()),
             keys: crate::keys::player_bindings(s),
+            shortcuts: keymap::COMMANDS
+                .iter()
+                .filter(|c| c.context.starts_with("Player"))
+                .filter_map(|c| Some((c.command, keymap::effective_keys(s, c.command).into_iter().next()?)))
+                .collect(),
             toolbar: s.visible_toolbar_items(),
         }
     }
