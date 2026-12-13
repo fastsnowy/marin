@@ -289,7 +289,19 @@ pub fn decode_keyframe_preview(
         return Err(Error::Cancelled);
     }
     let stream = buffer.stream(keyframe_offset, AtEnd::Stop)?;
-    let frame = marin_media::decode_first_frame(stream, stop.clone())?;
+    decode_keyframe_preview_reader(stream, stop)
+}
+
+/// Like [`decode_keyframe_preview`], from a reader of the stream at a keyframe (its PAT and PMT
+/// first), for scrub previews of a recording outside any buffer.
+pub fn decode_keyframe_preview_reader<R: std::io::Read + Send + 'static>(
+    reader: R,
+    stop: Arc<AtomicBool>,
+) -> Result<VideoFrame, Error> {
+    if stop.load(Ordering::Acquire) {
+        return Err(Error::Cancelled);
+    }
+    let frame = marin_media::decode_first_frame(reader, stop.clone())?;
     if stop.load(Ordering::Acquire) {
         return Err(Error::Cancelled);
     }

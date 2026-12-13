@@ -160,6 +160,8 @@ pub struct CaptureSelection {
     pub count: u32,
     /// How far it is from the frame the capture was taken at, ms (negative: before it).
     pub offset_ms: f64,
+    /// Its position in the file or recording it was captured from, ms; `null` while live.
+    pub position_ms: Option<f64>,
     /// When it went on air, Unix ms from the stream's TOT.
     pub broadcast_time_ms: Option<f64>,
 }
@@ -358,6 +360,9 @@ pub enum Action {
     CaptureNow,
     /// Selects frame `index` of the open capture window's session (`state.capture`).
     SelectCaptureFrame { index: u32 },
+    /// Opens the capture window's session around `position_ms` (a file or recording's time, or
+    /// `Timeshift` ms while live).
+    SeekCapture { position_ms: f64 },
 }
 
 mod double_option {
@@ -413,7 +418,9 @@ impl JsValue for Action {
                  \x20 /** Opens a capture session on the frame on screen without waiting for the frames after it. */\n\
                  \x20 | {{ type: \"captureNow\" }}\n\
                  \x20 /** Selects frame `index` of the open capture window's session (`state.capture`). */\n\
-                 \x20 | {{ type: \"selectCaptureFrame\"; index: number }};\n\
+                 \x20 | {{ type: \"selectCaptureFrame\"; index: number }}\n\
+                 \x20 /** Opens the capture window's session around `positionMs` (a file or recording's time, or `Timeshift` ms while live). */\n\
+                 \x20 | {{ type: \"seekCapture\"; positionMs: number }};\n\
                  /** A page of marin's settings window. */\n\
                  export type SettingsPage = {pages};"
             )

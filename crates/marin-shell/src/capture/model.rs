@@ -1,8 +1,11 @@
 //! What the capture window works on: the decoded session and where it came from, what the bars
 //! show of it, and the saves and copies, which run on their own threads.
 
-use std::path::PathBuf;
+use std::num::NonZeroU64;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use marin_buffer::RingBuffer;
 use marin_capture::{FrameFilter, Meta, Screen as Caption, Session, Target};
@@ -20,10 +23,11 @@ const ACTION_FILES_KEPT: usize = 8;
 use marin_core::{Plane, VideoFrame};
 use marin_player_core::keymap::{self, COMMANDS, Command as Key};
 use marin_player_core::picker::{SECOND_TICKS, build_burn_options, burns_caption, copy_note, save_note};
-use marin_player_core::player::CaptureReady;
+use marin_player_core::playback::{clock_label, ms_to_ticks};
+use marin_player_core::player::{CaptureReady, CaptureRecording};
 use marin_player_core::prefs::{Prefs, effective_caption_font};
 use marin_player_core::state::Settings;
-use marin_player_core::timeshift::Timeline;
+use marin_player_core::timeshift::{SECOND, Timeline, resolve_capture_target};
 use marin_ts::Pid;
 use yuvutils_rs::{YuvPlanarImage, YuvRange, YuvStandardMatrix};
 
@@ -39,13 +43,15 @@ pub struct Scene {
     pub caption_track: (Option<Pid>, u8),
     /// The filters' generation (`CoreHandle::filter_generation`) its frames were decoded through.
     pub filters: u64,
+    /// The whole recording behind `buffer`, when the player plays one with a known duration.
+    pub recording: Option<CaptureRecording>,
 }
 
 impl Scene {
     pub fn from_ready(ready: CaptureReady, filters: u64) -> Self {
-        let CaptureReady { session, meta, buffer, caption_pid, caption_language } = ready;
+        let CaptureReady { session, meta, buffer, caption_pid, caption_language, recording } = ready;
         let read_before = session.read_before();
-        Scene { session, meta, buffer, read_before, caption_track: (caption_pid, caption_language), filters }
+        Scene { session, meta, buffer, read_before, caption_track: (caption_pid, caption_language), filters, recording }
     }
 
     /// Where frame `index` is in the buffer.
@@ -86,12 +92,32 @@ impl Scene {
             index: info.index as u32,
             count: info.total as u32,
             offset_ms: info.rel as f64 / 90.0,
+            position_ms: self.position_ms(index).map(|(p, _)| p as f64),
             broadcast_time_ms: self.meta_at(index).broadcast_time.map(|t| t.as_millisecond() as f64),
         }
     }
 
-    /// The buffer around frame `index`, for the timeshift bar.
+    /// Frame `index`'s position and the duration of the whole recording, in ms.
+    pub fn position_ms(&self, index: usize) -> Option<(u64, u64)> {
+        let rec = self.recording.as_ref()?;
+        let duration = rec.probe.duration_ms;
+        let frame = self.session.frames.get(index)?;
+        // The frame itself, not `Timeline::read`, which falls back to the live edge once the
+        // buffer has wrapped past `read_before`; then its PTS from the probe's start places it.
+        let located = self.buffer.with_index(|i| i.locate(frame.pts, self.read_before).map(|e| e.elapsed + frame.pts.since(e.pts)));
+        let pos = match located {
+            Some(elapsed) => (rec.base_elapsed_ms as i64 + elapsed * 1000 / SECOND).max(0) as u64,
+            None => marin_ts::seek::elapsed_ms(&rec.probe, frame.pts),
+        };
+        Some((pos.min(duration), duration))
+    }
+
+    /// The buffer around frame `index`, for the timeshift bar; `None` for a recording, whose bar
+    /// shows the whole recording instead.
     pub fn timeline(&self, index: usize) -> Option<Timeline> {
+        if self.recording.is_some() {
+            return None;
+        }
         Timeline::read(&self.buffer, Some((self.session.frames.get(index)?.pts, self.read_before)))
     }
 
@@ -126,6 +152,114 @@ impl Scene {
             settings: settings.clone(),
         }
     }
+}
+
+/// `at_ms / duration_ms` with `at_ms` in the duration's field widths (`05:06 / 30:00`,
+/// `0:05:06 / 1:30:00`), so the label keeps its width while it is dragged.
+pub fn position_label(at_ms: u64, duration_ms: u64) -> String {
+    let total = clock_label(duration_ms);
+    let at = clock_label(at_ms.min(duration_ms));
+    let at = if duration_ms >= 3_600_000 && at_ms < 3_600_000 { format!("0:{at:0>5}") } else { at };
+    format!("{at:0>w$} / {total}", w = total.len())
+}
+
+/// The recording times (ms) of the earliest keyframe and the newest frame `buffer` holds.
+pub fn recording_span_ms(buffer: &RingBuffer, rec: &CaptureRecording) -> Option<(u64, u64)> {
+    let to_ms = |ticks: i64| (rec.base_elapsed_ms as i64 + ticks * 1000 / SECOND).max(0) as u64;
+    buffer.with_index(|index| {
+        let first_kf = index.frames().find(|f| f.keyframe)?;
+        let (_, newest) = index.elapsed_span()?;
+        Some((to_ms(first_kf.elapsed), to_ms(newest)))
+    })
+}
+
+/// How far before the recording's end its last frame may be: the probe ends at the greatest PTS
+/// of any picture near the end, a buffer at the newest picture it indexed.
+const END_SLACK_MS: u64 = 500;
+
+/// Whether `buffer` already holds a session around `target_ms`: a keyframe at or before the
+/// before-margin (or the recording's start) and frames past the after-margin (or near the end).
+pub fn recording_buffer_covers(buffer: &RingBuffer, rec: &CaptureRecording, target_ms: u64, window_ms: u64) -> bool {
+    let Some((first_kf_ms, newest_ms)) = recording_span_ms(buffer, rec) else { return false };
+    let before = (rec.base_elapsed_ms == 0 && buffer.retained().start == 0) || first_kf_ms <= target_ms.saturating_sub(window_ms + 1000);
+    let after_ms = (target_ms + window_ms + 500).min(rec.probe.duration_ms.saturating_sub(END_SLACK_MS));
+    before && newest_ms >= after_ms
+}
+
+/// A recording session loaded from its source outside any player buffer, with its scratch buffer.
+pub struct LoadedRecording {
+    pub session: Session,
+    pub buffer: RingBuffer,
+    pub recording: CaptureRecording,
+}
+
+/// Loads a session around `target_ms` of `rec`'s recording into a scratch buffer holding the
+/// slice from the keyframe at or before `window` (and 1 s) before it. Blocks; checks `cancel`
+/// while reading.
+pub fn load_recording_session(
+    rec: &CaptureRecording,
+    target_ms: u64,
+    window: Duration,
+    buffer_dir: &Path,
+    caption: (Option<Pid>, u8),
+    filter: Option<&FrameFilter>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<LoadedRecording, String> {
+    let cancelled = || cancel.load(Ordering::Acquire).then(|| "cancelled".to_owned());
+    let duration = rec.probe.duration_ms;
+    let target_ms = target_ms.min(duration);
+    let window_ms = u64::try_from(window.as_millis()).unwrap_or(u64::MAX);
+    let seek = marin_ts::seek::seek_keyframe(&*rec.source, &rec.probe, target_ms.saturating_sub(window_ms + 1000)).map_err(|e| e.to_string())?;
+    if let Some(e) = cancelled() {
+        return Err(e);
+    }
+    // Twice the bytes of `2 * window + 8 s` at the recording's average rate, and 8 MiB.
+    let needed_ms = window_ms.saturating_mul(2).saturating_add(8000);
+    let estimated = rec.probe.total_bytes.saturating_mul(needed_ms).checked_div(duration).unwrap_or(0);
+    let capacity_bytes = estimated.saturating_mul(2).saturating_add(8 << 20);
+    let packets = NonZeroU64::new((capacity_bytes / 188).max(1024)).expect("nonzero packets");
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let name = format!("marin-cap-{}-{}.buf", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+    std::fs::create_dir_all(buffer_dir).map_err(|e| format!("buffer dir: {e}"))?;
+    let path = buffer_dir.join(name);
+    let created = if seek.byte_offset > 0 && !seek.psi_packets.is_empty() {
+        marin_buffer::create_with_psi(&path, packets, &seek.psi_packets)
+    } else {
+        marin_buffer::create(&path, packets)
+    };
+    let (mut writer, scratch) = created.map_err(|e| format!("buffer: {e}"))?;
+    // Read until the window after the target is indexed, the source ends, or the buffer would wrap.
+    let need_ticks = ms_to_ticks(target_ms.saturating_sub(seek.actual_ms).saturating_add(window_ms + 500));
+    let mut chunk = vec![0u8; 512 * 1024];
+    let room = scratch.capacity().saturating_sub(chunk.len() as u64);
+    let (mut pos, mut written) = (seek.byte_offset, 0u64);
+    loop {
+        if let Some(e) = cancelled() {
+            return Err(e);
+        }
+        match rec.source.read_at(pos, &mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                writer.append(&chunk[..n]).map_err(|e| e.to_string())?;
+                pos += n as u64;
+                written += n as u64;
+                let newest = scratch.with_index(|i| i.elapsed_span().map(|(_, newest)| newest));
+                if newest.is_some_and(|newest| newest >= need_ticks) || written >= room {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    drop(writer);
+    if let Some(e) = cancelled() {
+        return Err(e);
+    }
+    let target = resolve_capture_target(&scratch, ms_to_ticks(target_ms.saturating_sub(seek.actual_ms))).ok_or("no frame in the loaded slice")?;
+    let session = marin_capture::open_preview_session_immediate_with_caption(&scratch, target, window, cancel.clone(), caption.0, caption.1, filter)
+        .map_err(|e| e.to_string())?;
+    Ok(LoadedRecording { session, buffer: scratch, recording: CaptureRecording { base_elapsed_ms: seek.actual_ms, ..rec.clone() } })
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -420,5 +554,130 @@ mod tests {
         assert_eq!(resolve_caption_mode(Some(CaptureCaption::None), true, CaptureCaptionMode::Both), CaptureCaptionMode::None);
         assert_eq!(resolve_caption_mode(Some(CaptureCaption::Burned), true, CaptureCaptionMode::None), CaptureCaptionMode::Burned);
         assert_eq!(resolve_caption_mode(Some(CaptureCaption::Both), false, CaptureCaptionMode::None), CaptureCaptionMode::Both);
+    }
+
+    fn fixture_path() -> PathBuf {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sample.ts");
+        assert!(path.exists(), "{}: missing. Run scripts/make-fixture.sh first.", path.display());
+        path
+    }
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("marin-capture-model-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn recording() -> CaptureRecording {
+        let source: Arc<dyn marin_ts::seek::TsSource> = Arc::new(marin_ts::seek::FileTsSource::open(&fixture_path()).unwrap());
+        let probe = marin_ts::seek::probe_ts(&*source).unwrap();
+        assert!(probe.duration_ms > 9_000, "{}", probe.duration_ms);
+        CaptureRecording { source, probe, chapters: Vec::new(), base_elapsed_ms: 0 }
+    }
+
+    /// A buffer of `capacity` bytes the whole fixture was written through.
+    fn written_buffer(dir: &Path, name: &str, capacity: u64) -> (marin_buffer::Writer, RingBuffer) {
+        let packets = NonZeroU64::new(capacity / 188 + 1).unwrap();
+        let (mut writer, buffer) = marin_buffer::create(&dir.join(format!("{name}.buf")), packets).unwrap();
+        for chunk in std::fs::read(fixture_path()).unwrap().chunks(50_000) {
+            writer.append(chunk).unwrap();
+        }
+        (writer, buffer)
+    }
+
+    fn session_at(buffer: &RingBuffer, ms: u64) -> Session {
+        let target = resolve_capture_target(buffer, ms_to_ticks(ms)).expect("a frame at ms");
+        marin_capture::open_preview_session_immediate(buffer, target, Duration::from_secs(1), Arc::new(AtomicBool::new(false))).unwrap()
+    }
+
+    fn make_scene(session: Session, buffer: RingBuffer, rec: CaptureRecording) -> Scene {
+        let read_before = session.read_before();
+        Scene { session, meta: Meta::default(), buffer, read_before, caption_track: (None, 0), filters: 0, recording: Some(rec) }
+    }
+
+    #[test]
+    fn recording_positions_and_coverage_follow_the_buffer() {
+        let dir = scratch_dir("positions");
+        let rec = recording();
+        let whole = std::fs::metadata(fixture_path()).unwrap().len();
+        let (_writer, buffer) = written_buffer(&dir, "whole", whole);
+
+        let session = session_at(&buffer, 5_000);
+        let (selected, last) = (session.selected, session.frames.len() - 1);
+        let scene = make_scene(session, buffer.clone(), rec.clone());
+        let (pos, duration) = scene.position_ms(selected).unwrap();
+        assert_eq!(duration, rec.probe.duration_ms);
+        assert!((4_000..=6_000).contains(&pos), "selected position {pos}");
+        assert!(scene.position_ms(0).unwrap().0 <= pos && pos <= scene.position_ms(last).unwrap().0);
+        assert!(scene.timeline(selected).is_none(), "a recording's bar is the whole recording");
+
+        let (first_ms, newest_ms) = recording_span_ms(&buffer, &rec).unwrap();
+        assert_eq!(first_ms, 0);
+        assert!(newest_ms + END_SLACK_MS >= duration, "newest {newest_ms} of {duration}");
+        for target in [0, 500, 5_000, duration - 500, duration] {
+            assert!(recording_buffer_covers(&buffer, &rec, target, 1000), "the whole recording covers {target}");
+        }
+
+        // A buffer that wrapped past the session: the position comes from the probe, not from
+        // the buffer's live edge.
+        let session = session_at(&buffer, 5_000);
+        let (selected, selected_pts, read_before) = (session.selected, session.frames[session.selected].pts, session.read_before());
+        let (_wrapped_writer, wrapped) = written_buffer(&dir, "wrapped", 1 << 20);
+        let (_, live) = wrapped.with_index(|i| i.elapsed_span()).unwrap();
+        assert!(live * 1000 / SECOND > 7_000, "wrapped live {} ms", live * 1000 / SECOND);
+        assert!(wrapped.with_index(|i| i.locate(selected_pts, read_before)).is_none());
+        let (pos, _) = make_scene(session, wrapped, rec).position_ms(selected).unwrap();
+        assert!((4_000..=6_000).contains(&pos), "fallback position {pos}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_recording_slice_loads_at_its_start_middle_and_end() {
+        let dir = scratch_dir("load");
+        let rec = recording();
+        let duration = rec.probe.duration_ms;
+        let cancel = Arc::new(AtomicBool::new(false));
+        for (target, base) in [(0, 0..=0), (6_000, 1..=4_000), (duration, 1..=duration - 2_000)] {
+            let loaded = load_recording_session(&rec, target, Duration::from_secs(1), &dir, (None, 0), None, &cancel).unwrap();
+            assert!(base.contains(&loaded.recording.base_elapsed_ms), "{target}: base {}", loaded.recording.base_elapsed_ms);
+            assert!(recording_buffer_covers(&loaded.buffer, &loaded.recording, target, 1000), "{target}: a reload would load the same slice");
+
+            let selected = loaded.session.selected;
+            let scene = make_scene(loaded.session, loaded.buffer, loaded.recording);
+            let (pos, d) = scene.position_ms(selected).unwrap();
+            assert_eq!(d, duration);
+            assert!(pos.abs_diff(target) <= 100, "{target}: selected position {pos}");
+            let full = marin_capture::decode_frame_with(&scene.buffer, scene.target(selected), None).unwrap();
+            let preview = &scene.session.frames[selected];
+            assert_eq!(full.pts, preview.pts);
+            assert!(full.width > preview.width, "{target}: {} vs preview {}", full.width, preview.width);
+        }
+
+        cancel.store(true, Ordering::Release);
+        assert!(load_recording_session(&rec, 6_000, Duration::from_secs(1), &dir, (None, 0), None, &cancel).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_scrub_preview_decodes_from_the_recording_at_its_keyframe() {
+        let rec = recording();
+        let seek = marin_ts::seek::seek_keyframe(&*rec.source, &rec.probe, 6_000).unwrap();
+        assert!(seek.byte_offset > 0);
+        let reader = super::super::scrub::RecordingReader::new(rec.source.clone(), seek.byte_offset, seek.psi_packets, 4 << 20, Arc::new(AtomicBool::new(false)));
+        let preview = marin_capture::decode_keyframe_preview_reader(reader, Arc::new(AtomicBool::new(false))).unwrap();
+        assert_eq!((preview.width, preview.height), (720, 540));
+        assert_eq!(marin_ts::seek::elapsed_ms(&rec.probe, preview.pts), seek.actual_ms);
+    }
+
+    #[test]
+    fn a_position_label_keeps_the_duration_s_width() {
+        assert_eq!(position_label(306_000, 1_800_000), "05:06 / 30:00");
+        assert_eq!(position_label(754_000, 1_800_000), "12:34 / 30:00");
+        assert_eq!(position_label(5_000, 300_000), "0:05 / 5:00");
+        assert_eq!(position_label(306_000, 5_400_000), "0:05:06 / 1:30:00");
+        assert_eq!(position_label(3_723_000, 5_400_000), "1:02:03 / 1:30:00");
+        assert_eq!(position_label(9_000_000, 5_400_000), "1:30:00 / 1:30:00");
     }
 }

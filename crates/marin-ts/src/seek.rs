@@ -376,7 +376,7 @@ fn read_window(source: &dyn TsSource, start: u64, len: u64) -> io::Result<Vec<u8
 
 /// Milliseconds from the probe's start to `pts`, 0 for a PTS before the start. Counts forward
 /// across the wrap, so it holds for recordings up to the whole 26.5-hour PTS range.
-fn elapsed_ms(probe: &TsProbe, pts: Pts90k) -> u64 {
+pub fn elapsed_ms(probe: &TsProbe, pts: Pts90k) -> u64 {
     let ahead = pts.ticks().wrapping_sub(probe.start_pts.ticks()) & Pts90k::MASK;
     let span = probe.duration_ms * Pts90k::HZ / 1000 + Pts90k::HZ;
     if ahead > span {

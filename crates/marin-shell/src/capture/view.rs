@@ -8,9 +8,11 @@ use std::time::{Duration, Instant};
 use marin_capture::{Format, Target};
 #[cfg(feature = "js")]
 use marin_plugins::api::Place;
+use marin_core::chapter::ChapterKind as CoreChapterKind;
 use marin_player_core::keymap::Command as Key;
 use marin_player_core::picker::{fraction_to_index, index_to_fraction, sample_indices};
 use marin_player_core::picker::{format_rel_time, format_ruler_time};
+use marin_player_core::player::CaptureRecording;
 use marin_player_core::prefs::effective_caption_font;
 use marin_player_core::state::{CaptureCaptionMode, Settings};
 use marin_player_core::timeshift::{self, SECOND, Timeline};
@@ -18,7 +20,8 @@ use nsh_core::JsonValue;
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
-use super::model::{FILMSTRIP_COUNT, Info, Job, Move, Scene, bindings, thumbnail};
+use super::model::{FILMSTRIP_COUNT, Info, Job, Move, Scene, bindings, load_recording_session, position_label, recording_buffer_covers, recording_span_ms, thumbnail};
+use super::scrub::ScrubSource;
 use super::{INBOX, KIND, LOADS, core, deliver, out, preview, send, supersede};
 use crate::core::SettingsView;
 use crate::icons::{Icon, icon};
@@ -52,6 +55,8 @@ struct Cap {
     timeline: Signal<Option<Timeline>>,
     /// Where a timeshift jump is going, until its scene arrives.
     pending: Signal<Option<i64>>,
+    /// Where a recording jump is going, in ms of the whole recording, until its scene arrives.
+    pending_ms: Signal<Option<u64>>,
     /// The timeshift bar's position while it is dragged.
     scrub: Signal<Option<f32>>,
     track_w: Stored<f32>,
@@ -88,6 +93,7 @@ impl Cap {
         self.note.set(None);
         self.loading.set(false);
         self.pending.set(None);
+        self.pending_ms.set(None);
         self.scrub.set(None);
         self.generation.update(|g| *g += 1);
     }
@@ -119,10 +125,11 @@ impl Cap {
     }
 
     fn cancel_load(self) {
-        if self.loading.get_untracked() || self.pending.get_untracked().is_some() {
+        if self.loading.get_untracked() || self.pending.get_untracked().is_some() || self.pending_ms.get_untracked().is_some() {
             supersede();
             self.loading.set(false);
             self.pending.set(None);
+            self.pending_ms.set(None);
         }
     }
 
@@ -215,14 +222,75 @@ impl Cap {
         let Some(target) = timeshift::resolve_capture_target(&buffer, elapsed) else { return };
         self.loading.set(true);
         self.pending.set(Some(elapsed));
+        self.pending_ms.set(None);
         println!("capture: jump elapsed={elapsed} pts={}", target.pts.ticks());
         self.open_at(target);
+    }
+
+    /// Opens the session around `target_ms` of the whole recording, on the current buffer when
+    /// it covers the place, else on a slice loaded from the recording's source.
+    fn jump_to_recording(self, target_ms: u64) {
+        let Some((buffer, rec)) = self.with_scene(|s| s.recording.clone().map(|r| (s.buffer.clone(), r))).flatten() else { return };
+        let target_ms = target_ms.min(rec.probe.duration_ms);
+        let window_ms = u64::from(self.settings.with_untracked(|v| v.settings.clamped_capture_window_ms()));
+        if recording_buffer_covers(&buffer, &rec, target_ms, window_ms) {
+            let elapsed = (target_ms as i64 - rec.base_elapsed_ms as i64) * SECOND / 1000;
+            let Some(target) = timeshift::resolve_capture_target(&buffer, elapsed) else { return };
+            println!("capture: jump elapsed={elapsed} ms={target_ms} pts={}", target.pts.ticks());
+            self.start_recording_jump(target_ms);
+            self.open_at(target);
+        } else {
+            println!("capture: jump ms={target_ms}");
+            self.start_recording_jump(target_ms);
+            self.open_recording(rec, target_ms);
+        }
+    }
+
+    fn start_recording_jump(self, target_ms: u64) {
+        self.loading.set(true);
+        self.pending.set(None);
+        self.pending_ms.set(Some(target_ms));
+    }
+
+    /// Loads the session around `target_ms` from `rec`'s source, replacing this one when ready.
+    fn open_recording(self, rec: CaptureRecording, target_ms: u64) {
+        let Some((meta, caption)) = self.with_scene(|s| (s.meta.clone(), s.caption_track)) else { return };
+        let (window, buffer_dir) = self.settings.with_untracked(|v| (Duration::from_millis(u64::from(v.settings.clamped_capture_window_ms())), v.settings.resolved_buffer_dir()));
+        let (load, cancel) = supersede();
+        std::thread::spawn(move || {
+            let filters = core().filter_generation();
+            let filter = core().capture_filter();
+            let result = load_recording_session(&rec, target_ms, window, &buffer_dir, caption, filter.as_ref(), &cancel);
+            if LOADS.load(Ordering::Acquire) != load {
+                return;
+            }
+            match result {
+                Ok(loaded) => {
+                    let session = loaded.session;
+                    let f = &session.frames;
+                    println!(
+                        "capture: session frames={} first={} last={} selected={} pts={}",
+                        f.len(),
+                        f[0].pts.ticks(),
+                        f[f.len() - 1].pts.ticks(),
+                        session.selected,
+                        f[session.selected].pts.ticks()
+                    );
+                    let read_before = session.read_before();
+                    deliver(Scene { session, meta, buffer: loaded.buffer, read_before, caption_track: caption, filters, recording: Some(loaded.recording) });
+                }
+                Err(e) => {
+                    eprintln!("marin: capture jump: {e}");
+                    send("note", JsonValue::Array(vec![format!("シーン移動失敗: {e}").into(), false.into()]));
+                }
+            }
+        });
     }
 
     /// The filters changed and have settled: decodes the session around the selected frame
     /// through them again, keeping the window as it is until it arrives.
     fn refilter_session(self) {
-        if self.loading.get_untracked() || self.pending.get_untracked().is_some() {
+        if self.loading.get_untracked() || self.pending.get_untracked().is_some() || self.pending_ms.get_untracked().is_some() {
             return;
         }
         let selected = self.selected.get_untracked();
@@ -233,7 +301,7 @@ impl Cap {
 
     /// Opens the session around `target`, replacing this one when it is ready.
     fn open_at(self, target: Target) {
-        let Some((buffer, meta, caption)) = self.with_scene(|s| (s.buffer.clone(), s.meta.clone(), s.caption_track)) else { return };
+        let Some((buffer, meta, caption, recording)) = self.with_scene(|s| (s.buffer.clone(), s.meta.clone(), s.caption_track, s.recording.clone())) else { return };
         let window = Duration::from_millis(u64::from(self.settings.with_untracked(|v| v.settings.clamped_capture_window_ms())));
         let (load, cancel) = supersede();
         std::thread::spawn(move || {
@@ -255,7 +323,7 @@ impl Cap {
                         f[session.selected].pts.ticks()
                     );
                     let read_before = session.read_before();
-                    deliver(Scene { session, meta, buffer, read_before, caption_track: caption, filters });
+                    deliver(Scene { session, meta, buffer, read_before, caption_track: caption, filters, recording });
                 }
                 Err(e) => {
                     eprintln!("marin: capture timeshift: {e}");
@@ -266,7 +334,19 @@ impl Cap {
     }
 
     /// A timeshift jump of the seek step (`seek`) or of the decoded window's span, `sign` times.
+    /// In a recording the step is in ms of the whole recording, from the pending jump or the
+    /// selected frame's position.
     fn jump_step(self, seek: bool, sign: i64) {
+        let selected = self.selected.get_untracked();
+        if let Some((pos, duration)) = self.with_scene(|s| s.position_ms(selected)).flatten() {
+            let delta_ms = self.settings.with_untracked(|v| {
+                if seek { i64::from(v.settings.clamped_seek_step_secs()) * 1000 } else { scene_step(&v.settings) * 1000 / SECOND }
+            });
+            let base = self.pending_ms.get_untracked().unwrap_or(pos);
+            let target = (base as i64 + sign * delta_ms).clamp(0, duration as i64) as u64;
+            self.jump_to_recording(target);
+            return;
+        }
         let ticks = self.settings.with_untracked(|v| {
             if seek { i64::from(v.settings.clamped_seek_step_secs()) * SECOND } else { scene_step(&v.settings) }
         });
@@ -294,21 +374,39 @@ impl Cap {
     }
 
     /// Moves the timeshift bar's handle to `frac` while it is dragged, previewing the keyframe
-    /// there.
+    /// there. In a recording `frac` is of the whole recording; outside the current buffer the
+    /// preview is decoded from the recording's source at its keyframe.
     fn scrub_to(self, frac: f32) {
         self.scrub.set(Some(frac));
-        let Some(t) = self.timeline.get_untracked() else { return };
-        let Some(buffer) = self.with_scene(|s| s.buffer.clone()) else { return };
-        if let Some((offset, _, _)) = timeshift::resolve_scrub_keyframe(&buffer, t.at_fraction(frac)) {
-            super::scrubber().request(buffer, offset);
+        let Some((buffer, rec)) = self.with_scene(|s| (s.buffer.clone(), s.recording.clone())) else { return };
+        let Some(rec) = rec else {
+            let Some(t) = self.timeline.get_untracked() else { return };
+            if let Some((offset, _, _)) = timeshift::resolve_scrub_keyframe(&buffer, t.at_fraction(frac)) {
+                super::scrubber().request(ScrubSource::Buffer(buffer), offset);
+            }
+            return;
+        };
+        let target_ms = recording_ms(frac, rec.probe.duration_ms);
+        if recording_span_ms(&buffer, &rec).is_some_and(|(first, newest)| (first..=newest).contains(&target_ms)) {
+            let elapsed = (target_ms as i64 - rec.base_elapsed_ms as i64) * SECOND / 1000;
+            if let Some((offset, _, _)) = timeshift::resolve_scrub_keyframe(&buffer, elapsed) {
+                super::scrubber().request(ScrubSource::Buffer(buffer), offset);
+            }
+        } else {
+            // Keyed by 200 ms bucket, apart from buffer offsets, so pointer jitter inside one
+            // keyframe's span does not queue another decode.
+            let key = (1 << 63) | (target_ms / 200);
+            super::scrubber().request(ScrubSource::Recording { source: rec.source, probe: rec.probe, target_ms }, key);
         }
     }
 
     /// The drag ended at `frac`: opens the scene there, or shows the selected frame again.
     fn scrub_end(self, frac: f32) {
-        super::scrubber().stop();
+        super::stop_scrub();
         self.scrub.set(None);
-        if let Some(t) = self.timeline.get_untracked() {
+        if let Some(duration) = self.with_scene(|s| s.recording.as_ref().map(|r| r.probe.duration_ms)).flatten() {
+            self.jump_to_recording(recording_ms(frac, duration));
+        } else if let Some(t) = self.timeline.get_untracked() {
             self.jump_to(t.at_fraction(frac));
         }
         if !self.loading.get_untracked() {
@@ -355,6 +453,7 @@ pub fn Capture() -> impl IntoElement {
         thumbs: signal(Rc::new(Vec::new())),
         timeline: signal(None),
         pending: signal(None),
+        pending_ms: signal(None),
         scrub: signal(None),
         track_w: stored(1.),
         bar_w: stored(1.),
@@ -380,6 +479,7 @@ pub fn Capture() -> impl IntoElement {
         } else {
             cap.loading.set(false);
             cap.pending.set(None);
+            cap.pending_ms.set(None);
             cap.generation.update(|g| *g += 1);
         }
     });
@@ -428,6 +528,15 @@ pub fn Capture() -> impl IntoElement {
         let count = cap.with_scene(|s| s.session.frames.len()).unwrap_or_default();
         if let Some(index) = e.as_u64().map(|i| i as usize).filter(|i| *i < count) {
             cap.select(index);
+        }
+    });
+    // A plugin's `seekCapture`: a recording time in ms, or a timeshift time while live.
+    on_host_event("seek", move |e| {
+        let Some(position_ms) = e.as_f64().filter(|v| v.is_finite()) else { return };
+        if cap.with_scene(|s| s.recording.is_some()) == Some(true) {
+            cap.jump_to_recording(position_ms.max(0.) as u64);
+        } else if let Some(t) = cap.timeline.get_untracked() {
+            cap.jump_to(((position_ms * 90.) as i64).clamp(t.oldest, t.live));
         }
     });
 
@@ -595,13 +704,27 @@ fn controls(cap: Cap, caption_mode: Memo<CaptureCaptionMode>) -> View {
         .bg(c(0x0B0C10F2))
         .border_t_1()
         .border_color(c(BORDER))
-        .child(when(move || cap.timeline.with(Option::is_some), move || timeshift_bar(cap)))
+        .child(when(
+            move || {
+                cap.generation.get();
+                cap.timeline.with(Option::is_some) || cap.with_scene(|s| s.recording.is_some()) == Some(true)
+            },
+            move || timeshift_bar(cap),
+        ))
         .child(view().gap(px(4.)).child(ruler(cap)).child(filmstrip(cap)))
         .child(bottom_bar(cap, caption_mode))
 }
 
 fn timeshift_bar(cap: Cap) -> View {
+    // (oldest fraction, at fraction, label): of the whole recording when the scene has one, of
+    // the timeshift buffer while live.
     let fractions = computed(move || {
+        cap.generation.get();
+        let selected = cap.selected.get();
+        if let Some((pos, duration)) = cap.with_scene(|s| s.position_ms(selected)).flatten() {
+            let shown = cap.scrub.get().map(|f| recording_ms(f, duration)).or_else(|| cap.pending_ms.get()).unwrap_or(pos).min(duration);
+            return Some((0., (shown as f64 / duration.max(1) as f64) as f32, position_label(shown, duration)));
+        }
         let t = cap.timeline.get()?;
         let at = cap.scrub.get().or_else(|| cap.pending.get().map(|e| t.fraction(e))).unwrap_or_else(|| t.fraction(t.at));
         let behind = match (cap.scrub.get(), cap.pending.get()) {
@@ -609,7 +732,21 @@ fn timeshift_bar(cap: Cap) -> View {
             (None, Some(e)) => (t.live - e).max(0),
             (None, None) => t.behind(),
         };
-        Some((t.fraction(t.oldest), at, behind))
+        Some((t.fraction(t.oldest), at, if behind < 2 * SECOND { "LIVE付近".to_owned() } else { timeshift::behind_label(behind) }))
+    });
+    // A recording's CM spans (drawn under the played part) and chapter starts (drawn over it), as
+    // fractions of its duration.
+    let marks = computed(move || {
+        cap.generation.get();
+        cap.with_scene(|s| {
+            let Some(rec) = &s.recording else { return (Vec::new(), Vec::new()) };
+            let duration = rec.probe.duration_ms;
+            let frac = |ms: u64| (ms as f64 / duration.max(1) as f64).clamp(0., 1.) as f32;
+            let cms = rec.chapters.iter().filter(|ch| ch.kind == CoreChapterKind::Commercial).map(|ch| (frac(ch.start_ms), frac(ch.end_ms.unwrap_or(duration)))).collect::<Vec<_>>();
+            let ticks = rec.chapters.iter().filter(|ch| ch.start_ms > 0 && ch.start_ms < duration).map(|ch| frac(ch.start_ms)).collect::<Vec<_>>();
+            (cms, ticks)
+        })
+        .unwrap_or_default()
     });
     let oldest = move || fractions.get().map_or(0., |f| f.0);
     let at = move || fractions.get().map_or(0., |f| f.1);
@@ -646,6 +783,9 @@ fn timeshift_bar(cap: Cap) -> View {
                 .rounded_full()
                 .bg(c(0xFFFFFF18))
                 .child(view().absolute().top(px(0.)).bottom(px(0.)).right(px(0.)).rounded_full().bg(c(0xFFFFFF2E)).style_with(move |s| s.left(relative(oldest()))))
+                .child(dynamic(move || {
+                    marks.with(|(cms, _)| cms.iter().map(|&(a, b)| view().absolute().top(px(0.)).bottom(px(0.)).bg(c((WARN & 0xFFFFFF00) | 0x59)).style_with(move |s| s.left(relative(a)).w(relative((b - a).max(0.))))).collect::<Vec<_>>())
+                }))
                 .child(
                     view()
                         .absolute()
@@ -654,7 +794,10 @@ fn timeshift_bar(cap: Cap) -> View {
                         .rounded_full()
                         .bg(c(ACCENT))
                         .style_with(move |s| s.left(relative(oldest())).w(relative((at() - oldest()).max(0.)))),
-                ),
+                )
+                .child(dynamic(move || {
+                    marks.with(|(_, ticks)| ticks.iter().map(|&a| view().absolute().top(px(-3.)).bottom(px(-3.)).w(px(2.)).translate_x(relative(-0.5)).rounded_full().bg(c(0xFFFFFFE6)).style_with(move |s| s.left(relative(a)))).collect::<Vec<_>>())
+                })),
         )
         .child(
             view()
@@ -668,10 +811,7 @@ fn timeshift_bar(cap: Cap) -> View {
                 .translate_x(relative(-0.5))
                 .style_with(move |s| s.left(relative(at()))),
         );
-    let behind = move || {
-        let behind = fractions.get().map_or(0, |f| f.2);
-        if behind < 2 * SECOND { "LIVE付近".to_owned() } else { timeshift::behind_label(behind) }
-    };
+    let label = move || fractions.get().map_or_else(String::new, |f| f.2.clone());
     view()
         .flex_row()
         .items_center()
@@ -679,7 +819,7 @@ fn timeshift_bar(cap: Cap) -> View {
         .opacity(move || if cap.loading.get() { 0.6_f32 } else { 1.0 })
         .child(view().flex_row().gap(px(2.)).child(jump(Icon::ChevronsLeft, true, -1)).child(jump(Icon::ChevronLeft, false, -1)))
         .child(bar)
-        .child(text(behind).flex_none().min_w(px(54.)).text_size(px(CAPTION)).text_color(c(TEXT_2)))
+        .child(text(label).flex_none().min_w(px(54.)).tabular_nums().text_size(px(CAPTION)).text_color(c(TEXT_2)))
         .child(view().flex_row().gap(px(2.)).child(jump(Icon::ChevronRight, false, 1)).child(jump(Icon::ChevronsRight, true, 1)))
         .child(
             view()
@@ -699,6 +839,11 @@ fn timeshift_bar(cap: Cap) -> View {
                 .child(view().w(px(6.)).h(px(6.)).rounded_full().bg(c(LIVE)))
                 .child(text("現在の再生位置").text_size(px(CAPTION)).font_weight(FontWeight::MEDIUM).text_color(c(TEXT))),
         )
+}
+
+/// The time in ms at fraction `frac` of a recording `duration_ms` long.
+fn recording_ms(frac: f32, duration_ms: u64) -> u64 {
+    (f64::from(frac.clamp(0., 1.)) * duration_ms as f64).round() as u64
 }
 
 /// A scene step: the span of a decoded session, both sides of the selected frame.
