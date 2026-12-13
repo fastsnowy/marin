@@ -212,6 +212,20 @@ pub struct CaptureFile {
     pub captured_at: Option<String>,
 }
 
+/// What `Marin.checkUpdate()` finds: marin's running version and its latest release on GitHub.
+#[derive(Debug, Clone, Default, PartialEq, JsObject, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppUpdate {
+    /// The running version, e.g. `0.1.0-beta7`; a build made outside a release ends in `-dev`.
+    pub current: String,
+    /// The latest release's version.
+    pub latest: String,
+    /// Whether the latest release differs from the running one. Always false for a `-dev` build.
+    pub available: bool,
+    /// The latest release's page.
+    pub url: String,
+}
+
 /// A recording reservation on the recorder the guide reserves with (EPGStation, else KonomiTV).
 #[derive(Debug, Clone, Default, PartialEq, JsObject, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -248,7 +262,7 @@ pub struct CommandInfo {
 }
 
 /// The pages of marin's settings window, for `Marin.run({ type: "openSettings" })`.
-pub const SETTINGS_PAGES: &[&str] = &["appearance", "connection", "playback", "capture", "fileName", "keyboard", "plugins"];
+pub const SETTINGS_PAGES: &[&str] = &["appearance", "connection", "playback", "capture", "fileName", "keyboard", "plugins", "about"];
 
 /// The ids of the built-in commands, as the keymap names them.
 pub const BUILTIN_COMMANDS: &[&str] = &[

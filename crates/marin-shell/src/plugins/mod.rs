@@ -1042,7 +1042,7 @@ fn placeholder(id: &str) -> marin_plugins::Manifest {
 }
 
 /// Opens an `http(s)` URL (checked by `Marin.openUrl`) in the default browser.
-fn open_url(url: &str) {
+pub fn open_url(url: &str) {
     #[cfg(target_os = "macos")]
     let result = std::process::Command::new("open").arg(url).spawn();
     #[cfg(windows)]

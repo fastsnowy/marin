@@ -90,7 +90,7 @@ kill "$app_pid"; wait "$app_pid" 2>/dev/null || true
 
 # 4b. Every settings page.
 MARIN_STATE_DIR=$(mktemp -d -t marin-state); export MARIN_STATE_DIR
-for page in appearance connection playback capture filename keyboard plugins; do
+for page in appearance connection playback capture filename keyboard plugins about; do
   log="$out/settings-$page.log"
   "$bin" --settings "$page" fixtures/sample.ts > "$log" 2>&1 & app_pid=$!
   wait_for "$log" "settings: open" 10; sleep 2

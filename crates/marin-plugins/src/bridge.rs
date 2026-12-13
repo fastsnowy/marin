@@ -9,8 +9,9 @@ use serde_json::Map;
 use tokio::sync::Notify;
 
 use crate::api::{
-    Action, ButtonSpec, CaptureCaption, CaptureFile, CaptureImage, Chapter, CommandInfo, CommandSpec, Enrichment, Event,
-    FilterSpec, MediaInfo, NotifyLevel, Program, Recording, RecordingSource, Region, Reservation, Service, SinkFile, State,
+    Action, AppUpdate, ButtonSpec, CaptureCaption, CaptureFile, CaptureImage, Chapter, CommandInfo, CommandSpec, Enrichment,
+    Event, FilterSpec, MediaInfo, NotifyLevel, Program, Recording, RecordingSource, Region, Reservation, Service, SinkFile,
+    State,
 };
 
 pub(crate) type Reply<T> = std::sync::mpsc::Sender<Result<T, String>>;
@@ -146,6 +147,8 @@ pub trait HostData: Send + Sync {
     fn reserve(&self, network_id: u32, service_id: u32, event_id: u32, reply: HostReply<Reservation>);
     /// Cancels reservation `id`, as the guide's 予約取消 button does.
     fn cancel_reservation(&self, id: String, reply: HostReply<()>);
+    /// Asks GitHub for marin's latest release, as the settings' 最新版を確認 button does.
+    fn check_update(&self, reply: HostReply<AppUpdate>);
 }
 
 /// How the host answers a query, from any thread.

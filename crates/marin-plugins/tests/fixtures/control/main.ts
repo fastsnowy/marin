@@ -35,6 +35,7 @@ const captures = await Marin.captures();
 const reserved = await Marin.reserve(32391, 23608, 7);
 await Marin.cancelReservation(reserved.id);
 const reservations = await Marin.reservations();
+const update = await Marin.checkUpdate();
 try {
   await Marin.recordings("konomitv");
 } catch (e: any) {
@@ -59,6 +60,7 @@ Marin.notify(
     captures: captures.map((c) => c.path),
     reserved: `${reserved.id} ${reserved.eventId}`,
     reservations: reservations.map((r) => r.id),
+    update: update.available && update.latest,
     bad,
   }),
 );

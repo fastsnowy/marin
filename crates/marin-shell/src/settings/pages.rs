@@ -722,6 +722,38 @@ pub fn file_name(s: State) -> AnyElement {
         .into_element()
 }
 
+// --- 情報 --------------------------------------------------------------------
+
+#[cfg(feature = "js")]
+pub fn about(s: State) -> AnyElement {
+    let check = move || {
+        if s.update.get_untracked().running() {
+            return;
+        }
+        s.update.set(Probe::Running);
+        probe(Test::Update, || crate::update::check().map(|u| crate::update::summary(&u)));
+    };
+    let releases = || crate::plugins::open_url("https://github.com/fastsnowy/marin/releases/latest");
+    page()
+        .child(group_heading("marin"))
+        .child(item("バージョン", None, text(crate::update::version()).text_size(px(BODY)).text_color(c(TEXT_2))))
+        .child(block(
+            "アップデートを確認",
+            None,
+            view()
+                .gap(px(10.))
+                .child(
+                    view()
+                        .flex_row()
+                        .gap(px(8.))
+                        .child(button("最新版を確認", Some(Icon::Search), true, check))
+                        .child(button("リリースページを開く", Some(Icon::Network), false, releases)),
+                )
+                .child(probe_note(s.update)),
+        ))
+        .into_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -743,3 +775,4 @@ mod tests {
         assert_eq!(RowDrag { from: 4, dy: 9. * TOOLBAR_ROW_H }.to(len), 4);
     }
 }
+
