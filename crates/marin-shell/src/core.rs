@@ -266,6 +266,7 @@ impl crate::video::VideoFeed for CoreHandle {
 
 pub enum Origin {
     File(PathBuf),
+    Recorded(Box<marin_source::RecordedProgram>),
     Mirakurun(Box<Live>),
 }
 
@@ -287,9 +288,10 @@ pub fn spawn(origin: Origin, settings: Settings, launched: Instant) -> CoreHandl
     std::thread::Builder::new()
         .name("marin-core".into())
         .spawn(move || {
-            let (mirakurun, file) = match origin {
-                Origin::Mirakurun(live) => (Some(live), None),
-                Origin::File(path) => (None, Some(path)),
+            let (mirakurun, first) = match origin {
+                Origin::Mirakurun(live) => (Some(live), Command::Tune),
+                Origin::File(path) => (None, Command::OpenFile(path)),
+                Origin::Recorded(program) => (None, Command::OpenRecorded(program)),
             };
             #[cfg(feature = "js")]
             let present = {
@@ -303,10 +305,7 @@ pub fn spawn(origin: Origin, settings: Settings, launched: Instant) -> CoreHandl
             if let Some(filter) = thread_handle.capture_filter() {
                 core.set_capture_filter(filter);
             }
-            match file {
-                Some(path) => core.command(Command::OpenFile(path)),
-                None => core.command(Command::Tune),
-            }
+            core.command(first);
             run(core, rx, &thread_handle);
         })
         .expect("spawn core thread");

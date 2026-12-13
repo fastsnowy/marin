@@ -360,6 +360,23 @@ fn play(entry: &RecordingEntry) {
     });
 }
 
+/// Plays a recording in a new player window, run by a marin process of its own: the player, its
+/// core and the plugins are one per process.
+fn play_in_new_window(st: State, entry: &RecordingEntry) {
+    if !entry.playable {
+        return;
+    }
+    println!("library: play in new window {:?} {}", entry.source, entry.title);
+    let id = match &entry.target {
+        RecordingTarget::Local(path) => path.display().to_string(),
+        RecordingTarget::Remote(program) => program.id.clone(),
+    };
+    if let Err(e) = crate::start::play_in_new_process(entry.source, &id, crate::capture::out()) {
+        eprintln!("marin: library: new window: {e}");
+        st.note.set(Some(format!("新しいウインドウを開けません: {e}")));
+    }
+}
+
 #[component]
 fn LibraryRoot() -> impl IntoElement {
     let core = with_context(|c| c.core.clone());

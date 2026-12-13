@@ -9,7 +9,7 @@ use nsh_core::element::{ImageSrc, scroll};
 use nsh_core::prelude::*;
 
 use super::thumbs::{Thumb, thumb_key};
-use super::{CONTENT_PAD, Listing, SERIES_PANE_W, State, WINDOW_BG, empty, play, thumbnail};
+use super::{CONTENT_PAD, Listing, SERIES_PANE_W, State, WINDOW_BG, empty, play, play_in_new_window, thumbnail};
 use crate::icons::{Icon, icon};
 use crate::kit::{badge, button, icon_button, panel, section_label};
 use crate::theme::{ACCENT, ACCENT_SOFT, BODY, BORDER, CAPTION, FILL, FILL_ACTIVE, FILL_HOVER, R_MD, SMALL, TEXT, TEXT_2, TEXT_3, c};
@@ -119,8 +119,15 @@ fn recording_row(st: State, entry: RecordingEntry) -> View {
     meta.extend(entry.size_bytes.map(record::format_size));
     let entry = Rc::new(entry);
     let play_button = if entry.playable {
-        let e = entry.clone();
-        button("再生", Some(Icon::Play), true, move || play(&e)).h(px(30.)).into_element()
+        let (e, other) = (entry.clone(), entry.clone());
+        view()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(button("新しいウインドウ", Some(Icon::ExternalLink), false, move || play_in_new_window(st, &other)).h(px(30.)))
+            .child(button("再生", Some(Icon::Play), true, move || play(&e)).h(px(30.)))
+            .into_element()
     } else {
         view()
             .flex_none()

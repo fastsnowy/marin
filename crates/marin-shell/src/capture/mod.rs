@@ -66,7 +66,7 @@ fn core() -> &'static CoreHandle {
     CORE.get().expect("capture::open sets the core")
 }
 
-fn out() -> Option<PathBuf> {
+pub(crate) fn out() -> Option<PathBuf> {
     OUT.get().cloned().flatten()
 }
 
