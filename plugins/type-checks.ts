@@ -35,6 +35,9 @@ Marin.run({ type: "playRecording", source: "epgstation", id: "12" });
 Marin.run({ type: "playRecording", source: "nas", id: "12" });
 // @ts-expect-error selectCaptureFrame takes an index
 Marin.run({ type: "selectCaptureFrame" });
+Marin.run({ type: "seekCapture", positionMs: 1000 });
+// @ts-expect-error seekCapture takes positionMs
+Marin.run({ type: "seekCapture", ms: 0 });
 
 // Data.
 Marin.services().map((s) => Marin.programs(s.networkId, s.serviceId));
@@ -91,6 +94,7 @@ Marin.run({ type: "openSettings", page: "general" });
 Marin.run({ type: "command", command: "other.go" });
 const sel = Marin.state().capture;
 if (sel) sel.offsetMs satisfies number;
+if (sel) sel.positionMs satisfies number | null | undefined;
 Marin.closePanel("frame");
 Marin.captureImage().then((image) => image?.width satisfies number | undefined);
 Marin.captureImage({ caption: "none" }).then((image) => image && (image.captioned satisfies boolean));

@@ -16,7 +16,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use marin_buffer::RingBuffer;
 use marin_player_core::player::CaptureReady;
 use nsh_core::JsonValue;
 use nsh_engine::{HostChannel, Root};
@@ -75,12 +74,37 @@ fn preview() -> Option<Arc<Preview>> {
     OPEN.lock().unwrap().as_ref().map(|(_, p)| p.clone())
 }
 
+/// A keyframe decoded from a recording, by source, probe and byte offset.
+type ShownRecording = ((usize, u64, u64, u64), marin_core::VideoFrame);
+/// The last keyframe a scrub decoded from a recording: a drag that comes back to it in another
+/// 200 ms bucket reuses its picture. Cleared by [`stop_scrub`].
+static SCRUB_SHOWN: Mutex<Option<ShownRecording>> = Mutex::new(None);
+static SCRUB: OnceLock<scrub::Scrub<scrub::ScrubSource>> = OnceLock::new();
+
 /// The timeshift bar's keyframe preview, shown in the open window.
-fn scrubber() -> &'static scrub::Scrub<RingBuffer> {
-    static SCRUB: OnceLock<scrub::Scrub<RingBuffer>> = OnceLock::new();
+fn scrubber() -> &'static scrub::Scrub<scrub::ScrubSource> {
     SCRUB.get_or_init(|| {
         scrub::Scrub::spawn(
-            |buffer: &RingBuffer, offset, stop| marin_capture::decode_keyframe_preview(buffer, offset, stop).ok().map(|f| (offset, f)),
+            |source: &scrub::ScrubSource, key, stop| match source {
+                scrub::ScrubSource::Buffer(buffer) => marin_capture::decode_keyframe_preview(buffer, key, stop).ok().map(|f| (key, f)),
+                scrub::ScrubSource::Recording { source, probe, target_ms } => {
+                    let seek = marin_ts::seek::seek_keyframe(&**source, probe, *target_ms).ok()?;
+                    let identity = (Arc::as_ptr(source) as *const () as usize, probe.total_bytes, probe.start_pts.ticks(), seek.byte_offset);
+                    if let Some((cached, frame)) = SCRUB_SHOWN.lock().unwrap().as_ref()
+                        && *cached == identity
+                    {
+                        return Some((seek.byte_offset, frame.clone()));
+                    }
+                    let reader = scrub::RecordingReader::new(source.clone(), seek.byte_offset, seek.psi_packets, 4 << 20, stop.clone());
+                    let frame = marin_capture::decode_keyframe_preview_reader(reader, stop.clone()).ok()?;
+                    // Under the lock, so a `stop_scrub` that set `stop` also clears what this stores.
+                    let mut shown = SCRUB_SHOWN.lock().unwrap();
+                    if !stop.load(Ordering::Acquire) {
+                        *shown = Some((identity, frame.clone()));
+                    }
+                    Some((seek.byte_offset, frame))
+                }
+            },
             |(offset, frame)| {
                 let Some(p) = preview() else { return };
                 println!("capture: scrub preview offset={offset} pts={}", frame.pts.ticks());
@@ -88,6 +112,14 @@ fn scrubber() -> &'static scrub::Scrub<RingBuffer> {
             },
         )
     })
+}
+
+/// Ends a scrub: its decode stops, nothing it asked for shows, and its cached picture goes.
+fn stop_scrub() {
+    if let Some(scrub) = SCRUB.get() {
+        scrub.stop();
+    }
+    SCRUB_SHOWN.lock().unwrap().take();
 }
 
 /// Sends `name` to the open window's engine.
@@ -192,6 +224,7 @@ impl Screen for CaptureScreen {
 
     fn closed(&self) {
         supersede();
+        stop_scrub();
         OPEN.lock().unwrap().take();
         INBOX.lock().unwrap().take();
         #[cfg(feature = "js")]

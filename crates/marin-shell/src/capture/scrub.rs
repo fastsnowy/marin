@@ -7,6 +7,56 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 
+use marin_buffer::RingBuffer;
+use marin_ts::seek::{TsProbe, TsSource};
+
+/// What a scrub preview decodes from: a keyframe of a ring buffer (the request key is its
+/// offset), or a recording at `target_ms`, at the keyframe its source seeks to.
+pub enum ScrubSource {
+    Buffer(RingBuffer),
+    Recording { source: Arc<dyn TsSource>, probe: TsProbe, target_ms: u64 },
+}
+
+/// A reader of a recording from a keyframe: its PSI packets first, then the source's bytes, until
+/// `stop` is set or `max_bytes` have been read.
+pub struct RecordingReader {
+    source: Arc<dyn TsSource>,
+    pos: u64,
+    remaining: u64,
+    prefix: std::io::Cursor<Vec<u8>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl RecordingReader {
+    pub fn new(source: Arc<dyn TsSource>, byte_offset: u64, prefix: Vec<u8>, max_bytes: u64, stop: Arc<AtomicBool>) -> Self {
+        RecordingReader { source, pos: byte_offset, remaining: max_bytes, prefix: std::io::Cursor::new(prefix), stop }
+    }
+}
+
+impl std::io::Read for RecordingReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.stop.load(Ordering::Acquire) || self.remaining == 0 {
+            return Ok(0);
+        }
+        let n = self.prefix.read(buf)?;
+        if n > 0 {
+            return Ok(n);
+        }
+        let len = buf.len().min(usize::try_from(self.remaining).unwrap_or(usize::MAX));
+        loop {
+            match self.source.read_at(self.pos, &mut buf[..len]) {
+                Ok(n) => {
+                    self.pos += n as u64;
+                    self.remaining -= n as u64;
+                    return Ok(n);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted && !self.stop.load(Ordering::Acquire) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
 struct Req<B> {
     drag: u64,
     source: B,

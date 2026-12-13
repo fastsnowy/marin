@@ -129,7 +129,7 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 
 ### State
 
-`State` is everything the player shows: `mode` (`idle` / `live` / `file` / `recorded`), `title`, `paused`, `busy`, `failed`, `positionMs`, `durationMs`, `broadcastTimeMs` (TOT-based Unix ms of the frame on screen), `timeshift` (`oldestMs`, `liveMs`, `atMs`, `atLive`), `chapters`, `tracks` (video, audio and caption streams, the picks), `service`, `program`, `enrichment` (merged from the enrichers), `recording` (`elapsedMs`, `stopAtMs`, `stopping`), `capturing`, `capture` (the capture window's selected frame while it is open: `index`, `count`, `offsetMs`, `broadcastTimeMs`), `source`, `volume`, `muted` and `alwaysOnTop`.
+`State` is everything the player shows: `mode` (`idle` / `live` / `file` / `recorded`), `title`, `paused`, `busy`, `failed`, `positionMs`, `durationMs`, `broadcastTimeMs` (TOT-based Unix ms of the frame on screen), `timeshift` (`oldestMs`, `liveMs`, `atMs`, `atLive`), `chapters`, `tracks` (video, audio and caption streams, the picks), `service`, `program`, `enrichment` (merged from the enrichers), `recording` (`elapsedMs`, `stopAtMs`, `stopping`), `capturing`, `capture` (the capture window's selected frame while it is open: `index`, `count`, `offsetMs`, `positionMs`, `broadcastTimeMs`), `source`, `volume`, `muted` and `alwaysOnTop`.
 
 `state` is emitted when anything but the time fields changes, or when a time field (`positionMs`, `broadcastTimeMs`, `timeshift`, `recording.elapsedMs`) moves by 1 s or more: about once a second while playing.
 
@@ -153,6 +153,7 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 | `playRecording` | `source` (`local`, `epgstation`, `konomitv`), `id` | Play a recording of `recordings(source)`, as the library does. |
 | `captureNow` | | Open a capture session on the frame on screen without waiting for the frames after it (the capture window's 現在の再生位置). |
 | `selectCaptureFrame` | `index` | Select a frame of the open capture window's session (`state.capture.count` frames). |
+| `seekCapture` | `positionMs` | Open the capture window's session around a position: a file or recording's time, or `Timeshift` ms while live (`state.capture.positionMs` is the selected frame's place in a file or recording). |
 | `setAppSetting` | `key`, `value` | Change one of marin's settings (`appSettings()` keys); a value that does not fit is refused. |
 | `openSettings` | `page?` (`appearance`, `connection`, `playback`, `capture`, `fileName`, `keyboard`, `plugins`, `about`) | Open the settings window at a page. |
 

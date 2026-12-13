@@ -9,7 +9,7 @@ use std::time::Duration;
 use marin_buffer::{RingBuffer, Writer};
 use marin_capture::{
     Error, Format, Meta, NameTemplate, SaveOptions, Session, Target, decode_frame,
-    decode_keyframe_preview, encode_with_caption, file_name, open_preview_session, open_preview_session_immediate,
+    decode_keyframe_preview, decode_keyframe_preview_reader, encode_with_caption, file_name, open_preview_session, open_preview_session_immediate,
     open_session, save, save_with,
 };
 use marin_core::{Pts90k, VideoFrame};
@@ -495,5 +495,21 @@ fn decode_keyframe_preview_returns_half_res_frame_for_keyframe_offset() {
     assert_eq!(frame.planes[2].data.len(), 360 * 270);
 
     let cancelled = decode_keyframe_preview(&buf, kf.offset, Arc::new(AtomicBool::new(true)));
+    assert!(matches!(cancelled, Err(Error::Cancelled)));
+}
+
+#[test]
+fn decode_keyframe_preview_reader_decodes_a_stream_from_a_reader() {
+    use std::io::Cursor;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    let (_w, buf, _) = buffer("keyframe-preview-reader", 1);
+    let first = first_pts(&buf);
+    let frame = decode_keyframe_preview_reader(Cursor::new(fixture()), Arc::new(AtomicBool::new(false))).expect("keyframe preview from a reader should decode");
+    assert_eq!(frame.pts, first);
+    assert_eq!((frame.width, frame.height), (720, 540));
+
+    let cancelled = decode_keyframe_preview_reader(Cursor::new(fixture()), Arc::new(AtomicBool::new(true)));
     assert!(matches!(cancelled, Err(Error::Cancelled)));
 }

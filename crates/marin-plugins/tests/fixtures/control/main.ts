@@ -16,6 +16,7 @@ Marin.run({ type: "command", plugin: "dev.test.other", command: "other.go" });
 Marin.run({ type: "playRecording", source: "epgstation", id: "12" });
 Marin.run({ type: "captureNow" });
 Marin.run({ type: "selectCaptureFrame", index: 3 });
+Marin.run({ type: "seekCapture", positionMs: 1234 });
 Marin.run({ type: "selectTracks", videoPid: 0x111 });
 attempt(() => Marin.run({ type: "openSettings", page: "general" as any }));
 attempt(() => Marin.run({ type: "setVolume", volume: 2 }));

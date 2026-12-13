@@ -15,6 +15,7 @@ use marin_core::chapter::{Chapter, extract_episode, extract_series_title};
 use marin_guide::{Guide, Millis};
 use marin_media::{Due, FrameTap, Pid, Selection, Startup, Tracks, VideoFrame};
 use marin_source::{BaseUrl, Client, HttpRangeReader, Program, RecordedProgram, Service};
+use marin_ts::seek::{TsProbe, TsSource};
 
 use crate::feed::{self, Feed};
 use crate::jst::now_ms;
@@ -181,6 +182,18 @@ pub enum Command {
     ResetAutoCmSkip,
 }
 
+/// The recording behind a capture session, so the capture window can show and seek a position
+/// in the whole recording, not only in the player's buffer. Only for a recording with a known
+/// duration (`probe.duration_ms > 0`).
+#[derive(Clone)]
+pub struct CaptureRecording {
+    pub source: Arc<dyn TsSource>,
+    pub probe: TsProbe,
+    pub chapters: Vec<Chapter>,
+    /// Recording time in ms (`0..=probe.duration_ms`) of `elapsed == 0` in `buffer`.
+    pub base_elapsed_ms: u64,
+}
+
 /// A capture session decoded around the frame that was on screen.
 pub struct CaptureReady {
     pub session: Session,
@@ -188,6 +201,7 @@ pub struct CaptureReady {
     pub buffer: RingBuffer,
     pub caption_pid: Option<Pid>,
     pub caption_language: u8,
+    pub recording: Option<CaptureRecording>,
 }
 
 /// What happened since the last [`PlayerCore::tick`].
@@ -255,6 +269,7 @@ struct PendingCapture {
     buffer: RingBuffer,
     caption_pid: Option<Pid>,
     caption_language: u8,
+    recording: Option<CaptureRecording>,
     rx: mpsc::Receiver<Result<Session, marin_capture::Error>>,
 }
 
@@ -1024,6 +1039,11 @@ impl<F: Send + 'static> PlayerCore<F> {
             self.set_status(Some("シーク中...".into()));
             return;
         }
+        self.relocate_ms(target_ms);
+    }
+
+    /// Seeks a recording to `target_ms` with a new buffer from the keyframe found in the source.
+    fn relocate_ms(&mut self, target_ms: u64) {
         let (Some(source), Some(probe), Some(describe)) = (self.playback.source().cloned(), self.playback.probe().cloned(), self.playback.describe()) else { return };
         println!("seek: {target_ms} ms from the source");
         let (buffer_bytes, buffer_dir) = self.buffer_config();
@@ -1162,11 +1182,26 @@ impl<F: Send + 'static> PlayerCore<F> {
         self.start_capture(false);
     }
 
+    /// The recording behind what plays, for a capture, when it has a known duration.
+    fn capture_recording(&self) -> Option<CaptureRecording> {
+        if self.playback.is_live() || self.playback.probe().is_none_or(|p| p.duration_ms == 0) {
+            return None;
+        }
+        let tuned = self.tuned.as_ref()?;
+        Some(CaptureRecording {
+            source: self.playback.source()?.clone(),
+            probe: self.playback.probe()?.clone(),
+            chapters: self.playback.chapters().to_vec(),
+            base_elapsed_ms: tuned.base_elapsed_ms,
+        })
+    }
+
     fn start_capture(&mut self, immediate: bool) {
         if self.opening_capture.is_some() {
             return;
         }
         let Some((meta, buffer, target)) = self.current_capture_snapshot() else { return };
+        let recording = self.capture_recording();
         println!("capture: shown pts={} read_before={}", target.pts.ticks(), target.read_before);
         let capture_window = Duration::from_millis(u64::from(self.settings.clamped_capture_window_ms()));
         let (caption_pid, caption_language) = self.capture_caption_track();
@@ -1182,7 +1217,7 @@ impl<F: Send + 'static> PlayerCore<F> {
             };
             let _ = tx.send(session);
         });
-        self.opening_capture = Some(PendingCapture { meta, buffer, caption_pid, caption_language, rx });
+        self.opening_capture = Some(PendingCapture { meta, buffer, caption_pid, caption_language, recording, rx });
     }
 
     fn poll_capture(&mut self) {
@@ -1195,7 +1230,7 @@ impl<F: Send + 'static> PlayerCore<F> {
                 return;
             }
         };
-        let PendingCapture { meta, buffer, caption_pid, caption_language, .. } = self.opening_capture.take().expect("checked above");
+        let PendingCapture { meta, buffer, caption_pid, caption_language, recording, .. } = self.opening_capture.take().expect("checked above");
         match result {
             Ok(session) => {
                 let f = &session.frames;
@@ -1207,7 +1242,7 @@ impl<F: Send + 'static> PlayerCore<F> {
                     session.selected,
                     f[session.selected].pts.ticks()
                 );
-                self.events.push(CoreEvent::CaptureReady(Box::new(CaptureReady { session, meta, buffer, caption_pid, caption_language })));
+                self.events.push(CoreEvent::CaptureReady(Box::new(CaptureReady { session, meta, buffer, caption_pid, caption_language, recording })));
             }
             Err(e) => {
                 eprintln!("marin: capture: {e}");
@@ -1359,6 +1394,46 @@ mod tests {
         assert_eq!(core.view().status, None);
         let (at, _) = core.playback_position_ms().unwrap();
         assert!((3_000..=7_000).contains(&at), "{at}");
+    }
+
+    /// Captures the frame on screen once the player shows one, returning its recording.
+    fn capture_recording_now(core: &mut PlayerCore<()>) -> CaptureRecording {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while core.present().is_none() {
+            assert!(Instant::now() < deadline, "the player showed no frame");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        core.command(Command::Capture);
+        let events = run_until(core, |_, e| matches!(e, CoreEvent::CaptureReady(_)));
+        let Some(CoreEvent::CaptureReady(ready)) = events.last() else { unreachable!() };
+        ready.recording.clone().expect("a file capture carries its recording")
+    }
+
+    #[test]
+    fn a_capture_of_a_file_carries_the_whole_recording_and_its_buffer_base() {
+        let scratch = Scratch::new("capture-recording");
+        let mut core = player(&scratch);
+        core.command(Command::OpenFile(fixture_path()));
+        if run_until_opened(&mut core).is_none() {
+            return;
+        }
+        run_until(&mut core, |_, e| matches!(e, CoreEvent::FirstFrame));
+        let duration = core.playback().duration_ms().unwrap();
+        assert!(duration > 9_000, "{duration}");
+
+        let recording = capture_recording_now(&mut core);
+        assert_eq!(recording.probe.duration_ms, duration);
+        assert_eq!(recording.base_elapsed_ms, 0, "the buffer starts at the recording's start");
+
+        // The whole fixture fits in any buffer, so a seek stays in it; reading from the source
+        // starts a buffer at the seek's keyframe.
+        core.relocate_ms(6_000);
+        run_until(&mut core, |_, e| matches!(e, CoreEvent::FrameSourceChanged));
+        let base = core.tuned().unwrap().base_elapsed_ms;
+        assert!((3_000..=6_000).contains(&base), "relocated base {base}");
+        let recording = capture_recording_now(&mut core);
+        assert_eq!(recording.probe.duration_ms, duration);
+        assert_eq!(recording.base_elapsed_ms, base);
     }
 
     #[test]

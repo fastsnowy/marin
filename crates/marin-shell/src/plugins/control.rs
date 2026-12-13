@@ -321,6 +321,17 @@ pub fn run(core: &CoreHandle, data: &Data, mode: PlaybackMode, plugin: &str, act
                 }
             });
         }
+        Action::SeekCapture { position_ms } => {
+            if !position_ms.is_finite() || (mode != PlaybackMode::Live && position_ms < 0.0) {
+                return Err(format!("capture position {position_ms}"));
+            }
+            crate::capture::selection().ok_or("キャプチャウインドウが開いていません")?;
+            crate::windows::on_main(move || {
+                if let Some(view) = crate::windows::view_of(crate::capture::KIND) {
+                    let _ = view.host().send("seek", serde_json::json!(position_ms));
+                }
+            });
+        }
     }
     Ok(())
 }
@@ -465,6 +476,14 @@ mod tests {
             let back: Key = serde_json::from_value(serde_json::Value::String(command_id(spec.command))).unwrap();
             assert_eq!(back, spec.command, "a window's `run` handler reads the id back");
         }
+    }
+
+    #[test]
+    fn seek_capture_serializes_its_position_ms() {
+        let action = Action::SeekCapture { position_ms: 1234.0 };
+        let json = serde_json::json!({ "type": "seekCapture", "positionMs": 1234.0 });
+        assert_eq!(serde_json::to_value(&action).unwrap(), json);
+        assert_eq!(serde_json::from_value::<Action>(json).unwrap(), action);
     }
 
     #[test]

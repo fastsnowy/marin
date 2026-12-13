@@ -310,10 +310,10 @@
     "invariant.plugin_ui_parity": {
       "verifier_files": {
         "crates/marin-plugins/tests/fixtures/control/main.ts": {
-          "content_hash": "e6cdedbf1da14994c42dd450ffcc1880001f5cfcecafcbec602269386d9329d4"
+          "content_hash": "9aafc0a1fa3b795a16cc612c2a4484411989c132a1b12d70a8dcacf603623b30"
         },
         "plugins/type-checks.ts": {
-          "content_hash": "efb8591b12dca937c70c51db4863839e6376eba0d7c0c45a5b028ad6192b923a"
+          "content_hash": "b64d928b88b18b408f316921afa69c94fd5e17450005716e6ed44729744bb81c"
         }
       },
       "verifier_symbols": {

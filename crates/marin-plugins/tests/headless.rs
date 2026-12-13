@@ -283,6 +283,7 @@ fn a_plugin_reads_the_state_and_the_host_data_and_runs_actions() {
             json!({ "type": "playRecording", "source": "epgstation", "id": "12" }),
             json!({ "type": "captureNow" }),
             json!({ "type": "selectCaptureFrame", "index": 3 }),
+            json!({ "type": "seekCapture", "positionMs": 1234.0 }),
             json!({ "type": "selectTracks", "videoPid": 273 })
         ]
     );
