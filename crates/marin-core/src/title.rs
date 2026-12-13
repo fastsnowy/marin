@@ -75,21 +75,22 @@ fn semi_voiced(c: char) -> Option<char> {
 const FRAMES: &[&str] = &["劇場版アニメ", "劇場アニメ", "アニメ", "映画", "金曜ロードショー", "日5"];
 
 /// The series name of an EPG title, width-folded ([`fold_width`]): broadcast markers (`[新]`,
-/// `［字］`, `(再)`, `〈吹〉`, `🈑`, `【...】` at either end or naming a marker), a leading frame
-/// name (`アニメ　作品`, `アニメ「作品」`; `劇場版「作品」` is `劇場版 作品`), the episode number
+/// `［字］`, `(再)`, `〈吹〉`, `🈑`, `【...】` at either end or naming a marker), the episode number
 /// and everything after it (`#12`, `♯12`, `第12話`, `第壱話`, `EP12`, `Episode 12`, `(12)`,
-/// `「subtitle」`, `▽`, `◆`) are removed and whitespace collapsed. A season (`第2期`, `Season 2`)
-/// stays part of the series. Falls back to the folded input when nothing would be left.
+/// `「subtitle」`, `▽`, `◆`) are removed and whitespace collapsed; a frame name before a work in
+/// brackets gives way to it (`アニメ「作品」` is `作品`, `劇場版「作品」` is `劇場版 作品`). A frame
+/// name before a plain title stays (`アニメ　作品`), as recorders' series titles keep it. A season
+/// (`第2期`, `Season 2`) stays part of the series. Falls back to the folded input when nothing
+/// would be left.
 pub fn extract_series_title(raw: &str) -> String {
     let folded = fold_width(raw);
     let stripped = strip_markers(&folded);
     if let Some(work) = framed_work(&stripped) {
         return work;
     }
-    let unframed = strip_frame_word(&stripped);
-    let base = match episode_start(unframed) {
-        Some(cut) => &unframed[..cut],
-        None => unframed,
+    let base = match episode_start(&stripped) {
+        Some(cut) => &stripped[..cut],
+        None => stripped.as_str(),
     };
     let base = strip_lenticular(base);
     let base = base.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '-' | ':' | '/' | '・'));
@@ -114,15 +115,6 @@ fn framed_work(s: &str) -> Option<String> {
         (false, "劇場版") => Some(format!("劇場版 {work}")),
         (false, _) => Some(work),
     }
-}
-
-/// `アニメ　作品 #1` without `アニメ` and the space after it. Other frame names stay: `映画　作品`
-/// is often the work's whole title.
-fn strip_frame_word(s: &str) -> &str {
-    s.trim_start()
-        .strip_prefix("アニメ")
-        .filter(|rest| rest.starts_with(char::is_whitespace) && !rest.trim().is_empty())
-        .unwrap_or(s)
 }
 
 /// The episode part of an EPG title that [`extract_series_title`] removes, e.g.
@@ -370,7 +362,7 @@ mod tests {
     fn series_titles_from_real_epg_names() {
         let cases = [
             ("[新]灯台守のマリン #01「はじまりの光」[字]", "灯台守のマリン"),
-            ("アニメ テスト作品 第12話[終]", "テスト作品"),
+            ("アニメ テスト作品 第12話[終]", "アニメ テスト作品"),
             ("【アニメ】テスト作品　＃１２　サブタイトル", "テスト作品"),
             ("［新］ドラマ「特別編」［字］［デ］", "ドラマ"),
             ("連続ドラマ 第十二回「再会」", "連続ドラマ"),
@@ -403,8 +395,8 @@ mod tests {
             ("アニメ「テスト作品」#3「題」", "テスト作品"),
             ("金曜ロードショー『テスト作品』[字]", "テスト作品"),
             ("劇場版「テスト作品」", "劇場版 テスト作品"),
-            ("【字】アニメ　ＧＩＡＮＴ　ＫＩＬＬＩＮＧ「＃０６」", "GIANT KILLING"),
-            ("アニメ もしドラ（１０）「みなみは」", "もしドラ"),
+            ("【字】アニメ　ＧＩＡＮＴ　ＫＩＬＬＩＮＧ「＃０６」", "アニメ GIANT KILLING"),
+            ("アニメ もしドラ（１０）「みなみは」", "アニメ もしドラ"),
             ("映画 ザ・テスト", "映画 ザ・テスト"),
             ("アニメ", "アニメ"),
         ];
