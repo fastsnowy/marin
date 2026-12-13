@@ -2,7 +2,8 @@
 //! exist only with the EDCB backend and use `NID{n}-SID{s}-EID{e}` program ids.
 
 use bytes::Bytes;
-use marin_core::chapter::{chapters_from_cm_sections, extract_episode, extract_series_title};
+use marin_core::chapter::chapters_from_cm_sections;
+use marin_core::title::{extract_episode, extract_series_title};
 use serde_json::{Value, json};
 use url::Url;
 

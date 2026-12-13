@@ -11,7 +11,7 @@ use tokio::sync::Notify;
 use crate::api::{
     Action, AppUpdate, ButtonSpec, CaptureCaption, CaptureFile, CaptureImage, Chapter, CommandInfo, CommandSpec, Enrichment,
     Event, FilterSpec, MediaInfo, NotifyLevel, Program, Recording, RecordingSource, Region, Reservation, Service, SinkFile,
-    State,
+    State, TitleParts,
 };
 
 pub(crate) type Reply<T> = std::sync::mpsc::Sender<Result<T, String>>;
@@ -22,6 +22,8 @@ pub(crate) enum ToPlugin {
     Command { id: String },
     Enrich { program: Program, reply: Reply<Option<Enrichment>> },
     Chapters { media: MediaInfo, reply: Reply<Vec<Chapter>> },
+    /// Each title as the title normalizer reads it, in order; `None` where it leaves one to marin.
+    Titles { titles: Vec<String>, reply: Reply<Vec<Option<TitleParts>>> },
     Sink { file: SinkFile, reply: Reply<()> },
     /// A button was pressed; a capture button gets the selected frame.
     Button { id: String, image: Option<CaptureImage>, reply: Reply<()> },
@@ -60,6 +62,7 @@ pub struct Provides {
     pub enricher: bool,
     pub chapters: bool,
     pub sink: bool,
+    pub titles: bool,
     /// The region a JS frame processor works on.
     pub region: Option<Region>,
 }

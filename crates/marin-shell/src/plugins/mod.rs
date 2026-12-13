@@ -9,6 +9,7 @@ pub mod convert;
 pub mod drawer;
 pub mod remote;
 pub mod store;
+pub mod titles;
 mod views;
 mod window;
 
@@ -38,7 +39,7 @@ use store::{Config, Found, Layout, Source};
 pub use views::follow;
 pub use views::{CAPTURE_BODY, close_panel, init as init_views, open_panel, reload_panel};
 
-const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// A button's handler may upload or hand off a whole image while the user waits.
 const BUTTON_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often the guide copy plugins query is refreshed at most.
@@ -140,7 +141,8 @@ struct Entry {
     error: Option<String>,
     /// The last error its engines reported while running.
     runtime_error: Option<String>,
-    /// What it provided when the pump last looked, to notice a new enricher or chapter provider.
+    /// What it provided when the pump last looked, to notice a new enricher (or title
+    /// normalizer) or chapter provider.
     provided: (bool, bool),
     filters: Vec<FilterSpec>,
     /// Why the video path left some of `filters` out.
@@ -779,15 +781,17 @@ impl Host {
     }
 
     /// Asks every running enricher about `program`, off the core thread, and keeps their merged
-    /// answer while `program` plays.
+    /// answer while `program` plays. A work or episode no enricher names comes from the title
+    /// normalizers, so the recording folder and captures match the library's grouping.
     fn enrich(&self, program: Option<Program>) {
         let Some(program) = program.filter(|p| !p.name.is_empty()) else {
             self.inner.lock().unwrap().enrichment = None;
             self.publish();
             return;
         };
-        let enrichers: Vec<_> = self.running().into_iter().filter(|p| p.provides().enricher).collect();
-        if enrichers.is_empty() {
+        let running = self.running();
+        let enrichers: Vec<_> = running.iter().filter(|p| p.provides().enricher).cloned().collect();
+        if enrichers.is_empty() && !running.iter().any(|p| p.provides().titles) {
             return;
         }
         std::thread::spawn(move || {
@@ -799,6 +803,12 @@ impl Host {
                     Ok(None) => {}
                     Err(e) => println!("plugins: enrich {} failed: {e}", plugin.manifest.id),
                 }
+            }
+            if (all.work.is_none() || all.episode.is_none())
+                && let Some(parts) = host.read_titles(std::slice::from_ref(&program.name)).remove(&program.name)
+            {
+                all.work = all.work.or(parts.series);
+                all.episode = all.episode.or(parts.episode);
             }
             println!("plugins: enrich {:?} work={:?} episode={:?} tags={:?}", program.name, all.work, all.episode, all.tags);
             {
@@ -898,7 +908,7 @@ impl Host {
                 }
                 if entry.headless.is_some() {
                     let p = plugin.provides();
-                    let now = (p.enricher, p.chapters);
+                    let now = (p.enricher || p.titles, p.chapters);
                     new_providers.0 |= now.0 && !entry.provided.0;
                     new_providers.1 |= now.1 && !entry.provided.1;
                     entry.provided = now;

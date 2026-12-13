@@ -2,6 +2,7 @@
 //! agree on one shape for time and pictures.
 
 pub mod chapter;
+pub mod title;
 
 use std::time::Duration;
 

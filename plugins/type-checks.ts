@@ -53,6 +53,12 @@ Marin.checkUpdate().then((u): string => u.available);
 // Extension points.
 // @ts-expect-error an enricher returns an Enrichment, not a string
 Marin.provideEnricher(() => "work");
+Marin.provideTitleNormalizer((title) => (title.startsWith("x") ? { series: Marin.normalizeTitle(title).key } : null));
+Marin.provideTitleNormalizer(async () => ({ episode: "#1" }));
+// @ts-expect-error a title normalizer returns TitleParts, not a string
+Marin.provideTitleNormalizer((title) => title);
+// @ts-expect-error normalizeTitle's episode may be null
+const episode: string = Marin.normalizeTitle("作品 #1").episode;
 // @ts-expect-error a chapter needs `startMs`
 Marin.provideChapters(() => [{ kind: "main" }]);
 // @ts-expect-error a chapter kind is main, commercial or marker

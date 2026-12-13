@@ -21,6 +21,13 @@ Marin.provideEnricher((program) => ({
   tags: ["hello"],
 }));
 
+// Reads `作品名 ＃１２ 特別編` as the series `作品名`, keeping marin's episode part; other titles are left
+// to marin.
+Marin.provideTitleNormalizer((title) => {
+  const read = Marin.normalizeTitle(title);
+  return read.series.endsWith(" 特別編") ? { series: read.series.slice(0, -" 特別編".length) } : null;
+});
+
 Marin.provideChapters((media) =>
   media.durationMs == null
     ? []

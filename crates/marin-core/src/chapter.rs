@@ -1,6 +1,6 @@
 //! Chapters of a recorded program: the shared model, parsers for local sidecar files (OGM
 //! `.chapters.txt`, MPlayer `.edl`), conversion of recorder CM spans, navigation and CM-skip
-//! helpers, and a series-title normalizer for Japanese EPG titles.
+//! helpers.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -182,37 +182,6 @@ pub fn commercial_skip_target(chapters: &[Chapter], pos_ms: u64) -> Option<u64> 
     (end > pos_ms.saturating_add(500)).then_some(end)
 }
 
-/// The series name of an EPG title: broadcast markers (`[新]`, `［字］`, `【...】` at either end),
-/// the episode number and everything after it (`#12`, `＃１２`, `第12話`, `EP12`, `Episode 12`,
-/// `(12)`, `「subtitle」`) are removed and whitespace collapsed. Falls back to the trimmed input
-/// when nothing would be left.
-pub fn extract_series_title(raw: &str) -> String {
-    let stripped = strip_short_markers(raw);
-    let base = match episode_start(&stripped) {
-        Some(cut) => &stripped[..cut],
-        None => stripped.as_str(),
-    };
-    let base = strip_lenticular(base);
-    let base = base.trim_end_matches(|c: char| {
-        c.is_whitespace() || matches!(c, '-' | '－' | ':' | '：' | '/' | '／' | '・')
-    });
-    let title = collapse_whitespace(base);
-    if title.is_empty() {
-        collapse_whitespace(raw)
-    } else {
-        title
-    }
-}
-
-/// The episode part of an EPG title that [`extract_series_title`] removes, e.g.
-/// `#01「はじまりの光」` or `第12話`, without broadcast markers.
-pub fn extract_episode(raw: &str) -> Option<String> {
-    let stripped = strip_short_markers(raw);
-    let cut = episode_start(&stripped)?;
-    let episode = collapse_whitespace(&stripped[cut..]);
-    (!episode.is_empty()).then_some(episode)
-}
-
 fn alternating_chapters(mut spans: Vec<(u64, u64)>, duration_ms: Option<u64>) -> Vec<Chapter> {
     if let Some(duration) = duration_ms {
         for span in &mut spans {
@@ -318,121 +287,6 @@ fn fold_latin(c: char) -> char {
             .map_or(c, |c| c.to_ascii_lowercase()),
         _ => c.to_ascii_lowercase(),
     }
-}
-
-fn is_digit(c: char) -> bool {
-    c.is_ascii_digit() || ('０'..='９').contains(&c)
-}
-
-/// Removes bracketed markers of up to four characters anywhere: `[新]`, `[字]`, `[SS]`, `[無料]`,
-/// `［終］`.
-fn strip_short_markers(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(c) = rest.chars().next() {
-        let close = match c {
-            '[' => Some(']'),
-            '［' => Some('］'),
-            _ => None,
-        };
-        if let Some(close) = close {
-            let inner = &rest[c.len_utf8()..];
-            if let Some(end) = inner.find(close) {
-                let content = &inner[..end];
-                if !content.is_empty()
-                    && content.chars().count() <= 4
-                    && !content.contains(['[', '［'])
-                {
-                    out.push(' ');
-                    rest = &inner[end + close.len_utf8()..];
-                    continue;
-                }
-            }
-        }
-        out.push(c);
-        rest = &rest[c.len_utf8()..];
-    }
-    out
-}
-
-/// Byte offset where the episode part of a title starts, if any, and only after some title text.
-fn episode_start(s: &str) -> Option<usize> {
-    let starts_episode = |i: usize, c: char| -> bool {
-        let after = &s[i + c.len_utf8()..];
-        match c {
-            '#' | '＃' => after.trim_start().chars().next().is_some_and(is_digit),
-            '第' => {
-                let numeral_end = after
-                    .find(|c: char| !(is_digit(c) || "〇一二三四五六七八九十百千".contains(c)))
-                    .unwrap_or(after.len());
-                numeral_end > 0
-                    && after[numeral_end..]
-                        .chars()
-                        .next()
-                        .is_some_and(|c| "話回夜章部弾幕巻集".contains(c))
-            }
-            '「' | '『' | '▽' | '▼' => true,
-            '(' | '（' => {
-                let digits_end = after.find(|c: char| !is_digit(c)).unwrap_or(after.len());
-                digits_end > 0 && after[digits_end..].starts_with([')', '）'])
-            }
-            'E' | 'e' => {
-                let prev_alnum = s[..i]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|p| p.is_ascii_alphanumeric());
-                if prev_alnum {
-                    return false;
-                }
-                let word = &s[i..];
-                let rest = if word.len() >= 7 && word[..7].eq_ignore_ascii_case("episode") {
-                    &word[7..]
-                } else if word.len() >= 2 && word[..2].eq_ignore_ascii_case("ep") {
-                    &word[2..]
-                } else {
-                    return false;
-                };
-                rest.trim_start_matches([' ', '.', '#'])
-                    .chars()
-                    .next()
-                    .is_some_and(is_digit)
-            }
-            _ => false,
-        }
-    };
-    s.char_indices()
-        .find(|&(i, c)| !s[..i].trim().is_empty() && starts_episode(i, c))
-        .map(|(i, _)| i)
-}
-
-/// Removes `【...】` from either end unless that would leave nothing (`【推しの子】` is a title).
-fn strip_lenticular(s: &str) -> &str {
-    let mut s = s.trim();
-    loop {
-        if let Some(rest) = s.strip_prefix('【')
-            && let Some(end) = rest.find('】')
-        {
-            let after = rest[end + '】'.len_utf8()..].trim();
-            if !after.is_empty() {
-                s = after;
-                continue;
-            }
-        }
-        if let Some(rest) = s.strip_suffix('】')
-            && let Some(open) = rest.rfind('【')
-        {
-            let before = rest[..open].trim();
-            if !before.is_empty() {
-                s = before;
-                continue;
-            }
-        }
-        return s;
-    }
-}
-
-fn collapse_whitespace(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -609,46 +463,5 @@ mod tests {
         let chapters = load_sidecar_chapters(&ts, Some(30_000));
         assert_eq!(spans(&chapters), vec![(0, None, "本編", M)]);
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn series_titles_from_real_epg_names() {
-        let cases = [
-            (
-                "[新]灯台守のマリン #01「はじまりの光」[字]",
-                "灯台守のマリン",
-            ),
-            ("アニメ テスト作品 第12話[終]", "アニメ テスト作品"),
-            ("【アニメ】テスト作品　＃１２　サブタイトル", "テスト作品"),
-            ("［新］ドラマ「特別編」［字］［デ］", "ドラマ"),
-            ("連続ドラマ 第十二回「再会」", "連続ドラマ"),
-            ("Drama Show EP12 The End", "Drama Show"),
-            ("Drama Show Episode 3", "Drama Show"),
-            ("テスト作品(5)[再]", "テスト作品"),
-            ("ニュース7", "ニュース7"),
-            ("STEP UP 英会話", "STEP UP 英会話"),
-            ("【推しの子】 #01", "【推しの子】"),
-            ("「名探偵」スペシャル[SS][無料]", "「名探偵」スペシャル"),
-            ("  タイトル　 -  #3", "タイトル"),
-            ("#01", "#01"),
-            ("[字]", "[字]"),
-            ("映画　ザ・テスト【吹替版】", "映画 ザ・テスト"),
-        ];
-        for (raw, expected) in cases {
-            assert_eq!(extract_series_title(raw), expected, "{raw}");
-        }
-    }
-
-    #[test]
-    fn episode_part() {
-        assert_eq!(
-            extract_episode("[新]灯台守のマリン #01「はじまりの光」[字]").as_deref(),
-            Some("#01「はじまりの光」")
-        );
-        assert_eq!(
-            extract_episode("アニメ テスト作品 第12話[終]").as_deref(),
-            Some("第12話")
-        );
-        assert_eq!(extract_episode("ニュース7"), None);
     }
 }

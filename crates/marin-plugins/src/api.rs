@@ -478,6 +478,30 @@ pub struct Enrichment {
     pub extra: BTreeMap<String, String>,
 }
 
+/// An EPG title as marin's own rules read it (`Marin.normalizeTitle`).
+#[derive(Debug, Clone, Default, PartialEq, JsObject, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NormalizedTitle {
+    /// The series name: width-folded (`ＳＴＥＰ　ＵＰ` is `STEP UP`), without broadcast markers
+    /// (`[新]`, `(再)`, `🈑`) or the episode part.
+    pub series: String,
+    /// The episode part (`"#12「題」"`, `"第12話"`), if the title has one.
+    pub episode: Option<String>,
+    /// What the library groups series by: two series with one key are one series (`第2期` and
+    /// `Season 2`, `STEP UP` and `Step Up`).
+    pub key: String,
+}
+
+/// What a title normalizer reads from a title; a field left out is marin's own reading.
+#[derive(Debug, Clone, Default, PartialEq, JsObject, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TitleParts {
+    /// The series the library groups it under and recordings are saved in.
+    pub series: Option<String>,
+    /// The episode part.
+    pub episode: Option<String>,
+}
+
 /// What a chapter marks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PropEnum, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
