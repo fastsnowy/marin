@@ -121,7 +121,7 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 | Reservations | `reservations(): Promise<Reservation[]>`, `reserve(networkId, serviceId, eventId): Promise<Reservation>`, `cancelReservation(id)` |
 | Updates | `checkUpdate(): Promise<AppUpdate>` (the settings' 情報 page) |
 | Events | `on(name, listener) => stop`, `postMessage(data)` (to the plugin's other engines) |
-| UI | `registerCommand(spec, run)` (palette and keymap), `addButton({ id, label, place }, run)`, `openPanel(id)` / `closePanel(id)`, overlays, `openWindow(id)` / `closeWindow(id)`, `notify(text, level?)` |
+| UI | `registerCommand(spec, run)` (palette and keymap; `shortcuts` take keys and the mouse buttons `mousemiddle`, `mouseback`, `mouseforward`), `addButton({ id, label, place }, run)`, `openPanel(id)` / `closePanel(id)`, overlays, `openWindow(id)` / `closeWindow(id)`, `notify(text, level?)` |
 | Capture | `captureImage(options?): Promise<CaptureImage \| null>`, `captureImages(options?): Promise<CaptureImage[]>` (`options.caption`: `"none"` / `"burned"` for `captureImage` (1 image), plus `"both"` for `captureImages` (1–2 images); omit to follow the capture window's setting) |
 | Frames | `sampleFrames(region, { count?, everyMs?, timeoutMs? }): Promise<FrameSample[]>` (regions of the frames shown, read only) |
 | Pipelines | `provideEnricher`, `provideTitleNormalizer`, `provideChapters`, `provideSink`, `setFilters(filters)`, `provideRegionProcessor` |

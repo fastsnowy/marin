@@ -225,6 +225,13 @@ pub fn Player() -> impl IntoElement {
         .on_layout(move |b: &Bounds<Points>| ui.size.set((b.size.width.0, b.size.height.0)))
         .on_context_menu(move |e: &ContextMenuEvent| ui.menu.set(Some((e.page_position.x.0, e.page_position.y.0))))
         .on_mouse_move(move |_: &MouseEvent| ui.pointer_moved())
+        .on_mouse_up(move |e: &MouseEvent| {
+            if let Some(key) = keys.with_untracked(|k| crate::keys::mouse_up(k, e)) {
+                ui.run(key);
+            } else {
+                plugin_mouse_up(ui, e);
+            }
+        })
         .on_mouse_leave(move |_: &MouseEvent| {
             ui.hover.with(|h| h.clear());
             ui.unhovered_since.with(|u| *u = Some(u.unwrap_or_else(Instant::now)));
@@ -255,12 +262,15 @@ pub fn Player() -> impl IntoElement {
 }
 
 #[cfg(feature = "js")]
-use crate::plugins::drawer::{bind as plugin_keys, drawer as plugin_drawer};
+use crate::plugins::drawer::{bind as plugin_keys, drawer as plugin_drawer, mouse_up as plugin_mouse_up};
 
 #[cfg(not(feature = "js"))]
 fn plugin_keys(_: Ui) -> Option<AnyElement> {
     None
 }
+
+#[cfg(not(feature = "js"))]
+fn plugin_mouse_up(_: Ui, _: &MouseEvent) {}
 
 #[cfg(not(feature = "js"))]
 use plugin_keys as plugin_drawer;

@@ -568,6 +568,11 @@ pub fn Capture() -> impl IntoElement {
     crate::theme::with_ui_font(view())
         .size_full()
         .bg(c(BG))
+        .on_mouse_up(move |e: &MouseEvent| {
+            if let Some(key) = keys.with_untracked(|k| crate::keys::mouse_up(k, e)) {
+                cap.run_key(key);
+            }
+        })
         .child(dynamic(move || {
             keys.with(|k| crate::keys::bind(k, move |key| cap.run_key(key)));
             view()

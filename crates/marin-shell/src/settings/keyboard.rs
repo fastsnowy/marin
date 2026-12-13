@@ -1,7 +1,7 @@
 //! The ホットキー page: every rebindable command by group, its keys, conflicts within its context,
-//! and recording a new key.
+//! and recording a new key or mouse button.
 
-use marin_player_core::keymap::{self, BindingTarget, Command, GROUPS, Modifiers, Os};
+use marin_player_core::keymap::{self, BindingTarget, Command, GROUPS, Keystroke, Modifiers, Os};
 use nsh_core::keyboard::{KeyCapture, KeyEvent};
 use nsh_core::prelude::*;
 
@@ -20,7 +20,7 @@ pub fn page(s: State) -> AnyElement {
         .justify_between()
         .gap(px(12.))
         .pt(px(12.))
-        .child(text("変更はプレーヤー・番組表・キャプチャにすぐ反映されます。+ を押してから割り当てたいキーを押してください。").flex_1().text_size(px(SMALL)).text_color(c(TEXT_2)))
+        .child(text("変更はプレーヤー・番組表・キャプチャにすぐ反映されます。+ を押してから割り当てたいキー、またはマウスの中ボタン・サイドボタンを押してください。").flex_1().text_size(px(SMALL)).text_color(c(TEXT_2)))
         .child(when(
             move || any_override.get(),
             || button("すべてデフォルトに戻す", Some(Icon::Back), false, || edit(|st| st.keys.clear())).h(px(28.)).px(px(10.)),
@@ -28,7 +28,16 @@ pub fn page(s: State) -> AnyElement {
     let groups = GROUPS.iter().map(|&group| {
         view().child(group_heading(group)).child(keymap::COMMANDS.iter().filter(|spec| spec.group == group).map(|spec| row(s, spec.command, spec.label)).collect::<Vec<_>>())
     });
-    view().child(header).child(groups.collect::<Vec<_>>()).into_element()
+    // On the page rather than the recorder chip: the pointer need not rest on the chip when a side
+    // button is pressed.
+    let mouse = move |e: &MouseEvent| {
+        let Some(command) = s.recording.get_untracked() else { return };
+        let Some(name) = e.button.and_then(crate::keys::mouse_button_name) else { return };
+        let m = e.modifiers;
+        let modifiers = Modifiers { control: m.ctrl, alt: m.alt, shift: m.shift, platform: m.cmd, function: false };
+        add_key(s, command, Keystroke { modifiers, key: name.to_owned() }.unparse(Os::current()));
+    };
+    view().on_mouse_up(mouse).child(header).child(groups.collect::<Vec<_>>()).into_element()
 }
 
 /// One command: its label, its keys (each removable), + to record another, and a reset while it
@@ -154,7 +163,7 @@ fn recorder(s: State, command: Command) -> View {
         .on_press(move || s.recording.set(None))
         .on_blur(move || s.recording.set(None))
         .on_key_down(move |e: &KeyEvent| record(s, command, e))
-        .child(text("キーを押してください…").text_size(px(SMALL)).text_color(c(TEXT)))
+        .child(text("キーまたはマウスボタンを押してください…").text_size(px(SMALL)).text_color(c(TEXT)))
 }
 
 fn record(s: State, command: Command, e: &KeyEvent) {
@@ -166,16 +175,18 @@ fn record(s: State, command: Command, e: &KeyEvent) {
     match model::record_key(&e.key, &e.code, modifiers, Os::current()) {
         Recorded::Nothing => {}
         Recorded::Cancel => s.recording.set(None),
-        Recorded::Key(raw) => {
-            println!("settings: key {command:?} add {raw}");
-            s.recording.set(None);
-            edit(move |st| {
-                let mut keys = keymap::effective_keys(st, command);
-                if !keys.contains(&raw) {
-                    keys.push(raw);
-                }
-                keymap::set_keys(st, command, keys);
-            });
-        }
+        Recorded::Key(raw) => add_key(s, command, raw),
     }
+}
+
+fn add_key(s: State, command: Command, raw: String) {
+    println!("settings: key {command:?} add {raw}");
+    s.recording.set(None);
+    edit(move |st| {
+        let mut keys = keymap::effective_keys(st, command);
+        if !keys.contains(&raw) {
+            keys.push(raw);
+        }
+        keymap::set_keys(st, command, keys);
+    });
 }
