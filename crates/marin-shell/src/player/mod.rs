@@ -140,7 +140,7 @@ impl Ui {
             Key::PrevChannel => core.command(Command::StepChannel(-1)),
             Key::NextChannel => core.command(Command::StepChannel(1)),
             Key::Capture => core.command(Command::Capture),
-            Key::ToggleRecording => core.command(Command::ToggleRecording { series_hint: None }),
+            Key::ToggleRecording => core.command(Command::ToggleRecording { series_hint: crate::plugins::recording_series() }),
             Key::ToggleAlwaysOnTop => core.edit(true, |s| s.always_on_top = !s.always_on_top),
             Key::OpenFile => open_file(),
             Key::OpenSettings => crate::settings::open(core.clone(), crate::settings::model::Category::Appearance),

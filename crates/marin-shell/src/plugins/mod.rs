@@ -202,6 +202,12 @@ pub fn host() -> Option<&'static Host> {
     HOST.get()
 }
 
+/// The series folder a recording started now is saved in, per the enrichers and title normalizers
+/// (`None`: marin's own reading of the programme's title).
+pub fn recording_series() -> Option<String> {
+    host().and_then(|h| h.now_playing().1).and_then(|e| e.work)
+}
+
 /// Whether `--install-plugin` named a GitHub repository rather than a built folder.
 pub fn is_repo(arg: &Path) -> bool {
     !arg.exists() && remote::parse_repo(&arg.to_string_lossy()).is_ok()
