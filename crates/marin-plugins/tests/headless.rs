@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use marin_plugins::api::{
-    ButtonSpec, CaptureFile, CaptureImage, Chapter, ChapterKind, CommandInfo, CommandSpec, Enrichment, MediaInfo, NotifyLevel, Place,
+    AppUpdate, ButtonSpec, CaptureFile, CaptureImage, Chapter, ChapterKind, CommandInfo, CommandSpec, Enrichment, MediaInfo, NotifyLevel, Place,
     Program, Recording, RecordingFile, RecordingSource, Region, Reservation, Service, SinkFile, SinkKind,
 };
 use marin_plugins::filter::{FilterChain, NativeFilters, YuvFrame};
@@ -254,6 +254,9 @@ impl HostData for Data {
     fn cancel_reservation(&self, _id: String, reply: HostReply<()>) {
         reply(Ok(()));
     }
+    fn check_update(&self, reply: HostReply<AppUpdate>) {
+        reply(Ok(AppUpdate { current: "1".into(), latest: "2".into(), available: true, ..Default::default() }));
+    }
 }
 
 #[test]
@@ -284,7 +287,7 @@ fn a_plugin_reads_the_state_and_the_host_data_and_runs_actions() {
     let report = notices(out).pop().expect("a report");
     assert_eq!(
         report,
-        r#"{"title":"テスト番組","paused":true,"services":["TOKYO MX1"],"programs":"32391/23608","commands":["toggle-pause"],"format":"png","image":"a.png 1920x1080","samples":"3 64x32 66ms","recordings":["epgstation:12 録画"],"captures":["/c/a.png"],"reserved":"32391-23608-7 7","reservations":[],"bad":["no built-in command `jump`","no settings page `general`","volume 2 is not 0 to 1","only http and https URLs open","no panel `nope` in plugin.json","Konomitv is not set up","a region is 1 to 262144 pixels"]}"#
+        r#"{"title":"テスト番組","paused":true,"services":["TOKYO MX1"],"programs":"32391/23608","commands":["toggle-pause"],"format":"png","image":"a.png 1920x1080","samples":"3 64x32 66ms","recordings":["epgstation:12 録画"],"captures":["/c/a.png"],"reserved":"32391-23608-7 7","reservations":[],"update":"2","bad":["no built-in command `jump`","no settings page `general`","volume 2 is not 0 to 1","only http and https URLs open","no panel `nope` in plugin.json","Konomitv is not set up","a region is 1 to 262144 pixels"]}"#
     );
 }
 

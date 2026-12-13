@@ -106,6 +106,8 @@ jobs:
           save-if: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
       - name: Build marin
+        env:
+          MARIN_RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: cargo build --release --locked -p marin-shell
 
       - name: Generate third-party notices
@@ -249,6 +251,8 @@ jobs:
           save-if: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
       - name: Build marin
+        env:
+          MARIN_RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: cargo build --release --locked -p marin-shell
 
       - name: Package Windows bundle and licenses

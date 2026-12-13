@@ -17,11 +17,20 @@ pub enum Category {
     FileName,
     Keyboard,
     Plugins,
+    About,
 }
 
 impl Category {
-    pub const ALL: [Category; 7] =
-        [Category::Appearance, Category::Connection, Category::Playback, Category::Capture, Category::FileName, Category::Keyboard, Category::Plugins];
+    pub const ALL: [Category; 8] = [
+        Category::Appearance,
+        Category::Connection,
+        Category::Playback,
+        Category::Capture,
+        Category::FileName,
+        Category::Keyboard,
+        Category::Plugins,
+        Category::About,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -32,6 +41,7 @@ impl Category {
             Category::FileName => "ファイル名",
             Category::Keyboard => "ホットキー",
             Category::Plugins => "プラグイン",
+            Category::About => "情報",
         }
     }
 
@@ -44,6 +54,7 @@ impl Category {
             Category::FileName => Icon::FilePlus,
             Category::Keyboard => Icon::Sliders,
             Category::Plugins => Icon::Plugin,
+            Category::About => Icon::Info,
         }
     }
 
@@ -309,7 +320,7 @@ mod tests {
 
     #[test]
     fn every_page_has_a_sidebar_entry_and_a_name() {
-        assert_eq!(Category::ALL.len(), 7);
+        assert_eq!(Category::ALL.len(), 8);
         assert_eq!(Category::ALL[0], Category::Appearance);
         assert_eq!(Category::parse("keyboard"), Some(Category::Keyboard));
         assert_eq!(Category::parse("nope"), None);
