@@ -162,8 +162,8 @@ impl HostData for Data {
         self.core.sampler().add(request, reply);
     }
 
-    fn capture_image(&self, reply: marin_plugins::CaptureImageReply) {
-        crate::capture::request_image(reply);
+    fn capture_images(&self, caption: Option<marin_plugins::api::CaptureCaption>, single: bool, reply: marin_plugins::CaptureImagesReply) {
+        crate::capture::request_images(caption, single, reply);
     }
 
     fn app_settings(&self) -> serde_json::Value {

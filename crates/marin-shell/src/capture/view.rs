@@ -170,17 +170,34 @@ impl Cap {
         });
     }
 
-    /// Answers the plugins waiting for the selected frame (`Marin.captureImage`).
+    /// Answers the plugins waiting for the selected frame (`Marin.captureImage` / `Marin.captureImages`).
     #[cfg(feature = "js")]
     fn answer_image(self) {
+        let waiters = super::take_waiters();
+        if waiters.is_empty() {
+            return;
+        }
         let selected = self.selected.get_untracked();
         let settings = self.settings.with_untracked(|v| v.settings.clone());
         let Some(job) = self.with_scene(|s| s.job(selected, &settings, out(), core().capture_filter())) else {
-            return super::answer_image(Ok(None));
+            for waiter in waiters {
+                (waiter.reply)(Ok(Vec::new()));
+            }
+            return;
         };
+        let default_mode = settings.capture_caption_mode;
         std::thread::spawn(move || {
             let (program, enrichment) = crate::plugins::host().map(|h| h.now_playing()).unwrap_or_default();
-            super::answer_image(job.image(program, enrichment).map(Some));
+            let prepared = job.prepare();
+            for waiter in waiters {
+                let mode = super::model::resolve_caption_mode(waiter.caption, waiter.single, default_mode);
+                let result = prepared.images(program.clone(), enrichment.clone(), mode);
+                match &result {
+                    Ok(list) => println!("capture: {} image(s) for plugins ({mode:?})", list.len()),
+                    Err(e) => println!("capture: image for plugins failed: {e}"),
+                }
+                (waiter.reply)(result);
+            }
         });
     }
 

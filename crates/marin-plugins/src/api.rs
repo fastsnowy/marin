@@ -566,6 +566,53 @@ pub struct SampleOptions {
     pub timeout_ms: Option<f64>,
 }
 
+/// How `Marin.captureImage` treats the caption on the frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PropEnum, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CaptureImageCaption {
+    /// Clean image without captions.
+    #[default]
+    None,
+    /// Burn the frame's caption when present.
+    Burned,
+}
+
+/// How `Marin.captureImages` treats the caption on the frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PropEnum, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CaptureCaption {
+    /// Clean image without captions.
+    #[default]
+    None,
+    /// Burn the frame's caption when present.
+    Burned,
+    /// Both clean and caption-burned images when a caption is present.
+    Both,
+}
+
+impl From<CaptureImageCaption> for CaptureCaption {
+    fn from(value: CaptureImageCaption) -> Self {
+        match value {
+            CaptureImageCaption::None => CaptureCaption::None,
+            CaptureImageCaption::Burned => CaptureCaption::Burned,
+        }
+    }
+}
+
+/// Options for `Marin.captureImage`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+pub struct CaptureImageOptions {
+    /// Whether to burn the caption; omit to follow the capture window's current setting.
+    pub caption: Option<CaptureImageCaption>,
+}
+
+/// Options for `Marin.captureImages`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+pub struct CaptureImagesOptions {
+    /// How to handle captions; omit to follow the capture window's current setting.
+    pub caption: Option<CaptureCaption>,
+}
+
 /// The frame selected in the capture window, rendered as a save would render it, handed to a
 /// capture button. Nothing is written to the capture folder. A view shows it with
 /// `URL.createObjectURL(new Blob([image.data], { type: image.mime }))` as an `Image`'s `src`.
@@ -582,6 +629,9 @@ pub struct CaptureImage {
     pub path: String,
     pub width: u32,
     pub height: u32,
+    /// Whether an ARIB caption was burned into this image.
+    #[prop(default)]
+    pub captioned: bool,
     /// When the frame went on air, in Unix milliseconds from the stream's TOT.
     pub broadcast_time_ms: Option<f64>,
     pub program: Option<Program>,

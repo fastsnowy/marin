@@ -9,8 +9,9 @@ use nsh_core::JsonValue;
 use nsh_core::element::{CallCx, Callback, Stop, engine_context, module};
 
 use crate::api::{
-    Action, BUILTIN_COMMANDS, ButtonSpec, CaptureFile, CaptureImage, FrameSample, SampleOptions, Chapter, CommandInfo, CommandSpec, Enrichment, FilterSpec,
-    MaybeAsync, MediaInfo, NotifyLevel, Program, Recording, RecordingSource, Region, Reservation, Service, SettingValues, Settles, SinkFile, State,
+    Action, BUILTIN_COMMANDS, ButtonSpec, CaptureCaption, CaptureFile, CaptureImage, CaptureImageOptions, CaptureImagesOptions,
+    Chapter, CommandInfo, CommandSpec, Enrichment, FilterSpec, FrameSample, MaybeAsync, MediaInfo, NotifyLevel, Program,
+    Recording, RecordingSource, Region, Reservation, SampleOptions, Service, SettingValues, Settles, SinkFile, State,
 };
 use crate::bridge::{Bridge, HostData, HostReply, Outgoing, ToPlugin};
 
@@ -516,10 +517,21 @@ impl Marin {
         Ok(())
     }
 
-    /// The capture window's selected frame, rendered as a save would render it, as a capture
-    /// button gets it; `null` while the capture window is closed.
-    pub async fn capture_image() -> Result<Option<CaptureImage>, String> {
-        ask(|d, reply| d.capture_image(reply)).await
+    /// The capture window's selected frame, rendered as a save would render it (or per
+    /// `options.caption`: `"none"` or `"burned"`), as a capture button gets it; `null` while the
+    /// capture window is closed.
+    pub async fn capture_image(options: Option<CaptureImageOptions>) -> Result<Option<CaptureImage>, String> {
+        let caption = options.and_then(|o| o.caption).map(CaptureCaption::from);
+        let mut images = ask(move |d, reply| d.capture_images(caption, true, reply)).await?;
+        Ok(images.drain(..).next())
+    }
+
+    /// One or two images of the capture window's selected frame (`caption: "both"` returns both
+    /// clean and caption-burned when a caption is present); `[]` while the capture window is
+    /// closed.
+    pub async fn capture_images(options: Option<CaptureImagesOptions>) -> Result<Vec<CaptureImage>, String> {
+        let caption = options.and_then(|o| o.caption);
+        ask(move |d, reply| d.capture_images(caption, false, reply)).await
     }
 
     /// The library's recordings of `source`, newest first: the recording folder's files, or what

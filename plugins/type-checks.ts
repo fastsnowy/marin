@@ -90,6 +90,11 @@ const sel = Marin.state().capture;
 if (sel) sel.offsetMs satisfies number;
 Marin.closePanel("frame");
 Marin.captureImage().then((image) => image?.width satisfies number | undefined);
+Marin.captureImage({ caption: "none" }).then((image) => image?.captioned satisfies boolean | undefined);
+Marin.captureImage({ caption: "burned" }).then((image) => image?.path satisfies string | undefined);
+Marin.captureImages({ caption: "both" }).then((images) => images[0]?.captioned satisfies boolean | undefined);
+// @ts-expect-error captureImage takes "none" or "burned", not "both" (use captureImages)
+Marin.captureImage({ caption: "both" });
 Marin.sampleFrames({ x: 0, y: 0, width: 64, height: 32 }, { count: 10, everyMs: 100 }).then((frames) => frames[0].data satisfies Uint8Array);
 // @ts-expect-error a region has x, y, width and height
 Marin.sampleFrames({ width: 64 });

@@ -121,7 +121,7 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 | Reservations | `reservations(): Promise<Reservation[]>`, `reserve(networkId, serviceId, eventId): Promise<Reservation>`, `cancelReservation(id)` |
 | Events | `on(name, listener) => stop`, `postMessage(data)` (to the plugin's other engines) |
 | UI | `registerCommand(spec, run)` (palette and keymap), `addButton({ id, label, place }, run)`, `openPanel(id)` / `closePanel(id)`, overlays, `openWindow(id)` / `closeWindow(id)`, `notify(text, level?)` |
-| Capture | `captureImage(): Promise<CaptureImage \| null>` (the capture window's selected frame, as a save renders it) |
+| Capture | `captureImage(options?): Promise<CaptureImage \| null>`, `captureImages(options?): Promise<CaptureImage[]>` (the capture window's selected frame, as a save renders it or per `caption`) |
 | Frames | `sampleFrames(region, { count?, everyMs?, timeoutMs? }): Promise<FrameSample[]>` (regions of the frames shown, read only) |
 | Pipelines | `provideEnricher`, `provideChapters`, `provideSink`, `setFilters(filters)`, `provideRegionProcessor` |
 | System | `openUrl(url)` (http/https), `ipcConnect(name, onData, onClose)`, `ipcWrite(handle, bytes)`, `ipcClose(handle)`, plus nsh's `fetch` / WebSocket / files / clipboard per `capabilities` |
@@ -196,7 +196,7 @@ Settings that `setVolume`, `setMuted` and `setAppSetting` change are saved once 
 | `data`, `mime` | Encoded bytes (`image/png` with the capture metadata, or `image/jpeg`). |
 | `name` | The file name a save would use. |
 | `path` | The same bytes in `<temp>/marin-capture-actions/<unique>/<name>`, for apps that import by path (such as Eagle's `addFromPath`). Removed by a later press once 10 minutes old. |
-| `width`, `height`, `broadcastTimeMs`, `program`, `enrichment` | Image size, the frame's TOT time, and the programme playing with its merged enrichment. |
+| `width`, `height`, `captioned`, `broadcastTimeMs`, `program`, `enrichment` | Image size, whether a caption was burned in, the frame's TOT time, and the programme playing with its merged enrichment. |
 
 Nothing is written to the capture folder. The capture window shows the button busy until `run` settles (up to 30 s), then `<label>: 完了` or the error it threw. A player button's error shows as an error notice.
 
