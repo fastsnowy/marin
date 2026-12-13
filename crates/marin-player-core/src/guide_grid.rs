@@ -62,47 +62,26 @@ impl DragPan {
     }
 }
 
-/// Drag panning on the grid, and whether the click that ends a drag must be ignored.
+/// Drag panning on the grid: a press that moves past the threshold pans, one that does not is a
+/// click.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Pan {
     drag: Option<DragPan>,
-    /// Set when a press pans; the cell or header click fired by the same mouse up checks and
-    /// clears it. A new press clears it too, so an unconsumed flag never eats a later click.
-    suppress_click: bool,
 }
 
 impl Pan {
     pub fn press(&mut self, at: (f32, f32)) {
         self.drag = Some(DragPan::start(at));
-        self.suppress_click = false;
     }
 
-    /// A pointer move anywhere in the window. Returns the guide scroll as (minutes, pixels).
-    /// A move without the left button held ends the drag: on Windows the button can be
-    /// released outside the window, and its mouse up never arrives.
-    pub fn pointer_moved(&mut self, at: (f32, f32), left_held: bool) -> Option<(f32, f32)> {
-        let drag = self.drag.as_mut()?;
-        if !left_held {
-            self.drag = None;
-            return None;
-        }
-        let delta = drag.follow(at)?;
-        self.suppress_click = true;
-        Some(pan_scroll(delta))
+    /// The held press moved to `at`. Returns the guide scroll as (minutes, pixels).
+    pub fn moved(&mut self, at: (f32, f32)) -> Option<(f32, f32)> {
+        self.drag.as_mut()?.follow(at).map(pan_scroll)
     }
 
-    pub fn release(&mut self) {
-        self.drag = None;
-    }
-
-    /// Whether a click fired now should act. Consumes the suppression.
-    pub fn take_click(&mut self) -> bool {
-        !std::mem::take(&mut self.suppress_click)
-    }
-
-    /// A press is held on the grid, panning or not.
-    pub fn dragging(&self) -> bool {
-        self.drag.is_some()
+    /// The press ended. Returns whether it was a click: it never panned.
+    pub fn release(&mut self) -> bool {
+        self.drag.take().is_some_and(|d| !d.moved)
     }
 
     pub fn panning(&self) -> bool {
@@ -204,56 +183,32 @@ mod tests {
     }
 
     #[test]
-    fn a_press_that_moves_less_than_the_threshold_still_clicks() {
+    fn a_press_that_moves_less_than_the_threshold_is_a_click() {
         let mut pan = Pan::default();
         pan.press(at(100., 100.));
-        assert_eq!(pan.pointer_moved(at(103., 103.), true), None);
+        assert_eq!(pan.moved(at(103., 103.)), None);
         assert!(!pan.panning());
-        pan.release();
-        assert!(pan.take_click());
+        assert!(pan.release());
     }
 
     #[test]
-    fn a_press_that_moves_past_the_threshold_pans_and_eats_the_click() {
+    fn a_press_that_moves_past_the_threshold_pans_and_is_no_click() {
         let mut pan = Pan::default();
         pan.press(at(100., 100.));
         // Exactly the threshold: the first pan carries the distance moved below it.
-        assert_eq!(pan.pointer_moved(at(104., 103.), true), Some((-1., -4.)));
+        assert_eq!(pan.moved(at(104., 103.)), Some((-1., -4.)));
         assert!(pan.panning());
         // Down 6 px is 2 minutes earlier; right 9 px shows the columns 9 px to the left.
-        assert_eq!(pan.pointer_moved(at(113., 109.), true), Some((-2., -9.)));
-        pan.release();
-        assert!(!pan.take_click());
-        // The suppression is consumed once.
-        assert!(pan.take_click());
-    }
-
-    #[test]
-    fn a_new_press_clears_an_unconsumed_suppression() {
-        let mut pan = Pan::default();
-        pan.press(at(0., 0.));
-        pan.pointer_moved(at(0., 30.), true);
-        pan.release();
-        pan.press(at(50., 50.));
-        pan.release();
-        assert!(pan.take_click());
-    }
-
-    #[test]
-    fn a_move_without_the_button_ends_the_drag() {
-        let mut pan = Pan::default();
-        pan.press(at(0., 0.));
-        pan.pointer_moved(at(20., 0.), true);
-        assert_eq!(pan.pointer_moved(at(40., 0.), false), None);
-        assert!(!pan.dragging());
-        assert_eq!(pan.pointer_moved(at(60., 0.), true), None);
+        assert_eq!(pan.moved(at(113., 109.)), Some((-2., -9.)));
+        assert!(!pan.release());
+        assert!(!pan.panning());
     }
 
     #[test]
     fn moves_without_a_press_do_nothing() {
         let mut pan = Pan::default();
-        assert_eq!(pan.pointer_moved(at(10., 10.), true), None);
-        assert!(pan.take_click());
+        assert_eq!(pan.moved(at(10., 10.)), None);
+        assert!(!pan.release());
     }
 
     #[test]
