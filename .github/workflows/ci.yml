@@ -22,6 +22,7 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
+      ael: ${{ steps.filter.outputs.ael }}
       sdk: ${{ steps.filter.outputs.sdk }}
       rust: ${{ steps.filter.outputs.rust }}
       macos: ${{ steps.filter.outputs.macos }}
@@ -44,12 +45,14 @@ jobs:
           set -euo pipefail
 
           workflows=false
+          ael=false
           sdk=false
           rust=false
           windows_code=false
 
           if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
             workflows=true
+            ael=true
             sdk=true
             rust=true
             windows_code=true
@@ -63,6 +66,7 @@ jobs:
 
             if [[ -z "$files" ]]; then
               workflows=true
+              ael=true
               sdk=true
               rust=true
               windows_code=true
@@ -74,6 +78,7 @@ jobs:
                     workflows=true
                     case "$f" in
                       .github/workflows/ci.yml)
+                        ael=true
                         sdk=true
                         rust=true
                         windows_code=true
@@ -86,17 +91,23 @@ jobs:
                         ;;
                     esac
                     ;;
+                  .ael/*)
+                    ael=true
+                    ;;
                   sdk/*)
+                    ael=true
                     sdk=true
                     ;;
-                  docs/*|*.md|LICENSE|about.toml|.gitignore|scripts/third-party-notices.hbs|scripts/stage-licenses.sh|scripts/check-release-licenses.sh|scripts/generate-notices.sh)
+                  docs/*|*.md|LICENSE|about.toml|.gitignore|.github/CODEOWNERS|.agents/*|.claude|scripts/third-party-notices.hbs|scripts/stage-licenses.sh|scripts/check-release-licenses.sh|scripts/generate-notices.sh)
                     ;;
                   scripts/check-*.sh|scripts/drive.sh|scripts/shot.sh|scripts/measure-startup.sh|scripts/make-icons.py|scripts/tools/*)
                     ;;
                   plugins/*|crates/fake-mirakurun/*|crates/marin-plugins/src/build.rs|crates/marin-plugins/src/dev.rs|crates/marin-plugins/src/bin/*|crates/*/tests/*|crates/*/examples/*|scripts/build-ffmpeg-linux.sh|scripts/make-*)
+                    ael=true
                     rust=true
                     ;;
                   *)
+                    ael=true
                     rust=true
                     windows_code=true
                     ;;
@@ -120,6 +131,7 @@ jobs:
 
           {
             echo "workflows=$workflows"
+            echo "ael=$ael"
             echo "sdk=$sdk"
             echo "rust=$rust"
             echo "macos=$macos"
@@ -145,6 +157,39 @@ jobs:
           else
             echo "prebuilt=false" >> "$GITHUB_OUTPUT"
           fi
+
+  ael:
+    name: AEL Spec Check
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.ael == 'true'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 22
+
+      - name: Install AEL CLI
+        run: npm install -g @0xff-ai/ael@0.2.0
+
+      - name: Check AEL spec and lock
+        if: github.event_name != 'pull_request'
+        run: ael check --strict --depth
+
+      - name: Check AEL spec against PR base
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch --no-tags origin "$BASE_REF"
+          TARGET="$(git merge-base "origin/$BASE_REF" HEAD)" || exit 1
+          ael check --yes --strict --depth --base "$TARGET"
+          ael diff --base "$TARGET" HEAD >> "$GITHUB_STEP_SUMMARY" || true
 
   rust-linux:
     name: Rust (Linux)
