@@ -301,6 +301,11 @@ pub const COMMANDS: &[Spec] = &[
     Spec { command: Command::SaveFrame, context: "Capture && !Search", group: "キャプチャ", label: "フレームを保存", defaults: &["enter"] },
     Spec { command: Command::CopyFrame, context: "Capture && !Search", group: "キャプチャ", label: "コピーのみ", defaults: &[] },
     Spec { command: Command::CloseCapture, context: "Capture && !Search", group: "キャプチャ", label: "キャプチャを閉じる", defaults: &["escape"] },
+    Spec { command: Command::CaptureLive, context: "Capture && !Search", group: "キャプチャ", label: "現在の再生位置へ", defaults: &["home"] },
+    Spec { command: Command::SceneBack, context: "Capture && !Search", group: "キャプチャ", label: "前のシーンへ", defaults: &["shift-left"] },
+    Spec { command: Command::SceneForward, context: "Capture && !Search", group: "キャプチャ", label: "次のシーンへ", defaults: &["shift-right"] },
+    Spec { command: Command::TimeshiftBack, context: "Capture && !Search", group: "キャプチャ", label: "シーク移動幅だけ戻る", defaults: &["shift-pageup"] },
+    Spec { command: Command::TimeshiftForward, context: "Capture && !Search", group: "キャプチャ", label: "シーク移動幅だけ進む", defaults: &["shift-pagedown"] },
 ];
 pub fn spec(command: Command) -> &'static Spec {
     COMMANDS.iter().find(|s| s.command == command).expect("every Command is in COMMANDS")

@@ -476,7 +476,6 @@ pub fn Guide() -> impl IntoElement {
                 g.viewport.set(size);
             }
         })
-        .on_mouse_up(move |_: &MouseEvent| g.pan.with(|p| p.release()))
         .child(dynamic(move || {
             keys.with(|k| crate::keys::bind(k, move |key| g.key(key)));
             view()
@@ -627,25 +626,31 @@ fn grid_view(g: G, columns: Memo<usize>, body: Memo<(f32, f32)>) -> impl IntoEle
         .h_full()
         .overflow_hidden()
         .bg(c(GRID_BG))
-        .on_press_down(move |e: &PressEvent| g.pan.with(|p| p.press((e.page_position.x.0, e.page_position.y.0))))
-        .on_press_up(move |_: &PressEvent| g.pan.with(|p| p.release()))
-        .on_press(move |e: &PressEvent| {
-            if g.pan.with(|p| p.take_click()) {
-                g.click((e.position.x.0, e.position.y.0));
+        // The responder holds the press until it ends, wherever the pointer goes, on both
+        // platforms; mouse moves alone lose the held button on Windows.
+        .pointer_events(PointerEvents::BoxOnly)
+        .claim_touches(TouchClaim::on_start())
+        .keep_touches(true)
+        .on_responder_grant(move |e: &ResponderEvent| g.pan.with(|p| p.press((e.page.x.0, e.page.y.0))))
+        .on_responder_move(move |e: &ResponderEvent| {
+            if let Some((minutes, pixels)) = g.pan.with(|p| p.moved((e.page.x.0, e.page.y.0))) {
+                g.scroll(minutes, pixels, "drag");
+                if g.hover.get_untracked().is_some() {
+                    g.hover.set(None);
+                }
             }
         })
+        .on_responder_release(move |e: &ResponderEvent| {
+            if g.pan.with(|p| p.release()) {
+                g.click((e.location.x.0, e.location.y.0));
+            }
+        })
+        .on_responder_terminate(move |_: &ResponderEvent| {
+            g.pan.with(|p| p.release());
+        })
         .on_mouse_move(move |e: &MouseEvent| {
-            let page = (e.page_position.x.0, e.page_position.y.0);
-            let held = e.pressed_button == Some(MouseButton::Left);
-            match g.pan.with(|p| p.pointer_moved(page, held)) {
-                Some((minutes, pixels)) => {
-                    g.scroll(minutes, pixels, "drag");
-                    if g.hover.get_untracked().is_some() {
-                        g.hover.set(None);
-                    }
-                }
-                None if !g.pan.with(|p| p.panning()) => g.hover_at((e.position.x.0, e.position.y.0)),
-                None => {}
+            if !g.pan.with(|p| p.panning()) {
+                g.hover_at((e.position.x.0, e.position.y.0));
             }
         })
         .on_mouse_leave(move |_: &MouseEvent| g.hover.set(None))

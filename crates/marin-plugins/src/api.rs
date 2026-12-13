@@ -284,6 +284,11 @@ pub const BUILTIN_COMMANDS: &[&str] = &[
     "save-frame",
     "copy-frame",
     "close-capture",
+    "capture-live",
+    "scene-back",
+    "scene-forward",
+    "timeshift-back",
+    "timeshift-forward",
 ];
 
 /// What a plugin asks the player to do (`Marin.run`).

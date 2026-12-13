@@ -1,13 +1,14 @@
 //! The keyframe preview shown while the timeshift bar is dragged: a worker decodes the keyframe
-//! nearest the pointer, dropping requests a newer one has replaced, and shows it unless the drag
-//! ended first.
+//! nearest the pointer and shows it unless the drag ended first. A decode under way finishes even
+//! when the pointer has moved on, so a steady drag keeps showing pictures; the worker then takes
+//! the newest request and drops the ones in between.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 
 struct Req<B> {
-    generation: u64,
+    drag: u64,
     source: B,
     offset: u64,
     cancel: Arc<AtomicBool>,
@@ -15,7 +16,8 @@ struct Req<B> {
 
 #[derive(Default)]
 struct State {
-    generation: u64,
+    /// Bumped when a drag ends: what was asked for before does not show.
+    drag: u64,
     offset: Option<u64>,
     cancel: Arc<AtomicBool>,
 }
@@ -39,12 +41,12 @@ impl<B: Send + 'static> Scrub<B> {
                     while let Ok(newer) = rx.try_recv() {
                         req = newer;
                     }
-                    if worker.lock().unwrap().generation != req.generation {
+                    if worker.lock().unwrap().drag != req.drag {
                         continue;
                     }
                     let Some(picture) = decode(&req.source, req.offset, req.cancel.clone()) else { continue };
                     let state = worker.lock().unwrap();
-                    if state.generation == req.generation {
+                    if state.drag == req.drag {
                         show(picture);
                     }
                     drop(state);
@@ -60,18 +62,16 @@ impl<B: Send + 'static> Scrub<B> {
         if state.offset == Some(offset) {
             return;
         }
-        state.cancel.store(true, Ordering::Release);
-        state.generation += 1;
         state.offset = Some(offset);
-        state.cancel = Arc::new(AtomicBool::new(false));
-        let _ = self.jobs.send(Req { generation: state.generation, source, offset, cancel: state.cancel.clone() });
+        let _ = self.jobs.send(Req { drag: state.drag, source, offset, cancel: state.cancel.clone() });
     }
 
-    /// Ends the drag: nothing asked for so far shows.
+    /// Ends the drag: nothing asked for so far shows, and a decode under way stops.
     pub fn stop(&self) {
         let mut state = self.state.lock().unwrap();
         state.cancel.store(true, Ordering::Release);
-        state.generation += 1;
+        state.cancel = Arc::new(AtomicBool::new(false));
+        state.drag += 1;
         state.offset = None;
     }
 }
@@ -121,6 +121,21 @@ mod tests {
         assert_eq!(f.started.recv_timeout(WAIT), Ok(100));
         f.go.send(()).unwrap();
         assert_eq!(f.shown.recv_timeout(WAIT), Ok(100));
+        assert!(f.started.recv_timeout(QUIET).is_err());
+    }
+
+    #[test]
+    fn a_decode_under_way_shows_when_the_pointer_moves_on_and_the_newest_follows() {
+        let f = fake();
+        f.scrub.request((), 100);
+        assert_eq!(f.started.recv_timeout(WAIT), Ok(100));
+        f.scrub.request((), 200);
+        f.scrub.request((), 300);
+        f.go.send(()).unwrap();
+        assert_eq!(f.shown.recv_timeout(WAIT), Ok(100));
+        assert_eq!(f.started.recv_timeout(WAIT), Ok(300));
+        f.go.send(()).unwrap();
+        assert_eq!(f.shown.recv_timeout(WAIT), Ok(300));
         assert!(f.started.recv_timeout(QUIET).is_err());
     }
 

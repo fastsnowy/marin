@@ -16,7 +16,7 @@ use super::model::{self, FontTarget};
 use super::rows::{self, Probe, block, group_heading, item, note, probe_note, segmented};
 use super::{CAPTURE_DIR, State, Test, edit, fonts, probe};
 use crate::icons::{Icon, icon, toolbar_icon};
-use crate::kit::{Action, button, icon_button, switch, text_input};
+use crate::kit::{Action, button, switch, text_input};
 use crate::theme::{ACCENT, ACCENT_SOFT, BODY, BORDER, CAPTION, FILL, FILL_ACTIVE, FILL_HOVER, R_MD, SMALL, TEXT, TEXT_2, TEXT_3, WARN, c};
 
 const CAPTION_PREVIEW_TEXT: &str = "「字幕フォントのプレビュー ABC 123」";
@@ -91,6 +91,38 @@ pub fn appearance(s: State) -> AnyElement {
         .into_element()
 }
 
+/// The height of a toolbar editor row, fixed so a drag knows which slot the pointer is over.
+const TOOLBAR_ROW_H: f32 = 52.;
+
+/// A toolbar editor row being dragged: where it started and how far the pointer has moved.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RowDrag {
+    from: usize,
+    dy: f32,
+}
+
+impl RowDrag {
+    /// The slot the row would drop into among `len` rows.
+    fn to(self, len: usize) -> usize {
+        (self.from as f32 + (self.dy / TOOLBAR_ROW_H).round()).clamp(0., len.saturating_sub(1) as f32) as usize
+    }
+
+    /// How far row `idx` is drawn from its place: the dragged row follows the pointer, and the rows
+    /// between its start and its slot make room.
+    fn offset(self, idx: usize, len: usize) -> f32 {
+        let to = self.to(len);
+        if idx == self.from {
+            self.dy.clamp(-(self.from as f32) * TOOLBAR_ROW_H, (len.saturating_sub(1) - self.from) as f32 * TOOLBAR_ROW_H)
+        } else if self.from < to && (self.from + 1..=to).contains(&idx) {
+            -TOOLBAR_ROW_H
+        } else if to < self.from && (to..self.from).contains(&idx) {
+            TOOLBAR_ROW_H
+        } else {
+            0.
+        }
+    }
+}
+
 fn toolbar_editor(s: State) -> View {
     let entries = s.read(|st| {
         st.effective_toolbar_order()
@@ -99,7 +131,12 @@ fn toolbar_editor(s: State) -> View {
             .collect::<Vec<_>>()
     });
     let customized = s.read(Settings::is_toolbar_customized);
-    let shortcut = if cfg!(target_os = "macos") { "⌘," } else { "Ctrl+," };
+    let drag = signal(None::<RowDrag>);
+    // A drop holds the rows where they landed until the saved order comes back.
+    effect(move || {
+        entries.with(|_| ());
+        drag.set(None);
+    });
     view()
         .child(
             view()
@@ -114,9 +151,7 @@ fn toolbar_editor(s: State) -> View {
                     || button("デフォルトに戻す", Some(Icon::Back), false, || edit(Settings::reset_toolbar)).h(px(28.)).px(px(10.)),
                 )),
         )
-        .child(note(format!(
-            "視聴ウインドウ右下のアイコンの並び順（上が左・下が右）と表示を切り替えます。設定アイコンを非表示にしても {shortcut} で開けます。"
-        )))
+        .child(note("視聴ウインドウ右下のアイコンの並び順（上が左・下が右）と表示を切り替えます。行をドラッグして並べ替えます。設定アイコンは常に表示されます。"))
         .child(
             view()
                 .mt(px(10.))
@@ -130,72 +165,70 @@ fn toolbar_editor(s: State) -> View {
                     let len = list.len();
                     list.into_iter()
                         .enumerate()
-                        .map(|(idx, (item, visible))| toolbar_row(item, visible, idx == 0, idx + 1 == len))
+                        .map(|(idx, (item, visible))| toolbar_row(item, visible, idx, len, drag))
                         .collect::<Vec<_>>()
                 })),
         )
 }
 
-fn toolbar_row(item: ToolbarItem, visible: bool, is_first: bool, is_last: bool) -> View {
+fn toolbar_row(item: ToolbarItem, visible: bool, idx: usize, len: usize, drag: Signal<Option<RowDrag>>) -> View {
     let fg = if visible { TEXT } else { TEXT_3 };
-    let up = icon_button(26., || Icon::ChevronUp, || false, move || {
-        if !is_first {
-            edit(move |st| st.move_toolbar_item(item, -1));
-        }
-    })
-    .opacity(if is_first { 0.25 } else { 1.0 });
-    let down = icon_button(26., || Icon::ChevronDown, || false, move || {
-        if !is_last {
-            edit(move |st| st.move_toolbar_item(item, 1));
-        }
-    })
-    .opacity(if is_last { 0.25 } else { 1.0 });
+    let lifted = move || drag.get().is_some_and(|d| d.from == idx);
+    let handle = view()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .flex_row()
+        .items_center()
+        .gap(px(10.))
+        .cursor(move || if lifted() { Cursor::Grabbing } else { Cursor::Grab })
+        .claim_touches(TouchClaim::on_start())
+        .keep_touches(true)
+        .on_responder_grant(move |_: &ResponderEvent| drag.set(Some(RowDrag { from: idx, dy: 0. })))
+        .on_responder_move(move |e: &ResponderEvent| drag.set(Some(RowDrag { from: idx, dy: e.gesture.delta.y.0 })))
+        .on_responder_release(move |e: &ResponderEvent| {
+            let to = RowDrag { from: idx, dy: e.gesture.delta.y.0 }.to(len);
+            if to == idx {
+                drag.set(None);
+            } else {
+                println!("settings: toolbar {item:?} {idx} -> {to}");
+                edit(move |st| st.move_toolbar_item(item, to));
+            }
+        })
+        .on_responder_terminate(move |_: &ResponderEvent| drag.set(None))
+        .child(icon(Icon::Grip, 15., TEXT_3))
+        .child(
+            view()
+                .flex_none()
+                .w(px(28.))
+                .h(px(28.))
+                .rounded_full()
+                .bg(c(0xFFFFFF10))
+                .items_center()
+                .justify_center()
+                .child(icon(toolbar_icon(item), 15., fg)),
+        )
+        .child(
+            view()
+                .flex_1()
+                .min_w_0()
+                .gap(px(1.))
+                .child(text(item.label()).text_size(px(BODY)).font_weight(FontWeight::MEDIUM).text_color(c(fg)))
+                .child(text(item.description()).truncate().text_size(px(CAPTION)).text_color(c(TEXT_3))),
+        );
     view()
         .flex_row()
         .items_center()
         .justify_between()
         .gap(px(12.))
+        .h(px(TOOLBAR_ROW_H))
         .px(px(12.))
-        .py(px(8.))
-        .map(|v| if is_last { v } else { v.border_b_1().border_color(c(BORDER)) })
-        .child(
-            view()
-                .flex_1()
-                .min_w_0()
-                .flex_row()
-                .items_center()
-                .gap(px(10.))
-                .child(
-                    view()
-                        .flex_none()
-                        .w(px(28.))
-                        .h(px(28.))
-                        .rounded_full()
-                        .bg(c(0xFFFFFF10))
-                        .items_center()
-                        .justify_center()
-                        .child(icon(toolbar_icon(item), 15., fg)),
-                )
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(1.))
-                        .child(text(item.label()).text_size(px(BODY)).font_weight(FontWeight::MEDIUM).text_color(c(fg)))
-                        .child(text(item.description()).truncate().text_size(px(CAPTION)).text_color(c(TEXT_3))),
-                ),
-        )
-        .child(
-            view()
-                .flex_none()
-                .flex_row()
-                .items_center()
-                .gap(px(4.))
-                .child(up)
-                .child(down)
-                .child(view().w(px(4.)))
-                .child(switch(visible, move || edit(move |st| st.set_toolbar_item_visible(item, !visible)))),
-        )
+        .bg(move || c(if lifted() { FILL_ACTIVE } else { 0x00000000 }))
+        .z_index(move || if lifted() { 1 } else { 0 })
+        .style_with(move |st| st.translate_y(px(drag.get().map_or(0., |d| d.offset(idx, len)))))
+        .map(|v| if idx + 1 == len { v } else { v.border_b_1().border_color(c(BORDER)) })
+        .child(handle)
+        .child(item.hideable().then(|| switch(visible, move || edit(move |st| st.set_toolbar_item_visible(item, !visible)))))
 }
 
 /// The button that shows the chosen font, in that font, and opens the picker under its row.
@@ -683,4 +716,26 @@ pub fn file_name(s: State) -> AnyElement {
             view().flex_row().flex_wrap().gap(px(6.)).child(chips.collect::<Vec<_>>()),
         ))
         .into_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dragged_row_drops_into_the_slot_under_it_and_the_rows_between_make_room() {
+        let len = 5;
+        let down = RowDrag { from: 1, dy: 2.4 * TOOLBAR_ROW_H };
+        assert_eq!(down.to(len), 3);
+        assert_eq!((0..len).map(|i| down.offset(i, len)).collect::<Vec<_>>(), [0., 2.4 * TOOLBAR_ROW_H, -TOOLBAR_ROW_H, -TOOLBAR_ROW_H, 0.]);
+
+        let up = RowDrag { from: 3, dy: -3.6 * TOOLBAR_ROW_H };
+        assert_eq!(up.to(len), 0);
+        // The dragged row stops at the top edge; every row above it moves down one.
+        assert_eq!((0..len).map(|i| up.offset(i, len)).collect::<Vec<_>>(), [TOOLBAR_ROW_H, TOOLBAR_ROW_H, TOOLBAR_ROW_H, -3. * TOOLBAR_ROW_H, 0.]);
+
+        let nudge = RowDrag { from: 2, dy: 0.3 * TOOLBAR_ROW_H };
+        assert_eq!(nudge.to(len), 2);
+        assert_eq!(RowDrag { from: 4, dy: 9. * TOOLBAR_ROW_H }.to(len), 4);
+    }
 }

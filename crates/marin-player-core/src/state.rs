@@ -170,6 +170,11 @@ impl ToolbarItem {
         }
     }
 
+    /// Settings stays on the toolbar: hiding it would leave a shortcut as the only way back.
+    pub fn hideable(self) -> bool {
+        self != ToolbarItem::Settings
+    }
+
     pub fn description(self) -> &'static str {
         match self {
             ToolbarItem::Tracks => "映像・音声・字幕の切替メニュー（切替可能な番組で表示）",
@@ -195,7 +200,7 @@ fn deserialize_toolbar_vec<'de, D: serde::Deserializer<'de>>(deserializer: D) ->
 
 fn deserialize_toolbar_set<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BTreeSet<ToolbarItem>, D::Error> {
     let raw = Vec::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(raw.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
+    Ok(raw.into_iter().filter_map(|v| serde_json::from_value(v).ok()).filter(|&item: &ToolbarItem| item.hideable()).collect())
 }
 
 pub const DEFAULT_TIMESHIFT_BUFFER_MB: u32 = 1024;
@@ -413,21 +418,19 @@ impl Settings {
     }
 
     pub fn set_toolbar_item_visible(&mut self, item: ToolbarItem, visible: bool) {
-        if visible {
+        if visible || !item.hideable() {
             self.toolbar_hidden.remove(&item);
         } else {
             self.toolbar_hidden.insert(item);
         }
     }
 
-    pub fn move_toolbar_item(&mut self, item: ToolbarItem, delta: isize) {
+    /// Moves `item` to position `to` of the order, the others closing up behind it.
+    pub fn move_toolbar_item(&mut self, item: ToolbarItem, to: usize) {
         let mut order = self.effective_toolbar_order();
         let Some(pos) = order.iter().position(|&i| i == item) else { return };
-        let next = pos as isize + delta;
-        if !(0..order.len() as isize).contains(&next) {
-            return;
-        }
-        order.swap(pos, next as usize);
+        order.remove(pos);
+        order.insert(to.min(order.len()), item);
         if order == ToolbarItem::ALL {
             self.toolbar_order.clear();
         } else {
@@ -678,22 +681,27 @@ mod tests {
         assert_eq!(s.visible_toolbar_items(), ToolbarItem::ALL);
         assert!(!s.is_toolbar_customized());
 
-        // Moving past the ends is a no-op.
-        s.move_toolbar_item(ToolbarItem::Tracks, -1);
-        s.move_toolbar_item(ToolbarItem::Fullscreen, 1);
+        // Positions past the end move to the end; moving to where it is changes nothing.
+        s.move_toolbar_item(ToolbarItem::Tracks, 0);
+        s.move_toolbar_item(ToolbarItem::Fullscreen, 99);
         assert!(!s.is_toolbar_customized());
 
-        // Move Capture one slot earlier (ahead of Record), then back to default.
-        s.move_toolbar_item(ToolbarItem::Capture, -1);
+        // Dragging Fullscreen to the front shifts the rest one place right, then back.
+        s.move_toolbar_item(ToolbarItem::Fullscreen, 0);
         assert!(s.is_toolbar_customized());
         let order = s.effective_toolbar_order();
-        let rec_idx = order.iter().position(|&i| i == ToolbarItem::Record).unwrap();
-        let cap_idx = order.iter().position(|&i| i == ToolbarItem::Capture).unwrap();
-        assert_eq!(cap_idx + 1, rec_idx);
-
-        s.move_toolbar_item(ToolbarItem::Capture, 1);
+        assert_eq!(order[0], ToolbarItem::Fullscreen);
+        assert_eq!(&order[1..], &ToolbarItem::ALL[..ToolbarItem::ALL.len() - 1]);
+        s.move_toolbar_item(ToolbarItem::Fullscreen, ToolbarItem::ALL.len() - 1);
         assert!(!s.is_toolbar_customized());
         assert!(s.toolbar_order.is_empty());
+
+        // Settings cannot be hidden, nor loaded hidden from an older settings file.
+        s.set_toolbar_item_visible(ToolbarItem::Settings, false);
+        assert!(s.is_toolbar_item_visible(ToolbarItem::Settings));
+        assert!(!s.is_toolbar_customized());
+        let old: Settings = serde_json::from_str(r#"{"toolbar_hidden": ["settings"]}"#).unwrap();
+        assert!(old.visible_toolbar_items().contains(&ToolbarItem::Settings));
 
         // Hide OpenFile and Pin: effective order keeps their positions while visible omits them.
         s.set_toolbar_item_visible(ToolbarItem::OpenFile, false);

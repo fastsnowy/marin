@@ -19,7 +19,7 @@ use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
 use super::model::{FILMSTRIP_COUNT, Info, Job, Move, Scene, bindings, thumbnail};
-use super::{INBOX, KIND, LOADS, core, deliver, out, preview, send};
+use super::{INBOX, KIND, LOADS, core, deliver, out, preview, send, supersede};
 use crate::core::SettingsView;
 use crate::icons::{Icon, icon};
 use crate::kit::{button, icon_button};
@@ -120,7 +120,7 @@ impl Cap {
 
     fn cancel_load(self) {
         if self.loading.get_untracked() || self.pending.get_untracked().is_some() {
-            LOADS.fetch_add(1, Ordering::AcqRel);
+            supersede();
             self.loading.set(false);
             self.pending.set(None);
         }
@@ -210,9 +210,8 @@ impl Cap {
     fn open_at(self, target: Target) {
         let Some((buffer, meta, caption)) = self.with_scene(|s| (s.buffer.clone(), s.meta.clone(), s.caption_track)) else { return };
         let window = Duration::from_millis(u64::from(self.settings.with_untracked(|v| v.settings.clamped_capture_window_ms())));
-        let load = LOADS.fetch_add(1, Ordering::AcqRel) + 1;
+        let (load, cancel) = supersede();
         std::thread::spawn(move || {
-            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let filters = core().filter_generation();
             let filter = core().capture_filter();
             let result = marin_capture::open_preview_session_immediate_with_caption(&buffer, target, window, cancel, caption.0, caption.1, filter.as_ref());
@@ -239,6 +238,14 @@ impl Cap {
                 }
             }
         });
+    }
+
+    /// A timeshift jump of the seek step (`seek`) or of the decoded window's span, `sign` times.
+    fn jump_step(self, seek: bool, sign: i64) {
+        let ticks = self.settings.with_untracked(|v| {
+            if seek { i64::from(v.settings.clamped_seek_step_secs()) * SECOND } else { scene_step(&v.settings) }
+        });
+        self.jump_by(sign * ticks);
     }
 
     fn jump_by(self, ticks: i64) {
@@ -300,6 +307,11 @@ impl Cap {
             Key::SaveFrame => self.run(Job::save, "保存中..."),
             Key::CopyFrame => self.run(Job::copy, "コピー中..."),
             Key::CloseCapture => windows::close(KIND),
+            Key::CaptureLive => core().send(crate::core::Msg::CaptureImmediate),
+            Key::SceneBack => self.jump_step(false, -1),
+            Key::SceneForward => self.jump_step(false, 1),
+            Key::TimeshiftBack => self.jump_step(true, -1),
+            Key::TimeshiftForward => self.jump_step(true, 1),
             _ => {}
         }
     }
@@ -564,8 +576,6 @@ fn controls(cap: Cap, caption_mode: Memo<CaptureCaptionMode>) -> View {
 }
 
 fn timeshift_bar(cap: Cap) -> View {
-    let seek_step = cap.read(|s| i64::from(s.clamped_seek_step_secs()) * SECOND);
-    let window_step = cap.read(|s| i64::from(s.clamped_capture_window_ms()) * (SECOND / 1000) * 2);
     let fractions = computed(move || {
         let t = cap.timeline.get()?;
         let at = cap.scrub.get().or_else(|| cap.pending.get().map(|e| t.fraction(e))).unwrap_or_else(|| t.fraction(t.at));
@@ -578,7 +588,7 @@ fn timeshift_bar(cap: Cap) -> View {
     });
     let oldest = move || fractions.get().map_or(0., |f| f.0);
     let at = move || fractions.get().map_or(0., |f| f.1);
-    let jump = move |glyph: Icon, ticks: Memo<i64>, sign: i64| icon_button(26., move || glyph, || false, move || cap.jump_by(sign * ticks.get_untracked()));
+    let jump = move |glyph: Icon, seek: bool, sign: i64| icon_button(26., move || glyph, || false, move || cap.jump_step(seek, sign));
     let at_fraction = move |x: f32| (x / cap.bar_w.get().max(1.)).clamp(0., 1.);
     let bar = view()
         .flex_1()
@@ -642,10 +652,10 @@ fn timeshift_bar(cap: Cap) -> View {
         .items_center()
         .gap(px(8.))
         .opacity(move || if cap.loading.get() { 0.6_f32 } else { 1.0 })
-        .child(view().flex_row().gap(px(2.)).child(jump(Icon::ChevronsLeft, seek_step, -1)).child(jump(Icon::ChevronLeft, window_step, -1)))
+        .child(view().flex_row().gap(px(2.)).child(jump(Icon::ChevronsLeft, true, -1)).child(jump(Icon::ChevronLeft, false, -1)))
         .child(bar)
         .child(text(behind).flex_none().min_w(px(54.)).text_size(px(CAPTION)).text_color(c(TEXT_2)))
-        .child(view().flex_row().gap(px(2.)).child(jump(Icon::ChevronRight, window_step, 1)).child(jump(Icon::ChevronsRight, seek_step, 1)))
+        .child(view().flex_row().gap(px(2.)).child(jump(Icon::ChevronRight, false, 1)).child(jump(Icon::ChevronsRight, true, 1)))
         .child(
             view()
                 .flex_none()
@@ -664,6 +674,11 @@ fn timeshift_bar(cap: Cap) -> View {
                 .child(view().w(px(6.)).h(px(6.)).rounded_full().bg(c(LIVE)))
                 .child(text("現在の再生位置").text_size(px(CAPTION)).font_weight(FontWeight::MEDIUM).text_color(c(TEXT))),
         )
+}
+
+/// A scene step: the span of a decoded session, both sides of the selected frame.
+fn scene_step(settings: &Settings) -> i64 {
+    i64::from(settings.clamped_capture_window_ms()) * (SECOND / 1000) * 2
 }
 
 fn ruler(cap: Cap) -> View {

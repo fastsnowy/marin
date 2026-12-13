@@ -2,6 +2,7 @@
 //! and the status. It draws the core's snapshots and sends the core commands.
 
 mod chrome;
+mod menu;
 mod panels;
 
 use std::sync::{Arc, Mutex, OnceLock};
@@ -80,6 +81,9 @@ pub struct Ui {
     pub panel: Signal<Panel>,
     pub scrub: Signal<Option<f32>>,
     pub dragging: Signal<bool>,
+    /// Where the right-click menu was opened, while it is open.
+    pub menu: Signal<Option<(f32, f32)>>,
+    pub size: Signal<(f32, f32)>,
     #[cfg(feature = "js")]
     pub plugins: Signal<Arc<crate::plugins::Listing>>,
     chrome: Stored<Chrome>,
@@ -110,7 +114,7 @@ impl Ui {
     fn tick(self) {
         let now = Instant::now();
         let paused = self.snap.with_untracked(|s| s.paused);
-        let modal = self.dragging.get_untracked() || self.panel.get_untracked() != Panel::None || paused;
+        let modal = self.dragging.get_untracked() || self.panel.get_untracked() != Panel::None || self.menu.with_untracked(Option::is_some) || paused;
         let held = self.hover.with(|h| h.any()) || modal;
         let unhovered = self.unhovered_since.get();
         let hid = self.chrome.with(|c| !c.tick_leave(now, unhovered, modal) && c.tick(now, held));
@@ -143,7 +147,10 @@ impl Ui {
             Key::ToggleProgramInfo => self.toggle(Panel::Info),
             Key::PrevChapter => core.command(Command::JumpChapter { forward: false }),
             Key::NextChapter => core.command(Command::JumpChapter { forward: true }),
-            Key::ClosePanel => self.panel.set(Panel::None),
+            Key::ClosePanel => {
+                self.menu.set(None);
+                self.panel.set(Panel::None);
+            }
             Key::OpenGuide => crate::guide::open(core),
             Key::OpenLibrary => crate::library::open(core.clone()),
             _ => {}
@@ -163,6 +170,8 @@ pub fn Player() -> impl IntoElement {
         panel: signal(Panel::None),
         scrub: signal(None),
         dragging: signal(false),
+        menu: signal(None),
+        size: signal((0., 0.)),
         #[cfg(feature = "js")]
         plugins: signal(crate::plugins::drawer::listing()),
         chrome: stored(Chrome::hidden_with(Instant::now(), Duration::from_millis(2500))),
@@ -213,6 +222,8 @@ pub fn Player() -> impl IntoElement {
     crate::theme::with_ui_font(view())
         .size_full()
         .bg(rgb(0x000000))
+        .on_layout(move |b: &Bounds<Points>| ui.size.set((b.size.width.0, b.size.height.0)))
+        .on_context_menu(move |e: &ContextMenuEvent| ui.menu.set(Some((e.page_position.x.0, e.page_position.y.0))))
         .on_mouse_move(move |_: &MouseEvent| ui.pointer_moved())
         .on_mouse_leave(move |_: &MouseEvent| {
             ui.hover.with(|h| h.clear());
@@ -240,6 +251,7 @@ pub fn Player() -> impl IntoElement {
         .child(panels::channel_drawer(ui))
         .child(panels::program_info(ui))
         .child(plugin_drawer(ui))
+        .child(menu::context_menu(ui))
 }
 
 #[cfg(feature = "js")]

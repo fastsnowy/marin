@@ -37,4 +37,9 @@ pub enum Command {
     SaveFrame,
     CopyFrame,
     CloseCapture,
+    CaptureLive,
+    SceneBack,
+    SceneForward,
+    TimeshiftBack,
+    TimeshiftForward,
 }
