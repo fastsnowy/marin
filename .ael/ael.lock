@@ -1,0 +1,1329 @@
+{
+  "entities": {
+    "invariant.app_setting_validation_gate": {
+      "verifier_symbols": {
+        "crates::marin-shell::src::plugins::control::tests::an_app_setting_changes_only_when_its_key_and_value_fit": {
+          "file": "crates/marin-shell/src/plugins/control.rs",
+          "signature_hash": "5adf4f364bf5debf79afa2eb3871a66562b26f5526b1fdcb5cf427ee1c8b6118",
+          "body_hash": "57daff19e29a7f2ce3d2e3dd2c2d24c681ba1ad114f4cf33fcb1c7b11a33dc3c"
+        }
+      }
+    },
+    "invariant.arib_tot_jst": {
+      "verifier_symbols": {
+        "crates::marin-ts::src::index::tests::broadcast_time_crosses_the_pts_wrap": {
+          "file": "crates/marin-ts/src/index.rs",
+          "signature_hash": "5b2b0f507af54c18b67d59da1d6ec8f75f1b406a0956a6642ce853eb4c01c8fd",
+          "body_hash": "dc9b5dc5c93e395c3c2899bdf6a533497d436aaaa1796d7ec28d25a7fdc9544d"
+        },
+        "crates::marin-ts::src::index::tests::drop_before_keeps_the_anchor_that_still_dates_retained_frames": {
+          "file": "crates/marin-ts/src/index.rs",
+          "signature_hash": "fa0fbec84d3da6fc0f98041fe47bbd4abdfdd751eacfd1b9776ee08be3e53f02",
+          "body_hash": "b51e01ff75798d9bf97d81b4bfb4fdf58f8a6c4f62e6f8d84b6dec0aa5fe24dc"
+        },
+        "crates::marin-ts::src::psi::tests::decodes_the_arib_example_time": {
+          "file": "crates/marin-ts/src/psi.rs",
+          "signature_hash": "6c9cb23060d479b82faaac0a2d393064c87cfb7dc8ea72533dca2111db5d7fc8",
+          "body_hash": "4983a06fadb8a41c29f8b69c349045c102fb2da787cb8291661b3779d58bd7c6"
+        }
+      }
+    },
+    "invariant.audio_master_clock_sync": {
+      "verifier_symbols": {
+        "crates::marin-media::src::sync::tests::clock_extrapolates_and_stops_at_the_last_written_sample": {
+          "file": "crates/marin-media/src/sync.rs",
+          "signature_hash": "08a434e8cc3ca51dbbdb0cca381b3446a9ccac879ea7c1f0dac16c348870aeeb",
+          "body_hash": "72f737b75b2a9ef9379b448aee5a0181980ae7a4137c2d8d91b84ed43130eeb2"
+        },
+        "crates::marin-media::src::sync::tests::take_due_drops_frames_only_when_a_later_one_is_past_due_by_the_slack": {
+          "file": "crates/marin-media/src/sync.rs",
+          "signature_hash": "e32ceb3c1ead41fee97b9dade1abcf70c1e740f8800ae455cb5bf1e0a3011d26",
+          "body_hash": "768ca6bed6396da3280759a4642250d935f308c92002134631cc57889da7f018"
+        },
+        "crates::marin-media::src::sync::tests::the_first_frame_can_be_taken_before_it_is_due_and_the_rest_wait_for_the_clock": {
+          "file": "crates/marin-media/src/sync.rs",
+          "signature_hash": "f0a790dd1384fa92d8c4aac7682403ff93a5f6382b617647a6bfe7ab1fee3612",
+          "body_hash": "0dc45d97203ae770143a7c7365883376d6b47985b34933828b1e2434765d8165"
+        }
+      }
+    },
+    "invariant.bounded_video_backlog": {
+      "verifier_symbols": {
+        "crates::marin-media::src::sync::tests::push_checked_drops_stale_frame_only_after_blocking_on_full_queue": {
+          "file": "crates/marin-media/src/sync.rs",
+          "signature_hash": "84de38bd341c8ccce20561ed0df53ede4d69e45624b6d13a9fbc9d88affbcaa9",
+          "body_hash": "9e3b351a4b4f4e5c8143762059089c6b935abb246bf7b6aaa704f7508f7af59c"
+        },
+        "crates::marin-media::tests::tracks::resuming_display_after_hidden_window_skips_stale_backlog_without_fast_forward": {
+          "file": "crates/marin-media/tests/tracks.rs",
+          "signature_hash": "83e6dde8df22a7e0939d62e0a1d2a8d6cf98f8430e65742a2453a8bbd527afbb",
+          "body_hash": "e5a177524df54371e8c6a902796d7a0b75201a9c8177fec9691a70958100a5c0"
+        }
+      }
+    },
+    "invariant.caption_decode_no_panic": {
+      "verifier_symbols": {
+        "crates::marin-caption::tests::decode::malformed_payloads_yield_nothing": {
+          "file": "crates/marin-caption/tests/decode.rs",
+          "signature_hash": "4f7c608202df549c1b1cc0d6dff8daeea02923b77a11df39771df615f8c52c06",
+          "body_hash": "347c54361ee667fd406e6d8cd85dcd6bf893b6a3587804e2c54a92aa62f730b0"
+        },
+        "crates::marin-caption::tests::decode::random_bytes_never_panic": {
+          "file": "crates/marin-caption/tests/decode.rs",
+          "signature_hash": "f0655ecf463b6dc3403b0257d92202e6c62eb82106e1bb27ec0c76bc10c716d3",
+          "body_hash": "1085dc18be91066d773f073fbc1bb702aa48c2581e306a5828228744b8d5ec76"
+        }
+      }
+    },
+    "invariant.capture_deterministic_filtering": {
+      "verifier_symbols": {
+        "crates::marin-capture::tests::filter::every_frame_of_a_capture_session_goes_through_the_filter": {
+          "file": "crates/marin-capture/tests/filter.rs",
+          "signature_hash": "bac0ab8aa4f03c91af344551c7978d63367bb6d794277759c3517681268dc1c0",
+          "body_hash": "4b749ba887cd1e8bf1f7fcfff5c98273aa5129ef07532e33d4673c01a42b6eaf"
+        },
+        "crates::marin-capture::tests::filter::the_frame_a_save_decodes_goes_through_the_filter": {
+          "file": "crates/marin-capture/tests/filter.rs",
+          "signature_hash": "74faa9489100704ee0de2a85b09521c62e7b5406210626467dedcf46c6a0853d",
+          "body_hash": "af31cc1fcfb9888855ef4140eb09d15b1b03eab469b44d003021c5d8f0a4a274"
+        },
+        "crates::marin-capture::tests::fixture::decode_frame_is_byte_for_byte_identical_to_open_session": {
+          "file": "crates/marin-capture/tests/fixture.rs",
+          "signature_hash": "421603c93134ec6e186dd87ba5292351891eda3956dbbcbb4ebc0c9289bd3ca7",
+          "body_hash": "016f8728a1daa4c71f46c25a29780932990f03ad2ff3310d8d3d1f21434d884a"
+        }
+      }
+    },
+    "invariant.capture_png_metadata_and_jst": {
+      "verifier_symbols": {
+        "crates::marin-capture::src::save::tests::name_uses_the_broadcast_time_in_jst_and_the_pts_in_ms": {
+          "file": "crates/marin-capture/src/save.rs",
+          "signature_hash": "e4581421815d0247646540ebe8954fe13cfc4b46ebff3b8efac22164066d01d9",
+          "body_hash": "f0c2a0bdc873bdd18b4e504dcd4b804efd5a41fefba75e14c1f715ed3c1fb4f2"
+        },
+        "crates::marin-capture::tests::captions::save_with_caption_writes_clean_burned_or_both": {
+          "file": "crates/marin-capture/tests/captions.rs",
+          "signature_hash": "e610c7dbbc636d082fb13af4787116b84be0f3a2064d200db229ee2d705206c2",
+          "body_hash": "18eab28fec1093faa03dd8768fda6c4218c42dda43ccbf01a765448df5431e06"
+        },
+        "crates::marin-capture::tests::fixture::saving_writes_ffmpegs_1920_render_of_the_field_with_its_metadata": {
+          "file": "crates/marin-capture/tests/fixture.rs",
+          "signature_hash": "9b418d507397086caf4917ee04135cb8adb453c78d6cb41a8b0eca1c01d7f088",
+          "body_hash": "af3b915683d47c45c5658eb243e35de3415265137109cca819ce7b0e2d4f7c41"
+        }
+      }
+    },
+    "invariant.capture_pts_disambiguation": {
+      "verifier_symbols": {
+        "crates::marin-capture::tests::fixture::a_looping_source_resolves_the_occurrence_before_the_read_position": {
+          "file": "crates/marin-capture/tests/fixture.rs",
+          "signature_hash": "be35e61141924d17c8e383882c64ee7d531abe43d2dd538a02b60bad27e916ca",
+          "body_hash": "94d6478847e0af78f5d81330f621c98265d992f4cafc3da71b91ec8454ec1456"
+        },
+        "crates::marin-capture::tests::fixture::a_pts_that_is_not_in_the_buffer_is_an_error": {
+          "file": "crates/marin-capture/tests/fixture.rs",
+          "signature_hash": "3b72695980b68c695f7ff56621ad2862d5f09fbf10ac2f7d6e509b0aa3dc50aa",
+          "body_hash": "e43593b7c75bbd6d6f5d1e4e85e3d66c2e13ab0cd9dda1ff036bb035c209153c"
+        }
+      }
+    },
+    "invariant.epoch_discontinuity_isolation": {
+      "verifier_symbols": {
+        "crates::marin-media::src::sync::tests::continuity_flags_only_jumps_back": {
+          "file": "crates/marin-media/src/sync.rs",
+          "signature_hash": "6e802a5a243c7168e4be8029ceb67c9150e5afbb00197f215f0f7a78d82f3b92",
+          "body_hash": "38fbf3a0413017fe06d7545969a5a65cdcb57c4869b8e9532d840e70710e01c7"
+        },
+        "crates::marin-media::src::sync::tests::frames_after_a_jump_back_wait_for_the_clock_to_cross_it": {
+          "file": "crates/marin-media/src/sync.rs",
+          "signature_hash": "9e23e9a3e69e822e7c5993e5af4133ac49de49ec561f4915e7814ccc52499444",
+          "body_hash": "08a61de49d1e3d13b9191cb4155106f526d92170c9f3e5c0e10b0d25604d39ab"
+        },
+        "crates::marin-media::src::sync::tests::stamp_lag_behind_orders_same_earlier_and_later_epochs": {
+          "file": "crates/marin-media/src/sync.rs",
+          "signature_hash": "56d0b6ecc4d7d09ac24aac4c8d499c1bc98cff10a6135a44e02c5eb3e804a145",
+          "body_hash": "21178d7376eb55eedd408d3c0ad2f9f9c2c3906b374072f4781fa0deff2f3639"
+        }
+      }
+    },
+    "invariant.filter_deadline_budget": {
+      "verifier_symbols": {
+        "crates::marin-plugins::src::filter::tests::a_filter_over_the_deadline_is_skipped_and_reported_while_the_others_run": {
+          "file": "crates/marin-plugins/src/filter/mod.rs",
+          "signature_hash": "489e6d133cfd1463a1569d6d7145d2732648a58ea2c7353e6107f6bcb37465f9",
+          "body_hash": "42d440e2d12f2e7084d34703c2f994f3a6ed3b4766e000371941cdf9d6f1e0cd"
+        },
+        "crates::marin-plugins::tests::filters::color_on_a_1440x1080_frame_takes_under_2_ms": {
+          "file": "crates/marin-plugins/tests/filters.rs",
+          "signature_hash": "e643a98ac092240fe3a7ebb383285d4dcd245a9eb35e528e063379aac5528419",
+          "body_hash": "640c0a3e8be62a572097467c99265bf05060431b1977c8e6e7d7ae8069f951c6"
+        },
+        "crates::marin-plugins::tests::filters::delogo_on_a_1440x1080_frame_takes_under_2_ms": {
+          "file": "crates/marin-plugins/tests/filters.rs",
+          "signature_hash": "d17e5fe99e3a7e021a3ee513c2ff5199ea97a926562fe66b6a7270ad9ed333c7",
+          "body_hash": "595613b4be380d66ce0da99257edb856e8a731465aff39a306cc9da59d8e1f9f"
+        }
+      }
+    },
+    "invariant.http_range_server_guard": {
+      "verifier_symbols": {
+        "crates::marin-source::tests::recorder::range_reader_is_shared_across_threads": {
+          "file": "crates/marin-source/tests/recorder.rs",
+          "signature_hash": "0b717cdf41bd0bb6e1ec8e360b19aad8894d1715d532474a54368452f4407a0e",
+          "body_hash": "6f94d62776d130d2206b48b815c043dedae787291cf8bab2c378b37651f9e648"
+        },
+        "crates::marin-source::tests::recorder::range_reader_reads_through_a_chunk_cache": {
+          "file": "crates/marin-source/tests/recorder.rs",
+          "signature_hash": "d6f938a02c4730bca9cf181f85a0172cbcc2d1c765b9841645b15cb5e008693d",
+          "body_hash": "f96995a1fe21934448cf3234143cffd1c92c8a4c16390f17c86d0316d60f5dbf"
+        },
+        "crates::marin-source::tests::recorder::range_reader_rejects_servers_without_range_support": {
+          "file": "crates/marin-source/tests/recorder.rs",
+          "signature_hash": "32e1ee6d0a759623edb668ffd919fddfba90c39130ca7de6db088d7737cf2b14",
+          "body_hash": "a1b12bc38359fa936fd306375b00226a7207670f474680d5b49807902ebc2264"
+        }
+      }
+    },
+    "invariant.image_bt709_pipeline": {
+      "verifier_symbols": {
+        "crates::marin-image::tests::pipeline::bt709_limited_maps_nominal_levels_to_full_rgb": {
+          "file": "crates/marin-image/tests/pipeline.rs",
+          "signature_hash": "4fd23725de84cbf458251cc8f2674c536ab39636c607b2c3a3850f2747578644",
+          "body_hash": "4c5ac41688dd724dca0ea043cb33a5c153004e19b99756ba99523e12014079bd"
+        },
+        "crates::marin-image::tests::pipeline::isdb_hd_renders_at_display_size_and_crop_keeps_the_sar": {
+          "file": "crates/marin-image/tests/pipeline.rs",
+          "signature_hash": "3690c5f91198007f04d14fb891bf915247e4debb292195043f2a550995075045",
+          "body_hash": "59768ca94e3a5d2360fb716614a6bee1dc95c38502a297647b2f10d4023d28d7"
+        },
+        "crates::marin-image::tests::pipeline::png_round_trips_pixels_and_marin_itxt": {
+          "file": "crates/marin-image/tests/pipeline.rs",
+          "signature_hash": "06377320ae69b0309c7b253dec4fb877f1bb4deef1f298e5d1664fd52143d0aa",
+          "body_hash": "7603d9405b915c877048e2f5fd130716a1258b2e02b0bf17fac16002511ab4eb"
+        }
+      }
+    },
+    "invariant.js_region_pixel_cap": {
+      "verifier_symbols": {
+        "crates::marin-plugins::src::filter::tests::a_region_crops_and_pastes_back_unchanged": {
+          "file": "crates/marin-plugins/src/filter/mod.rs",
+          "signature_hash": "776f9b6b081cc75d52417928332610790898a37f9fde3cc8b917aea9964d97b6",
+          "body_hash": "42d2f3d92ff506772efc708753b3389e81f0243acf0f2414e01a67e65aa0df5b"
+        },
+        "crates::marin-plugins::tests::headless::a_plugin_selects_native_filters_and_processes_a_small_region_in_js": {
+          "file": "crates/marin-plugins/tests/headless.rs",
+          "signature_hash": "ff4efb788962bec0473a20e9d3883097180c1b0216e4374dc6a24f2e589a7450",
+          "body_hash": "37ee85b81c99bf3e9e532a9ac32dab676b76306c37985b25552fd705e7065623"
+        }
+      }
+    },
+    "invariant.logical_offset_alignment": {
+      "verifier_symbols": {
+        "crates::marin-ts::src::index::tests::elapsed_runs_on_across_a_jump_back": {
+          "file": "crates/marin-ts/src/index.rs",
+          "signature_hash": "77e926970b998387cd80625d097ed482a785e314dd8208f80dcef11f3a002dbf",
+          "body_hash": "20669564b4154a21bff01d3ef1063271781c8cb4af32aad56b23f81b0e86a993"
+        },
+        "crates::marin-ts::src::index::tests::locate_takes_the_occurrence_read_before_the_offset": {
+          "file": "crates/marin-ts/src/index.rs",
+          "signature_hash": "2b869986fac89281705b28f64cb2e69a50f74498cd5e2fd2f3c323994422d8de",
+          "body_hash": "29da6b557605014e0e962ba61426801d7cb72e435d367333c2158d5684874551"
+        },
+        "crates::marin-ts::tests::fixture::chunked_feeding_gives_identical_events": {
+          "file": "crates/marin-ts/tests/fixture.rs",
+          "signature_hash": "6aa257eeb2939f57736040641a703540a5fd35d3e2fbfa03dabfcdf92814d1b8",
+          "body_hash": "02075187d40c367fd4d9ccc6de11461feddef49c77a0ae1b11e96e422ef030e5"
+        }
+      }
+    },
+    "invariant.manifest_capability_allowlist": {
+      "verifier_symbols": {
+        "crates::marin-plugins::src::manifest::tests::bad_ids_versions_and_api_are_reported_together": {
+          "file": "crates/marin-plugins/src/manifest.rs",
+          "signature_hash": "497c8cbfc9b2e6d6786f41bcd595b6223a1ed505ec31134dee49817aa873af71",
+          "body_hash": "70a682cc397e563e3f5ed392add134424017cfbe28c3457d534335f676ded69f"
+        },
+        "crates::marin-plugins::src::manifest::tests::capabilities_are_required_and_unknown_keys_are_refused": {
+          "file": "crates/marin-plugins/src/manifest.rs",
+          "signature_hash": "22ce571e43a1b567c2633f29b7d45780cac59737f660717f9ff0a42d308f7837",
+          "body_hash": "ab0126a97c2b1876abefe1d696885ef2c50600fc0f23225a0807304ab62608cd"
+        },
+        "crates::marin-plugins::tests::headless::fetch_outside_declared_hosts_is_refused": {
+          "file": "crates/marin-plugins/tests/headless.rs",
+          "signature_hash": "2ac4649e21aee27dd4f927c6936b229133cab1a347adfb273379bb3846a3ba82",
+          "body_hash": "524ff64262c31a4d3ee1a0eac03ccb74536a2a58d4913e615580b57af9e85d6d"
+        }
+      }
+    },
+    "invariant.no_torn_reads": {
+      "verifier_symbols": {
+        "crates::marin-buffer::tests::ring::a_lapped_following_stream_resumes_at_the_oldest_keyframe": {
+          "file": "crates/marin-buffer/tests/ring.rs",
+          "signature_hash": "808e614c08201c88cb79044e774277a00ac67a765e658518f1afae9a5a9dceb0",
+          "body_hash": "7c29aaaec3a745a5fb507695bea4c1fa3f98301b5e8c4862392aff91d90b04c3"
+        },
+        "crates::marin-buffer::tests::ring::concurrent_readers_never_see_overwritten_bytes": {
+          "file": "crates/marin-buffer/tests/ring.rs",
+          "signature_hash": "c846c8d4ba9a27916e702a8ee954bdd1e16a7206dc79ed38c0ff42d433937841",
+          "body_hash": "f7e47cd6fcff48020d9410ad66048a87458974092bd496ea35022ea2a82aec8f"
+        },
+        "crates::marin-buffer::tests::ring::reading_overwritten_data_is_an_error": {
+          "file": "crates/marin-buffer/tests/ring.rs",
+          "signature_hash": "8be8a7c6e2bf3844d3202415bda6fcd2f0afd70b7bc2d46233d526b48f083bdc",
+          "body_hash": "09d8284b797ca72907b096bd4f75357b1d506bb545a04b1d2cc27e55b62cabe1"
+        }
+      }
+    },
+    "invariant.non_overlapping_sorted_programs": {
+      "verifier_symbols": {
+        "crates::marin-guide::src::tests::applying_events_twice_is_the_same_as_once": {
+          "file": "crates/marin-guide/src/tests.rs",
+          "signature_hash": "dac26348b7ceca65eb853296f9930bae72fd92b3b87e9217ecac4cb4ead598d2",
+          "body_hash": "d5a0118bb86c532cebd591c38db6422abbe9221777e365f41e13387618c0311d"
+        },
+        "crates::marin-guide::src::tests::created_programme_replaces_those_it_overlaps": {
+          "file": "crates/marin-guide/src/tests.rs",
+          "signature_hash": "bbd6fd36b87dbfdde942dfcb0066ebadbb9ae6ef1d990e6232dd1b2ff4ef5204",
+          "body_hash": "44413d0c210ea159254a6eed9ec0de01f4ced40fa2f1d9a84c13ccb9fef09994"
+        },
+        "crates::marin-guide::src::tests::window_over_a_large_generated_schedule_matches_a_linear_scan": {
+          "file": "crates/marin-guide/src/tests.rs",
+          "signature_hash": "bf8b825125fd5d20ccd0b6828d63213462b308df3eccbbe55a7c430dc82cc52c",
+          "body_hash": "5dc1152d098c5909da04cee59895ef61fcc77afa2568e08bf34eeac3287b6ed5"
+        }
+      }
+    },
+    "invariant.plugin_inbox_coalesce": {
+      "verifier_symbols": {
+        "crates::marin-plugins::tests::headless::a_runaway_plugin_never_stalls_the_caller": {
+          "file": "crates/marin-plugins/tests/headless.rs",
+          "signature_hash": "992ff5f41766acc3d31e58e5cffc6512d2ad07641e6ac2b2f9af2b3f7d2686fe",
+          "body_hash": "fe63cd696912b8d15ca4e8098a122fc9b3e7ea72518e8d8b15780a4e55192fc1"
+        },
+        "crates::marin-plugins::tests::headless::a_slow_listener_gets_the_newest_state_and_discrete_events_in_order_up_to_the_queue": {
+          "file": "crates/marin-plugins/tests/headless.rs",
+          "signature_hash": "9b12b4b33f17b5ac74f53ea27cfc6248083ebc3f2181cf19e322c6ce744c9486",
+          "body_hash": "b9acf2be9eb90176d6f8e436684c145d0168ea6d6d25c8e0563e03c2ea349342"
+        }
+      }
+    },
+    "invariant.plugin_ui_parity": {
+      "verifier_files": {
+        "crates/marin-plugins/tests/fixtures/control/main.ts": {
+          "content_hash": "e6cdedbf1da14994c42dd450ffcc1880001f5cfcecafcbec602269386d9329d4"
+        },
+        "plugins/type-checks.ts": {
+          "content_hash": "efb8591b12dca937c70c51db4863839e6376eba0d7c0c45a5b028ad6192b923a"
+        }
+      },
+      "verifier_symbols": {
+        "crates::marin-shell::src::plugins::control::tests::every_builtin_command_is_offered_to_plugins_by_its_keymap_id": {
+          "file": "crates/marin-shell/src/plugins/control.rs",
+          "signature_hash": "6f52ad12718cb6a587e191e25742d553fffbe47d77ae7bb4f531c551d3cd87eb",
+          "body_hash": "91f947d4a3cf17f1c9b9df5ebdb8b8c63f99dd78406744ebd313648075d989d2"
+        },
+        "crates::marin-shell::src::plugins::control::tests::every_message_a_window_sends_the_core_has_a_plugin_action_or_a_reason": {
+          "file": "crates/marin-shell/src/plugins/control.rs",
+          "signature_hash": "d90ffce6ae58095033a77473f9fc47267da7ab494c5dd10d46d00afb408ae6bb",
+          "body_hash": "8e0d7adadddb3160d0ce6f23d2415f41837502aa8d9694fbc88698d9efadbe55"
+        },
+        "crates::marin-shell::src::plugins::control::tests::every_settings_page_opens_from_plugins": {
+          "file": "crates/marin-shell/src/plugins/control.rs",
+          "signature_hash": "65331e3d528c1fe4f66aa21d9499b9a892f52344a9fe573941e19b6a755d58c5",
+          "body_hash": "04601262aa57e077c8d4b8e2ea12a60268620d604838ff489994bb5b2d748589"
+        }
+      }
+    },
+    "invariant.pts_33bit_wrap": {
+      "verifier_symbols": {
+        "crates::marin-core::src::lib::tests::isdb_hd_displays_at_1920": {
+          "file": "crates/marin-core/src/lib.rs",
+          "signature_hash": "0bdafb82f2446211f18ed92b6e12ce5381581088735bf5af3988e73d6768c97a",
+          "body_hash": "6ce6d6a0e3c0f20a8c60cc5c6cf55c5397bd3d70a2d9f0a838fae92124f5c2ab"
+        },
+        "crates::marin-core::src::lib::tests::since_crosses_the_33_bit_wrap": {
+          "file": "crates/marin-core/src/lib.rs",
+          "signature_hash": "c66e549be2c7c1acc9059fe00645da500192ce64f05a27dd2df439988394150d",
+          "body_hash": "a6d362374909be63d2ab2fe442e1a1bd50d25124e46fe997eecdcf9554af9b90"
+        }
+      }
+    },
+    "invariant.recording_shares_live_stream": {
+      "verifier_symbols": {
+        "crates::marin-player-core::src::record::tests::recording_from_a_keyframe_starts_with_the_pat_and_pmt_then_the_bytes_from_there": {
+          "file": "crates/marin-player-core/src/record.rs",
+          "signature_hash": "ee3cdb56f5cf034982767a55671733b62b99b14d773b106d4fd8e376f434b235",
+          "body_hash": "bccc02924a8d6c0b089c7feb603c3b7da5f77f9f5fc63918de1a721e342eab84"
+        },
+        "crates::marin-player-core::src::record::tests::recording_from_the_start_while_live_holds_exactly_the_appended_bytes_and_stops": {
+          "file": "crates/marin-player-core/src/record.rs",
+          "signature_hash": "d55c15d89f5cc41172e229e7a2d5140bfce457f600962d422aee36e4c3bd3d3b",
+          "body_hash": "d34d74cb2073be33aab34f3279e2bba4529ca74f0506136389425f80f6c8a485"
+        },
+        "crates::marin-player-core::src::record::tests::starts_at_the_keyframe_of_the_frame_on_screen": {
+          "file": "crates/marin-player-core/src/record.rs",
+          "signature_hash": "e52dfb8169cb267879e81918fe2529efa98bc738be8c9a49b438f24e2f399c1c",
+          "body_hash": "0f8b44edf4fe574b97738a59340fa9176e2539f81518ce05d3a94354c4923a81"
+        }
+      }
+    },
+    "invariant.scratch_auto_cleanup": {
+      "verifier_symbols": {
+        "crates::marin-buffer::tests::ring::wraps_and_keeps_the_last_capacity_bytes": {
+          "file": "crates/marin-buffer/tests/ring.rs",
+          "signature_hash": "65266fee1db2e84ac97f524497124c1ed62418482bad961a7fcad04870813363",
+          "body_hash": "58045dbfb4e1132c222b7807860bf469d40b860cd2c2f621fa9716db5be43a87"
+        }
+      }
+    },
+    "invariant.settings_clamping_and_defaults": {
+      "verifier_symbols": {
+        "crates::marin-player-core::src::state::tests::dual_recorder_urls_fall_back_to_legacy_single_recorder": {
+          "file": "crates/marin-player-core/src/state.rs",
+          "signature_hash": "47d709a04ad5960380afb5d80360a7963ccaa44e5e4cb0d949161e4be621bb94",
+          "body_hash": "9682a786efda7a1fbc630448ce7f0207a5881cbda4f5002d9672429b5d147d81"
+        },
+        "crates::marin-player-core::src::state::tests::settings_defaults_and_clamping": {
+          "file": "crates/marin-player-core/src/state.rs",
+          "signature_hash": "450bf36386c32cf6074f2a7b80c01a8423052bcfb1d317fa9050b23b5bf1aebc",
+          "body_hash": "52c5608da9cc7d222554a8a2e938d7aec63f96cda6c6ca7afecb5b6a0ac2554c"
+        },
+        "crates::marin-player-core::src::state::tests::settings_round_trip_and_missing_fields_take_defaults": {
+          "file": "crates/marin-player-core/src/state.rs",
+          "signature_hash": "cf30c4c80e684f784116bbb30721a2f85974d5d30e23e2ef535be69c9056e448",
+          "body_hash": "6ba6b1a5dc77e0e63dbd87c71970063dcd9acb2fbd668418fb1288bd56811157"
+        }
+      }
+    },
+    "invariant.single_tokio_runtime": {
+      "verifier_files": {
+        "crates/marin-source/tests/against_fake.rs": {
+          "content_hash": "b145ba571ff0b5437a48b7e88f5bdcd9a420c03cb6d4887756eac276d5f22e3d"
+        }
+      }
+    },
+    "invariant.timeshift_keyframe_seek": {
+      "verifier_symbols": {
+        "crates::marin-player-core::src::player::tests::a_seek_holds_its_target_until_the_new_player_shows_a_frame": {
+          "file": "crates/marin-player-core/src/player.rs",
+          "signature_hash": "472ef2ecb42288a6719eb1708027bf5887972f56914b4fa1d9e298c6e930b7a1",
+          "body_hash": "dd24669976a8e9b54165ca38e906f0b6c4ce9a77031cc942cb89f6a76876a7ec"
+        },
+        "crates::marin-player-core::src::timeshift::tests::fractions_map_the_window_onto_the_bar_and_stay_in_the_buffer": {
+          "file": "crates/marin-player-core/src/timeshift.rs",
+          "signature_hash": "1e80610246f1081803f95150e4e9271c2ac8438a3c3593420f0ef1a8d7e8ff2f",
+          "body_hash": "9dd60b5db16f4e9c49a31b5d7dd3213a2b14983fdcf13e79804fbac78ac22211"
+        }
+      }
+    },
+    "measure.media_packet_backlog_bytes": {
+      "verifier_symbols": {
+        "crates::marin-media::tests::tracks::resuming_display_after_hidden_window_skips_stale_backlog_without_fast_forward": {
+          "file": "crates/marin-media/tests/tracks.rs",
+          "signature_hash": "83e6dde8df22a7e0939d62e0a1d2a8d6cf98f8430e65742a2453a8bbd527afbb",
+          "body_hash": "e5a177524df54371e8c6a902796d7a0b75201a9c8177fec9691a70958100a5c0"
+        }
+      }
+    },
+    "measure.plugin_call_cpu_budget": {
+      "verifier_symbols": {
+        "crates::marin-plugins::tests::headless::a_call_past_its_budget_is_cut_off_and_the_plugin_goes_on": {
+          "file": "crates/marin-plugins/tests/headless.rs",
+          "signature_hash": "57125125592bf74d3641971fd1e71562f80bda3c4916a200b3995ad16037c9e7",
+          "body_hash": "8d9b5a2d5b4922bd1f2666539aa3b8ba712b6024ecd5e8e5e0306c0fdcdcb025"
+        }
+      }
+    },
+    "component.buffer": {
+      "signatures": {
+        "crates::marin-buffer::src::lib::RingBuffer": {
+          "file": "crates/marin-buffer/src/lib.rs",
+          "signature_hash": "f517363fd06638538c3d56160a0bac4963bc12d25c6f8964172e1e465fd06681"
+        },
+        "crates::marin-buffer::src::lib::Writer": {
+          "file": "crates/marin-buffer/src/lib.rs",
+          "signature_hash": "f7317beb5f1b11a1e053047e6ba00c790ea21c87bedde899bf6d9bde272f7894"
+        }
+      }
+    },
+    "component.caption": {
+      "signatures": {
+        "crates::marin-caption::src::lib::Decoder": {
+          "file": "crates/marin-caption/src/lib.rs",
+          "signature_hash": "3e919c771659b35f825ff0b3b12070fc2b99bd0ef5b6700c2996ff9f686f24ac"
+        },
+        "crates::marin-caption::src::lib::Screen": {
+          "file": "crates/marin-caption/src/lib.rs",
+          "signature_hash": "5dfdc855d4f9bc2c7b82c70ff9d314a7b36bbfbde0671c9958f5a6d08ade3804"
+        }
+      }
+    },
+    "component.capture": {
+      "signatures": {
+        "crates::marin-capture::src::lib::Session": {
+          "file": "crates/marin-capture/src/lib.rs",
+          "signature_hash": "1e338c0e1470697475bf04855e7781931bfaa9bceda7b9b645c6c357c796daa6"
+        },
+        "crates::marin-capture::src::lib::open_session": {
+          "file": "crates/marin-capture/src/lib.rs",
+          "signature_hash": "7718b7f66772c8daaf070920805184f387f02eae1ca87131346159e0b8e04ad1"
+        },
+        "crates::marin-capture::src::save::save_with_caption": {
+          "file": "crates/marin-capture/src/save.rs",
+          "signature_hash": "1b839257f30c352b4a84082e84f1878afe3923406032bffb4e6c6cbbc1a7ef84"
+        }
+      }
+    },
+    "component.core": {
+      "signatures": {
+        "crates::marin-core::src::lib::Pts90k": {
+          "file": "crates/marin-core/src/lib.rs",
+          "signature_hash": "498a1c34ece6ba1931d6c29a3970708ee816e695ac25eb0a36f9a89db10692e6"
+        },
+        "crates::marin-core::src::lib::VideoFrame": {
+          "file": "crates/marin-core/src/lib.rs",
+          "signature_hash": "5d55c6a17bccdf4495cc732e0a995a0b4287f1c6f8f9e9dd180e6bc51a63a8a6"
+        }
+      }
+    },
+    "component.fake_mirakurun": {
+      "signatures": {
+        "crates::fake-mirakurun::src::main::main": {
+          "file": "crates/fake-mirakurun/src/main.rs",
+          "signature_hash": "36ebbc0c43d09d6959f1a5aaf3f0850ee45fad67be17b25d4880686e26e068e1"
+        }
+      }
+    },
+    "component.guide": {
+      "signatures": {
+        "crates::marin-guide::src::lib::Guide": {
+          "file": "crates/marin-guide/src/lib.rs",
+          "signature_hash": "fe43c5171c5ec0b77f64896dae6649ec1a55878bf6d6ec0a801bb384c43a2627"
+        }
+      }
+    },
+    "component.image": {
+      "signatures": {
+        "crates::marin-image::src::lib::RgbImage": {
+          "file": "crates/marin-image/src/lib.rs",
+          "signature_hash": "c0266710163b304ce3739b1abf459a23e999563fa7b96296afc6a2bee90814a0"
+        },
+        "crates::marin-image::src::lib::render": {
+          "file": "crates/marin-image/src/lib.rs",
+          "signature_hash": "b694b8db03c01fedb630a028707e37c5e50b0738ad21896c26545d32ca6a6585"
+        }
+      }
+    },
+    "component.media": {
+      "signatures": {
+        "crates::marin-media::src::lib::Player": {
+          "file": "crates/marin-media/src/lib.rs",
+          "signature_hash": "be26aa24dac13138dbf09d9ec7fc8ecb5e44bced843d6f907f8f8f7c882fc6b6"
+        },
+        "crates::marin-media::src::lib::decode_video": {
+          "file": "crates/marin-media/src/lib.rs",
+          "signature_hash": "e067ddc7f28cfaee50da150e807fd50a8f7c230b0db49333c18e6525227b6706"
+        }
+      }
+    },
+    "component.player_core": {
+      "signatures": {
+        "crates::marin-player-core::src::lib::tokio_runtime": {
+          "file": "crates/marin-player-core/src/lib.rs",
+          "signature_hash": "4a2205842a02ef770ef3d754b803097cbe796976468551bb3373f0de230aaed2"
+        },
+        "crates::marin-player-core::src::player::PlayerCore": {
+          "file": "crates/marin-player-core/src/player.rs",
+          "signature_hash": "e73249b2504902aa0255246e33fc7911f871e054edc5da333cacd945fd15a396"
+        },
+        "crates::marin-player-core::src::state::Settings": {
+          "file": "crates/marin-player-core/src/state.rs",
+          "signature_hash": "23d0aae3560970e67dac299857972d0d4fd7e93061b2eede504063be518808df"
+        }
+      }
+    },
+    "component.plugin_host": {
+      "signatures": {
+        "crates::marin-plugins::src::host_module::Marin": {
+          "file": "crates/marin-plugins/src/host_module.rs",
+          "signature_hash": "3812020b0b649fcc981252bb9565a8e34653c2b91408c36966fbad86b9ad77e7"
+        },
+        "crates::marin-plugins::src::manifest::Manifest": {
+          "file": "crates/marin-plugins/src/manifest.rs",
+          "signature_hash": "eace1df8946fa014e32c02c5f6b876d30aed7f674d8810ba2ce7d536b76a7b2f"
+        },
+        "crates::marin-plugins::src::runtime::Plugin": {
+          "file": "crates/marin-plugins/src/runtime.rs",
+          "signature_hash": "4ae9c375cde4e093cc30fa3c20a7c775576f5d1dea1ff9ee3dec0b9bd4e7340c"
+        }
+      }
+    },
+    "component.plugin_sdk": {
+      "signatures": {
+        "sdk::bin::resolve-binary::resolveBinary": {
+          "file": "sdk/bin/resolve-binary.mjs",
+          "signature_hash": "6253aec67244db94a2c039a635bcfaec0a7075797b103b81bd23678890ea6055"
+        },
+        "sdk::scripts::stage-cli::checkMetadata": {
+          "file": "sdk/scripts/stage-cli.mjs",
+          "signature_hash": "acafdcdec788167819d974e516965fbef48c5dc8941e284679f3147d2690ff19"
+        }
+      }
+    },
+    "component.shell": {
+      "signatures": {
+        "crates::marin-shell::src::core::CoreHandle": {
+          "file": "crates/marin-shell/src/core.rs",
+          "signature_hash": "97d2f926ac7233f29c05d732e07f2871fb53d30c143c1ca261939ddf571a4302"
+        },
+        "crates::marin-shell::src::core::spawn": {
+          "file": "crates/marin-shell/src/core.rs",
+          "signature_hash": "d9818a5bf201b2a881e6bf75f2b742d6bc465800b3ff05b1d01d2f4527880ad9"
+        }
+      }
+    },
+    "component.source": {
+      "signatures": {
+        "crates::marin-source::src::lib::Client": {
+          "file": "crates/marin-source/src/lib.rs",
+          "signature_hash": "0a8b831d9c9cf148abf3db1c8f47356e9f9dc5f313dbf48563866a2ac7d6f7d8"
+        },
+        "crates::marin-source::src::range_stream::HttpRangeReader": {
+          "file": "crates/marin-source/src/range_stream.rs",
+          "signature_hash": "7d5c78f4294db5e7969e6e0ce79227968133a432b2fe4a056f84e9f605fe6dae"
+        },
+        "crates::marin-source::src::recorder::RecorderClient": {
+          "file": "crates/marin-source/src/recorder.rs",
+          "signature_hash": "1d4709f17acc9d34fbd1caafd5c4364004fd9971ba873994adbb4a3f7a7f8659"
+        }
+      }
+    },
+    "component.ts": {
+      "signatures": {
+        "crates::marin-ts::src::index::StreamIndex": {
+          "file": "crates/marin-ts/src/index.rs",
+          "signature_hash": "f4d5fa68751c6ff912214f9dd8aeca6942b709167a8d29b32c81983f52081dbd"
+        },
+        "crates::marin-ts::src::parser::TsParser": {
+          "file": "crates/marin-ts/src/parser.rs",
+          "signature_hash": "dcade6291866a0a1186a7dba3c38f9373ba99c6e7065c7aa70664d664c74903d"
+        }
+      }
+    },
+    "state.buffer::ring_file": {
+      "signatures": {
+        "crates::marin-buffer::src::lib::RingBuffer": {
+          "file": "crates/marin-buffer/src/lib.rs",
+          "signature_hash": "f517363fd06638538c3d56160a0bac4963bc12d25c6f8964172e1e465fd06681"
+        },
+        "crates::marin-buffer::src::lib::Shared": {
+          "file": "crates/marin-buffer/src/lib.rs",
+          "signature_hash": "94f2d6a1662e5bb3ea4ada3ff35367218835360d963890f4f69ce5a85cb76c7d"
+        }
+      }
+    },
+    "state.capture::capture_session": {
+      "signatures": {
+        "crates::marin-capture::src::lib::Session": {
+          "file": "crates/marin-capture/src/lib.rs",
+          "signature_hash": "1e338c0e1470697475bf04855e7781931bfaa9bceda7b9b645c6c357c796daa6"
+        }
+      }
+    },
+    "state.guide::guide_store": {
+      "signatures": {
+        "crates::marin-guide::src::lib::Guide": {
+          "file": "crates/marin-guide/src/lib.rs",
+          "signature_hash": "fe43c5171c5ec0b77f64896dae6649ec1a55878bf6d6ec0a801bb384c43a2627"
+        }
+      }
+    },
+    "state.media::playback_queues": {
+      "signatures": {
+        "crates::marin-media::src::lib::Player": {
+          "file": "crates/marin-media/src/lib.rs",
+          "signature_hash": "be26aa24dac13138dbf09d9ec7fc8ecb5e44bced843d6f907f8f8f7c882fc6b6"
+        },
+        "crates::marin-media::src::sync::Frames": {
+          "file": "crates/marin-media/src/sync.rs",
+          "signature_hash": "d089afe35716a6e3065acbac5fb67b5854d1cd5e50af661710c87f17c4ed9a8f"
+        }
+      }
+    },
+    "state.player_core::app_settings": {
+      "signatures": {
+        "crates::marin-player-core::src::state::Settings": {
+          "file": "crates/marin-player-core/src/state.rs",
+          "signature_hash": "23d0aae3560970e67dac299857972d0d4fd7e93061b2eede504063be518808df"
+        },
+        "crates::marin-player-core::src::state::load_settings": {
+          "file": "crates/marin-player-core/src/state.rs",
+          "signature_hash": "780ceb27f4b8a089099125aa5435fdc6744ae339b1a85055d982ef1df6e95375"
+        },
+        "crates::marin-player-core::src::state::save_settings": {
+          "file": "crates/marin-player-core/src/state.rs",
+          "signature_hash": "fdfbe3669ed780d433c7b7c52c66ec7f3aac0b4af88d20f790486f1ea3c88534"
+        }
+      }
+    },
+    "state.player_core::player_state": {
+      "signatures": {
+        "crates::marin-player-core::src::player::Live": {
+          "file": "crates/marin-player-core/src/player.rs",
+          "signature_hash": "81d45bdc5aa23c33f47e4d268d05e4a762402911dc5a0d1172cf57d3902047a1"
+        },
+        "crates::marin-player-core::src::player::PlayerCore": {
+          "file": "crates/marin-player-core/src/player.rs",
+          "signature_hash": "e73249b2504902aa0255246e33fc7911f871e054edc5da333cacd945fd15a396"
+        }
+      }
+    },
+    "state.plugin_host::engine_state": {
+      "signatures": {
+        "crates::marin-plugins::src::host_module::Local": {
+          "file": "crates/marin-plugins/src/host_module.rs",
+          "signature_hash": "e8f7a659fcd96beedde8fb8757a258b10beae7f927ae0320acd84839a54b5485"
+        },
+        "crates::marin-plugins::src::runtime::Registration": {
+          "file": "crates/marin-plugins/src/runtime.rs",
+          "signature_hash": "6b951d10a4b06b22e4a91e15c3d74f755840bf9f2f36af85c9d58b0b11c375c3"
+        }
+      }
+    },
+    "state.plugin_host::filter_chain": {
+      "signatures": {
+        "crates::marin-plugins::src::filter::FilterChain": {
+          "file": "crates/marin-plugins/src/filter/mod.rs",
+          "signature_hash": "c8a250b0d0e5f7496a54e348e617c557af9fa1de18a360c35f7ce8dd115eda70"
+        }
+      }
+    },
+    "state.plugin_host::inbox": {
+      "signatures": {
+        "crates::marin-plugins::src::bridge::Bridge": {
+          "file": "crates/marin-plugins/src/bridge.rs",
+          "signature_hash": "430d025559ea86a3640b2d893f79e755d1caf388c3ea2699e62cee0d58bcda9f"
+        },
+        "crates::marin-plugins::src::runtime::DEFAULT_QUEUE": {
+          "file": "crates/marin-plugins/src/runtime.rs",
+          "signature_hash": "c35ef90539f3becdd52f8caf99a4eaee9cc8aa6e83913805e0d2c4a012c7f49a"
+        }
+      }
+    },
+    "state.shell::core_feed": {
+      "signatures": {
+        "crates::marin-shell::src::core::CoreHandle": {
+          "file": "crates/marin-shell/src/core.rs",
+          "signature_hash": "97d2f926ac7233f29c05d732e07f2871fb53d30c143c1ca261939ddf571a4302"
+        },
+        "crates::marin-shell::src::core::Feed": {
+          "file": "crates/marin-shell/src/core.rs",
+          "signature_hash": "ad95cf3da3f6646c14c2cf2a651d16cdaecb37d826a09f846924d049b9090016"
+        }
+      }
+    },
+    "state.shell::plugin_host_state": {
+      "signatures": {
+        "crates::marin-shell::src::plugins::Host": {
+          "file": "crates/marin-shell/src/plugins/mod.rs",
+          "signature_hash": "9175a70e8ed301b59b1904912c30da7306c0d12393495f73ed39f9f448505133"
+        },
+        "crates::marin-shell::src::plugins::Listing": {
+          "file": "crates/marin-shell/src/plugins/mod.rs",
+          "signature_hash": "ac632d5c804e70b320283e333162288b405da9286fe2bbeba6ebe4e073723dd7"
+        }
+      }
+    },
+    "state.source::range_chunk_cache": {
+      "signatures": {
+        "crates::marin-source::src::range_stream::ChunkCache": {
+          "file": "crates/marin-source/src/range_stream.rs",
+          "signature_hash": "eb1653eca44d0916bb7d3210b2a2b413d7d759ed01e66e9f40681f11684a3585"
+        },
+        "crates::marin-source::src::range_stream::HttpRangeReader": {
+          "file": "crates/marin-source/src/range_stream.rs",
+          "signature_hash": "7d5c78f4294db5e7969e6e0ce79227968133a432b2fe4a056f84e9f605fe6dae"
+        }
+      }
+    },
+    "state.ts::stream_index": {
+      "signatures": {
+        "crates::marin-ts::src::index::StreamIndex": {
+          "file": "crates/marin-ts/src/index.rs",
+          "signature_hash": "f4d5fa68751c6ff912214f9dd8aeca6942b709167a8d29b32c81983f52081dbd"
+        },
+        "crates::marin-ts::src::parser::TsParser": {
+          "file": "crates/marin-ts/src/parser.rs",
+          "signature_hash": "dcade6291866a0a1186a7dba3c38f9373ba99c6e7065c7aa70664d664c74903d"
+        }
+      }
+    },
+    "operation.buffer::append_bytes": {
+      "signatures": {
+        "crates::marin-buffer::src::lib::Writer::append": {
+          "file": "crates/marin-buffer/src/lib.rs",
+          "signature_hash": "3ce1cbe1de046c482ea0d2ce1f1f68051fcfcb61384a4248b3c1cf649899b0d4"
+        }
+      },
+      "verifier_symbols": {
+        "crates::marin-buffer::tests::ring::a_chunk_larger_than_the_buffer_keeps_its_tail": {
+          "file": "crates/marin-buffer/tests/ring.rs",
+          "signature_hash": "ebb859da2d6c20fa9377aee24a4f0087f44011a61289cf93e17a4efcda2f5233",
+          "body_hash": "6029dc1f5edfed58246a6edd7ee8bcf194d83fce59706ad593924ae957935819"
+        },
+        "crates::marin-buffer::tests::ring::index_follows_the_buffer_and_a_keyframe_can_be_replayed": {
+          "file": "crates/marin-buffer/tests/ring.rs",
+          "signature_hash": "e0acf46cf067037825dcdc3e785d68e4878798558eb52500805a8517c5a63ddb",
+          "body_hash": "88d9a1eba743641dbc4856691de094831f56f7beeb1b44745f1f1eb179fbd23e"
+        }
+      }
+    },
+    "operation.buffer::create_buffer": {
+      "signatures": {
+        "crates::marin-buffer::src::lib::create": {
+          "file": "crates/marin-buffer/src/lib.rs",
+          "signature_hash": "e6006067adc63fffb8949fb6ca35df3c4e246edaa9df8affea1ef37ad06ac821"
+        },
+        "crates::marin-buffer::src::lib::create_with_psi": {
+          "file": "crates/marin-buffer/src/lib.rs",
+          "signature_hash": "45dbab646abf797d260042ac8d530b0328658a1bc21ff4ce6f64801776f02427"
+        }
+      }
+    },
+    "operation.buffer::read_slice": {
+      "signatures": {
+        "crates::marin-buffer::src::lib::Reader::read": {
+          "file": "crates/marin-buffer/src/lib.rs",
+          "signature_hash": "94dcb109f4d67b160659cad9291087db3d226a93d676e37aea060bef65b53899"
+        },
+        "crates::marin-buffer::src::lib::TsStream::read": {
+          "file": "crates/marin-buffer/src/lib.rs",
+          "signature_hash": "f0dca8eb39b7e779401e4e7dd52d91f39e3b04cc232cd3399b505ef4045f777a"
+        }
+      },
+      "verifier_symbols": {
+        "crates::marin-buffer::tests::ring::a_following_stream_waits_for_the_writer_and_ends_when_it_drops": {
+          "file": "crates/marin-buffer/tests/ring.rs",
+          "signature_hash": "d52356c4f682f1e784df370cb59c7d00887aac849c7a471b741852b2eb1487cf",
+          "body_hash": "62b521fa10b7dfa82b82f0a4864e02f96cc743a468513a57b93e37c4a8582ab6"
+        },
+        "crates::marin-buffer::tests::ring::a_stream_opened_mid_stream_starts_with_the_latest_pat_and_pmt": {
+          "file": "crates/marin-buffer/tests/ring.rs",
+          "signature_hash": "59816512446bfd9a3ed5e3526f2cd02318b88fe21a8dafd51e801ea4f22e6e9b",
+          "body_hash": "7cfa73ce3021f21ca9ef7bd1736544c32198ab76104a06b97eb22f4a04b8b57d"
+        }
+      }
+    },
+    "operation.caption::decode_pes": {
+      "signatures": {
+        "crates::marin-caption::src::lib::Decoder::decode": {
+          "file": "crates/marin-caption/src/lib.rs",
+          "signature_hash": "b79c94c85640b197d98977487ebbdf4a1d662e768b482f85a152a69f78332413"
+        }
+      },
+      "verifier_symbols": {
+        "crates::marin-caption::tests::decode::drcs_patterns_decode_to_alpha_and_show_as_bitmaps": {
+          "file": "crates/marin-caption/tests/decode.rs",
+          "signature_hash": "100d1dd08bbea815f106ddaf6f174866dc929778850f878b8930dec15b828d23",
+          "body_hash": "8dce0297b15c2ffa39d812e8e5e0769db6344dad65278249c1ca111056d7dd6d"
+        }
+      }
+    },
+    "operation.capture::open_session": {
+      "signatures": {
+        "crates::marin-capture::src::lib::open_preview_session": {
+          "file": "crates/marin-capture/src/lib.rs",
+          "signature_hash": "a6adec04e822e1861d3ea9459da41619af60f60f77777688b533f242fc003c0b"
+        },
+        "crates::marin-capture::src::lib::open_session": {
+          "file": "crates/marin-capture/src/lib.rs",
+          "signature_hash": "7718b7f66772c8daaf070920805184f387f02eae1ca87131346159e0b8e04ad1"
+        },
+        "crates::marin-capture::src::lib::open_session_with": {
+          "file": "crates/marin-capture/src/lib.rs",
+          "signature_hash": "0c46b7345fe43b72d16547184fd96aefdf8de4bddb2d15dca3e93aecd0be23aa"
+        }
+      },
+      "verifier_symbols": {
+        "crates::marin-capture::tests::fixture::a_session_holds_the_target_field_and_a_window_either_side": {
+          "file": "crates/marin-capture/tests/fixture.rs",
+          "signature_hash": "9b2c3824ad7fa7043788337e4e84e1db816927eefa8778556c3c4cb36397bd9e",
+          "body_hash": "b1c02d348d9f57369edb3581fb0794190fd0c4345350d914113571222d013deb"
+        },
+        "crates::marin-capture::tests::fixture::open_preview_session_immediate_does_not_sleep_at_live_edge_and_supports_cancel": {
+          "file": "crates/marin-capture/tests/fixture.rs",
+          "signature_hash": "7160a0898d5713b9977e105d38cb1ef7128f17bc008ae3333edf06f09daf2711",
+          "body_hash": "e5e7b6d907ca5387ab891f9d8e7a2a9f70cc902713aea5cd497abbd9e109be42"
+        }
+      }
+    },
+    "operation.capture::save_capture": {
+      "signatures": {
+        "crates::marin-capture::src::caption::burn_caption": {
+          "file": "crates/marin-capture/src/caption.rs",
+          "signature_hash": "cf8bae5623ef15636cb770f55211cd755133f84d146848c2522bea935b4fb998"
+        },
+        "crates::marin-capture::src::save::copy_to_clipboard": {
+          "file": "crates/marin-capture/src/save.rs",
+          "signature_hash": "e86f8201f0adb631a5c98996d67d523088c7279883ee0df42127d83818cb9b70"
+        },
+        "crates::marin-capture::src::save::encode_all_with_caption": {
+          "file": "crates/marin-capture/src/save.rs",
+          "signature_hash": "46062fc64751975726d699302bb6d96ec119de9d6ca59d64b9b1a6f87bf5281b"
+        },
+        "crates::marin-capture::src::save::save_with_caption": {
+          "file": "crates/marin-capture/src/save.rs",
+          "signature_hash": "1b839257f30c352b4a84082e84f1878afe3923406032bffb4e6c6cbbc1a7ef84"
+        }
+      },
+      "verifier_symbols": {
+        "crates::marin-capture::tests::captions::burning_draws_text_drcs_and_boxes_and_an_empty_screen_draws_nothing": {
+          "file": "crates/marin-capture/tests/captions.rs",
+          "signature_hash": "b58eae0755ed5c5b2e4c3d995e2ed92c1e94a7a3ce005a964fdeb29dfb42f41d",
+          "body_hash": "bea09c52231931e1cd78a184bd6699be9c4635f9febe234c1557ed72456502d7"
+        },
+        "crates::marin-capture::tests::captions::encode_all_with_caption_produces_variants_in_memory": {
+          "file": "crates/marin-capture/tests/captions.rs",
+          "signature_hash": "7f4a72d3555df4a4b0c2e1cf011c13c475ab2bb15b7f6c231cbe570b52caefbf",
+          "body_hash": "14fa6f3418080b7418b2871851c1f1f3c12ad8487f3f5c676541d8d941f451ba"
+        }
+      }
+    },
+    "operation.core::pts_delta": {
+      "signatures": {
+        "crates::marin-core::src::lib::Pts90k::since": {
+          "file": "crates/marin-core/src/lib.rs",
+          "signature_hash": "69a946bae3e4011f15b6ec67f5df43fdd71f678488d6e27b73051320100df2a1"
+        },
+        "crates::marin-core::src::lib::VideoFrame::display_width": {
+          "file": "crates/marin-core/src/lib.rs",
+          "signature_hash": "84102f510925c5d9d8949204cf753931845bb9b27eda6b3047520c863bdc7089"
+        }
+      }
+    },
+    "operation.guide::apply_events": {
+      "signatures": {
+        "crates::marin-guide::src::lib::Guide::apply": {
+          "file": "crates/marin-guide/src/lib.rs",
+          "signature_hash": "692de06fa97d7262dc3c02a55e30f163e1be65cd8c7d55ff70195fa8e3941eb3"
+        },
+        "crates::marin-guide::src::lib::Guide::new": {
+          "file": "crates/marin-guide/src/lib.rs",
+          "signature_hash": "676fa6229d0425b94ec6cc31ad8404feaa074197d523a2fd64b5a69a69f01ec9"
+        }
+      },
+      "verifier_symbols": {
+        "crates::marin-guide::src::tests::renamed_main_programme_reaches_its_shared_copy": {
+          "file": "crates/marin-guide/src/tests.rs",
+          "signature_hash": "80411aa15eb1012bd8c8f30f414e8a9fa5e7cd135dfe2ed48fdc6ed6700deebd",
+          "body_hash": "a9c4e2abbd7ec682a994339e32a0986f17ed8b1b5393526b7e148272e151b088"
+        }
+      }
+    },
+    "operation.guide::query_schedule": {
+      "signatures": {
+        "crates::marin-guide::src::lib::Guide::now_next": {
+          "file": "crates/marin-guide/src/lib.rs",
+          "signature_hash": "fd946b4a07b46901ab5e5dae3ba84870c78a78eeae9d748f95e550b1552399ba"
+        },
+        "crates::marin-guide::src::lib::Guide::search": {
+          "file": "crates/marin-guide/src/lib.rs",
+          "signature_hash": "e10534a8cb9dd9087cdf8248662af35154a24b172b974c1a45e47cabf9eef388"
+        },
+        "crates::marin-guide::src::lib::Guide::window": {
+          "file": "crates/marin-guide/src/lib.rs",
+          "signature_hash": "d5bac4a31794d826927822e88d0a7da8e3498ce34cbc9904b407919d6c5556f1"
+        }
+      },
+      "verifier_symbols": {
+        "crates::marin-guide::src::tests::now_next_across_a_programme_boundary": {
+          "file": "crates/marin-guide/src/tests.rs",
+          "signature_hash": "e9717d7561267f3187408e6aa934bdc42f9e07446545a57aaae3dfe1b2bd7c1f",
+          "body_hash": "95de7326eeefb829e83c53837da37a56970a33660bfaa9445ce4609d00525ea5"
+        },
+        "crates::marin-guide::src::tests::search_steps_through_matches_by_start_then_service_and_wraps": {
+          "file": "crates/marin-guide/src/tests.rs",
+          "signature_hash": "4aec219fb8bc393394c8399a134be8bd2875855bee858dd3f749b6d3917f1922",
+          "body_hash": "29d2e54a576677a1582e3a5b5a1e6c29568f36c803486f130c8103432ec38682"
+        }
+      }
+    },
+    "operation.image::render_and_encode": {
+      "signatures": {
+        "crates::marin-image::src::encode::encode_jpeg": {
+          "file": "crates/marin-image/src/encode.rs",
+          "signature_hash": "ed057042950086ec3c081011cef82caf19b036abbcfa90fed0eef19648f1269c"
+        },
+        "crates::marin-image::src::encode::encode_png": {
+          "file": "crates/marin-image/src/encode.rs",
+          "signature_hash": "d4ba1cbc9f3dbc2b3fa70db5f1a52d95848157b8edefe806385a761206f66500"
+        },
+        "crates::marin-image::src::lib::render": {
+          "file": "crates/marin-image/src/lib.rs",
+          "signature_hash": "b694b8db03c01fedb630a028707e37c5e50b0738ad21896c26545d32ca6a6585"
+        }
+      },
+      "verifier_symbols": {
+        "crates::marin-image::tests::pipeline::short_planes_are_rejected": {
+          "file": "crates/marin-image/tests/pipeline.rs",
+          "signature_hash": "f8049c8c38028c9a10b4d23cb640cbe5a49be3cc3b09cbe945bc33954c58d5e3",
+          "body_hash": "7bd3b113ae33345dca3e4e4dc44a68ce3f994e46a88435a8d5690d38674f8028"
+        }
+      }
+    },
+    "operation.media::decode_video": {
+      "signatures": {
+        "crates::marin-media::src::lib::decode_video": {
+          "file": "crates/marin-media/src/lib.rs",
+          "signature_hash": "e067ddc7f28cfaee50da150e807fd50a8f7c230b0db49333c18e6525227b6706"
+        },
+        "crates::marin-media::src::lib::decode_video_cancelable": {
+          "file": "crates/marin-media/src/lib.rs",
+          "signature_hash": "ec204e3f2efec4eb6fd2ae0308e43bea583d31ce821381ee2cab241eff2c7d1f"
+        }
+      }
+    },
+    "operation.media::open_player": {
+      "signatures": {
+        "crates::marin-media::src::lib::Player::open": {
+          "file": "crates/marin-media/src/lib.rs",
+          "signature_hash": "f0179f5c0c0e6328170da3a051a3a78711b8529df16a1ead5ac6eecda20734f2"
+        },
+        "crates::marin-media::src::lib::discover_initial_tracks": {
+          "file": "crates/marin-media/src/lib.rs",
+          "signature_hash": "cd486c5ec6c7cf5097432482023cde617bb20ccfaef7976b6543a2ab724897c0"
+        }
+      },
+      "verifier_symbols": {
+        "crates::marin-media::tests::tracks::discovers_tracks_switches_video_and_decodes_bilingual_captions": {
+          "file": "crates/marin-media/tests/tracks.rs",
+          "signature_hash": "79ac35386b68c865fd564e650af227436dfcf8ce97db5c3c7f6ccbadaf59ec7a",
+          "body_hash": "ea7153b6aa474224f91dba62d95353bc1bc990bbed8b410687edcf3221eb8146"
+        },
+        "crates::marin-media::tests::tracks::opens_stream_when_pat_and_pmt_arrive_after_leading_padding": {
+          "file": "crates/marin-media/tests/tracks.rs",
+          "signature_hash": "ee89530bde12a93a67feaccd1c09b689d5e43c121456042421494b901a1fdc9b",
+          "body_hash": "ec8619a6cad6bd992d312f612446878b8e361f153564f997767c288246a5ae22"
+        }
+      }
+    },
+    "operation.media::pull_due_frame": {
+      "signatures": {
+        "crates::marin-media::src::lib::FrameTap::frame_for_display": {
+          "file": "crates/marin-media/src/lib.rs",
+          "signature_hash": "abe850aca6256e3f77481f08cc9bae0036c4e7f125b0b274c94bd758072755b0"
+        },
+        "crates::marin-media::src::sync::FrameQueue::take_due": {
+          "file": "crates/marin-media/src/sync.rs",
+          "signature_hash": "9e7edfc8e273d1fe714320cf15baf911815b40595134cddfaf21d04a7521ed7e"
+        }
+      },
+      "verifier_files": {
+        "crates/marin-media/tests/frame_tap.rs": {
+          "content_hash": "afdd73870cdbed396fc0d6e26acfae1f78a0aef0e6b3d148865db66dee41041a"
+        }
+      }
+    },
+    "operation.media::set_paused": {
+      "signatures": {
+        "crates::marin-media::src::lib::Player::set_paused": {
+          "file": "crates/marin-media/src/lib.rs",
+          "signature_hash": "587f0f62a10df8e1505b86f83446d37ffa09d83ef3f58e5707711da5ab818278"
+        }
+      }
+    },
+    "operation.player_core::send_command": {
+      "signatures": {
+        "crates::marin-player-core::src::player::PlayerCore::command": {
+          "file": "crates/marin-player-core/src/player.rs",
+          "signature_hash": "06cf5184f776a0d338f20a7108ab2f746ade25003ebef03713fd7634967f2ec6"
+        }
+      },
+      "verifier_symbols": {
+        "crates::marin-player-core::src::player::tests::a_failed_open_reports_the_error_and_retry_opens_it_again": {
+          "file": "crates/marin-player-core/src/player.rs",
+          "signature_hash": "7eba1ad8257da6199e2d7d0bb71c586cd930f1a0dc0a12088446865ebd540d94",
+          "body_hash": "767d68e20738bd195ea81a632bebee5ba5328fd2256f31b04cc7a1b4c5aa07c6"
+        }
+      }
+    },
+    "operation.player_core::start_recording": {
+      "signatures": {
+        "crates::marin-player-core::src::record::Recording::start": {
+          "file": "crates/marin-player-core/src/record.rs",
+          "signature_hash": "76b8822ae634cb56f5ba7404677e9a25e03ea0fa7c2f2029f27f391e9b867bc0"
+        }
+      },
+      "verifier_symbols": {
+        "crates::marin-player-core::src::record::tests::stops_at_the_programme_end_only_when_asked_and_known": {
+          "file": "crates/marin-player-core/src/record.rs",
+          "signature_hash": "1dc57309769fc141adaa0c6a13ec173086037025bdc6b697563b6037a233a3d0",
+          "body_hash": "13f423a5cdaa1504092b98cc1bb695588b8116f4fc752a90693b7cf3a9bf5b63"
+        }
+      }
+    },
+    "operation.player_core::tick": {
+      "signatures": {
+        "crates::marin-player-core::src::player::PlayerCore::tick": {
+          "file": "crates/marin-player-core/src/player.rs",
+          "signature_hash": "7dbdf100cea9cfb69e076b477092a9784fe77d2fc9fe5673a7f2c6ce7ec0bc01"
+        }
+      }
+    },
+    "operation.plugin_host::apply_filters": {
+      "signatures": {
+        "crates::marin-plugins::src::filter::FilterChain::apply_within": {
+          "file": "crates/marin-plugins/src/filter/mod.rs",
+          "signature_hash": "3c21bd12790ca7fd51d72d932ef08f2c4c52d8812eb501b81d3846ccc7c41798"
+        },
+        "crates::marin-plugins::src::filter::FilterChain::set": {
+          "file": "crates/marin-plugins/src/filter/mod.rs",
+          "signature_hash": "cb00f0bb9277770d91e7719ec83b7c91d34cb8c2325903212082373e2b18272b"
+        }
+      }
+    },
+    "operation.plugin_host::attach_view": {
+      "signatures": {
+        "crates::marin-plugins::src::host_module::Marin::attach": {
+          "file": "crates/marin-plugins/src/host_module.rs",
+          "signature_hash": "704f179097ff47d43ea7741a491382ea3a29f0a7e752f6a605b44c86254f77aa"
+        },
+        "crates::marin-plugins::src::runtime::Plugin::open_view": {
+          "file": "crates/marin-plugins/src/runtime.rs",
+          "signature_hash": "d48cdc3ec0c7f79eb81aea51384b1d9aeb7dfbc97316564739bb048f587945fa"
+        }
+      },
+      "verifier_symbols": {
+        "crates::marin-plugins::tests::headless::a_view_attaches_reloads_and_detaches_with_its_view": {
+          "file": "crates/marin-plugins/tests/headless.rs",
+          "signature_hash": "256695a1b17d5d02cf8f36296eee00c2ee687c0ec9f6124a0479055468fff418",
+          "body_hash": "fb23b7a443e147ed2ec442cfc7576399ca8c4aef6c5e2390a5ca85a97c4b0c61"
+        }
+      }
+    },
+    "operation.plugin_host::build_bundle": {
+      "signatures": {
+        "crates::marin-plugins::src::build::build": {
+          "file": "crates/marin-plugins/src/build.rs",
+          "signature_hash": "ad1d42c3a4fa00780d44e45f2d18e4c71efa6d282e821958513a8086df58239f"
+        },
+        "crates::marin-plugins::src::build::type_definitions": {
+          "file": "crates/marin-plugins/src/build.rs",
+          "signature_hash": "4e52b420a6cbf096a89c6c3215aa6beebd45284fcd398491fb0fb7366f6d0f3f"
+        }
+      }
+    },
+    "operation.plugin_host::emit_event": {
+      "signatures": {
+        "crates::marin-plugins::src::runtime::Plugin::emit": {
+          "file": "crates/marin-plugins/src/runtime.rs",
+          "signature_hash": "ade296c2de631b6c76297c7bab44346474332802b3d937e19156af1899f8499c"
+        }
+      }
+    },
+    "operation.plugin_host::process_region": {
+      "signatures": {
+        "crates::marin-plugins::src::filter::clip": {
+          "file": "crates/marin-plugins/src/filter/mod.rs",
+          "signature_hash": "a1bb19a6a515763e0cacd55661bef2a987e2e835887b51eb69f1c998414521a8"
+        },
+        "crates::marin-plugins::src::runtime::Plugin::process_region": {
+          "file": "crates/marin-plugins/src/runtime.rs",
+          "signature_hash": "5bcea4c3ced8f2ebc4303646c5adefec7b8accd410de2cd882e2949d5696152b"
+        }
+      }
+    },
+    "operation.plugin_host::start_headless": {
+      "signatures": {
+        "crates::marin-plugins::src::runtime::Plugin::start_headless": {
+          "file": "crates/marin-plugins/src/runtime.rs",
+          "signature_hash": "0fe9c6bf40854a5b4e3e968135f4ba4322fd2a980935fc495dcd802e8d115fd0"
+        }
+      }
+    },
+    "operation.plugin_host::validate_manifest": {
+      "signatures": {
+        "crates::marin-plugins::src::manifest::Manifest::parse": {
+          "file": "crates/marin-plugins/src/manifest.rs",
+          "signature_hash": "de5e1d8cd61280e46a201dacb715b1cfe382a4cace58bbdd15d33a121377df42"
+        }
+      }
+    },
+    "operation.plugin_sdk::check_package_lockstep": {
+      "signatures": {
+        "sdk::scripts::stage-cli::checkMetadata": {
+          "file": "sdk/scripts/stage-cli.mjs",
+          "signature_hash": "acafdcdec788167819d974e516965fbef48c5dc8941e284679f3147d2690ff19"
+        }
+      },
+      "verifier_symbols": {
+        "sdk::test::cli.test::marin_plugin_cli_launcher::verifies_platform_package_versions_and_metadata_via_stage_cli_mjs_check": {
+          "file": "sdk/test/cli.test.mjs",
+          "body_hash": "e306260fc7e198b28e38a3e28855720b97ffb5915b80d66f7ed6aa084fa8a790"
+        }
+      }
+    },
+    "operation.plugin_sdk::resolve_cli_binary": {
+      "signatures": {
+        "sdk::bin::resolve-binary::resolveBinary": {
+          "file": "sdk/bin/resolve-binary.mjs",
+          "signature_hash": "6253aec67244db94a2c039a635bcfaec0a7075797b103b81bd23678890ea6055"
+        }
+      },
+      "verifier_symbols": {
+        "sdk::test::cli.test::marin_plugin_cli_launcher::honors_marin_plugin_binary_override_regardless_of_platform": {
+          "file": "sdk/test/cli.test.mjs",
+          "body_hash": "8e69d13923c5fbb6fba48eaccce700f79cedc19fdfae138b4b0087b2ad22cea7"
+        },
+        "sdk::test::cli.test::marin_plugin_cli_launcher::maps_supported_os_arch_pairs_to_optional_platform_packages": {
+          "file": "sdk/test/cli.test.mjs",
+          "body_hash": "8dc70769fc0cb78a247b49b0d06671f391bad128de560048ad798ff687d00716"
+        },
+        "sdk::test::cli.test::marin_plugin_cli_launcher::reports_a_clear_error_on_unsupported_platforms_or_missing_optional_packages": {
+          "file": "sdk/test/cli.test.mjs",
+          "body_hash": "526e542ca166fed90372454a88887cdf5639e8a21dc3f5b4279faa46ed84962f"
+        }
+      }
+    },
+    "operation.shell::core_tick_loop": {
+      "signatures": {
+        "crates::marin-shell::src::core::CoreHandle::send": {
+          "file": "crates/marin-shell/src/core.rs",
+          "signature_hash": "6c20e51d12a4e1bcae101eba33d8d76d1e5a695f87fa54bfc868408a2a90a0ed"
+        },
+        "crates::marin-shell::src::core::spawn": {
+          "file": "crates/marin-shell/src/core.rs",
+          "signature_hash": "d9818a5bf201b2a881e6bf75f2b742d6bc465800b3ff05b1d01d2f4527880ad9"
+        }
+      }
+    },
+    "operation.shell::dispatch_plugin_action": {
+      "signatures": {
+        "crates::marin-shell::src::plugins::control::run": {
+          "file": "crates/marin-shell/src/plugins/control.rs",
+          "signature_hash": "523d80f18cff1b2efc6a26851f2c981cb8fbbda38b2ac6e043b6d4c6b328ec82"
+        },
+        "crates::marin-shell::src::plugins::control::with_setting": {
+          "file": "crates/marin-shell/src/plugins/control.rs",
+          "signature_hash": "cdadabbc31afe13619a512a09128938a203e297a578ce2e1fb59ea0592fc36d2"
+        }
+      }
+    },
+    "operation.shell::pump_plugins": {
+      "signatures": {
+        "crates::marin-shell::src::plugins::pump": {
+          "file": "crates/marin-shell/src/plugins/mod.rs",
+          "signature_hash": "3a9f6a644d69a173a08fbe76cfe430c3f78bd14ee1e54ce27bf7337bf4690d62"
+        }
+      }
+    },
+    "operation.source::fetch_live_stream": {
+      "signatures": {
+        "crates::marin-source::src::lib::Client::programs": {
+          "file": "crates/marin-source/src/lib.rs",
+          "signature_hash": "6b3890d7f58e4b381257b40e66d7ebf7bfe2f84a79eaa03f79062b91ec266416"
+        },
+        "crates::marin-source::src::lib::Client::services": {
+          "file": "crates/marin-source/src/lib.rs",
+          "signature_hash": "9f4d281aa34e8b40a124027e52723492adc04830053babb3827bf4a5d2e016b4"
+        },
+        "crates::marin-source::src::lib::Client::stream": {
+          "file": "crates/marin-source/src/lib.rs",
+          "signature_hash": "c3d0ba24fab986861f867e158036fea1c480cfd7f9f775f32582c91c309600b2"
+        }
+      },
+      "verifier_symbols": {
+        "crates::marin-source::tests::against_fake::services_parse_with_channels_and_consistent_ids": {
+          "file": "crates/marin-source/tests/against_fake.rs",
+          "signature_hash": "31fe9f88383fd60455df0f503e2c6dbb630ec447450c20ae681de77126590398",
+          "body_hash": "d2e5d18c0e26215870e3b27ace1f43cd7fe6cb0bccc8c77d5bd7f7929337c7b0"
+        },
+        "crates::marin-source::tests::against_fake::stream_is_aligned_ts_at_real_time_rate": {
+          "file": "crates/marin-source/tests/against_fake.rs",
+          "signature_hash": "2dc3bbcc333388441fcc6729a7e91566c00c656078b388bdc4d15bde184eb269",
+          "body_hash": "3fe72eb651fc2d7166805900c84a25d13786be4db637620ad8935dab3f6beb08"
+        },
+        "crates::marin-source::tests::against_fake::unknown_service_is_a_status_error": {
+          "file": "crates/marin-source/tests/against_fake.rs",
+          "signature_hash": "6d97b34fb99b1d8c612d447d7fd2c8e18198da3f6dbee02e07d10ef57c1ec7c9",
+          "body_hash": "17bc727b78622939f3282ba17076a67fd935a36a2eb7e57eaf3230149cbe723b"
+        }
+      }
+    },
+    "operation.source::manage_reservations": {
+      "signatures": {
+        "crates::marin-source::src::range_stream::HttpRangeReader::open": {
+          "file": "crates/marin-source/src/range_stream.rs",
+          "signature_hash": "18c402c04e8bb5900bdcafa7613cad4a87cdfd9d11aae028189a567790bbf0d1"
+        },
+        "crates::marin-source::src::recorder::RecorderClient::add_reserve": {
+          "file": "crates/marin-source/src/recorder.rs",
+          "signature_hash": "f37ffc75b5ab756fd5b0e424078bcc9226965780ddec59f2cfbfb50dbf69d684"
+        },
+        "crates::marin-source::src::recorder::RecorderClient::delete_reserve": {
+          "file": "crates/marin-source/src/recorder.rs",
+          "signature_hash": "ccdc8332d61139200aeaf6530162c64480c9c4bbec416bc01dec0716bc9eeda9"
+        },
+        "crates::marin-source::src::recorder::RecorderClient::recorded": {
+          "file": "crates/marin-source/src/recorder.rs",
+          "signature_hash": "1699c764babbce16702013bb004c97716c5414a666af4af4505936b8803d0b89"
+        }
+      },
+      "verifier_symbols": {
+        "crates::marin-source::tests::recorder::epgstation_recorded_prefers_the_ts_file": {
+          "file": "crates/marin-source/tests/recorder.rs",
+          "signature_hash": "2c20fb6c53e5dd9443b3ee13cdc4518e8d0c2456cbb7c2a16c6bbd6ae786c880",
+          "body_hash": "44855c87a88067c3327993e76197d72a62e5195eddea30d55a5815362c7d4f43"
+        },
+        "crates::marin-source::tests::recorder::epgstation_reserves_add_and_delete": {
+          "file": "crates/marin-source/tests/recorder.rs",
+          "signature_hash": "b535a1422f44643d62c0ae288ca5aed671dcac4eddd9f8e342b9125cabfa88ad",
+          "body_hash": "21f6e7c5cc6fe30e137d7ab7d732716ab7e49322e0e2c12d38a2679368d64193"
+        },
+        "crates::marin-source::tests::recorder::konomitv_reservation": {
+          "file": "crates/marin-source/tests/recorder.rs",
+          "signature_hash": "79fc9951fcd4270de9ca78a6cf4f88d1cd17e3c1aa493fd1bc92665cf0692ddf",
+          "body_hash": "956e61fa96defcfbdc254defbe0cfa0ece1b9bd4f3af4c496e7daeb7cf669a6e"
+        }
+      }
+    },
+    "operation.ts::feed_packets": {
+      "signatures": {
+        "crates::marin-ts::src::index::StreamIndex::push": {
+          "file": "crates/marin-ts/src/index.rs",
+          "signature_hash": "400dcc9ad2fb8a99c9b01c3224f87c422fbb66a2d5ed85b61aefde28ac841dfe"
+        },
+        "crates::marin-ts::src::parser::TsParser::feed": {
+          "file": "crates/marin-ts/src/parser.rs",
+          "signature_hash": "a11090c93125da752cd4a419d61634c5aac430aa531bcfc0e309de0dfa114ca4"
+        }
+      },
+      "verifier_symbols": {
+        "crates::marin-ts::tests::fixture::resyncs_after_junk_between_packets": {
+          "file": "crates/marin-ts/tests/fixture.rs",
+          "signature_hash": "fdcfa8d024f066260e8fad560c7ec7a43a0cfeb05130de50b4c20a3fbfca7d54",
+          "body_hash": "9cd9efa47d274f220de139697c9645998c3da7e4dcda2d1fc892565cd12936eb"
+        }
+      }
+    },
+    "operation.ts::locate_keyframe": {
+      "signatures": {
+        "crates::marin-ts::src::index::StreamIndex::keyframe_at_or_before_elapsed": {
+          "file": "crates/marin-ts/src/index.rs",
+          "signature_hash": "387d6ede998eccd909a6b69248dbea67e436604acbee089727d993cfe1c192b1"
+        },
+        "crates::marin-ts::src::index::StreamIndex::locate": {
+          "file": "crates/marin-ts/src/index.rs",
+          "signature_hash": "8cb2a9aa1bbc5a4b7887347a9088a530fa1671e6a01de2fa31b1af2336327dfe"
+        }
+      },
+      "verifier_symbols": {
+        "crates::marin-ts::tests::seek::seek_to_the_middle_opens_on_the_keyframe_before_it": {
+          "file": "crates/marin-ts/tests/seek.rs",
+          "signature_hash": "0004f30051a990ca67f9f4f0067cc023399d323515b5007b35d1701a2afcfdb7",
+          "body_hash": "c2a8b26f66056ac3a4b1ff422661ae7b5900dbc9e8f5dc55a5630f845abc653b"
+        }
+      }
+    }
+  }
+}
