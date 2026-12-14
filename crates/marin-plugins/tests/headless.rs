@@ -523,3 +523,34 @@ impl nsh_engine::MountSink for Discard {
     fn submit(&self, _batch: nsh_core::MountBatch) {}
 }
 
+
+#[test]
+fn the_bundled_capture_tone_turns_its_settings_into_capture_filters_and_its_panel_mounts() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/marin-shell/bundled/capture-tone");
+    let plugin = Plugin::open(&dir).unwrap();
+    let _main = plugin.start_headless().unwrap();
+    let set = |values: serde_json::Value| {
+        let mut all = plugin.settings();
+        all.extend(values.as_object().unwrap().clone());
+        plugin.set_settings(all).unwrap();
+        filters_out(&plugin)
+    };
+    let filters = set(json!({ "brightness": 20, "sharpness": 150 }));
+    let got: Vec<_> = filters.iter().map(|f| (f.name.as_str(), f.scope, f.params.clone())).collect();
+    use marin_plugins::api::FilterScope::Capture;
+    assert_eq!(
+        got,
+        [
+            ("color", Capture, json!({ "brightness": 20, "contrast": 100, "saturation": 100, "gamma": 1 })),
+            ("sharpen", Capture, json!({ "amount": 150 })),
+        ]
+    );
+    assert!(FilterChain::default().set("t", &filters, &NativeFilters).is_ok(), "marin's filters take them");
+    assert!(set(json!({ "brightness": 0, "sharpness": 0 })).is_empty(), "neutral settings turn them off");
+
+    let view = plugin.open_view(Surface::Panel("tone".into())).unwrap();
+    let config = EngineConfig { ui_sets: marin_plugins::ui_sets(), host: view.host.clone(), ..EngineConfig::new(plugin.bundle(&Surface::Panel("tone".into())).unwrap()) };
+    let _panel = Engine::start(config, || nsh_core::ApproxTextEngine, Discard).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(plugin.errors(), Vec::<String>::new());
+}

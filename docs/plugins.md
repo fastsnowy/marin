@@ -4,6 +4,7 @@ marin plugins are written in TypeScript / TSX and run on Native Shell (`nsh` 0.9
 
 - Host implementation: `crates/marin-plugins`, `crates/marin-shell/src/plugins/`
 - Sample plugin: `plugins/hello`
+- Bundled plugin: `plugins/capture-tone` (built into `crates/marin-shell/bundled/capture-tone/`)
 - npm SDK: `sdk/` (`marin-plugin-sdk`)
 
 ## Quickstart
@@ -267,11 +268,21 @@ Under `MARIN_STATE_DIR` (or the OS application data directory):
 
 | Path | Contents |
 | --- | --- |
-| `plugins/<id>/bundle/` | Installed `plugin.json` and JS bundles from GitHub Releases. |
+| `plugins/<id>/bundle/` | Installed `plugin.json` and JS bundles from GitHub Releases, or a bundled plugin's (written on each start where it differs). |
 | `plugins/<id>/source.json` | Source `owner/repo` (or `owner/repo/<name>` for a monorepo's plugin) and release tag for update checks. |
 | `plugins/<id>/settings.json`, `data/` | User settings and plugin storage (preserved across updates). |
 | `plugins-dev/<id>/` | Unsigned built folders loaded when developer mode is enabled. |
 | `plugins/host.json` | Enabled plugin IDs and developer mode state. |
+
+### Bundled Plugins
+
+marin embeds the built output of the plugins in `crates/marin-shell/bundled/` and writes it to `plugins/<id>/bundle/` on start. A bundled plugin is off until the user turns it on, cannot be removed (only turned off), is not checked for updates, and refuses a GitHub release with its id. `cargo test -p marin-plugins --test bundled` fails until the built output matches its source; rebuild with:
+
+```sh
+cargo run -p marin-plugins --no-default-features --features tooling --bin marin-plugin -- build plugins/capture-tone crates/marin-shell/bundled/capture-tone
+```
+
+`dev.marin.capture-tone` (キャプチャ色調補正) adds a 色調補正 panel to the capture window. Its sliders save the plugin's settings (brightness, contrast, saturation, gamma, sharpness), and `main` turns them into capture-scoped `color` and `sharpen` filters, so the preview and saved captures change and playback does not. The values persist until reset in the panel or on the settings page.
 
 ### Publishing and Updating
 
