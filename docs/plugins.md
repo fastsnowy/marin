@@ -231,6 +231,7 @@ Nothing is written to the capture folder. The capture window shows the button bu
     Marin.on("settings", apply);
     ```
   - `color` (`{ brightness?: -100..100, contrast?: 0..200, saturation?: 0..200, gamma?: 0.1..10 }`, defaults `0`, `100`, `100`, `1`) adjusts limited-range luma and chroma through lookup tables. A plane whose parameters are neutral is left untouched.
+  - `sharpen` (`{ amount?: 0..300 }`, default `100`) adds `amount`% of the luma's difference from its 3×3 Gaussian blur back to the luma (unsharp mask); chroma is left alone and `0` leaves the frame untouched. About 2 ms for 1440×1080 in release builds.
   - `scope` (`"all"` default, `"playback"`, `"capture"`) picks the frames a spec runs on: the frames shown, or captures and the capture window's preview.
   - Each engine (`main`, a panel, an overlay, a window) keeps its own filters: `setFilters` replaces only that engine's, and they go when it ends (a window closed, a panel switched away), as its commands and buttons do. A filter that should outlive a window belongs to `main`, which the window can tell with `postMessage` or `setSettings`.
   - When a plugin changes its filters, the capture window shows the selected frame through the new ones at once (decoded at full resolution once, then filtered again per change), and decodes its session through them again 400 ms after the changes stop.

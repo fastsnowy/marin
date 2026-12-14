@@ -5,6 +5,7 @@
 mod color;
 mod delogo;
 mod sample;
+mod sharpen;
 
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,7 @@ use nsh_core::JsonValue;
 pub use color::Color;
 pub use delogo::{Delogo, Logo, parse_lgd};
 pub use sample::{SampleReply, SampleRequest, Sampler};
+pub use sharpen::Sharpen;
 
 use crate::api::{FilterSpec, Region};
 
@@ -41,7 +43,7 @@ pub trait FilterFactory: Send + Sync {
     fn create(&self, name: &str) -> Option<Box<dyn NativeFilter>>;
 }
 
-/// The filters marin ships to plugins: `delogo` and `color`.
+/// The filters marin ships to plugins: `delogo`, `color` and `sharpen`.
 #[derive(Default)]
 pub struct NativeFilters;
 
@@ -50,6 +52,7 @@ impl FilterFactory for NativeFilters {
         match name {
             "delogo" => Some(Box::new(Delogo::default())),
             "color" => Some(Box::new(Color::default())),
+            "sharpen" => Some(Box::new(Sharpen::default())),
             _ => None,
         }
     }
