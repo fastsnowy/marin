@@ -43,7 +43,17 @@ pub struct Modifiers {
     pub function: bool,
 }
 
-/// A parsed keystroke string such as `secondary-shift-o`, in the `modifier-key` syntax.
+/// Key names for the mouse buttons a shortcut can use. Left and right stay out: they click the UI
+/// and open the context menu.
+pub const MOUSE_BUTTONS: [&str; 3] = ["mousemiddle", "mouseback", "mouseforward"];
+
+/// Whether `key` (a [`Keystroke::key`]) names a mouse button rather than a keyboard key.
+pub fn is_mouse_button(key: &str) -> bool {
+    MOUSE_BUTTONS.contains(&key)
+}
+
+/// A parsed keystroke string such as `secondary-shift-o` or `shift-mouseback`, in the
+/// `modifier-key` syntax.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Keystroke {
     pub modifiers: Modifiers,
@@ -149,6 +159,16 @@ impl Keystroke {
         }
         if m.shift {
             out.push_str(if mac { "⇧" } else { "shift-" });
+        }
+        let mouse = match self.key.as_str() {
+            "mousemiddle" => Some("マウス中ボタン"),
+            "mouseback" => Some("マウス戻る"),
+            "mouseforward" => Some("マウス進む"),
+            _ => None,
+        };
+        if let Some(label) = mouse {
+            out.push_str(label);
+            return out;
         }
         let symbol = match self.key.as_str() {
             _ if !mac => None,
@@ -434,6 +454,11 @@ mod tests {
         assert_eq!(format_key("left", Os::Mac), "←");
         assert_eq!(format_key("pageup", Os::Mac), "pageup");
         assert_eq!(format_key("a-b", Os::Mac), "a-b");
+        assert_eq!(normalize_key("Shift-MouseBack", Os::Windows).as_deref(), Some("shift-mouseback"));
+        assert_eq!(format_key("mouseforward", Os::Mac), "マウス進む");
+        assert_eq!(format_key("secondary-mouseback", Os::Mac), "⌘マウス戻る");
+        assert_eq!(format_key("shift-mousemiddle", Os::Windows), "shift-マウス中ボタン");
+        assert!(is_mouse_button("mouseback") && !is_mouse_button("m"));
     }
 
     fn valid_entries(settings: &Settings, os: Os) -> Vec<(Command, &'static str, String)> {

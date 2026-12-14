@@ -476,6 +476,11 @@ pub fn Guide() -> impl IntoElement {
                 g.viewport.set(size);
             }
         })
+        .on_mouse_up(move |e: &MouseEvent| {
+            if let Some(key) = keys.with_untracked(|k| crate::keys::mouse_up(k, e)) {
+                g.key(key);
+            }
+        })
         .child(dynamic(move || {
             keys.with(|k| crate::keys::bind(k, move |key| g.key(key)));
             view()

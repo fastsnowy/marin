@@ -161,15 +161,28 @@ pub fn bind(ui: Ui) -> AnyElement {
         let settings = crate::player::core().settings().settings.clone();
         let options = KeyOptions { when: When::NotEditing, over_focused: OverFocused::Pointer, ..KeyOptions::default() };
         for (keystroke, plugin, command) in super::player_bindings(&listing, &settings) {
-            on_key_with(&keystroke, options, move |_| {
-                println!("key: plugin {plugin}/{command}");
-                if let Some(h) = host() {
-                    h.run_command(&plugin, &command);
-                }
-            });
+            if !crate::keys::is_mouse(&keystroke) {
+                on_key_with(&keystroke, options, move |_| run_command(&plugin, &command));
+            }
         }
         view()
     })
+}
+
+/// Runs the plugin command a mouse button released in the player is bound to, if any.
+pub fn mouse_up(ui: Ui, e: &MouseEvent) {
+    let settings = crate::player::core().settings().settings.clone();
+    let bindings: Vec<_> = ui.plugins.with_untracked(|l| super::player_bindings(l, &settings)).into_iter().map(|(k, plugin, command)| (k, (plugin, command))).collect();
+    if let Some((plugin, command)) = crate::keys::mouse_up(&bindings, e) {
+        run_command(&plugin, &command);
+    }
+}
+
+fn run_command(plugin: &str, command: &str) {
+    println!("key: plugin {plugin}/{command}");
+    if let Some(h) = host() {
+        h.run_command(plugin, command);
+    }
 }
 
 /// What the enrichers know of the programme playing, under the programme details.

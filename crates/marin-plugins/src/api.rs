@@ -730,7 +730,9 @@ pub struct CommandSpec {
     pub id: String,
     /// Shown in the palette and the shortcut settings.
     pub label: String,
-    /// Default shortcuts in marin's keymap syntax (`secondary-shift-h`); the user can change them.
+    /// Default shortcuts in marin's keymap syntax (`secondary-shift-h`; the mouse buttons are
+    /// `mousemiddle`, `mouseback` and `mouseforward`, as in `shift-mouseback`); the user can
+    /// change them.
     #[prop(default)]
     #[serde(default)]
     pub shortcuts: Vec<String>,
