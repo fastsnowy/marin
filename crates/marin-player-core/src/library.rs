@@ -152,7 +152,7 @@ impl RecordingEntry {
     }
 }
 
-/// The `marin-capture/1` metadata a capture PNG carries in its iTXt chunk.
+/// The `marin-capture/1` metadata a capture carries in its PNG iTXt chunk or JPEG COM segment.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CaptureMeta {
     pub work: Option<String>,
@@ -331,7 +331,7 @@ pub fn scan_local_recordings(record_dir: &Path) -> Vec<RecordingEntry> {
         .collect()
 }
 
-/// Captures in `capture_dir` and its subfolders. A subfolder names the series; otherwise the PNG
+/// Captures in `capture_dir` and its subfolders. A subfolder names the series; otherwise the file
 /// metadata's work, else its programme's series title, else [`UNSORTED`].
 pub fn scan_captures(capture_dir: &Path) -> Vec<CaptureEntry> {
     walk_depth2(capture_dir, &["png", "jpg", "jpeg"])
@@ -390,13 +390,17 @@ pub const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, 
 /// Larger text chunks are someone else's.
 const MAX_ITXT: usize = 256 * 1024;
 
-/// The `marin-capture/1` metadata of a PNG, read chunk by chunk from the start of the file. It
-/// stops at the first `IDAT`, where the metadata marin writes always precedes the pixels, so no
-/// image data is read or decoded.
+/// The `marin-capture/1` metadata of a PNG's iTXt chunk or a JPEG's COM segment, read from the
+/// start of the file. It stops where the pixels begin (PNG `IDAT`, JPEG `SOS`), since the metadata
+/// marin writes always precedes them, so no image data is read or decoded.
 pub fn read_capture_meta(path: &Path) -> Option<CaptureMeta> {
     let mut file = BufReader::new(File::open(path).ok()?);
     let mut signature = [0; 8];
-    file.read_exact(&mut signature).ok()?;
+    file.read_exact(&mut signature[..2]).ok()?;
+    if signature[..2] == [0xFF, 0xD8] {
+        return read_jpeg_meta(&mut file);
+    }
+    file.read_exact(&mut signature[2..]).ok()?;
     if signature != PNG_SIGNATURE {
         return None;
     }
@@ -431,7 +435,33 @@ fn parse_marin_itxt(data: &[u8]) -> Option<CaptureMeta> {
     let language_end = rest.iter().position(|&b| b == 0)?;
     let rest = &rest[language_end + 1..];
     let translated_end = rest.iter().position(|&b| b == 0)?;
-    let json: serde_json::Value = serde_json::from_slice(&rest[translated_end + 1..]).ok()?;
+    parse_capture_json(&rest[translated_end + 1..])
+}
+
+/// The first COM segment holding `marin-capture/1` JSON, read from just after SOI.
+fn read_jpeg_meta(file: &mut BufReader<File>) -> Option<CaptureMeta> {
+    loop {
+        let mut head = [0; 4];
+        file.read_exact(&mut head).ok()?;
+        // SOS starts the pixels and EOI ends the file.
+        if head[0] != 0xFF || matches!(head[1], 0xDA | 0xD9) {
+            return None;
+        }
+        let len = usize::from(u16::from_be_bytes([head[2], head[3]])).checked_sub(2)?;
+        if head[1] == 0xFE {
+            let mut data = vec![0; len];
+            file.read_exact(&mut data).ok()?;
+            if let Some(meta) = parse_capture_json(&data) {
+                return Some(meta);
+            }
+        } else {
+            file.seek_relative(len as i64).ok()?;
+        }
+    }
+}
+
+fn parse_capture_json(text: &[u8]) -> Option<CaptureMeta> {
+    let json: serde_json::Value = serde_json::from_slice(text).ok()?;
     if json.get("format")?.as_str()? != "marin-capture/1" {
         return None;
     }
@@ -612,6 +642,42 @@ mod tests {
         assert_eq!(read_capture_meta(&path), None);
         touch(&path, b"not a png at all");
         assert_eq!(read_capture_meta(&path), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jpeg_metadata_is_read_from_a_comment_before_the_scan() {
+        let segment = |marker: u8, data: &[u8]| {
+            let mut out = vec![0xFF, marker];
+            out.extend_from_slice(&(data.len() as u16 + 2).to_be_bytes());
+            out.extend_from_slice(data);
+            out
+        };
+        // SOI, JFIF, EXIF, another app's comment, `before`, SOS with garbage, `after`.
+        let jpeg = |before: &[u8], after: &[u8]| {
+            let mut out = vec![0xFF, 0xD8];
+            out.extend(segment(0xE0, b"JFIF\0\x01\x02\0\0\x01\0\x01\0\0"));
+            out.extend(segment(0xE1, b"Exif\0\0MM\0\x2A\0\0\0\x08\0\0\0\0\0\0"));
+            out.extend(segment(0xFE, b"made by something else"));
+            out.extend_from_slice(before);
+            out.extend(segment(0xDA, &[0xDE, 0xAD]));
+            out.extend_from_slice(after);
+            out.extend_from_slice(&[0xFF, 0xD9]);
+            out
+        };
+        let dir = scratch("jpeg-com");
+        let path = dir.join("x.jpg");
+        let com = segment(0xFE, capture_json(Some("作品"), Some("#02"), None).as_bytes());
+        touch(&path, &jpeg(&com, &[]));
+        let meta = read_capture_meta(&path).unwrap();
+        assert_eq!((meta.work.as_deref(), meta.episode.as_deref()), (Some("作品"), Some("#02")));
+
+        touch(&path, &jpeg(&[], &com));
+        assert_eq!(read_capture_meta(&path), None, "nothing after SOS is looked for");
+        touch(&path, &[0xFF, 0xD8, 0xFF, 0xD9]);
+        assert_eq!(read_capture_meta(&path), None);
+        touch(&path, &[0xFF, 0xD8, 0xFF, 0xFE, 0x00]);
+        assert_eq!(read_capture_meta(&path), None, "a truncated segment");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
