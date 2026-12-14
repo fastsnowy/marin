@@ -1,9 +1,10 @@
 //! Where plugins live on disk and how they get there: plugins installed from a GitHub release
 //! under `<marin data>/plugins/<id>/bundle/` with the release they came from in `source.json`,
-//! built folders under `<marin data>/plugins-dev/<id>/` (developer mode), and the host's own state
+//! built folders under `<marin data>/plugins-dev/<id>/` (developer mode), plugins shipped with marin
+//! in its install folder (listed in its `bundled.json`), and the host's own state
 //! (`plugins/host.json`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -12,6 +13,8 @@ use marin_plugins::manifest::Capabilities;
 use serde_json::{Value, json};
 
 const CONFIG: &str = "host.json";
+/// The list of the plugins shipped with marin, in the folder that holds them.
+const BUNDLED_INDEX: &str = "bundled.json";
 
 #[derive(Clone, Debug)]
 pub struct Layout {
@@ -19,11 +22,17 @@ pub struct Layout {
     pub root: PathBuf,
     /// Built folders, loaded in developer mode only.
     pub dev: PathBuf,
+    /// The plugins shipped with marin (read only).
+    pub bundled: Option<PathBuf>,
 }
 
 impl Layout {
     pub fn new(state: &Path) -> Layout {
-        Layout { root: state.join("plugins"), dev: state.join("plugins-dev") }
+        Layout { root: state.join("plugins"), dev: state.join("plugins-dev"), bundled: None }
+    }
+
+    pub fn with_bundled(self, bundled: Option<PathBuf>) -> Layout {
+        Layout { bundled, ..self }
     }
 
     /// The plugin's data directory (`Plugin::set_data_dir`): its saved settings and storage, and
@@ -51,20 +60,81 @@ impl Layout {
 pub struct Config {
     pub enabled: BTreeSet<String>,
     pub dev_mode: bool,
+    /// The bundled plugins whose default (on or off) was applied once: the user's choice after
+    /// that is kept, and a plugin first bundled by a later marin still gets its default.
+    pub bundled_seen: BTreeSet<String>,
 }
 
 impl Config {
     pub fn load(layout: &Layout) -> Config {
         let Ok(text) = std::fs::read_to_string(layout.root.join(CONFIG)) else { return Config::default() };
         let Ok(v) = serde_json::from_str::<Value>(&text) else { return Config::default() };
-        let enabled = v["enabled"].as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect()).unwrap_or_default();
-        Config { enabled, dev_mode: v["devMode"].as_bool().unwrap_or(false) }
+        let ids = |key: &str| v[key].as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+        Config { enabled: ids("enabled"), dev_mode: v["devMode"].as_bool().unwrap_or(false), bundled_seen: ids("bundledSeen") }
     }
 
     pub fn save(&self, layout: &Layout) -> Result<(), String> {
-        let v = json!({ "enabled": self.enabled, "devMode": self.dev_mode });
+        let v = json!({ "enabled": self.enabled, "devMode": self.dev_mode, "bundledSeen": self.bundled_seen });
         write_atomic(&layout.root.join(CONFIG), serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?.as_slice())
     }
+
+    /// Turns on the bundled plugins seen for the first time whose default is on. Returns whether
+    /// anything changed.
+    pub fn apply_bundled(&mut self, bundled: &[Bundled]) -> bool {
+        let mut changed = false;
+        for b in bundled {
+            if !self.bundled_seen.insert(b.id.clone()) {
+                continue;
+            }
+            if b.enabled {
+                self.enabled.insert(b.id.clone());
+            }
+            changed = true;
+        }
+        changed
+    }
+}
+
+/// A plugin shipped with marin.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bundled {
+    pub id: String,
+    /// Its built folder.
+    pub dir: PathBuf,
+    /// Whether it starts turned on.
+    pub enabled: bool,
+}
+
+/// Where the plugins shipped with marin are: `MARIN_BUNDLED_PLUGINS`, else `plugins` in the app
+/// bundle's `Resources` (macOS) or beside the executable (Windows).
+pub fn bundled_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("MARIN_BUNDLED_PLUGINS").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    Some(if cfg!(target_os = "macos") { dir.parent()?.join("Resources/plugins") } else { dir.join("plugins") })
+}
+
+/// The bundled plugins `bundled.json` lists, whose folder holds a plugin. Only listed folders
+/// count: unzipping a newer marin over an older one may leave a folder behind.
+pub fn bundled(layout: &Layout) -> Vec<Bundled> {
+    let Some(root) = &layout.bundled else { return Vec::new() };
+    let Ok(text) = std::fs::read_to_string(root.join(BUNDLED_INDEX)) else { return Vec::new() };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+        println!("plugins: {} is not JSON", root.join(BUNDLED_INDEX).display());
+        return Vec::new();
+    };
+    v["plugins"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            let dir = root.join(p["dir"].as_str()?);
+            let manifest = Manifest::read(&dir.join("plugin.json")).map_err(|e| println!("plugins: bundled {}: {e}", dir.display())).ok()?;
+            Some(Bundled { id: manifest.id, dir, enabled: p["enabled"].as_bool().unwrap_or(false) })
+        })
+        .collect()
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -95,14 +165,16 @@ impl Source {
     }
 }
 
-/// An installed plugin found on disk.
+/// A plugin found on disk.
 #[derive(Debug, PartialEq)]
 pub enum Found {
     Installed { id: String },
     Dev { id: String },
+    Bundled { id: String, dir: PathBuf },
 }
 
-/// The installed plugins, and in developer mode the built folders, by id.
+/// One plugin per id, by id: a built folder (in developer mode) over an installed release over a
+/// bundled plugin.
 pub fn scan(layout: &Layout, dev_mode: bool) -> Vec<Found> {
     let ids = |dir: &Path, manifest: &dyn Fn(&Path) -> PathBuf| -> Vec<String> {
         let mut ids: Vec<String> = std::fs::read_dir(dir)
@@ -115,11 +187,12 @@ pub fn scan(layout: &Layout, dev_mode: bool) -> Vec<Found> {
         ids.sort();
         ids
     };
-    let mut out: Vec<Found> = ids(&layout.root, &|p| p.join("bundle/plugin.json")).into_iter().map(|id| Found::Installed { id }).collect();
+    let mut found: BTreeMap<String, Found> = bundled(layout).into_iter().map(|b| (b.id.clone(), Found::Bundled { id: b.id, dir: b.dir })).collect();
+    found.extend(ids(&layout.root, &|p| p.join("bundle/plugin.json")).into_iter().map(|id| (id.clone(), Found::Installed { id })));
     if dev_mode {
-        out.extend(ids(&layout.dev, &|p| p.join("plugin.json")).into_iter().map(|id| Found::Dev { id }));
+        found.extend(ids(&layout.dev, &|p| p.join("plugin.json")).into_iter().map(|id| (id.clone(), Found::Dev { id })));
     }
-    out
+    found.into_values().collect()
 }
 
 /// When the built folder `id` was last replaced: each build or copy writes a new `plugin.json`.
@@ -132,6 +205,10 @@ pub fn dev_stamp(layout: &Layout, id: &str) -> Option<SystemTime> {
 /// Returns the id.
 pub fn install_release(layout: &Layout, staged: &Path, source: &Source) -> Result<String, String> {
     let id = check_built(staged)?.id;
+    // A bundled plugin runs without the install prompt, so a release must not take its id.
+    if bundled(layout).iter().any(|b| b.id == id) {
+        return Err(format!("{id} は marin に同梱されています。置き換えられるのは開発者モードのフォルダだけです"));
+    }
     if let Some(other) = Source::load(layout, &id).filter(|s| !s.repo.eq_ignore_ascii_case(&source.repo)) {
         return Err(format!("{id} は {} からインストール済みです。先に削除してください", other.repo));
     }
@@ -259,7 +336,7 @@ mod tests {
     fn the_host_state_survives_a_restart_and_capabilities_read_in_words() {
         let dir = temp("config");
         let layout = Layout::new(&dir);
-        let config = Config { enabled: ["dev.example.hi".to_owned()].into(), dev_mode: true };
+        let config = Config { enabled: ["dev.example.hi".to_owned()].into(), dev_mode: true, bundled_seen: ["dev.marin.x".to_owned()].into() };
         config.save(&layout).unwrap();
         assert_eq!(Config::load(&layout), config);
         let http = Capabilities::from_nsh(&json!({ "network": { "http": [{ "host": "cal.syoboi.jp", "methods": ["GET"] }] } })).unwrap();
@@ -299,5 +376,41 @@ mod tests {
         assert_ne!(dev_stamp(&layout, "dev.example.hi"), first);
         assert_eq!(std::fs::read_to_string(layout.dev_dir("dev.example.hi").join("main.js")).unwrap(), "// v2");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_listed_bundled_folders_load_and_an_installed_or_built_one_takes_their_place() {
+        let dir = temp("bundled");
+        let shipped = dir.join("app");
+        built(&shipped.join("hi"), "// bundled");
+        built(&shipped.join("stale"), "// left by an older marin");
+        std::fs::write(shipped.join("bundled.json"), r#"{ "plugins": [{ "dir": "hi", "enabled": true }, { "dir": "missing" }] }"#).unwrap();
+        let layout = Layout::new(&dir.join("state")).with_bundled(Some(shipped.clone()));
+        let bundled_hi = Found::Bundled { id: "dev.example.hi".into(), dir: shipped.join("hi") };
+        assert_eq!(scan(&layout, true), vec![bundled_hi]);
+
+        let source = Source { repo: "o/hi".into(), tag: "v1".into() };
+        assert!(install_release(&layout, &built(&layout.staging("dev.example.hi"), "// v1"), &source).unwrap_err().contains("同梱"));
+        std::fs::remove_dir_all(layout.staging("dev.example.hi")).unwrap();
+
+        // A release installed before marin bundled the plugin stays in use.
+        built(&layout.bundle("dev.example.hi"), "// installed");
+        assert_eq!(scan(&layout, true), vec![Found::Installed { id: "dev.example.hi".into() }]);
+        install_folder(&layout, &built(&dir.join("src"), "// dev")).unwrap();
+        assert_eq!(scan(&layout, true), vec![Found::Dev { id: "dev.example.hi".into() }]);
+        assert_eq!(scan(&layout, false), vec![Found::Installed { id: "dev.example.hi".into() }]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_bundled_default_applies_once_and_the_users_choice_stays() {
+        let bundled = |id: &str, enabled| Bundled { id: id.into(), dir: PathBuf::new(), enabled };
+        let mut config = Config::default();
+        assert!(config.apply_bundled(&[bundled("a", true), bundled("b", false)]));
+        assert_eq!(config.enabled, BTreeSet::from(["a".to_owned()]));
+        config.enabled.remove("a");
+        assert!(!config.apply_bundled(&[bundled("a", true), bundled("b", false)]));
+        assert!(config.apply_bundled(&[bundled("a", true), bundled("c", true)]));
+        assert_eq!(config.enabled, BTreeSet::from(["c".to_owned()]));
     }
 }

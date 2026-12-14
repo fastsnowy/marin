@@ -270,7 +270,21 @@ Under `MARIN_STATE_DIR` (or the OS application data directory):
 | `plugins/<id>/source.json` | Source `owner/repo` (or `owner/repo/<name>` for a monorepo's plugin) and release tag for update checks. |
 | `plugins/<id>/settings.json`, `data/` | User settings and plugin storage (preserved across updates). |
 | `plugins-dev/<id>/` | Unsigned built folders loaded when developer mode is enabled. |
-| `plugins/host.json` | Enabled plugin IDs and developer mode state. |
+| `plugins/host.json` | Enabled plugin IDs, developer mode state, and the bundled plugins whose default was applied (`bundledSeen`). |
+
+### Bundled Plugins
+
+marin ships plugins in its install folder: `marin.app/Contents/Resources/plugins/` on macOS, `plugins/` beside `marin.exe` on Windows, or `MARIN_BUNDLED_PLUGINS`. Their sources are `plugins/bundled/<name>/`; `scripts/build-bundled-plugins.sh` builds them with the list `plugins/bundled/bundled.json`:
+
+```json
+{ "plugins": [{ "dir": "delogo", "enabled": true }] }
+```
+
+- Only listed folders load, so a folder left by an older marin unzipped over does not.
+- `enabled` is a plugin's default, applied the first time marin sees it; the user's switch is kept after that.
+- One plugin loads per ID: a developer-mode folder over an installed release over a bundled plugin. Removing the release or folder brings the bundled plugin back.
+- A bundled plugin updates with marin and cannot be removed. A GitHub release cannot take its ID; a developer-mode folder can.
+- Settings and storage stay in `plugins/<id>/` of the state directory.
 
 ### Publishing and Updating
 

@@ -230,6 +230,10 @@ fn card(s: State, item: Item) -> AnyElement {
     if item.dev {
         badges.push(badge("開発", WARN, 0xFFB34022).into_element());
     }
+    if item.bundled {
+        badges.push(badge("同梱", TEXT_2, FILL).into_element());
+    }
+    let removable = !item.bundled;
     if item.running {
         badges.push(badge("実行中", ACCENT, ACCENT_SOFT).into_element());
     }
@@ -262,19 +266,21 @@ fn card(s: State, item: Item) -> AnyElement {
             }
             p.refresh();
         }))
-        .child(dynamic(move || {
-            let confirm = confirming.get();
-            let remove_id = remove_id.clone();
-            button(if confirm { "本当に削除" } else { "削除" }, Some(Icon::Close), false, move || {
-                if !confirm {
-                    p.removing.set(Some(remove_id.clone()));
-                    return;
-                }
-                p.removing.set(None);
-                let result = host().ok_or("no plugin host".to_owned()).and_then(|h| h.uninstall(&remove_id));
-                p.done("uninstall", result.map(|()| format!("{remove_id} を削除しました")));
+        .child(removable.then(|| {
+            dynamic(move || {
+                let confirm = confirming.get();
+                let remove_id = remove_id.clone();
+                button(if confirm { "本当に削除" } else { "削除" }, Some(Icon::Close), false, move || {
+                    if !confirm {
+                        p.removing.set(Some(remove_id.clone()));
+                        return;
+                    }
+                    p.removing.set(None);
+                    let result = host().ok_or("no plugin host".to_owned()).and_then(|h| h.uninstall(&remove_id));
+                    p.done("uninstall", result.map(|()| format!("{remove_id} を削除しました")));
+                })
+                .h(px(28.))
             })
-            .h(px(28.))
         }));
     let caps = if item.capabilities.is_empty() { "なし（自分のデータフォルダのみ）".to_owned() } else { item.capabilities.join("、") };
     let mut info = vec![("権限", caps), ("宣言不要", crate::plugins::store::ALWAYS.to_owned())];

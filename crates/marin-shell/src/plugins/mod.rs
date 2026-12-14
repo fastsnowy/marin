@@ -58,6 +58,8 @@ pub struct Item {
     pub version: String,
     pub description: Option<String>,
     pub dev: bool,
+    /// Shipped with marin: it cannot be removed and updates with marin.
+    pub bundled: bool,
     pub repo: Option<String>,
     pub update: Option<String>,
     pub enabled: bool,
@@ -133,6 +135,7 @@ struct Entry {
     /// `None` when it does not load (`error` says why); it stays listed so it can be removed.
     plugin: Option<Arc<Plugin>>,
     dev: bool,
+    bundled: bool,
     /// For a built folder: when it was replaced, as it was read (`store::dev_stamp`).
     stamp: Option<SystemTime>,
     source: Option<Source>,
@@ -218,8 +221,13 @@ pub fn is_repo(arg: &Path) -> bool {
 /// offers (`--install-plugin`).
 pub fn init(core: CoreHandle, install: Option<&Path>) {
     let Some(state) = marin_player_core::state::dir() else { return };
-    let layout = Layout::new(&state);
-    let config = Config::load(&layout);
+    let layout = Layout::new(&state).with_bundled(store::bundled_dir());
+    let mut config = Config::load(&layout);
+    if config.apply_bundled(&store::bundled(&layout))
+        && let Err(e) = config.save(&layout)
+    {
+        println!("plugins: saving the host state: {e}");
+    }
     let host = Host {
         layout,
         inner: Mutex::new(Inner {
@@ -290,14 +298,15 @@ impl Host {
 
     /// Reads one installed plugin; one that does not load stays in the list with its error.
     fn open(&self, found: Found) -> Entry {
-        let (id, dev, dir) = match found {
-            Found::Installed { id } => (id.clone(), false, self.layout.bundle(&id)),
-            Found::Dev { id } => (id.clone(), true, self.layout.dev_dir(&id)),
+        let (id, dev, bundled, dir) = match found {
+            Found::Installed { id } => (id.clone(), false, false, self.layout.bundle(&id)),
+            Found::Dev { id } => (id.clone(), true, false, self.layout.dev_dir(&id)),
+            Found::Bundled { id, dir } => (id, false, true, dir),
         };
-        let source = if dev { None } else { Source::load(&self.layout, &id) };
+        let source = if dev || bundled { None } else { Source::load(&self.layout, &id) };
         let stamp = if dev { store::dev_stamp(&self.layout, &id) } else { None };
         let opened = Plugin::open(&dir).and_then(|p| {
-            if dev && p.manifest.id != id {
+            if (dev || bundled) && p.manifest.id != id {
                 Err(format!("{} holds plugin {}", dir.display(), p.manifest.id))
             } else {
                 Ok(p)
@@ -306,7 +315,7 @@ impl Host {
         let (manifest, plugin, error) = match opened {
             Ok(mut plugin) => {
                 plugin.set_data_dir(self.layout.data(&plugin.manifest.id));
-                println!("plugins: loaded {} {} dev={dev}", plugin.manifest.id, plugin.manifest.version);
+                println!("plugins: loaded {} {} dev={dev} bundled={bundled}", plugin.manifest.id, plugin.manifest.version);
                 (plugin.manifest.clone(), Some(Arc::new(plugin)), None)
             }
             Err(e) => {
@@ -314,7 +323,7 @@ impl Host {
                 (placeholder(&id), None, Some(e))
             }
         };
-        Entry { manifest, plugin, dev, stamp, source, headless: None, error, runtime_error: None, provided: (false, false), filters: Vec::new(), filter_errors: Vec::new() }
+        Entry { manifest, plugin, dev, bundled, stamp, source, headless: None, error, runtime_error: None, provided: (false, false), filters: Vec::new(), filter_errors: Vec::new() }
     }
 
     fn start_if_enabled(&self, inner: &mut Inner, id: &str) {
@@ -466,6 +475,9 @@ impl Host {
     fn fetch(&self, repo: &remote::Repo) -> Result<Preview, String> {
         let release = remote::latest(&remote::api_base(), repo)?;
         let manifest = remote::manifest(&release)?;
+        if store::bundled(&self.layout).iter().any(|b| b.id == manifest.id) {
+            return Err(format!("{} は marin に同梱されています", manifest.id));
+        }
         let capabilities = store::capability_labels(&manifest.capabilities);
         let inner = self.inner.lock().unwrap();
         let installed = inner.entries.iter().find(|e| e.manifest.id == manifest.id);
@@ -540,10 +552,11 @@ impl Host {
                 .into_iter()
                 .filter_map(|f| match f {
                     Found::Dev { id } => Some(id),
-                    Found::Installed { .. } => None,
+                    Found::Installed { .. } | Found::Bundled { .. } => None,
                 })
                 .filter(|id| match inner.entries.iter().find(|e| &e.manifest.id == id) {
-                    Some(e) => e.dev && e.stamp != store::dev_stamp(&self.layout, id),
+                    // A new built folder takes the place of the installed or bundled plugin.
+                    Some(e) => !e.dev || e.stamp != store::dev_stamp(&self.layout, id),
                     None => true,
                 })
                 .collect()
@@ -554,11 +567,18 @@ impl Host {
         }
     }
 
-    /// Stops plugin `id` and removes it with its data.
+    /// Stops plugin `id` and removes it with its data. Removing a release or a built folder that
+    /// took a bundled plugin's place brings the bundled one back, still on if it was.
     pub fn uninstall(&self, id: &str) -> Result<(), String> {
+        let bundled = store::bundled(&self.layout).into_iter().find(|b| b.id == id);
         let mut inner = self.inner.lock().unwrap();
+        if inner.entries.iter().any(|e| e.manifest.id == id && e.bundled) {
+            return Err(format!("{id} は marin に同梱されているため削除できません。使わないときはオフにしてください"));
+        }
         inner.entries.retain(|e| e.manifest.id != id);
-        inner.config.enabled.remove(id);
+        if bundled.is_none() {
+            inner.config.enabled.remove(id);
+        }
         inner.updates.remove(id);
         inner.config.save(&self.layout)?;
         let removed = store::uninstall(&self.layout, id);
@@ -566,7 +586,10 @@ impl Host {
         let _ = self.core.set_filters(id, Vec::new());
         removed?;
         println!("plugins: uninstalled {id}");
-        self.publish();
+        match bundled {
+            Some(b) => self.replace(Found::Bundled { id: b.id, dir: b.dir }),
+            None => self.publish(),
+        }
         Ok(())
     }
 
@@ -1023,6 +1046,7 @@ fn item(e: &Entry, inner: &Inner) -> Item {
         version: m.version.clone(),
         description: m.description.clone(),
         dev: e.dev,
+        bundled: e.bundled,
         repo: e.source.as_ref().map(|s| s.repo.clone()),
         update: inner.updates.get(&m.id).map(|p| p.manifest.version.clone()),
         enabled: config.enabled.contains(&m.id),
