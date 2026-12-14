@@ -1,0 +1,13 @@
+{
+  "id": "dev.marin.captions",
+  "name": "字幕ログ",
+  "version": "0.1.0",
+  "api": 2,
+  "description": "表示された字幕を時刻つきで残します。行を押すとその場面に移動します。",
+  "main": "main.ts",
+  "panels": [{ "id": "log", "title": "字幕", "entry": "Log.tsx" }],
+  "capabilities": { "clipboard": true },
+  "settings": [
+    { "key": "limit", "type": "integer", "label": "残す行数", "description": "超えた分は古い行から消えます", "min": 100, "max": 20000, "default": 3000 }
+  ]
+}
