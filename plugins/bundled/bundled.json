@@ -1,6 +1,7 @@
 {
   "plugins": [
     { "dir": "delogo", "enabled": true },
-    { "dir": "captions", "enabled": true }
+    { "dir": "captions", "enabled": true },
+    { "dir": "eagle", "enabled": false }
   ]
 }

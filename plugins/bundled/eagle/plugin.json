@@ -1,0 +1,18 @@
+{
+  "id": "dev.marin.eagle",
+  "name": "Eagle に送る",
+  "version": "0.1.0",
+  "api": 2,
+  "description": "キャプチャを画像管理アプリ Eagle に、作品名・局名のタグと番組の注釈をつけて取り込みます。Eagle を起動しておいてください。",
+  "main": "main.ts",
+  "capabilities": {
+    "network": { "http": [{ "host": "localhost", "schemes": ["http"], "port": 41595, "pathPrefix": "/api" }] }
+  },
+  "settings": [
+    { "key": "auto", "type": "boolean", "label": "保存したキャプチャも送る", "description": "オフのときはキャプチャウインドウの「Eagle」ボタンで送ります", "default": false },
+    { "key": "folder_by_work", "type": "boolean", "label": "作品名のフォルダに入れる", "description": "作品名と同じ名前のフォルダがあればそこに入れます（全角・半角や空白の違いは無視）", "default": true },
+    { "key": "folder", "type": "string", "label": "フォルダ", "description": "作品のフォルダがないときに入れる Eagle のフォルダ名。空欄なら未分類" },
+    { "key": "tags", "type": "string", "label": "追加するタグ", "description": "カンマ区切り" },
+    { "key": "program_tags", "type": "boolean", "label": "作品名と局名をタグにする", "default": true }
+  ]
+}
