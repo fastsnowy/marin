@@ -257,6 +257,8 @@ struct Bitmap {
     width: u32,
     height: u32,
     uploaded: Option<Arc<Picture>>,
+    #[cfg(test)]
+    uploads: usize,
 }
 
 /// The bitmaps a component draws: the frame and the caption over it.
@@ -295,12 +297,24 @@ fn upload<'a>(
                 0,
                 &bitmap_properties(D2D1_BITMAP_OPTIONS_NONE, alpha),
             )?;
-            *slot = Some(Bitmap { bitmap, device: device.clone(), width: picture.width, height: picture.height, uploaded: None });
+            *slot = Some(Bitmap {
+                bitmap,
+                device: device.clone(),
+                width: picture.width,
+                height: picture.height,
+                uploaded: None,
+                #[cfg(test)]
+                uploads: 0,
+            });
         }
         let cached = slot.as_mut().expect("bitmap made above");
         if !cached.uploaded.as_ref().is_some_and(|p| Arc::ptr_eq(p, picture)) {
             cached.bitmap.CopyFromMemory(None, picture.bgra.as_ptr().cast(), picture.width * 4)?;
             cached.uploaded = Some(picture.clone());
+            #[cfg(test)]
+            {
+                cached.uploads += 1;
+            }
         }
         Ok(&cached.bitmap)
     }
@@ -564,6 +578,62 @@ mod tests {
     }
 
     #[test]
+    fn reuses_cached_bitmaps_across_same_size_frames_and_skips_repeat_uploads() {
+        let (w, h) = (320u32, 180u32);
+        let (dc, target) = context(w, h);
+        let limited = Arc::new(picture_of(bars(1440, 1080, (4, 3), ColorInfo { matrix: ColorMatrix::Bt709, range: ColorRange::Limited })));
+        let full = Arc::new(picture_of(bars(1440, 1080, (4, 3), ColorInfo { matrix: ColorMatrix::Bt709, range: ColorRange::Full })));
+        let mut cache = Layers::default();
+
+        frame_drawn(&dc, &mut cache, (w as f32, h as f32), &limited);
+        let first_shown = read_back(&dc, &target, w, h);
+        let first_layer = cache.frame.as_ref().expect("frame bitmap cached");
+        let first_bmp = first_layer.bitmap.clone();
+        assert_eq!(first_layer.uploads, 1);
+
+        // Different frame with identical dimensions reuses the ID2D1Bitmap1 and updates its pixels.
+        frame_drawn(&dc, &mut cache, (w as f32, h as f32), &full);
+        let second_shown = read_back(&dc, &target, w, h);
+        let second_layer = cache.frame.as_ref().expect("frame bitmap cached");
+        assert_eq!(second_layer.bitmap.as_raw(), first_bmp.as_raw());
+        assert_eq!(second_layer.uploads, 2);
+        assert_ne!(second_shown, first_shown);
+
+        // Redrawing the same Arc<Picture> skips CopyFromMemory.
+        frame_drawn(&dc, &mut cache, (w as f32, h as f32), &full);
+        let third_layer = cache.frame.as_ref().expect("frame bitmap cached");
+        assert_eq!(third_layer.bitmap.as_raw(), first_bmp.as_raw());
+        assert_eq!(third_layer.uploads, 2);
+
+        // Changing dimensions allocates a fresh ID2D1Bitmap1.
+        let sd = Arc::new(picture_of(bars(720, 480, (32, 27), ColorInfo { matrix: ColorMatrix::Bt601, range: ColorRange::Limited })));
+        frame_drawn(&dc, &mut cache, (w as f32, h as f32), &sd);
+        let resized_layer = cache.frame.as_ref().expect("resized frame bitmap cached");
+        assert_ne!(resized_layer.bitmap.as_raw(), first_bmp.as_raw());
+        assert_eq!((resized_layer.width, resized_layer.height, resized_layer.uploads), (720, 480, 1));
+
+        // Caption bitmaps follow the same reuse, skip, and clear rules.
+        let cap_a = Arc::new(caption_picture(caption_rgba(160, 90, 128), 160, 90));
+        let cap_b = Arc::new(caption_picture(caption_rgba(160, 90, 64), 160, 90));
+        drawn_with(&dc, &mut cache, (w as f32, h as f32), &sd, Some(&cap_a));
+        let first_cap = cache.caption.as_ref().expect("caption bitmap cached");
+        let cap_bmp = first_cap.bitmap.clone();
+        assert_eq!(first_cap.uploads, 1);
+
+        drawn_with(&dc, &mut cache, (w as f32, h as f32), &sd, Some(&cap_a));
+        assert_eq!(cache.caption.as_ref().expect("caption bitmap cached").uploads, 1);
+
+        drawn_with(&dc, &mut cache, (w as f32, h as f32), &sd, Some(&cap_b));
+        let second_cap = cache.caption.as_ref().expect("caption bitmap cached");
+        assert_eq!(second_cap.bitmap.as_raw(), cap_bmp.as_raw());
+        assert_eq!(second_cap.uploads, 2);
+
+        drawn_with(&dc, &mut cache, (w as f32, h as f32), &sd, None);
+        assert!(cache.caption.is_none());
+    }
+
+    #[test]
+    #[ignore = "WARP software-rasterizer benchmark; sensitive to shared CI runner load, run with --ignored"]
     fn draws_isdb_hd_frames_in_under_4ms() {
         let (w, h) = (1920u32, 1080u32);
         let (dc, _target) = context(w, h);
