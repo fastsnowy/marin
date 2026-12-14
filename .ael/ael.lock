@@ -952,7 +952,7 @@
       "signatures": {
         "crates::marin-image::src::encode::encode_jpeg": {
           "file": "crates/marin-image/src/encode.rs",
-          "signature_hash": "ed057042950086ec3c081011cef82caf19b036abbcfa90fed0eef19648f1269c"
+          "signature_hash": "d0498342f5a8db7c29fc7e127c087bf6bdfabc5aea37463394942edc2091d585"
         },
         "crates::marin-image::src::encode::encode_png": {
           "file": "crates/marin-image/src/encode.rs",
