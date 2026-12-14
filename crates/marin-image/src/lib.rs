@@ -9,7 +9,7 @@ mod color;
 mod encode;
 
 pub use color::yuv_to_rgb;
-pub use encode::{MARIN_KEYWORD, encode_jpeg, encode_png};
+pub use encode::{ExifTime, MARIN_KEYWORD, encode_jpeg, encode_png};
 
 use std::fmt;
 

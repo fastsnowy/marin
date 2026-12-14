@@ -1,7 +1,7 @@
 use marin_core::{ColorInfo, ColorMatrix, ColorRange, Plane, Pts90k, VideoFrame};
 use marin_image::{
-    Error, MARIN_KEYWORD, Rect, RenderOptions, RgbImage, crop, encode_jpeg, encode_png, render,
-    yuv_to_rgb,
+    Error, ExifTime, MARIN_KEYWORD, Rect, RenderOptions, RgbImage, crop, encode_jpeg, encode_png,
+    render, yuv_to_rgb,
 };
 
 const BT601_LIMITED: ColorInfo = ColorInfo {
@@ -257,7 +257,7 @@ fn png_round_trips_pixels_and_marin_itxt() {
 #[test]
 fn jpeg_decodes_close_to_the_source() {
     let img = sample_image();
-    let bytes = encode_jpeg(&img, 95).unwrap();
+    let bytes = encode_jpeg(&img, 95, "{}", None).unwrap();
     let mut dec = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(&bytes));
     let pixels = dec.decode().unwrap();
     let info = dec.info().unwrap();
@@ -270,7 +270,54 @@ fn jpeg_decodes_close_to_the_source() {
         .unwrap();
     assert!(worst <= 8, "worst channel error {worst}");
     assert!(
-        encode_jpeg(&img, 30).unwrap().len() < bytes.len(),
+        encode_jpeg(&img, 30, "{}", None).unwrap().len() < bytes.len(),
         "lower quality should be smaller"
+    );
+}
+
+/// The COM segments before the scan, in order.
+fn jpeg_comments(bytes: &[u8]) -> Vec<&[u8]> {
+    let mut comments = Vec::new();
+    let mut at = 2;
+    while bytes[at] == 0xFF && bytes[at + 1] != 0xDA {
+        let len = u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]) as usize;
+        if bytes[at + 1] == 0xFE {
+            comments.push(&bytes[at + 4..at + 2 + len]);
+        }
+        at += 2 + len;
+    }
+    comments
+}
+
+#[test]
+fn jpeg_carries_the_metadata_as_a_comment_and_the_time_taken_as_exif() {
+    let img = sample_image();
+    let json = r#"{"service":"TEST MX1","title":"テスト"}"#;
+    let taken = ExifTime {
+        local: "2026:12:06 00:50:36",
+        offset: "+09:00",
+    };
+    let bytes = encode_jpeg(&img, 95, json, Some(taken)).unwrap();
+
+    assert_eq!(jpeg_comments(&bytes), [json.as_bytes()]);
+    let mut dec = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(&bytes));
+    dec.decode().unwrap();
+    let exif = dec.exif().expect("EXIF").clone();
+    let text = String::from_utf8_lossy(&exif);
+    assert!(text.contains("2026:12:06 00:50:36\0+09:00\0"), "{text:?}");
+
+    let plain = encode_jpeg(&img, 95, json, None).unwrap();
+    assert_eq!(jpeg_comments(&plain), [json.as_bytes()]);
+    assert!(
+        encode_jpeg(
+            &img,
+            95,
+            json,
+            Some(ExifTime {
+                local: "2026-12-06",
+                offset: "+09:00"
+            })
+        )
+        .is_err()
     );
 }
