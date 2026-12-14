@@ -76,6 +76,8 @@ pub struct Prefs {
     /// The first key the settings give each player command, as they write it.
     pub shortcuts: Vec<(marin_player_core::keymap::Command, String)>,
     pub toolbar: Vec<ToolbarItem>,
+    /// The user's keys for plugin commands and buttons, so the plugin bindings follow them.
+    pub plugin_keys: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl Prefs {
@@ -95,6 +97,7 @@ impl Prefs {
                 .filter_map(|c| Some((c.command, keymap::effective_keys(s, c.command).into_iter().next()?)))
                 .collect(),
             toolbar: s.visible_toolbar_items(),
+            plugin_keys: s.plugin_command_keys.clone(),
         }
     }
 

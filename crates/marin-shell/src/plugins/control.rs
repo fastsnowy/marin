@@ -165,7 +165,8 @@ impl HostData for Data {
             plugin: None,
             shortcuts: keymap::effective_keys(settings, spec.command),
         });
-        let plugins = host().map(|h| h.listing().bindings()).unwrap_or_default().into_iter().map(|b| CommandInfo {
+        // Buttons have keys too, but `run` cannot press them.
+        let plugins = host().map(|h| h.listing().bindings()).unwrap_or_default().into_iter().filter(|b| b.button_id().is_none()).map(|b| CommandInfo {
             shortcuts: keymap::effective_plugin_command_keys(settings, &b),
             id: b.command,
             label: b.label,

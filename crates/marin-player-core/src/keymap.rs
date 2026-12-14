@@ -8,7 +8,7 @@
 //! Fixed editing and dialog bindings stay out of `COMMANDS` so users cannot lock themselves out
 //! of text fields or modals.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 
 pub use crate::command::Command;
@@ -198,21 +198,42 @@ impl Keystroke {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BindingTarget {
     Command(Command),
-    /// A command a TSX plugin registered (`Marin.registerCommand`).
+    /// A command a TSX plugin registered (`Marin.registerCommand`), or one of its buttons
+    /// (`command` is [`BUTTON_PREFIX`] and the button's id).
     PluginCommand { plugin: String, command: String },
 }
 
-/// A command a TSX plugin registered, as the keymap binds it: in the player's context.
+/// A command or button a TSX plugin registered, as the keymap binds it: in `context`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginBinding {
     pub plugin: String,
+    /// The command's id, or [`BUTTON_PREFIX`] and the button's id.
     pub command: String,
     pub label: String,
     /// The shortcuts the plugin registered it with, used until the user sets others.
     pub defaults: Vec<String>,
+    /// [`PLUGIN_COMMAND_CONTEXT`], or the context of the window a button is in.
+    pub context: &'static str,
 }
 
+/// Before a button's id in [`PluginBinding::command`]: ids have no `:`, so a button never takes
+/// a command's place in `Settings::plugin_command_keys`.
+pub const BUTTON_PREFIX: &str = "button:";
+
 impl PluginBinding {
+    pub fn command(plugin: &str, command: &str, label: &str, defaults: Vec<String>) -> PluginBinding {
+        PluginBinding { plugin: plugin.into(), command: command.into(), label: label.into(), defaults, context: PLUGIN_COMMAND_CONTEXT }
+    }
+
+    pub fn button(plugin: &str, button: &str, label: &str, defaults: Vec<String>, context: &'static str) -> PluginBinding {
+        PluginBinding { plugin: plugin.into(), command: format!("{BUTTON_PREFIX}{button}"), label: label.into(), defaults, context }
+    }
+
+    /// The button's id, for a button's binding.
+    pub fn button_id(&self) -> Option<&str> {
+        self.command.strip_prefix(BUTTON_PREFIX)
+    }
+
     pub fn target(&self) -> BindingTarget {
         BindingTarget::PluginCommand { plugin: self.plugin.clone(), command: self.command.clone() }
     }
@@ -225,6 +246,8 @@ impl PluginBinding {
 
 /// The context plugin commands run in.
 pub const PLUGIN_COMMAND_CONTEXT: &str = "Player && !Search";
+/// The context of the capture window's shortcuts and its plugin buttons'.
+pub const CAPTURE_CONTEXT: &str = "Capture && !Search";
 
 /// The active key strings for a plugin command: the user's, else the ones it registered.
 pub fn effective_plugin_command_keys(settings: &Settings, binding: &PluginBinding) -> Vec<String> {
@@ -240,25 +263,27 @@ pub fn set_plugin_command_keys(settings: &mut Settings, binding: &PluginBinding,
     }
 }
 
-/// Plugin commands whose keys clash with a built-in player shortcut or another plugin command, as
-/// [`conflicts`] reports them: `(raw_key, other_target_labels)` per target.
+/// Plugin commands and buttons whose keys clash with a built-in shortcut or another plugin
+/// binding of their context, as [`conflicts`] reports them: `(raw_key, other_target_labels)` per
+/// target.
 pub fn plugin_command_conflicts(
     settings: &Settings,
     bindings: &[PluginBinding],
     os: Os,
 ) -> HashMap<BindingTarget, Vec<(String, Vec<String>)>> {
-    let mut by_key: BTreeMap<String, Vec<ConflictEntry>> = BTreeMap::new();
-    for s in COMMANDS.iter().filter(|s| s.context == PLUGIN_COMMAND_CONTEXT) {
+    let contexts: BTreeSet<&str> = bindings.iter().map(|b| b.context).collect();
+    let mut by_key: BTreeMap<(&str, String), Vec<ConflictEntry>> = BTreeMap::new();
+    for s in COMMANDS.iter().filter(|s| contexts.contains(s.context)) {
         for raw in effective_keys(settings, s.command) {
             if let Some(norm) = normalize_key(&raw, os) {
-                by_key.entry(norm).or_default().push((BindingTarget::Command(s.command), s.label.to_owned(), raw));
+                by_key.entry((s.context, norm)).or_default().push((BindingTarget::Command(s.command), s.label.to_owned(), raw));
             }
         }
     }
     for b in bindings {
         for raw in effective_plugin_command_keys(settings, b) {
             if let Some(norm) = normalize_key(&raw, os) {
-                by_key.entry(norm).or_default().push((b.target(), b.label.clone(), raw));
+                by_key.entry((b.context, norm)).or_default().push((b.target(), b.label.clone(), raw));
             }
         }
     }
@@ -427,17 +452,22 @@ mod tests {
     #[test]
     fn plugin_commands_keep_their_defaults_until_the_user_rebinds_them_and_report_clashes() {
         let mut settings = Settings::default();
-        let greet = PluginBinding { plugin: "dev.marin.hello".into(), command: "hello.greet".into(), label: "あいさつする".into(), defaults: vec!["secondary-shift-h".into()] };
-        let clash = PluginBinding { plugin: "dev.example.x".into(), command: "x".into(), label: "X".into(), defaults: vec!["space".into()] };
+        let greet = PluginBinding::command("dev.marin.hello", "hello.greet", "あいさつする", vec!["secondary-shift-h".into()]);
+        let clash = PluginBinding::command("dev.example.x", "x", "X", vec!["space".into()]);
+        // Enter saves a frame in the capture window, which a capture button shares; the player has none.
+        let send = PluginBinding::button("dev.example.x", "send", "送る", vec!["enter".into(), "space".into()], CAPTURE_CONTEXT);
         assert_eq!(effective_plugin_command_keys(&settings, &greet), vec!["secondary-shift-h"]);
         set_plugin_command_keys(&mut settings, &greet, vec!["h".into()]);
         assert_eq!(settings.plugin_command_keys.get("dev.marin.hello/hello.greet"), Some(&vec!["h".to_owned()]));
         assert_eq!(effective_plugin_command_keys(&settings, &greet), vec!["h"]);
         set_plugin_command_keys(&mut settings, &greet, vec!["secondary-shift-h".into()]);
         assert!(settings.plugin_command_keys.is_empty());
-        let conflicts = plugin_command_conflicts(&settings, &[greet.clone(), clash.clone()], Os::Mac);
+        let conflicts = plugin_command_conflicts(&settings, &[greet.clone(), clash.clone(), send.clone()], Os::Mac);
         assert_eq!(conflicts.get(&clash.target()), Some(&vec![("space".to_owned(), vec!["再生 / 一時停止".to_owned()])]));
+        assert_eq!(conflicts.get(&send.target()), Some(&vec![("enter".to_owned(), vec!["フレームを保存".to_owned()])]));
         assert!(!conflicts.contains_key(&greet.target()));
+        assert_eq!(send.button_id(), Some("send"));
+        assert_eq!(send.settings_key(), "dev.example.x/button:send");
     }
 
     #[test]

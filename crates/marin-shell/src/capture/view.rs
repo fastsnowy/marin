@@ -19,6 +19,8 @@ use marin_player_core::timeshift::{self, SECOND, Timeline};
 use nsh_core::JsonValue;
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
+#[cfg(feature = "js")]
+use nsh_core::keymap::{OverFocused, When};
 
 use super::model::{FILMSTRIP_COUNT, Info, Job, Move, Scene, bindings, load_recording_session, position_label, recording_buffer_covers, recording_span_ms, thumbnail};
 use super::scrub::ScrubSource;
@@ -175,6 +177,19 @@ impl Cap {
                 }
             }
         });
+    }
+
+    /// Presses capture button `button` of `plugin` from its shortcut, unless a job is running.
+    #[cfg(feature = "js")]
+    fn press_by_id(self, plugin: &str, button: &str) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        let spec = self.plugins.with_untracked(|l| l.buttons(Place::Capture).into_iter().find(|(p, b)| p == plugin && b.id == button));
+        if let Some((plugin, spec)) = spec {
+            println!("key: capture button {plugin}/{}", spec.id);
+            self.press(plugin, spec);
+        }
     }
 
     /// Answers the plugins waiting for the selected frame (`Marin.captureImage` / `Marin.captureImages`).
@@ -571,10 +586,15 @@ pub fn Capture() -> impl IntoElement {
         .on_mouse_up(move |e: &MouseEvent| {
             if let Some(key) = keys.with_untracked(|k| crate::keys::mouse_up(k, e)) {
                 cap.run_key(key);
+                return;
             }
+            #[cfg(feature = "js")]
+            plugin_mouse_up(cap, e);
         })
         .child(dynamic(move || {
             keys.with(|k| crate::keys::bind(k, move |key| cap.run_key(key)));
+            #[cfg(feature = "js")]
+            bind_plugin_buttons(cap);
             view()
         }))
         .child(top_bar(cap))
@@ -977,14 +997,40 @@ fn bottom_bar(cap: Cap, caption_mode: Memo<CaptureCaptionMode>) -> View {
 /// The enabled plugins' capture buttons.
 #[cfg(feature = "js")]
 fn plugin_buttons(cap: Cap, busy: bool) -> Vec<View> {
-    cap.plugins
-        .with(|l| l.buttons(Place::Capture))
+    let listing = cap.plugins.get();
+    let settings = cap.settings.with(|v| v.settings.clone());
+    listing
+        .buttons(Place::Capture)
         .into_iter()
         .map(|(plugin, spec)| {
-            let label = spec.label.clone();
+            let label = listing.button_label(&settings, &plugin, &spec);
             button(&label, None, false, move || cap.press(plugin.clone(), spec.clone())).opacity(if busy { 0.5 } else { 1.0 })
         })
         .collect()
+}
+
+/// Binds the keys of the enabled plugins' capture buttons; a key presses its button as a click
+/// does, unless a save, copy or button is already running.
+#[cfg(feature = "js")]
+fn bind_plugin_buttons(cap: Cap) {
+    let listing = cap.plugins.get();
+    let settings = cap.settings.with(|v| v.settings.clone());
+    let options = KeyOptions { when: When::NotEditing, over_focused: OverFocused::Pointer, ..KeyOptions::default() };
+    for (keystroke, plugin, button) in crate::plugins::capture_bindings(&listing, &settings) {
+        if !crate::keys::is_mouse(&keystroke) {
+            on_key_with(&keystroke, options, move |_| cap.press_by_id(&plugin, &button));
+        }
+    }
+}
+
+/// The capture button a mouse button released in `e` is bound to, pressed.
+#[cfg(feature = "js")]
+fn plugin_mouse_up(cap: Cap, e: &MouseEvent) {
+    let settings = cap.settings.with_untracked(|v| v.settings.clone());
+    let bindings: Vec<_> = cap.plugins.with_untracked(|l| crate::plugins::capture_bindings(l, &settings)).into_iter().map(|(k, plugin, button)| (k, (plugin, button))).collect();
+    if let Some((plugin, button)) = crate::keys::mouse_up(&bindings, e) {
+        cap.press_by_id(&plugin, &button);
+    }
 }
 
 #[cfg(not(feature = "js"))]

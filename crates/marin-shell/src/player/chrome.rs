@@ -417,24 +417,20 @@ fn plugin_button(ui: Ui) -> AnyElement {
 /// The enabled plugins' player buttons; a press runs the plugin's handler off the UI thread.
 #[cfg(feature = "js")]
 fn plugin_buttons(ui: Ui) -> AnyElement {
+    // Followed so a key the user gives a plugin command or button takes effect at once.
+    let plugin_keys = ui.read(|s| s.prefs.plugin_keys.clone());
     dynamic(move || {
-        let buttons = ui.plugins.with(|l| l.buttons(marin_plugins::api::Place::Player));
+        let listing = ui.plugins.get();
+        plugin_keys.with(|_| ());
+        let buttons = listing.buttons(marin_plugins::api::Place::Player);
         (!buttons.is_empty()).then(|| {
+            let settings = crate::player::core().settings().settings.clone();
             view().flex_row().gap(px(4.)).child(
                 buttons
                     .into_iter()
                     .map(|(plugin, spec)| {
-                        let shown = spec.label.clone();
-                        crate::kit::button(&shown, None, false, move || {
-                            let (plugin, id, label) = (plugin.clone(), spec.id.clone(), spec.label.clone());
-                            std::thread::spawn(move || {
-                                if let Some(host) = crate::plugins::host()
-                                    && let Err(e) = host.press_button(&plugin, &id, None)
-                                {
-                                    host.notice(&plugin, format!("{label}: 失敗: {e}"), marin_plugins::api::NotifyLevel::Error);
-                                }
-                            });
-                        })
+                        let shown = listing.button_label(&settings, &plugin, &spec);
+                        crate::kit::button(&shown, None, false, move || crate::plugins::drawer::press_player_button(plugin.clone(), spec.id.clone()))
                     })
                     .collect::<Vec<_>>(),
             )

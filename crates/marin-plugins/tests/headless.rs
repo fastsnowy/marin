@@ -181,7 +181,7 @@ fn buttons_show_where_they_ask_and_a_capture_button_gets_the_rendered_image() {
     let plugin = Plugin::open(&hello("hello-buttons")).unwrap();
     let engine = plugin.start_headless().unwrap();
     started(&plugin, "hello.greet");
-    let button = |id: &str, label: &str, place| ButtonSpec { id: id.into(), label: label.into(), place };
+    let button = |id: &str, label: &str, place| ButtonSpec { id: id.into(), label: label.into(), place, shortcuts: Vec::new() };
     assert_eq!(
         plugin.buttons(),
         [

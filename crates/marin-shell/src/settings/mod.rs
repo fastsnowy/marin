@@ -13,7 +13,6 @@ pub mod rows;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use marin_player_core::keymap::Command as Key;
 use marin_player_core::state::Settings;
 use nsh_core::JsonValue;
 use nsh_core::element::scroll;
@@ -134,7 +133,7 @@ pub struct State {
     fonts: Signal<Option<Rc<Vec<String>>>>,
     font_picker: Signal<Option<FontTarget>>,
     font_search: Signal<String>,
-    recording: Signal<Option<Key>>,
+    recording: Signal<Option<keyboard::Target>>,
     #[cfg(feature = "js")]
     plugins: plugins::PageState,
 }

@@ -591,6 +591,11 @@ pub struct ButtonSpec {
     /// The button's text.
     pub label: String,
     pub place: Place,
+    /// Default shortcuts that press it while its window is in front, in marin's keymap syntax; the
+    /// user can change them in the shortcut settings, and the button shows the first one.
+    #[prop(default)]
+    #[serde(default)]
+    pub shortcuts: Vec<String>,
 }
 
 /// A region of a frame the player showed, as it was decoded (before any filter): yuv420p, the Y,

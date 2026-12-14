@@ -63,6 +63,9 @@ Marin.provideSink(async (file) => void file.data?.byteLength);
 Marin.addButton({ id: "send", label: "送信", place: "capture" }, async (image) => void image?.path);
 // @ts-expect-error a button needs a place
 Marin.addButton({ id: "send", label: "送信" }, () => {});
+Marin.addButton({ id: "send", label: "送信", place: "capture", shortcuts: ["e"] }, () => {});
+// @ts-expect-error shortcuts are a list
+Marin.addButton({ id: "send", label: "送信", place: "capture", shortcuts: "e" }, () => {});
 // @ts-expect-error a capture image has no `kind`
 Marin.addButton({ id: "send", label: "送信", place: "capture" }, (image) => image?.kind);
 // @ts-expect-error a filter needs a name

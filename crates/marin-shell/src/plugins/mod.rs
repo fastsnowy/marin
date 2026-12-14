@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use marin_capture::Meta;
-use marin_player_core::keymap::PluginBinding;
+use marin_player_core::keymap::{self, PluginBinding};
 use marin_player_core::player::{Command, CoreEvent, PlayerCore};
 use marin_player_core::state::Settings;
 use marin_plugins::api::{self, ButtonSpec, CaptureImage, CommandSpec, Enrichment, Event, FilterSpec, MediaInfo, Place, Program, SinkFile, SinkKind, State};
@@ -99,15 +99,36 @@ pub struct Preview {
 }
 
 impl Listing {
-    /// The commands of the enabled plugins, as the keymap binds them.
+    /// The commands and buttons of the enabled plugins, as the keymap binds them.
     pub fn bindings(&self) -> Vec<PluginBinding> {
         self.plugins
             .iter()
             .filter(|p| p.enabled)
             .flat_map(|p| {
-                p.commands.iter().map(|c| PluginBinding { plugin: p.id.clone(), command: c.id.clone(), label: c.label.clone(), defaults: c.shortcuts.clone() })
+                let commands = p.commands.iter().map(|c| PluginBinding::command(&p.id, &c.id, &c.label, c.shortcuts.clone()));
+                let buttons = p.buttons.iter().map(|b| {
+                    let (context, window) = match b.place {
+                        Place::Player => (keymap::PLUGIN_COMMAND_CONTEXT, "プレーヤー"),
+                        Place::Capture => (keymap::CAPTURE_CONTEXT, "キャプチャ"),
+                    };
+                    PluginBinding::button(&p.id, &b.id, &format!("{}（{window}のボタン）", b.label), b.shortcuts.clone(), context)
+                });
+                commands.chain(buttons).collect::<Vec<_>>()
             })
             .collect()
+    }
+
+    /// The label button `button` of `plugin` shows: its own, with the first key bound to it.
+    pub fn button_label(&self, settings: &Settings, plugin: &str, button: &ButtonSpec) -> String {
+        let key = self
+            .bindings()
+            .into_iter()
+            .find(|b| b.plugin == plugin && b.button_id() == Some(button.id.as_str()))
+            .and_then(|b| keymap::effective_plugin_command_keys(settings, &b).into_iter().next());
+        match key {
+            Some(key) => format!("{} ({})", button.label, keymap::format_key(&key, keymap::Os::current())),
+            None => button.label.clone(),
+        }
     }
 
     /// `(plugin id, button)` of the enabled plugins' buttons at `place`.
@@ -1104,17 +1125,29 @@ fn pump(host: &Host) {
     }
 }
 
-/// The keystrokes the player binds for the enabled plugins' commands: nsh's spelling of each key
-/// the settings give a command, with its plugin and command id.
+/// The keystrokes the player binds for the enabled plugins' commands and player buttons: nsh's
+/// spelling of each key the settings give one, with its plugin and command id (a button's is
+/// `button:<id>`).
 pub fn player_bindings(listing: &Listing, settings: &Settings) -> Vec<(String, String, String)> {
+    window_bindings(listing, settings, keymap::PLUGIN_COMMAND_CONTEXT)
+}
+
+/// The keystrokes the capture window binds for the enabled plugins' capture buttons, with the
+/// plugin and the button's id.
+pub fn capture_bindings(listing: &Listing, settings: &Settings) -> Vec<(String, String, String)> {
+    window_bindings(listing, settings, keymap::CAPTURE_CONTEXT)
+        .into_iter()
+        .filter_map(|(k, plugin, command)| Some((k, plugin, command.strip_prefix(keymap::BUTTON_PREFIX)?.to_owned())))
+        .collect()
+}
+
+fn window_bindings(listing: &Listing, settings: &Settings, context: &str) -> Vec<(String, String, String)> {
     listing
         .bindings()
         .iter()
+        .filter(|b| b.context == context)
         .flat_map(|b| {
-            marin_player_core::keymap::effective_plugin_command_keys(settings, b)
-                .into_iter()
-                .filter_map(|k| crate::keys::translate(&k))
-                .map(move |k| (k, b.plugin.clone(), b.command.clone()))
+            keymap::effective_plugin_command_keys(settings, b).into_iter().filter_map(|k| crate::keys::translate(&k)).map(move |k| (k, b.plugin.clone(), b.command.clone()))
         })
         .collect()
 }

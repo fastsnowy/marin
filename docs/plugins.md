@@ -121,7 +121,7 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 | Reservations | `reservations(): Promise<Reservation[]>`, `reserve(networkId, serviceId, eventId): Promise<Reservation>`, `cancelReservation(id)` |
 | Updates | `checkUpdate(): Promise<AppUpdate>` (the settings' 情報 page) |
 | Events | `on(name, listener) => stop`, `postMessage(data)` (to the plugin's other engines) |
-| UI | `registerCommand(spec, run)` (palette and keymap; `shortcuts` take keys and the mouse buttons `mousemiddle`, `mouseback`, `mouseforward`), `addButton({ id, label, place }, run)`, `openPanel(id)` / `closePanel(id)`, overlays, `openWindow(id)` / `closeWindow(id)`, `notify(text, level?)` |
+| UI | `registerCommand(spec, run)` (palette and keymap; `shortcuts` take keys and the mouse buttons `mousemiddle`, `mouseback`, `mouseforward`), `addButton({ id, label, place, shortcuts? }, run)`, `openPanel(id)` / `closePanel(id)`, overlays, `openWindow(id)` / `closeWindow(id)`, `notify(text, level?)` |
 | Capture | `captureImage(options?): Promise<CaptureImage \| null>`, `captureImages(options?): Promise<CaptureImage[]>` (`options.caption`: `"none"` / `"burned"` for `captureImage` (1 image), plus `"both"` for `captureImages` (1–2 images); omit to follow the capture window's setting) |
 | Frames | `sampleFrames(region, { count?, everyMs?, timeoutMs? }): Promise<FrameSample[]>` (regions of the frames shown, read only) |
 | Pipelines | `provideEnricher`, `provideTitleNormalizer`, `provideChapters`, `provideSink`, `setFilters(filters)`, `provideRegionProcessor` |
@@ -204,7 +204,7 @@ The library asks once per scan with every title in one message; an open library 
 
 ### Buttons
 
-`Marin.addButton({ id, label, place }, run)` (a label of 1–32 characters) adds a button to the player's control bar (`place: "player"`, `run(null)`) or the capture window's bottom bar (`"capture"`). A capture button renders the selected frame as **コピーのみ** would (caption burned when the caption mode burns it), encodes it in the capture format, and calls `run` with a `CaptureImage`:
+`Marin.addButton({ id, label, place, shortcuts? }, run)` (a label of 1–32 characters) adds a button to the player's control bar (`place: "player"`, `run(null)`) or the capture window's bottom bar (`"capture"`). A capture button renders the selected frame as **コピーのみ** would (caption burned when the caption mode burns it), encodes it in the capture format, and calls `run` with a `CaptureImage`:
 
 | Field | Meaning |
 | --- | --- |
@@ -213,7 +213,9 @@ The library asks once per scan with every title in one message; an open library 
 | `path` | The same bytes in `<temp>/marin-capture-actions/<unique>/<name>`, for apps that import by path (such as Eagle's `addFromPath`). Removed by a later press once 10 minutes old. |
 | `width`, `height`, `captioned`, `broadcastTimeMs`, `program`, `enrichment` | Image size, whether a caption was burned in, the frame's TOT time, and the programme playing with its merged enrichment. |
 
-Nothing is written to the capture folder. The capture window shows the button busy until `run` settles (up to 30 s), then `<label>: 完了` or the error it threw. A player button's error shows as an error notice.
+Nothing is written to the capture folder. The capture window shows the button busy until `run` settles (up to 30 s), then `<label>: 完了` or the error it threw. A player button's error shows as an error notice. A capture button that wants both the clean and the caption-burned frame (the caption mode 両方) calls `Marin.captureImages()` from `run`.
+
+`shortcuts` (keymap syntax, as for commands) press the button while its window is in front: the player window for `"player"`, the capture window for `"capture"`. The button shows its first effective key, as `Eagle (E)`. Settings → ホットキー lists plugin commands and buttons under プラグイン, where the user rebinds or clears them like built-in keys; the choice is stored with the command keys as `<plugin id>/button:<id>`, and a key a built-in command of the same window uses shows as a conflict. `commands()` does not list buttons, which `run` cannot press.
 
 ### Local IPC
 

@@ -156,8 +156,11 @@ fn tab(title: String, selected: bool, on_press: impl Fn() + 'static) -> View {
 /// Binds the enabled plugins' command shortcuts in the player window while the current owner
 /// lives, as the player's own shortcuts are bound.
 pub fn bind(ui: Ui) -> AnyElement {
+    // Followed so a key the user gives a plugin command or button takes effect at once.
+    let plugin_keys = ui.read(|s| s.prefs.plugin_keys.clone());
     dynamic(move || {
         let listing = ui.plugins.get();
+        plugin_keys.with(|_| ());
         let settings = crate::player::core().settings().settings.clone();
         let options = KeyOptions { when: When::NotEditing, over_focused: OverFocused::Pointer, ..KeyOptions::default() };
         for (keystroke, plugin, command) in super::player_bindings(&listing, &settings) {
@@ -180,9 +183,22 @@ pub fn mouse_up(ui: Ui, e: &MouseEvent) {
 
 fn run_command(plugin: &str, command: &str) {
     println!("key: plugin {plugin}/{command}");
-    if let Some(h) = host() {
-        h.run_command(plugin, command);
+    let Some(h) = host() else { return };
+    match command.strip_prefix(marin_player_core::keymap::BUTTON_PREFIX) {
+        Some(button) => press_player_button(plugin.to_owned(), button.to_owned()),
+        None => h.run_command(plugin, command),
     }
+}
+
+/// Presses player button `button` of `plugin` off the UI thread, as a click on it does.
+pub fn press_player_button(plugin: String, button: String) {
+    std::thread::spawn(move || {
+        let Some(host) = host() else { return };
+        if let Err(e) = host.press_button(&plugin, &button, None) {
+            let label = host.listing().buttons(Place::Player).into_iter().find(|(p, b)| *p == plugin && b.id == button).map_or(button, |(_, b)| b.label);
+            host.notice(&plugin, format!("{label}: 失敗: {e}"), marin_plugins::api::NotifyLevel::Error);
+        }
+    });
 }
 
 /// What the enrichers know of the programme playing, under the programme details.

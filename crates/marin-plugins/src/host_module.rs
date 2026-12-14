@@ -403,7 +403,7 @@ impl Marin {
     /// bottom bar (`"capture"`). `run` runs when the user presses it; a capture button gets the
     /// selected frame, rendered as a save would render it (`null` for a player button). A capture
     /// button shows busy until `run` settles, and an error it throws is shown in the window.
-    /// Adding an id again replaces it.
+    /// `shortcuts` press it while its window is in front. Adding an id again replaces it.
     pub fn add_button(
         spec: ButtonSpec,
         #[args(image)] run: Callback<Option<CaptureImage>, Settles>,
@@ -414,6 +414,9 @@ impl Marin {
         }
         if spec.label.trim().is_empty() || spec.label.chars().count() > MAX_BUTTON_LABEL_CHARS {
             return Err(format!("a button label is 1-{MAX_BUTTON_LABEL_CHARS} characters"));
+        }
+        if let Some(bad) = spec.shortcuts.iter().find(|s| !valid_shortcut(s)) {
+            return Err(format!("shortcut `{bad}` is not [modifier-]*key"));
         }
         let Some(b) = bridge() else { return Err("not attached to a plugin".into()) };
         LOCAL.with(|l| l.borrow_mut().buttons.insert(spec.id.clone(), run));
