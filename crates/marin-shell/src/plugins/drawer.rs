@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use nsh_core::element::desktop::MenuItem;
 use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
 
@@ -11,9 +12,14 @@ use marin_plugins::api::Place;
 
 use super::{Listing, host};
 use crate::icons::Icon;
-use crate::kit::{icon_button, panel};
+use crate::kit::{estimate_item_width, fit_indices, icon_button, overflow_button, panel, popup_at_press};
 use crate::player::{Panel, Ui};
 use crate::theme::{ACCENT, BORDER, CAPTION, FILL_ACTIVE, FILL_HOVER, R_MD, SMALL, TEXT, TEXT_2, TEXT_3, c};
+
+const DRAWER_TAB_AREA_W: f32 = 256.;
+const MAX_TAB_W: f32 = 112.;
+const TAB_GAP: f32 = 4.;
+const OVERFLOW_BTN_W: f32 = 28.;
 
 /// The listing now; empty without a host.
 pub fn listing() -> Arc<Listing> {
@@ -59,9 +65,10 @@ impl Drawer {
         Drawer { place, tabs, picked, shown }
     }
 
-    /// The header: a tab per panel, reload and close.
+    /// The header: a tab per panel, an overflow menu when tabs do not fit, reload and close.
     pub fn header(self, on_close: impl Fn() + 'static) -> View {
         let Drawer { place, tabs, picked, shown } = self;
+        let area_w = signal(DRAWER_TAB_AREA_W);
         view()
             .flex_none()
             .flex_row()
@@ -71,16 +78,47 @@ impl Drawer {
             .items_center()
             .border_b_1()
             .border_color(c(BORDER))
-            .child(view().flex_1().flex_row().gap(px(4.)).overflow_hidden().child(dynamic(move || {
-                let on = shown.get();
-                tabs.get()
-                    .into_iter()
-                    .map(|(plugin, id, title)| {
-                        let selected = on.as_ref() == Some(&(plugin.clone(), id.clone()));
-                        tab(title, selected, move || picked.set(Some((plugin.clone(), id.clone()))))
+            .child(
+                view()
+                    .flex_1()
+                    .min_w_0()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(TAB_GAP))
+                    .overflow_hidden()
+                    .on_layout(move |b: &Bounds<Points>| {
+                        let w = b.size.width.0;
+                        if w > 1. && (w - area_w.get_untracked()).abs() > 0.5 {
+                            area_w.set(w);
+                        }
                     })
-                    .collect::<Vec<_>>()
-            })))
+                    .child(dynamic(move || {
+                        let on = shown.get();
+                        let list = tabs.get();
+                        let (visible, overflow) = layout_tabs(&list, on.as_ref(), area_w.get());
+                        let mut children: Vec<AnyElement> = visible
+                            .into_iter()
+                            .map(|idx| {
+                                let (plugin, id, title) = list[idx].clone();
+                                let selected = on.as_ref() == Some(&(plugin.clone(), id.clone()));
+                                tab(display_title(&title, &plugin), selected, move || picked.set(Some((plugin.clone(), id.clone()))))
+                                    .into_element()
+                            })
+                            .collect();
+                        if overflow {
+                            let menu_tabs = list;
+                            let menu_on = on;
+                            children.push(
+                                overflow_button(OVERFLOW_BTN_W, false, move |e| {
+                                    let items = overflow_menu_items(&menu_tabs, menu_on.as_ref(), picked);
+                                    popup_at_press(items, e, OVERFLOW_BTN_W);
+                                })
+                                .into_element(),
+                            );
+                        }
+                        children
+                    })),
+            )
             .child(icon_button(28., || Icon::Back, || false, move || super::reload_panel(place)))
             .child(icon_button(28., || Icon::Close, || false, on_close))
     }
@@ -139,9 +177,42 @@ pub fn drawer(ui: Ui) -> AnyElement {
     .into_element()
 }
 
+fn display_title(title: &str, plugin: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.is_empty() { plugin.to_owned() } else { trimmed.to_owned() }
+}
+
+fn layout_tabs(tabs: &[(String, String, String)], selected: Option<&(String, String)>, area_w: f32) -> (Vec<usize>, bool) {
+    let widths: Vec<f32> = tabs
+        .iter()
+        .map(|(plugin, _, title)| estimate_item_width(&display_title(title, plugin), SMALL, 10., MAX_TAB_W))
+        .collect();
+    let sel_idx = selected.and_then(|(sp, si)| tabs.iter().position(|(p, id, _)| p == sp && id == si));
+    fit_indices(&widths, area_w, TAB_GAP, OVERFLOW_BTN_W, sel_idx)
+}
+
+fn overflow_menu_items(
+    tabs: &[(String, String, String)],
+    selected: Option<&(String, String)>,
+    picked: Signal<Option<(String, String)>>,
+) -> Vec<MenuItem> {
+    tabs.iter()
+        .map(|(plugin, id, title)| {
+            let shown = display_title(title, plugin);
+            let dup = tabs.iter().filter(|(op, _, ot)| display_title(ot, op) == shown).count() > 1;
+            let label = if dup { format!("{shown} ({plugin})") } else { shown };
+            let is_selected = selected == Some(&(plugin.clone(), id.clone()));
+            let (plugin, id) = (plugin.clone(), id.clone());
+            MenuItem::new(label).checked(is_selected).on_select(move || picked.set(Some((plugin.clone(), id.clone()))))
+        })
+        .collect()
+}
+
 fn tab(title: String, selected: bool, on_press: impl Fn() + 'static) -> View {
     view()
         .flex_none()
+        .max_w(px(MAX_TAB_W))
+        .overflow_hidden()
         .h(px(28.))
         .px(px(10.))
         .justify_center()
@@ -150,7 +221,7 @@ fn tab(title: String, selected: bool, on_press: impl Fn() + 'static) -> View {
         .hover(|s| s.bg(c(FILL_HOVER)))
         .cursor(Cursor::Pointer)
         .on_press(on_press)
-        .child(text(title).whitespace_nowrap().text_size(px(SMALL)).text_color(c(if selected { TEXT } else { TEXT_2 })))
+        .child(text(title).min_w_0().whitespace_nowrap().truncate().text_size(px(SMALL)).text_color(c(if selected { TEXT } else { TEXT_2 })))
 }
 
 /// Binds the enabled plugins' command shortcuts in the player window while the current owner
@@ -215,4 +286,34 @@ pub fn enrichment(ui: Ui) -> AnyElement {
                 )
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_tabs_keeps_selected_rear_tab_visible_and_caps_long_titles() {
+        let tabs: Vec<(String, String, String)> = (0..20)
+            .map(|i| (format!("dev.example.p{i}"), "main".into(), format!("とても長いプラグインパネルタイトル_{i}_あいうえおかきくけこ")))
+            .collect();
+        let selected = ("dev.example.p19".to_owned(), "main".to_owned());
+        let (vis, overflow) = layout_tabs(&tabs, Some(&selected), DRAWER_TAB_AREA_W);
+        assert!(overflow);
+        assert!(vis.contains(&19), "selected rear tab must remain visible: {vis:?}");
+        let used: f32 = vis.len() as f32 * MAX_TAB_W + TAB_GAP * vis.len() as f32 + OVERFLOW_BTN_W;
+        assert!(used <= DRAWER_TAB_AREA_W + 1., "tabs + overflow button must fit: {used}");
+    }
+
+    #[test]
+    fn layout_tabs_handles_100_tabs_and_blank_titles() {
+        let tabs: Vec<(String, String, String)> = (0..100)
+            .map(|i| (format!("dev.example.p{i}"), "main".into(), if i == 50 { "   ".into() } else { format!("Tab {i}") }))
+            .collect();
+        let selected = ("dev.example.p50".to_owned(), "main".to_owned());
+        let (vis, overflow) = layout_tabs(&tabs, Some(&selected), DRAWER_TAB_AREA_W);
+        assert!(overflow);
+        assert!(vis.contains(&50));
+        assert_eq!(display_title("   ", "dev.example.p50"), "dev.example.p50");
+    }
 }
