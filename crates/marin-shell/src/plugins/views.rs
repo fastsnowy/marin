@@ -361,8 +361,8 @@ mod platform {
         let Some((rect, scale)) = client(owner) else { return };
         let px = |pt: f64| (pt * scale).round() as i32;
         let x = rect.right - px(body.right + body.width);
-        let y = px(body.top);
-        let h = (rect.bottom - px(body.top + body.bottom)).max(0);
+        let y = windows::content_top(owner) + px(body.top);
+        let h = (rect.bottom - y - px(body.bottom)).max(0);
         unsafe {
             let _ = MoveWindow(mount.app.hwnd(), x, y, px(body.width), h, true);
             let _ = SetWindowPos(mount.app.hwnd(), Some(HWND_TOP), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
