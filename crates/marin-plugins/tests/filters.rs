@@ -178,3 +178,49 @@ fn color_on_a_1440x1080_frame_takes_under_2_ms() {
     println!("color 1440x1080: mean {:.3} ms", mean.as_secs_f64() * 1e3);
     assert!(mean < Duration::from_millis(2), "mean {mean:?}");
 }
+
+fn sharpen(params: serde_json::Value) -> FilterChain {
+    let mut chain = FilterChain::default();
+    chain.set("p", &[FilterSpec { name: "sharpen".into(), params, ..Default::default() }], &NativeFilters).unwrap();
+    chain
+}
+
+/// An 8×4 frame whose luma steps from dark grey to light grey halfway across.
+fn edge() -> Planes {
+    let luma = (0..4).flat_map(|_| [60, 60, 60, 60, 180, 180, 180, 180]);
+    Planes(luma.chain([100; 16]).collect())
+}
+
+#[test]
+fn sharpen_steepens_an_edge_and_leaves_flat_areas_and_chroma_alone() {
+    let mut planes = edge();
+    sharpen(json!({ "amount": 100 })).apply(&mut planes.frame(8, 4));
+    let row = &planes.0[..8];
+    assert_eq!((row[0], row[1], row[6], row[7]), (60, 60, 180, 180), "flat areas stay: {row:?}");
+    assert!(row[3] < 60 && row[4] > 180, "the edge overshoots on both sides: {row:?}");
+    assert_eq!(&planes.0[32..], &edge().0[32..]);
+}
+
+#[test]
+fn sharpen_at_zero_leaves_the_frame_alone_and_refuses_unknown_params() {
+    let mut planes = edge();
+    sharpen(json!({ "amount": 0 })).apply(&mut planes.frame(8, 4));
+    assert_eq!(planes.0, edge().0);
+    let mut chain = FilterChain::default();
+    assert!(chain.set("p", &[FilterSpec { name: "sharpen".into(), params: json!({ "radius": 2 }), ..Default::default() }], &NativeFilters).is_err());
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "timing needs --release")]
+fn sharpen_on_a_1440x1080_frame_takes_under_4_ms() {
+    let (w, h) = (1440, 1080);
+    let mut planes = Planes((0..w * h * 3 / 2).map(|i| (16 + i % 220) as u8).collect());
+    let mut chain = sharpen(json!({ "amount": 150 }));
+    let start = Instant::now();
+    for _ in 0..20 {
+        chain.apply(&mut planes.frame(w, h));
+    }
+    let mean = start.elapsed() / 20;
+    println!("sharpen 1440x1080: mean {:.3} ms", mean.as_secs_f64() * 1e3);
+    assert!(mean < Duration::from_millis(4), "mean {mean:?}");
+}

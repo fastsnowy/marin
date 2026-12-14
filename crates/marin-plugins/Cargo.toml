@@ -24,6 +24,10 @@ required-features = ["runtime", "tooling"]
 name = "dev"
 required-features = ["tooling"]
 
+[[test]]
+name = "bundled"
+required-features = ["tooling"]
+
 [[example]]
 name = "headless"
 required-features = ["runtime"]

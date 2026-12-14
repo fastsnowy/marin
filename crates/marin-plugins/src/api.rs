@@ -786,7 +786,7 @@ impl FilterScope {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FilterSpec {
-    /// A filter marin ships (`delogo`, `color`).
+    /// A filter marin ships (`delogo`, `color`, `sharpen`).
     pub name: String,
     /// The filter's own parameters.
     #[serde(default)]
@@ -806,7 +806,7 @@ impl JsValue for FilterSpec {
             format!(
                 "/** A native filter a plugin turns on: which one, its parameters, where it applies \
                  (`null`: the whole frame) and which frames it runs on (default `\"all\"`). */\n\
-                 export type FilterSpec = DelogoFilter | ColorFilter;\n\
+                 export type FilterSpec = DelogoFilter | ColorFilter | SharpenFilter;\n\
                  /** `\"playback\"`: only the frames shown; `\"capture\"`: only captures and the capture window's preview. */\n\
                  export type FilterScope = \"all\" | \"playback\" | \"capture\";\n\
                  /** Removes a semi-transparent logo described by an AviUtl `.lgd` / `.lgd2` file. */\n\
@@ -833,6 +833,12 @@ impl JsValue for FilterSpec {
                  \x20 saturation?: number;\n\
                  \x20 /** 0.1 to 10 (default 1): above 1 lifts the mid tones. */\n\
                  \x20 gamma?: number;\n\
+                 }}\n\
+                 /** Sharpens the luma with an unsharp mask (3×3 Gaussian). */\n\
+                 export interface SharpenFilter {{ name: \"sharpen\"; params: SharpenParams; region?: {region} | null; scope?: FilterScope }}\n\
+                 export interface SharpenParams {{\n\
+                 \x20 /** 0 to 300 (default 100): the detail added back, in percent; 0 leaves the frame alone. */\n\
+                 \x20 amount?: number;\n\
                  }}"
             )
         })

@@ -1,6 +1,7 @@
 //! Where plugins live on disk and how they get there: plugins installed from a GitHub release
 //! under `<marin data>/plugins/<id>/bundle/` with the release they came from in `source.json`,
-//! built folders under `<marin data>/plugins-dev/<id>/` (developer mode), and the host's own state
+//! built folders under `<marin data>/plugins-dev/<id>/` (developer mode), the plugins marin ships
+//! (written to the same place as an installed one on each start), and the host's own state
 //! (`plugins/host.json`).
 
 use std::collections::BTreeSet;
@@ -75,6 +76,42 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// The plugins marin ships: their id and the files `marin-plugin build plugins/<name>
+/// crates/marin-shell/bundled/<name>` wrote.
+pub const BUNDLED: &[(&str, &[(&str, &str)])] = &[(
+    "dev.marin.capture-tone",
+    &[
+        ("plugin.json", include_str!("../../bundled/capture-tone/plugin.json")),
+        ("main.js", include_str!("../../bundled/capture-tone/main.js")),
+        ("panel.tone.js", include_str!("../../bundled/capture-tone/panel.tone.js")),
+    ],
+)];
+
+pub fn is_bundled(id: &str) -> bool {
+    BUNDLED.iter().any(|(bundled, _)| *bundled == id)
+}
+
+/// Writes each plugin marin ships as an installed plugin's bundle, where it differs from what is
+/// there. Its settings and data stay.
+pub fn install_bundled(layout: &Layout) -> Result<(), String> {
+    for (id, files) in BUNDLED {
+        let dest = layout.bundle(id);
+        let current = files.iter().all(|(name, text)| std::fs::read(dest.join(name)).is_ok_and(|on_disk| on_disk == text.as_bytes()));
+        if current && Source::load(layout, id).is_none() {
+            continue;
+        }
+        let staged = layout.staging(id);
+        let _ = std::fs::remove_dir_all(&staged);
+        std::fs::create_dir_all(&staged).map_err(|e| format!("{}: {e}", staged.display()))?;
+        for (name, text) in *files {
+            std::fs::write(staged.join(name), text).map_err(|e| format!("{}: {e}", staged.join(name).display()))?;
+        }
+        marin_plugins::dev::replace_dir(&staged, &dest)?;
+        let _ = std::fs::remove_file(layout.data(id).join("source.json"));
+    }
+    Ok(())
+}
+
 /// The release an installed plugin came from (`source.json`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Source {
@@ -132,6 +169,9 @@ pub fn dev_stamp(layout: &Layout, id: &str) -> Option<SystemTime> {
 /// Returns the id.
 pub fn install_release(layout: &Layout, staged: &Path, source: &Source) -> Result<String, String> {
     let id = check_built(staged)?.id;
+    if is_bundled(&id) {
+        return Err(format!("{id} は marin に同梱されています"));
+    }
     if let Some(other) = Source::load(layout, &id).filter(|s| !s.repo.eq_ignore_ascii_case(&source.repo)) {
         return Err(format!("{id} は {} からインストール済みです。先に削除してください", other.repo));
     }
@@ -252,6 +292,29 @@ mod tests {
 
         uninstall(&layout, "dev.example.hi").unwrap();
         assert_eq!(scan(&layout, false), vec![]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_bundled_plugin_installs_on_start_keeps_its_settings_and_is_written_again_when_changed() {
+        let dir = temp("bundled");
+        let layout = Layout::new(&dir);
+        install_bundled(&layout).unwrap();
+        let (id, files) = BUNDLED[0];
+        assert!(scan(&layout, false).contains(&Found::Installed { id: id.into() }));
+        let plugin = marin_plugins::Plugin::open(&layout.bundle(id)).unwrap();
+        assert_eq!(plugin.manifest.id, id);
+        assert!(plugin.manifest.surfaces().iter().all(|(s, _)| files.iter().any(|(name, _)| *name == s.file_name())), "every bundle is embedded");
+
+        std::fs::write(layout.data(id).join("settings.json"), "{}").unwrap();
+        std::fs::write(layout.bundle(id).join("main.js"), "// old").unwrap();
+        install_bundled(&layout).unwrap();
+        assert_eq!(std::fs::read_to_string(layout.bundle(id).join("main.js")).unwrap(), files.iter().find(|(n, _)| *n == "main.js").unwrap().1);
+        assert!(layout.data(id).join("settings.json").is_file());
+
+        let staged = built(&layout.staging(id), "// release");
+        std::fs::write(staged.join("plugin.json"), MANIFEST.replace("dev.example.hi", id)).unwrap();
+        assert!(install_release(&layout, &staged, &Source { repo: "o/x".into(), tag: "v1".into() }).unwrap_err().contains("同梱"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

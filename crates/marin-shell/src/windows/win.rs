@@ -399,6 +399,11 @@ fn caption(window: HWND) -> i32 {
     if full { 0 } else { (caption_points(window) * scale(window)).round() as i32 }
 }
 
+/// Where the screen's view starts in `window`'s client area, in pixels: below the caption strip.
+pub fn content_top(window: HWND) -> i32 {
+    caption(window)
+}
+
 fn client_rect(window: HWND) -> RECT {
     let mut rect = RECT::default();
     let _ = unsafe { GetClientRect(window, &mut rect) };

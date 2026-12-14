@@ -4,6 +4,7 @@ marin plugins are written in TypeScript / TSX and run on Native Shell (`nsh` 0.9
 
 - Host implementation: `crates/marin-plugins`, `crates/marin-shell/src/plugins/`
 - Sample plugin: `plugins/hello`
+- Bundled plugin: `plugins/capture-tone` (built into `crates/marin-shell/bundled/capture-tone/`)
 - npm SDK: `sdk/` (`marin-plugin-sdk`)
 
 ## Quickstart
@@ -231,6 +232,7 @@ Nothing is written to the capture folder. The capture window shows the button bu
     Marin.on("settings", apply);
     ```
   - `color` (`{ brightness?: -100..100, contrast?: 0..200, saturation?: 0..200, gamma?: 0.1..10 }`, defaults `0`, `100`, `100`, `1`) adjusts limited-range luma and chroma through lookup tables. A plane whose parameters are neutral is left untouched.
+  - `sharpen` (`{ amount?: 0..300 }`, default `100`) adds `amount`% of the luma's difference from its 3×3 Gaussian blur back to the luma (unsharp mask); chroma is left alone and `0` leaves the frame untouched. About 2 ms for 1440×1080 in release builds.
   - `scope` (`"all"` default, `"playback"`, `"capture"`) picks the frames a spec runs on: the frames shown, or captures and the capture window's preview.
   - Each engine (`main`, a panel, an overlay, a window) keeps its own filters: `setFilters` replaces only that engine's, and they go when it ends (a window closed, a panel switched away), as its commands and buttons do. A filter that should outlive a window belongs to `main`, which the window can tell with `postMessage` or `setSettings`.
   - When a plugin changes its filters, the capture window shows the selected frame through the new ones at once (decoded at full resolution once, then filtered again per change), and decodes its session through them again 400 ms after the changes stop.
@@ -266,11 +268,21 @@ Under `MARIN_STATE_DIR` (or the OS application data directory):
 
 | Path | Contents |
 | --- | --- |
-| `plugins/<id>/bundle/` | Installed `plugin.json` and JS bundles from GitHub Releases. |
+| `plugins/<id>/bundle/` | Installed `plugin.json` and JS bundles from GitHub Releases, or a bundled plugin's (written on each start where it differs). |
 | `plugins/<id>/source.json` | Source `owner/repo` (or `owner/repo/<name>` for a monorepo's plugin) and release tag for update checks. |
 | `plugins/<id>/settings.json`, `data/` | User settings and plugin storage (preserved across updates). |
 | `plugins-dev/<id>/` | Unsigned built folders loaded when developer mode is enabled. |
 | `plugins/host.json` | Enabled plugin IDs and developer mode state. |
+
+### Bundled Plugins
+
+marin embeds the built output of the plugins in `crates/marin-shell/bundled/` and writes it to `plugins/<id>/bundle/` on start. A bundled plugin is off until the user turns it on, cannot be removed (only turned off), is not checked for updates, and refuses a GitHub release with its id. `cargo test -p marin-plugins --test bundled` fails until the built output matches its source; rebuild with:
+
+```sh
+cargo run -p marin-plugins --no-default-features --features tooling --bin marin-plugin -- build plugins/capture-tone crates/marin-shell/bundled/capture-tone
+```
+
+`dev.marin.capture-tone` (キャプチャ色調補正) adds a 色調補正 panel to the capture window. Its sliders save the plugin's settings (brightness, contrast, saturation, gamma, sharpness), and `main` turns them into capture-scoped `color` and `sharpen` filters, so the preview and saved captures change and playback does not. The values persist until reset in the panel or on the settings page.
 
 ### Publishing and Updating
 

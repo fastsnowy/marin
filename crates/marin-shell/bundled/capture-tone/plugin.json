@@ -1,0 +1,59 @@
+{
+  "id": "dev.marin.capture-tone",
+  "name": "キャプチャ色調補正",
+  "version": "1.0.0",
+  "api": 2,
+  "description": "キャプチャの明るさ・コントラスト・彩度・ガンマ・シャープネスを、キャプチャウインドウのパネルで調整します。",
+  "main": "main.ts",
+  "panels": [
+    {
+      "id": "tone",
+      "title": "色調補正",
+      "entry": "Panel.tsx",
+      "place": "capture"
+    }
+  ],
+  "capabilities": {},
+  "settings": [
+    {
+      "key": "brightness",
+      "type": "integer",
+      "label": "明るさ",
+      "default": 0,
+      "min": -100.0,
+      "max": 100.0
+    },
+    {
+      "key": "contrast",
+      "type": "integer",
+      "label": "コントラスト",
+      "default": 100,
+      "min": 0.0,
+      "max": 200.0
+    },
+    {
+      "key": "saturation",
+      "type": "integer",
+      "label": "彩度",
+      "default": 100,
+      "min": 0.0,
+      "max": 200.0
+    },
+    {
+      "key": "gamma",
+      "type": "number",
+      "label": "ガンマ",
+      "default": 1,
+      "min": 0.5,
+      "max": 2.0
+    },
+    {
+      "key": "sharpness",
+      "type": "integer",
+      "label": "シャープネス",
+      "default": 0,
+      "min": 0.0,
+      "max": 300.0
+    }
+  ]
+}

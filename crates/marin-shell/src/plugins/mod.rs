@@ -58,6 +58,8 @@ pub struct Item {
     pub version: String,
     pub description: Option<String>,
     pub dev: bool,
+    /// Shipped with marin: it cannot be removed.
+    pub bundled: bool,
     pub repo: Option<String>,
     pub update: Option<String>,
     pub enabled: bool,
@@ -219,6 +221,9 @@ pub fn is_repo(arg: &Path) -> bool {
 pub fn init(core: CoreHandle, install: Option<&Path>) {
     let Some(state) = marin_player_core::state::dir() else { return };
     let layout = Layout::new(&state);
+    if let Err(e) = store::install_bundled(&layout) {
+        println!("plugins: installing the bundled plugins: {e}");
+    }
     let config = Config::load(&layout);
     let host = Host {
         layout,
@@ -556,6 +561,9 @@ impl Host {
 
     /// Stops plugin `id` and removes it with its data.
     pub fn uninstall(&self, id: &str) -> Result<(), String> {
+        if store::is_bundled(id) {
+            return Err(format!("{id} は marin に同梱されているため削除できません。オフにしてください"));
+        }
         let mut inner = self.inner.lock().unwrap();
         inner.entries.retain(|e| e.manifest.id != id);
         inner.config.enabled.remove(id);
@@ -1023,6 +1031,7 @@ fn item(e: &Entry, inner: &Inner) -> Item {
         version: m.version.clone(),
         description: m.description.clone(),
         dev: e.dev,
+        bundled: store::is_bundled(&m.id) && !e.dev,
         repo: e.source.as_ref().map(|s| s.repo.clone()),
         update: inner.updates.get(&m.id).map(|p| p.manifest.version.clone()),
         enabled: config.enabled.contains(&m.id),
