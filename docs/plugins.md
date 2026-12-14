@@ -279,7 +279,7 @@ Under `MARIN_STATE_DIR` (or the OS application data directory):
 marin ships plugins in its install folder: `marin.app/Contents/Resources/plugins/` on macOS, `plugins/` beside `marin.exe` on Windows, or `MARIN_BUNDLED_PLUGINS`. Their sources are `plugins/bundled/<name>/`; `scripts/build-bundled-plugins.sh` builds them with the list `plugins/bundled/bundled.json`:
 
 ```json
-{ "plugins": [{ "dir": "delogo", "enabled": true }] }
+{ "plugins": [{ "dir": "color", "enabled": true }] }
 ```
 
 - Only listed folders load, so a folder left by an older marin unzipped over does not.

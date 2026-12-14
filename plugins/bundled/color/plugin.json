@@ -1,0 +1,26 @@
+{
+  "id": "dev.marin.color",
+  "name": "色調補正",
+  "version": "0.1.0",
+  "api": 2,
+  "description": "明るさ・コントラスト・彩度・ガンマを調整します。",
+  "main": "main.ts",
+  "capabilities": {},
+  "settings": [
+    { "key": "active", "type": "boolean", "label": "補正する", "default": true },
+    { "key": "brightness", "type": "integer", "label": "明るさ", "description": "-100 から 100、標準は 0", "min": -100, "max": 100, "default": 0 },
+    { "key": "contrast", "type": "integer", "label": "コントラスト", "description": "0 から 200、標準は 100", "min": 0, "max": 200, "default": 100 },
+    { "key": "saturation", "type": "integer", "label": "彩度", "description": "0 から 200、標準は 100", "min": 0, "max": 200, "default": 100 },
+    { "key": "gamma", "type": "number", "label": "ガンマ", "description": "0.1 から 10、標準は 1。大きいほど暗部が明るくなります", "min": 0.1, "max": 10, "default": 1 },
+    {
+      "key": "scope",
+      "type": "select",
+      "label": "適用先",
+      "options": [
+        { "value": "playback", "label": "再生のみ" },
+        { "value": "all", "label": "再生とキャプチャ" },
+        { "value": "capture", "label": "キャプチャのみ" }
+      ]
+    }
+  ]
+}
