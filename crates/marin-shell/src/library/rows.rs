@@ -5,11 +5,12 @@ use std::rc::Rc;
 use base64::Engine;
 use marin_player_core::library::{CaptureEntry, RecordingEntry, RecordingSource, chapter_badge_label, duration_label};
 use marin_player_core::{jst, record};
+use nsh_core::element::desktop::{MenuItem, popup_menu, popup_menu_at};
 use nsh_core::element::{ImageSrc, scroll};
 use nsh_core::prelude::*;
 
 use super::thumbs::{Thumb, thumb_key};
-use super::{CONTENT_PAD, Listing, SERIES_PANE_W, State, WINDOW_BG, empty, play, thumbnail};
+use super::{CONTENT_PAD, Listing, SERIES_PANE_W, State, WINDOW_BG, empty, play, play_in_new_window, thumbnail};
 use crate::icons::{Icon, icon};
 use crate::kit::{badge, button, icon_button, panel, section_label};
 use crate::theme::{ACCENT, ACCENT_SOFT, BODY, BORDER, CAPTION, FILL, FILL_ACTIVE, FILL_HOVER, R_MD, SMALL, TEXT, TEXT_2, TEXT_3, c};
@@ -111,6 +112,66 @@ fn chapter_badge(entry: &RecordingEntry) -> View {
     }
 }
 
+/// Where to play a recording: this player, or a new player window.
+fn play_menu(st: State, entry: Rc<RecordingEntry>) -> Vec<MenuItem> {
+    let here = entry.clone();
+    vec![
+        MenuItem::new("このウインドウで再生").on_select(move || play(&here)),
+        MenuItem::new("新しいウインドウで再生").on_select(move || play_in_new_window(st, &entry)),
+    ]
+}
+
+/// 再生 plays in the player; the ▾ beside it opens [`play_menu`].
+fn play_split_button(st: State, entry: Rc<RecordingEntry>) -> View {
+    const FG: u32 = 0x04121EFF;
+    const HOVER: u32 = 0x62C2FFFF;
+    let here = entry.clone();
+    view()
+        .flex_none()
+        .flex_row()
+        .h(px(30.))
+        .rounded(px(R_MD))
+        .overflow_hidden()
+        .bg(c(ACCENT))
+        .child(
+            view()
+                .flex_row()
+                .h_full()
+                .pl(px(14.))
+                .pr(px(10.))
+                .items_center()
+                .gap(px(7.))
+                .hover(|s| s.bg(c(HOVER)))
+                .cursor(Cursor::Pointer)
+                .on_press(move || play(&here))
+                .child(icon(Icon::Play, 15., FG))
+                .child(text("再生").text_size(px(BODY)).font_weight(FontWeight::MEDIUM).text_color(c(FG))),
+        )
+        .child(view().w(px(1.)).h_full().bg(c(0x04121E40)))
+        .child(
+            view()
+                .h_full()
+                .w(px(26.))
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(c(HOVER)))
+                .cursor(Cursor::Pointer)
+                .on_press(move |e: &PressEvent| {
+                    println!("library: play menu");
+                    let menu = play_menu(st, entry.clone());
+                    if e.clicks == 0 {
+                        // A keyboard or assistive press has no position: at the pointer.
+                        drop(popup_menu(menu));
+                    } else {
+                        // Under the ▾, its left edge: the press's page position less its own.
+                        let at = point(px(e.page_position.x.0 - e.position.x.0), px(e.page_position.y.0 - e.position.y.0 + 30.));
+                        drop(popup_menu_at(menu, at));
+                    }
+                })
+                .child(icon(Icon::ChevronDown, 14., FG)),
+        )
+}
+
 fn recording_row(st: State, entry: RecordingEntry) -> View {
     let mut meta: Vec<String> = Vec::new();
     meta.extend(entry.channel.clone());
@@ -119,8 +180,7 @@ fn recording_row(st: State, entry: RecordingEntry) -> View {
     meta.extend(entry.size_bytes.map(record::format_size));
     let entry = Rc::new(entry);
     let play_button = if entry.playable {
-        let e = entry.clone();
-        button("再生", Some(Icon::Play), true, move || play(&e)).h(px(30.)).into_element()
+        play_split_button(st, entry.clone()).into_element()
     } else {
         view()
             .flex_none()
@@ -146,7 +206,7 @@ fn recording_row(st: State, entry: RecordingEntry) -> View {
         let path = path.to_owned();
         icon_button(30., || Icon::FolderOpen, || false, move || drop(reveal_path(path.clone())))
     });
-    let double = entry.clone();
+    let (double, menu) = (entry.clone(), entry.clone());
     view()
         .flex_row()
         .h(px(REC_ROW_H))
@@ -158,6 +218,11 @@ fn recording_row(st: State, entry: RecordingEntry) -> View {
         .on_press_down(move |e: &PressEvent| {
             if e.clicks >= 2 {
                 play(&double);
+            }
+        })
+        .on_context_menu(move |e: &ContextMenuEvent| {
+            if menu.playable {
+                drop(popup_menu_at(play_menu(st, menu.clone()), e.page_position));
             }
         })
         .child(recording_thumb(st, &entry))
@@ -172,7 +237,8 @@ fn recording_row(st: State, entry: RecordingEntry) -> View {
         .child(badge(entry.source.label(), TEXT_2, FILL))
         .child(chapter_badge(&entry))
         .child(play_button)
-        .child(reveal)
+        // Every row keeps the folder button's slot, so the play buttons line up.
+        .child(view().flex_none().w(px(30.)).child(reveal))
 }
 
 /// The listed recordings, newest first. Only the rows on screen are made, so only their

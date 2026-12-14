@@ -173,6 +173,15 @@ impl RecorderClient {
         }
     }
 
+    /// The recorded program `id`, as `recorded` lists it.
+    pub async fn recorded_program(&self, id: &str) -> Result<RecordedProgram, RecorderError> {
+        match self.kind {
+            RecorderKind::EpgStation => epgstation::recorded_program(self, id).await,
+            RecorderKind::KonomiTv => konomitv::recorded_program(self, id).await,
+            RecorderKind::None => Err(no_kind()),
+        }
+    }
+
     /// `segments` appended to the base as escaped path segments: `["api", "videos", "12"]`.
     pub(crate) fn endpoint(&self, segments: &[&str]) -> Url {
         let mut url = self.base.clone();

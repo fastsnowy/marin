@@ -104,6 +104,18 @@ pub(crate) async fn recorded(
         .collect())
 }
 
+pub(crate) async fn recorded_program(
+    client: &RecorderClient,
+    id: &str,
+) -> Result<RecordedProgram, RecorderError> {
+    let mut url = client.endpoint(&["api", "recorded", id]);
+    url.query_pairs_mut().append_pair("isHalfWidth", "true");
+    let body = client.get_json(url.clone()).await?;
+    let channels = channel_names(client).await;
+    parse_recorded(client, &body, &channels)
+        .ok_or_else(|| RecorderError::Decode(format!("{url}: not a recorded program")))
+}
+
 /// Channel id -> display name from `/api/channels`. Best effort: reservations and recordings only
 /// carry `channelId`, and a missing name is not worth failing the list for.
 async fn channel_names(client: &RecorderClient) -> HashMap<String, String> {

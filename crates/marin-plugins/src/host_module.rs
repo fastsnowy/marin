@@ -582,7 +582,7 @@ impl Marin {
 
     /// The library's recordings of `source`, newest first: the recording folder's files, or what
     /// the recorder lists. Rejects when the recorder is not set up or does not answer. Play one
-    /// with `run({ type: "playRecording", source, id })`.
+    /// with `run({ type: "playRecording", source, id })`, or in a new player window with `newWindow: true`.
     pub async fn recordings(source: RecordingSource) -> Result<Vec<Recording>, String> {
         ask(move |d, reply| d.recordings(source, reply)).await
     }

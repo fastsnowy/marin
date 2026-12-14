@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use marin_player_core::library::RecordingSource;
+
 #[derive(Debug, Default, PartialEq)]
 pub enum Mode {
     #[default]
@@ -18,6 +20,8 @@ pub struct Args {
     pub service: Option<String>,
     pub out: Option<PathBuf>,
     pub file: Option<PathBuf>,
+    /// A recorder's recording by id (`--recording epgstation:12`).
+    pub recording: Option<(RecordingSource, String)>,
     pub settings: Option<String>,
     /// Native filters as `FilterSpec[]` JSON (`--filters delogo.json`).
     pub filters: Option<PathBuf>,
@@ -36,6 +40,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--service" => out.service = Some(value()?),
             "--out" => out.out = Some(value()?.into()),
             "--file" => out.file = Some(value()?.into()),
+            "--recording" => out.recording = Some(parse_recording(&value()?)?),
             "--kit" => out.mode = Mode::Kit,
             "--settings" => out.settings = Some(value()?),
             "--filters" => out.filters = Some(value()?.into()),
@@ -48,6 +53,43 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     Ok(out)
 }
 
+fn parse_recording(value: &str) -> Result<(RecordingSource, String), String> {
+    let invalid = || format!("--recording {value}: expected epgstation:ID or konomitv:ID");
+    let (source, id) = value.split_once(':').ok_or_else(invalid)?;
+    let source = match source {
+        "epgstation" => RecordingSource::EpgStation,
+        "konomitv" => RecordingSource::KonomiTv,
+        _ => return Err(invalid()),
+    };
+    if id.is_empty() {
+        return Err(invalid());
+    }
+    Ok((source, id.to_owned()))
+}
+
+/// The arguments that make a new marin process play a library recording: a local file by path,
+/// a recorder's by its id.
+pub fn recording_args(source: RecordingSource, id: &str, out: Option<PathBuf>) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = Vec::new();
+    if let Some(out) = out {
+        args.extend(["--out".into(), out.into()]);
+    }
+    match source {
+        RecordingSource::Local => args.extend(["--file".into(), id.into()]),
+        RecordingSource::EpgStation => args.extend(["--recording".into(), format!("epgstation:{id}").into()]),
+        RecordingSource::KonomiTv => args.extend(["--recording".into(), format!("konomitv:{id}").into()]),
+    }
+    args
+}
+
+/// Starts another marin process that plays a library recording in a player window of its own.
+pub fn play_in_new_process(source: RecordingSource, id: &str, out: Option<PathBuf>) -> std::io::Result<()> {
+    let mut child = std::process::Command::new(std::env::current_exe()?).args(recording_args(source, id, out)).spawn()?;
+    // Reaped so it does not linger as a zombie on macOS after it exits.
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
 #[cfg(any(target_os = "macos", windows))]
 pub use decide::*;
 
@@ -55,6 +97,7 @@ pub use decide::*;
 mod decide {
     use std::time::Instant;
 
+    use marin_player_core::library::RecordingSource;
     use marin_player_core::player::Live;
     use marin_player_core::state::Settings;
 
@@ -76,6 +119,9 @@ mod decide {
         if let Some(file) = &args.file {
             return Ok(Start::Play(Origin::File(file.clone())));
         }
+        if let Some((source, id)) = &args.recording {
+            return recorded(settings, *source, id).map(|program| Start::Play(Origin::Recorded(Box::new(program))));
+        }
         let Some(url) = &settings.mirakurun else { return Ok(Start::Setup(None)) };
         Ok(match Live::connect(url, args.service.as_deref(), launched) {
             Ok(live) => Start::Play(Origin::Mirakurun(Box::new(live))),
@@ -84,6 +130,20 @@ mod decide {
                 Start::Setup(Some(format!("保存されている {url} に接続できませんでした: {e}")))
             }
         })
+    }
+
+    fn recorded(settings: &Settings, source: RecordingSource, id: &str) -> Result<marin_source::RecordedProgram, String> {
+        let client = match source {
+            RecordingSource::EpgStation => settings.epgstation_client(),
+            RecordingSource::KonomiTv => settings.konomitv_client(),
+            RecordingSource::Local => None,
+        }
+        .ok_or_else(|| format!("{} が設定されていません", source.label()))?;
+        let program = marin_player_core::tokio_runtime().block_on(client.recorded_program(id)).map_err(|e| format!("{} {id}: {e}", source.label()))?;
+        if !program.is_mpeg_ts || program.stream_url.is_empty() {
+            return Err(format!("{} {id}: marin で再生できない形式です", source.label()));
+        }
+        Ok(program)
     }
 
     #[cfg(test)]
@@ -99,6 +159,12 @@ mod decide {
         fn a_file_on_the_command_line_plays() {
             let args = Args { file: Some("a.ts".into()), ..Args::default() };
             assert!(matches!(start(&args, &Settings::default(), Instant::now()), Ok(Start::Play(Origin::File(_)))));
+        }
+
+        #[test]
+        fn a_recording_needs_its_server_set_up() {
+            let args = Args { recording: Some((RecordingSource::EpgStation, "12".into())), ..Args::default() };
+            assert!(start(&args, &Settings::default(), Instant::now()).is_err());
         }
     }
 }
@@ -127,5 +193,27 @@ mod tests {
         assert_eq!(a.mode, Mode::Kit);
         assert_eq!(args(&["--settings", "keyboard"]).unwrap().settings.as_deref(), Some("keyboard"));
         assert_eq!(args(&["--filters", "f.json", "a.ts"]).unwrap().filters, Some("f.json".into()));
+    }
+
+    #[test]
+    fn a_recording_is_named_by_server_and_id() {
+        assert_eq!(args(&["--recording", "konomitv:3"]).unwrap().recording, Some((RecordingSource::KonomiTv, "3".into())));
+        assert_eq!(args(&["--recording", "epgstation:a:b"]).unwrap().recording, Some((RecordingSource::EpgStation, "a:b".into())));
+        assert!(args(&["--recording", "local:a.ts"]).is_err());
+        assert!(args(&["--recording", "konomitv:"]).is_err());
+        assert!(args(&["--recording", "12"]).is_err());
+    }
+
+    #[test]
+    fn recording_args_parse_back_to_the_same_recording() {
+        for (source, id) in [(RecordingSource::Local, "C:/rec/a.ts"), (RecordingSource::EpgStation, "12"), (RecordingSource::KonomiTv, "3")] {
+            let list = recording_args(source, id, Some("cap".into()));
+            let parsed = parse(list.into_iter().map(|a| a.into_string().unwrap())).unwrap();
+            assert_eq!(parsed.out, Some("cap".into()));
+            match source {
+                RecordingSource::Local => assert_eq!(parsed.file, Some(id.into())),
+                _ => assert_eq!(parsed.recording, Some((source, id.to_owned()))),
+            }
+        }
     }
 }

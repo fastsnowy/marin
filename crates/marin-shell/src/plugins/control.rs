@@ -89,6 +89,19 @@ impl Data {
         })
     }
 
+    /// Plays recording `id` of `source` in a new player window, whose own marin process looks the
+    /// recording up.
+    fn play_in_new_window(&self, source: RecordingSource, id: &str) -> Result<(), String> {
+        use marin_player_core::library::RecordingSource as S;
+        self.recorder(source)?;
+        let source = match source {
+            RecordingSource::Local => S::Local,
+            RecordingSource::Epgstation => S::EpgStation,
+            RecordingSource::Konomitv => S::KonomiTv,
+        };
+        crate::start::play_in_new_process(source, id, crate::capture::out()).map_err(|e| format!("新しいウインドウを開けません: {e}"))
+    }
+
     /// Plays recording `id` of `source`, listing the recorder's recordings first when
     /// `recordings()` has not listed it.
     fn play(&self, plugin: &str, source: RecordingSource, id: String) -> Result<(), String> {
@@ -314,7 +327,8 @@ pub fn run(core: &CoreHandle, data: &Data, mode: PlaybackMode, plugin: &str, act
             let page = page.as_deref().map_or(Some(Category::Appearance), Category::parse).ok_or("no such settings page")?;
             crate::settings::open(core.clone(), page);
         }
-        Action::PlayRecording { source, id } => data.play(plugin, source, id)?,
+        Action::PlayRecording { source, id, new_window: true } => data.play_in_new_window(source, &id)?,
+        Action::PlayRecording { source, id, new_window: false } => data.play(plugin, source, id)?,
         Action::CaptureNow => core.send(Msg::CaptureImmediate),
         Action::SelectCaptureFrame { index } => {
             let count = crate::capture::selection().ok_or("キャプチャウインドウが開いていません")?.count;
@@ -432,7 +446,7 @@ mod tests {
             Command::StepChannel(_) => builtin("next-channel"),
             Command::SelectService(_) | Command::Tune => Reach::By(Action::Tune { network_id: 0, service_id: 0 }),
             Command::OpenFile(_) => Reach::By(Action::OpenFile { path: String::new() }),
-            Command::OpenRecorded(_) => Reach::By(Action::PlayRecording { source: RecordingSource::Epgstation, id: String::new() }),
+            Command::OpenRecorded(_) => Reach::By(Action::PlayRecording { source: RecordingSource::Epgstation, id: String::new(), new_window: false }),
             Command::Retry => Reach::By(Action::Retry),
             Command::ToggleRecording { .. } => builtin("toggle-recording"),
             Command::Capture => builtin("capture"),

@@ -353,8 +353,14 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         page: Option<String>,
     },
-    /// Plays a recording of `Marin.recordings()`, as the library's play button does.
-    PlayRecording { source: RecordingSource, id: String },
+    /// Plays a recording of `Marin.recordings()`, as the library's play button does; with
+    /// `new_window`, in a new player window as its 新しいウインドウで再生 does.
+    PlayRecording {
+        source: RecordingSource,
+        id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        new_window: bool,
+    },
     /// Opens a capture session on the frame on screen without waiting for the frames after it, as
     /// the capture window's 現在の再生位置 button does.
     CaptureNow,
@@ -413,8 +419,8 @@ impl JsValue for Action {
                  \x20 | {{ type: \"setAppSetting\"; key: string; value: unknown }}\n\
                  \x20 /** Opens marin's settings window, at a page (the first without one). */\n\
                  \x20 | {{ type: \"openSettings\"; page?: SettingsPage }}\n\
-                 \x20 /** Plays a recording of `Marin.recordings()`, as the library's play button does. */\n\
-                 \x20 | {{ type: \"playRecording\"; source: {source}; id: string }}\n\
+                 \x20 /** Plays a recording of `Marin.recordings()`, as the library's play button does; with `newWindow`, in a new player window. */\n\
+                 \x20 | {{ type: \"playRecording\"; source: {source}; id: string; newWindow?: boolean }}\n\
                  \x20 /** Opens a capture session on the frame on screen without waiting for the frames after it. */\n\
                  \x20 | {{ type: \"captureNow\" }}\n\
                  \x20 /** Selects frame `index` of the open capture window's session (`state.capture`). */\n\
@@ -948,5 +954,25 @@ impl nsh_core::element::CallbackRet for Settles {
 
     fn from_js(_value: nsh_core::element::JsIn<'_>) -> Result<Self, PropError> {
         Ok(Settles)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{Action, RecordingSource};
+
+    #[test]
+    fn play_recording_takes_new_window_and_leaves_it_out_when_false() {
+        let new = json!({ "type": "playRecording", "source": "konomitv", "id": "3", "newWindow": true });
+        let action: Action = serde_json::from_value(new.clone()).unwrap();
+        assert_eq!(action, Action::PlayRecording { source: RecordingSource::Konomitv, id: "3".into(), new_window: true });
+        assert_eq!(serde_json::to_value(&action).unwrap(), new);
+
+        let here = json!({ "type": "playRecording", "source": "epgstation", "id": "12" });
+        let action: Action = serde_json::from_value(here.clone()).unwrap();
+        assert_eq!(action, Action::PlayRecording { source: RecordingSource::Epgstation, id: "12".into(), new_window: false });
+        assert_eq!(serde_json::to_value(&action).unwrap(), here);
     }
 }
