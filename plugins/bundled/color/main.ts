@@ -1,6 +1,5 @@
 import { Marin, type FilterScope, type SettingValues } from "@marin/host";
-
-const NEUTRAL = { brightness: 0, contrast: 100, saturation: 100, gamma: 1 };
+import { NEUTRAL, type Field } from "./tone";
 
 function apply(settings: SettingValues) {
   if (!settings.active) {
@@ -14,8 +13,8 @@ function apply(settings: SettingValues) {
     gamma: Number(settings.gamma ?? NEUTRAL.gamma),
   };
   // marin skips a neutral plane itself; an all-neutral spec is dropped here so the filter meter stays quiet.
-  const neutral = (Object.keys(NEUTRAL) as (keyof typeof NEUTRAL)[]).every((k) => params[k] === NEUTRAL[k]);
-  Marin.setFilters(neutral ? [] : [{ name: "color", params, scope: (settings.scope ?? "playback") as FilterScope }]);
+  const neutral = (Object.keys(NEUTRAL) as Field[]).every((k) => params[k] === NEUTRAL[k]);
+  Marin.setFilters(neutral ? [] : [{ name: "color", params, scope: (settings.scope ?? "all") as FilterScope }]);
 }
 
 apply(Marin.settings());

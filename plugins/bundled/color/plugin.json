@@ -3,8 +3,9 @@
   "name": "色調補正",
   "version": "0.1.0",
   "api": 2,
-  "description": "明るさ・コントラスト・彩度・ガンマを調整します。",
+  "description": "明るさ・コントラスト・彩度・ガンマを調整します。キャプチャウインドウのパネル（色調補正）でプレビューを見ながら変えられます。",
   "main": "main.ts",
+  "panels": [{ "id": "adjust", "title": "色調補正", "entry": "Adjust.tsx", "place": "capture" }],
   "capabilities": {},
   "settings": [
     { "key": "active", "type": "boolean", "label": "補正する", "default": true },
@@ -17,8 +18,8 @@
       "type": "select",
       "label": "適用先",
       "options": [
-        { "value": "playback", "label": "再生のみ" },
         { "value": "all", "label": "再生とキャプチャ" },
+        { "value": "playback", "label": "再生のみ" },
         { "value": "capture", "label": "キャプチャのみ" }
       ]
     }
