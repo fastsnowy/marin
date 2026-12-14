@@ -24,9 +24,42 @@ jobs:
     name: FFmpeg (Windows)
     uses: ./.github/workflows/ffmpeg-windows.yml
 
+  # The bundles are JavaScript, the same on every platform. Building marin-plugin (tooling) in the
+  # app jobs would change nsh-core's features there and rebuild the whole nsh tree.
+  bundled-plugins:
+    name: Bundled plugins
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          save-if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+      - name: Build marin-plugin
+        run: cargo build --release --locked -p marin-plugins --bin marin-plugin --no-default-features --features tooling
+
+      - name: Build bundled plugins
+        run: scripts/build-bundled-plugins.sh dist/plugins target/release/marin-plugin
+
+      - name: Upload bundled plugins
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: bundled-plugins
+          path: dist/plugins
+          if-no-files-found: error
+
   build-macos:
     name: Build macOS (arm64)
     runs-on: macos-15
+    needs: bundled-plugins
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
     env:
@@ -113,6 +146,12 @@ jobs:
       - name: Generate third-party notices
         run: scripts/generate-notices.sh "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt"
 
+      - name: Download bundled plugins
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: bundled-plugins
+          path: ${{ runner.temp }}/bundled-plugins
+
       - name: Package and ad-hoc sign marin.app
         env:
           TAG: ${{ steps.meta.outputs.tag }}
@@ -124,6 +163,8 @@ jobs:
           mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$APP_DIR/Contents/Frameworks"
           cp target/release/marin "$APP_DIR/Contents/MacOS/marin"
           cp crates/marin-shell/assets/marin.icns "$APP_DIR/Contents/Resources/marin.icns"
+          cp -R "$RUNNER_TEMP/bundled-plugins" "$APP_DIR/Contents/Resources/plugins"
+          test -s "$APP_DIR/Contents/Resources/plugins/bundled.json"
           chmod +x "$APP_DIR/Contents/MacOS/marin"
 
           cat > "$APP_DIR/Contents/Info.plist" <<EOF
@@ -186,7 +227,7 @@ jobs:
   build-windows:
     name: Build Windows (x86_64)
     runs-on: windows-latest
-    needs: ffmpeg-windows
+    needs: [ffmpeg-windows, bundled-plugins]
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
@@ -255,6 +296,12 @@ jobs:
           MARIN_RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: cargo build --release --locked -p marin-shell
 
+      - name: Download bundled plugins
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: bundled-plugins
+          path: ${{ runner.temp }}/bundled-plugins
+
       - name: Package Windows bundle and licenses
         shell: bash
         run: |
@@ -263,6 +310,8 @@ jobs:
           scripts/generate-notices.sh "$notices"
           mkdir -p dist/marin-windows-x86_64
           cp target/release/marin.exe dist/marin-windows-x86_64/marin.exe
+          cp -R "$(cygpath -u "$RUNNER_TEMP")/bundled-plugins" dist/marin-windows-x86_64/plugins
+          test -s dist/marin-windows-x86_64/plugins/bundled.json
           cp /c/ffmpeg/bin/*.dll dist/marin-windows-x86_64/
           scripts/stage-licenses.sh dist/marin-windows-x86_64/licenses /c/ffmpeg "$notices"
 

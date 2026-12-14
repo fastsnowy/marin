@@ -257,6 +257,9 @@ jobs:
           fi
           npx -y -p typescript@5.9.3 tsc -p plugins
 
+      - name: Build bundled plugins
+        run: scripts/build-bundled-plugins.sh target/bundled-plugins target/debug/marin-plugin
+
   sdk:
     name: Plugin SDK (npm)
     runs-on: ubuntu-latest
