@@ -78,8 +78,9 @@ pub fn title_row(g: G) -> impl IntoElement {
         .child(text("番組表").text_size(px(BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)))
         .child(tabs)
         .child(
-            view().flex_1().min_w(px(120.)).flex_row().justify_end().child(
+            view().flex_1().min_w(px(0.)).flex_row().justify_end().child(
                 text(move || SharedString::from(status.get().0))
+                    .min_w_0()
                     .truncate()
                     .text_size(px(SMALL))
                     .text_color(move || c(if status.get().1 { WARN } else { TEXT_3 })),
@@ -118,13 +119,17 @@ pub fn toolbar(g: G) -> impl IntoElement {
             return kit::icon_button(30., || Icon::Search, || false, move || g.open_search()).into_element();
         }
         view()
-            .flex_none()
+            .flex_1()
+            .min_w(px(0.))
+            .max_w(px(380.))
             .flex_row()
             .items_center()
             .gap(px(4.))
             .child(
                 kit::text_input(g.query, "番組名で検索", move || g.search_next())
-                    .w(px(220.))
+                    .flex_1()
+                    .min_w(px(80.))
+                    .max_w(px(220.))
                     .h(px(28.))
                     .auto_focus(true)
                     .submit_behavior(SubmitBehavior::Submit)
@@ -136,7 +141,7 @@ pub fn toolbar(g: G) -> impl IntoElement {
             )
             .child(kit::icon_button(28., || Icon::ChevronsRight, || false, move || g.search_next()))
             .child(kit::icon_button(26., || Icon::Close, || false, move || g.close_search()))
-            .child(when(move || g.missed.get(), || text("見つかりません").text_size(px(SMALL)).text_color(c(WARN))))
+            .child(when(move || g.missed.get(), || text("見つかりません").min_w_0().truncate().text_size(px(SMALL)).text_color(c(WARN))))
             .into_element()
     });
     view()
@@ -151,8 +156,7 @@ pub fn toolbar(g: G) -> impl IntoElement {
         .border_color(c(BORDER))
         .child(presets)
         .child(genres)
-        .child(search)
-        .child(view().flex_1())
+        .child(view().flex_1().min_w(px(0.)).flex_row().items_center().child(search))
         .child(dynamic(move || reserve_pill(g)))
 }
 
@@ -271,7 +275,7 @@ pub fn details(g: G, p: Program) -> impl IntoElement {
                         view()
                             .flex_row()
                             .items_center()
-                            .child(text(service.unwrap_or_default()).flex_1().truncate().text_size(px(BODY)).font_weight(FontWeight::MEDIUM).text_color(c(ACCENT)))
+                            .child(text(service.unwrap_or_default()).flex_1().min_w_0().truncate().text_size(px(BODY)).font_weight(FontWeight::MEDIUM).text_color(c(ACCENT)))
                             .child(kit::icon_button(26., || Icon::Close, || false, move || g.selected.set(None))),
                     )
                     .child(muted(when))
