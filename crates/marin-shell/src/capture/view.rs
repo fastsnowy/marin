@@ -26,6 +26,8 @@ use super::{INBOX, KIND, LOADS, core, deliver, out, preview, send, supersede};
 use crate::core::SettingsView;
 use crate::icons::{Icon, icon};
 use crate::kit::{button, icon_button};
+#[cfg(feature = "js")]
+use crate::kit::{capped_button, estimate_item_width, fit_indices, overflow_button, popup_at_press};
 use crate::settings::model::Category;
 use crate::theme::{ACCENT, ACCENT_SOFT, BODY, BORDER, CAPTION, FILL, FILL_ACTIVE, FILL_HOVER, LIVE, R_MD, SMALL, TEXT, TEXT_2, TEXT_3, WARN, c};
 use crate::windows;
@@ -61,6 +63,7 @@ struct Cap {
     scrub: Signal<Option<f32>>,
     track_w: Stored<f32>,
     bar_w: Stored<f32>,
+    controls_w: Signal<f32>,
     wheel: Stored<f32>,
     /// When a plugin last changed the filters, until the session is decoded through them again.
     filters_changed: Stored<Option<Instant>>,
@@ -457,6 +460,7 @@ pub fn Capture() -> impl IntoElement {
         scrub: signal(None),
         track_w: stored(1.),
         bar_w: stored(1.),
+        controls_w: signal(1140.),
         wheel: stored(0.),
         filters_changed: stored(None),
         #[cfg(feature = "js")]
@@ -681,7 +685,7 @@ fn top_bar(cap: Cap) -> View {
         .child(dynamic(move || {
             cap.note.get().map(|n| {
                 let color = if n.contains("失敗") { WARN } else { ACCENT };
-                text(n).flex_none().max_w(px(520.)).truncate().text_size(px(SMALL)).text_color(c(color))
+                text(n).flex_shrink(1.).min_w_0().max_w(px(360.)).truncate().text_size(px(SMALL)).text_color(c(color))
             })
         }))
         .child(drawer_button(cap))
@@ -700,7 +704,13 @@ fn pill(label: impl Into<SharedString>, color: u32, bg: u32, medium: bool) -> Vi
 
 fn controls(cap: Cap, caption_mode: Memo<CaptureCaptionMode>) -> View {
     view()
-        .on_layout(|b: &Bounds<Points>| println!("capture: controls y={} h={}", b.origin.y.0, b.size.height.0))
+        .on_layout(move |b: &Bounds<Points>| {
+            let w = b.size.width.0;
+            if w > 1. && (w - cap.controls_w.get_untracked()).abs() > 0.5 {
+                cap.controls_w.set(w);
+            }
+            println!("capture: controls y={} h={}", b.origin.y.0, b.size.height.0);
+        })
         .flex_none()
         .px(px(16.))
         .pt(px(8.))
@@ -759,6 +769,7 @@ fn timeshift_bar(cap: Cap) -> View {
     let at_fraction = move |x: f32| (x / cap.bar_w.get().max(1.)).clamp(0., 1.);
     let bar = view()
         .flex_1()
+        .min_w(px(40.))
         .h(px(22.))
         .justify_center()
         .cursor(Cursor::Pointer)
@@ -946,6 +957,7 @@ fn bottom_bar(cap: Cap, caption_mode: Memo<CaptureCaptionMode>) -> View {
         let rel_color = if i.rel == 0 { TEXT_2 } else { ACCENT };
         view()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .gap(px(8.))
             .child(pill(format!("{} / {}", i.index + 1, i.total), TEXT, FILL, false))
@@ -957,8 +969,22 @@ fn bottom_bar(cap: Cap, caption_mode: Memo<CaptureCaptionMode>) -> View {
     let actions = dynamic(move || {
         let busy = cap.busy.get();
         let mode = caption_mode.get();
-        let show_modes = info.with(|i| i.any_captions) || mode != CaptureCaptionMode::None;
-        let save_label = if copy_on_save.get() { "保存してコピー" } else { "保存" };
+        let (any_captions, caption_here) = info.with(|i| (i.any_captions, i.caption_here));
+        let show_modes = any_captions || mode != CaptureCaptionMode::None;
+        let copy_save = copy_on_save.get();
+        let save_label = if copy_save { "保存してコピー" } else { "保存" };
+        let inner_w = (cap.controls_w.get() - 32.).max(0.);
+        let pills_w = if caption_here { 340. } else { 270. };
+        let toggle_w = if show_modes { 172. } else { 0. };
+        let pinned_w = if copy_save { 242. } else { 184. };
+        let plugin_budget = capture_plugin_budget(inner_w, pills_w, toggle_w, pinned_w);
+        let pinned = view()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(button("コピーのみ", Some(Icon::Copy), false, move || cap.run(Job::copy, "コピー中...")).opacity(if busy { 0.5 } else { 1.0 }))
+            .child(button(save_label, Some(Icon::Save), true, move || cap.run(Job::save, "保存中...")).opacity(if busy { 0.5 } else { 1.0 }));
         view()
             .ml(nsh_core::geometry::auto())
             .flex_row()
@@ -967,29 +993,83 @@ fn bottom_bar(cap: Cap, caption_mode: Memo<CaptureCaptionMode>) -> View {
             .items_center()
             .gap(px(8.))
             .child(show_modes.then(|| caption_toggle(mode)))
-            .child(plugin_buttons(cap, busy))
-            .child(button("コピーのみ", Some(Icon::Copy), false, move || cap.run(Job::copy, "コピー中...")).opacity(if busy { 0.5 } else { 1.0 }))
-            .child(button(save_label, Some(Icon::Save), true, move || cap.run(Job::save, "保存中...")).opacity(if busy { 0.5 } else { 1.0 }))
+            .child(plugin_buttons(cap, busy, plugin_budget))
+            .child(pinned)
     });
     view().flex_row().flex_wrap().items_center().gap(px(12.)).child(pills).child(actions)
 }
 
-/// The enabled plugins' capture buttons.
+const MAX_CAPTURE_PLUGIN_BTN_W: f32 = 140.;
+const CAPTURE_BTN_GAP: f32 = 8.;
+const CAPTURE_OVERFLOW_W: f32 = 34.;
+
+fn capture_plugin_budget(inner_w: f32, pills_w: f32, toggle_w: f32, pinned_w: f32) -> f32 {
+    let toggle_span = if toggle_w > 0. { toggle_w + CAPTURE_BTN_GAP } else { 0. };
+    let one_row_fixed = pills_w + 12. + toggle_span + pinned_w;
+    if inner_w >= one_row_fixed + CAPTURE_OVERFLOW_W + CAPTURE_BTN_GAP {
+        return inner_w - one_row_fixed - CAPTURE_BTN_GAP;
+    }
+    let actions_row_fixed = toggle_span + pinned_w;
+    if inner_w >= actions_row_fixed + CAPTURE_OVERFLOW_W + CAPTURE_BTN_GAP {
+        return inner_w - actions_row_fixed - CAPTURE_BTN_GAP;
+    }
+    (inner_w - pinned_w - CAPTURE_BTN_GAP).max(CAPTURE_OVERFLOW_W)
+}
+
+/// The enabled plugins' capture buttons, kept to one row with an overflow menu when needed.
 #[cfg(feature = "js")]
-fn plugin_buttons(cap: Cap, busy: bool) -> Vec<View> {
-    cap.plugins
-        .with(|l| l.buttons(Place::Capture))
-        .into_iter()
-        .map(|(plugin, spec)| {
-            let label = spec.label.clone();
-            button(&label, None, false, move || cap.press(plugin.clone(), spec.clone())).opacity(if busy { 0.5 } else { 1.0 })
-        })
-        .collect()
+fn plugin_buttons(cap: Cap, busy: bool, budget: f32) -> Option<View> {
+    let buttons = cap.plugins.with(|l| l.buttons(Place::Capture));
+    if buttons.is_empty() {
+        return None;
+    }
+    let widths: Vec<f32> = buttons
+        .iter()
+        .map(|(_, spec)| estimate_item_width(&spec.label, BODY, 14., MAX_CAPTURE_PLUGIN_BTN_W))
+        .collect();
+    let (visible, overflow) = fit_indices(&widths, budget, CAPTURE_BTN_GAP, CAPTURE_OVERFLOW_W, None);
+    let mut row = view().flex_none().flex_row().items_center().gap(px(CAPTURE_BTN_GAP));
+    for &idx in &visible {
+        let (plugin, spec) = buttons[idx].clone();
+        let label = spec.label.clone();
+        row = row.child(
+            capped_button(&label, MAX_CAPTURE_PLUGIN_BTN_W, move || cap.press(plugin.clone(), spec.clone()))
+                .opacity(if busy { 0.5 } else { 1.0 }),
+        );
+    }
+    if overflow {
+        let hidden: Vec<_> = buttons
+            .into_iter()
+            .enumerate()
+            .filter(|(idx, _)| !visible.contains(idx))
+            .map(|(_, item)| item)
+            .collect();
+        row = row.child(overflow_button(CAPTURE_OVERFLOW_W, true, move |e| {
+            let mut menu = Vec::new();
+            let mut last_plugin: Option<&str> = None;
+            for (plugin, spec) in &hidden {
+                if let Some(prev) = last_plugin
+                    && prev != plugin
+                {
+                    menu.push(nsh_core::element::desktop::MenuItem::separator());
+                }
+                last_plugin = Some(plugin.as_str());
+                let (plugin, spec) = (plugin.clone(), spec.clone());
+                menu.push(
+                    nsh_core::element::desktop::MenuItem::new(&spec.label)
+                        .disabled(busy)
+                        .on_select(move || cap.press(plugin.clone(), spec.clone())),
+                );
+            }
+            popup_at_press(menu, e, CAPTURE_OVERFLOW_W);
+        }));
+    }
+    Some(row)
 }
 
 #[cfg(not(feature = "js"))]
-fn plugin_buttons(_cap: Cap, _busy: bool) -> Vec<View> {
-    Vec::new()
+fn plugin_buttons(_cap: Cap, _busy: bool, _budget: f32) -> Option<View> {
+    None
 }
 
 /// The compact segmented control for `capture_caption_mode`.
@@ -1019,4 +1099,18 @@ fn caption_toggle(current: CaptureCaptionMode) -> View {
             })
             .collect::<Vec<_>>(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_plugin_budget_stays_positive_on_narrow_and_wide_windows() {
+        let wide = capture_plugin_budget(1108., 340., 172., 242.);
+        assert!(wide > 300., "wide capture bar leaves room for inline plugin buttons: {wide}");
+
+        let narrow_with_drawer = capture_plugin_budget(388., 340., 172., 242.);
+        assert!(narrow_with_drawer >= CAPTURE_OVERFLOW_W, "narrow bar keeps room for overflow menu button: {narrow_with_drawer}");
+    }
 }
