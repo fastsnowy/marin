@@ -47,10 +47,13 @@ impl Layout {
     }
 }
 
-/// What the host remembers: the plugins turned on and developer mode.
+/// What the host remembers: the plugins turned on, in the order they load and their filters run,
+/// and developer mode.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Config {
-    pub enabled: BTreeSet<String>,
+    /// Enabled plugin ids, first to last. They load in this order, and their native filters run in
+    /// it too.
+    pub enabled: Vec<String>,
     pub dev_mode: bool,
 }
 
@@ -58,14 +61,36 @@ impl Config {
     pub fn load(layout: &Layout) -> Config {
         let Ok(text) = std::fs::read_to_string(layout.root.join(CONFIG)) else { return Config::default() };
         let Ok(v) = serde_json::from_str::<Value>(&text) else { return Config::default() };
-        let enabled = v["enabled"].as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+        let mut seen = BTreeSet::new();
+        let enabled = v["enabled"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|s| s.as_str()).filter(|id| !id.trim().is_empty() && seen.insert(*id)).map(str::to_owned).collect())
+            .unwrap_or_default();
         Config { enabled, dev_mode: v["devMode"].as_bool().unwrap_or(false) }
+    }
+
+    pub fn is_enabled(&self, id: &str) -> bool {
+        self.enabled.iter().any(|p| p == id)
     }
 
     pub fn save(&self, layout: &Layout) -> Result<(), String> {
         let v = json!({ "enabled": self.enabled, "devMode": self.dev_mode });
         write_atomic(&layout.root.join(CONFIG), serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?.as_slice())
     }
+}
+
+/// The plugin order the settings page or a plugin asked for, followed by the enabled plugins it
+/// leaves out, so an order that names only some of them still holds every one. Empty ids and
+/// repeats go.
+pub fn merged_plugin_order(order: Vec<String>, saved: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut order: Vec<String> = order.into_iter().filter(|id| !id.trim().is_empty() && seen.insert(id.clone())).collect();
+    for id in saved {
+        if !order.contains(id) {
+            order.push(id.clone());
+        }
+    }
+    order
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -322,12 +347,20 @@ mod tests {
     fn the_host_state_survives_a_restart_and_capabilities_read_in_words() {
         let dir = temp("config");
         let layout = Layout::new(&dir);
-        let config = Config { enabled: ["dev.example.hi".to_owned()].into(), dev_mode: true };
+        let config = Config { enabled: vec!["dev.example.hi".to_owned(), "dev.example.there".to_owned()], dev_mode: true };
         config.save(&layout).unwrap();
         assert_eq!(Config::load(&layout), config);
         let http = Capabilities::from_nsh(&json!({ "network": { "http": [{ "host": "cal.syoboi.jp", "methods": ["GET"] }] } })).unwrap();
         assert_eq!(capability_labels(&http), vec!["ネットワーク: cal.syoboi.jp"]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_plugin_order_keeps_the_plugins_it_leaves_out_after_the_ones_it_names() {
+        let saved = ["a".to_owned(), "b".to_owned(), "c".to_owned()];
+        assert_eq!(merged_plugin_order(vec!["b".into()], &saved), ["b", "a", "c"]);
+        assert_eq!(merged_plugin_order(vec!["a".into(), "a".into(), " ".into(), "b".into()], &saved), ["a", "b", "c"]);
+        assert_eq!(merged_plugin_order(vec!["d".into()], &saved), ["d", "a", "b", "c"]);
     }
 
     #[test]

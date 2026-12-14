@@ -345,6 +345,10 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         caption_language: Option<u32>,
     },
+    /// Puts the enabled plugins in this order: they load in it, and their native filters
+    /// (`setFilters`) run in it. Enabled plugins left out follow in their earlier order; any left
+    /// outside `enabled` follow by id. `Marin.pluginOrder()` reads the order back.
+    SetPluginOrder { order: Vec<String> },
     /// Changes one of marin's own settings (`Marin.appSettings()`); a value it does not accept is
     /// refused.
     SetAppSetting { key: String, value: JsonValue },
@@ -415,6 +419,8 @@ impl JsValue for Action {
                  \x20 | {{ type: \"openFile\"; path: string }}\n\
                  \x20 /** Picks streams; a field left out keeps its pick. `captionPid: null` turns captions off. */\n\
                  \x20 | {{ type: \"selectTracks\"; videoPid?: number; audioPid?: number; dualMono?: {dual}; captionPid?: number | null; captionLanguage?: number }}\n\
+                 \x20 /** Puts the enabled plugins in this order: they load in it and their filters (`setFilters`) run in it (omitted enabled ones keep their earlier order after them). */\n\
+                 \x20 | {{ type: \"setPluginOrder\"; order: string[] }}\n\
                  \x20 /** Changes one of marin's own settings (`Marin.appSettings()`). */\n\
                  \x20 | {{ type: \"setAppSetting\"; key: string; value: unknown }}\n\
                  \x20 /** Opens marin's settings window, at a page (the first without one). */\n\

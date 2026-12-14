@@ -132,6 +132,9 @@ pub trait HostData: Send + Sync {
     fn programs(&self, network_id: u32, service_id: u32) -> Vec<Program>;
     /// The built-in commands and every enabled plugin's.
     fn commands(&self) -> Vec<CommandInfo>;
+    /// The order the enabled plugins load and their native filters run in (`Marin.pluginOrder`):
+    /// plugin ids, first to last.
+    fn plugin_order(&self) -> Vec<String>;
     /// marin's own settings as their JSON.
     fn app_settings(&self) -> serde_json::Value;
     /// Calls `reply`, from any thread, with the capture window's selected frame rendered per

@@ -13,11 +13,12 @@ use nsh_core::prelude::*;
 use serde_json::Map;
 
 use super::State;
-use super::rows::{self, block, group_heading, item, note, segmented};
+use super::rows::{self, RowDrag, block, group_heading, item, note, segmented};
+use crate::filters::rank;
 use crate::icons::{Icon, icon};
 use crate::kit::{Action, badge, button, switch, text_input};
 use crate::plugins::{Item, Listing, Preview, host};
-use crate::theme::{ACCENT, ACCENT_SOFT, BODY, BORDER, CAPTION, FILL, R_MD, SMALL, TEXT, TEXT_2, TEXT_3, WARN, c};
+use crate::theme::{ACCENT, ACCENT_SOFT, BODY, BORDER, CAPTION, FILL, FILL_ACTIVE, R_MD, SMALL, TEXT, TEXT_2, TEXT_3, WARN, c};
 
 /// What the page shows besides the listing: the last action's result and the repository typed.
 #[derive(Clone, Copy)]
@@ -117,7 +118,111 @@ pub fn page(s: State) -> AnyElement {
             }
             listing.plugins.iter().map(|item| card(s, item.clone())).collect()
         }))
+        .child(plugin_order_section(p))
         .into_element()
+}
+
+/// The enabled plugins in the order they load and their filters run, as `host.json` keeps it:
+/// dragged into place like the toolbar's rows. A plugin the order leaves out follows the ones it
+/// names, by id.
+fn plugin_order_section(p: PageState) -> AnyElement {
+    let drag = signal(None::<RowDrag>);
+    // A drop holds the rows where they landed until the saved order comes back.
+    effect(move || {
+        p.listing.with(|_| ());
+        drag.set(None);
+    });
+    view()
+        .child(group_heading("プラグインの順序"))
+        .child(note("上から順に読み込み、フィルタを適用します"))
+        .child(dynamic(move || {
+            let listing = p.listing.get();
+            let mut plugins: Vec<Item> = listing.plugins.iter().filter(|p| p.enabled).cloned().collect();
+            plugins.sort_by(|a, b| rank(&listing.plugin_order, &a.id).cmp(&rank(&listing.plugin_order, &b.id)));
+            if plugins.is_empty() {
+                return view().py(px(12.)).child(note("有効にしたプラグインがここに並びます")).into_element();
+            }
+            let ids: Vec<String> = plugins.iter().map(|p| p.id.clone()).collect();
+            let len = ids.len();
+            view()
+                .mt(px(10.))
+                .rounded(px(R_MD))
+                .bg(c(FILL))
+                .border_1()
+                .border_color(c(BORDER))
+                .overflow_hidden()
+                .child(plugins.into_iter().enumerate().map(|(index, item)| plugin_row(item, index, len, ids.clone(), drag)).collect::<Vec<_>>())
+                .into_element()
+        }))
+        .into_element()
+}
+
+/// The height of a plugin-order row, fixed so a drag knows which slot the pointer is over.
+const PLUGIN_ROW_H: f32 = 52.;
+
+fn plugin_row(item: Item, index: usize, len: usize, ids: Vec<String>, drag: Signal<Option<RowDrag>>) -> View {
+    let lifted = move || drag.get().is_some_and(|d| d.from == index);
+    let detail = if item.filters.is_empty() { item.id.clone() } else { format!("{}: {}", item.id, item.filters.join("、")) };
+    let handle = view()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .flex_row()
+        .items_center()
+        .gap(px(10.))
+        .cursor(move || if lifted() { Cursor::Grabbing } else { Cursor::Grab })
+        .claim_touches(TouchClaim::on_start())
+        .keep_touches(true)
+        .on_responder_grant(move |_: &ResponderEvent| drag.set(Some(RowDrag { from: index, dy: 0. })))
+        .on_responder_move(move |e: &ResponderEvent| drag.set(Some(RowDrag { from: index, dy: e.gesture.delta.y.0 })))
+        .on_responder_release(move |e: &ResponderEvent| {
+            let to = RowDrag { from: index, dy: e.gesture.delta.y.0 }.to(len, PLUGIN_ROW_H);
+            if to == index || !move_plugin(ids.clone(), index, to) {
+                drag.set(None);
+            } else {
+                println!("settings: plugin order {index} -> {to}");
+            }
+        })
+        .on_responder_terminate(move |_: &ResponderEvent| drag.set(None))
+        .child(icon(Icon::Grip, 15., TEXT_3))
+        .child(text(format!("{}", index + 1)).w(px(20.)).flex_none().text_size(px(SMALL)).text_color(c(TEXT_3)))
+        .child(
+            view()
+                .flex_1()
+                .min_w_0()
+                .gap(px(2.))
+                .child(text(item.name.clone()).truncate().text_size(px(SMALL)).text_color(c(TEXT)))
+                .child(text(detail).truncate().text_size(px(CAPTION)).text_color(c(TEXT_3))),
+        );
+    view()
+        .flex_row()
+        .items_center()
+        .h(px(PLUGIN_ROW_H))
+        .px(px(12.))
+        .bg(move || c(if lifted() { FILL_ACTIVE } else { 0x00000000 }))
+        .z_index(move || if lifted() { 1 } else { 0 })
+        .style_with(move |st| st.translate_y(px(drag.get().map_or(0., |d| d.offset(index, len, PLUGIN_ROW_H)))))
+        .map(|v| if index + 1 == len { v } else { v.border_b_1().border_color(c(BORDER)) })
+        .child(handle)
+}
+
+/// Moves `from`'s plugin to `to` in `ids` and saves the order, returning `false` when no host is
+/// present.
+fn move_plugin(ids: Vec<String>, from: usize, to: usize) -> bool {
+    let order = reorder_ids(ids, from, to);
+    let Some(h) = host() else { return false };
+    println!("settings: plugin order {order:?}");
+    h.set_plugin_order(order);
+    true
+}
+
+/// Moves `from`'s id to `to` while shifting the ids in between, matching `RowDrag::offset`.
+fn reorder_ids(mut ids: Vec<String>, from: usize, to: usize) -> Vec<String> {
+    if from < ids.len() {
+        let id = ids.remove(from);
+        ids.insert(to.min(ids.len()), id);
+    }
+    ids
 }
 
 fn result_note(p: PageState) -> AnyElement {
@@ -439,5 +544,18 @@ fn control(field: &SettingField, value: JsonValue, save: Rc<dyn Fn(JsonValue)>) 
             )
             .into_element()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reorder_ids;
+
+    #[test]
+    fn dragging_a_plugin_row_inserts_it_at_the_drop_slot_without_swapping() {
+        let ids = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(reorder_ids(ids(&["a", "b", "c"]), 0, 2), ["b", "c", "a"]);
+        assert_eq!(reorder_ids(ids(&["a", "b", "c"]), 2, 0), ["c", "a", "b"]);
+        assert_eq!(reorder_ids(ids(&["a", "b", "c"]), 1, 1), ["a", "b", "c"]);
     }
 }

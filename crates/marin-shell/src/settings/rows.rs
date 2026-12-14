@@ -5,6 +5,35 @@ use nsh_core::prelude::*;
 use crate::icons::{Icon, icon};
 use crate::theme::{ACCENT, BODY, BORDER, CAPTION, FILL, FILL_ACTIVE, FILL_HOVER, R_MD, SMALL, TEXT, TEXT_2, TEXT_3, WARN, c};
 
+/// A row of a list being dragged: where it started and how far the pointer has moved.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowDrag {
+    pub from: usize,
+    pub dy: f32,
+}
+
+impl RowDrag {
+    /// The slot the row would drop into among `len` rows, each `row_h` high.
+    pub fn to(self, len: usize, row_h: f32) -> usize {
+        (self.from as f32 + (self.dy / row_h).round()).clamp(0., len.saturating_sub(1) as f32) as usize
+    }
+
+    /// How far row `idx` is drawn from its place: the dragged row follows the pointer, and the rows
+    /// between its start and its slot make room.
+    pub fn offset(self, idx: usize, len: usize, row_h: f32) -> f32 {
+        let to = self.to(len, row_h);
+        if idx == self.from {
+            self.dy.clamp(-(self.from as f32) * row_h, (len.saturating_sub(1) - self.from) as f32 * row_h)
+        } else if self.from < to && (self.from + 1..=to).contains(&idx) {
+            -row_h
+        } else if to < self.from && (to..self.from).contains(&idx) {
+            row_h
+        } else {
+            0.
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Probe {
     Idle,

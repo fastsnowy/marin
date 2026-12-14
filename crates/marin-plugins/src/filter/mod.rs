@@ -107,6 +107,13 @@ impl FilterChain {
         self.active.is_empty()
     }
 
+    /// Puts each plugin's filters where `order` lists them, first to last. A plugin `order` leaves
+    /// out follows those it names, by id, so the order never depends on when the plugins set
+    /// them. Within one plugin the filters keep the order they were set in.
+    pub fn reorder(&mut self, order: &[String]) {
+        self.active.sort_by(|a, b| slot(order, &a.plugin).cmp(&slot(order, &b.plugin)));
+    }
+
     /// Runs every filter on `frame`.
     pub fn apply(&mut self, frame: &mut YuvFrame<'_>) {
         for active in &mut self.active {
@@ -130,6 +137,11 @@ impl FilterChain {
         }
         skipped
     }
+}
+
+/// Where a plugin's filters sort: its place in `order`, or after every plugin `order` names.
+fn slot<'a>(order: &[String], plugin: &'a str) -> (usize, &'a str) {
+    (order.iter().position(|p| p == plugin).unwrap_or(usize::MAX), plugin)
 }
 
 impl Active {
@@ -268,6 +280,20 @@ mod tests {
             let inside = (2..4).contains(&x) && (2..4).contains(&y);
             assert_eq!(*b, if inside { 255 - a } else { *a }, "pixel {x},{y}");
         }
+    }
+
+    #[test]
+    fn the_order_puts_named_plugins_first_and_the_rest_by_id() {
+        let mut chain = FilterChain::default();
+        let spec = || FilterSpec { name: "invert".into(), ..Default::default() };
+        chain.set("zeta", &[spec()], &StubFilters).unwrap();
+        chain.set("alpha", &[spec()], &StubFilters).unwrap();
+        let names = |c: &FilterChain| c.active.iter().map(|a| a.plugin.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&chain), ["zeta", "alpha"], "in the order they were set");
+        chain.reorder(&["alpha".into()]);
+        assert_eq!(names(&chain), ["alpha", "zeta"], "named first, the rest after");
+        chain.reorder(&["zeta".into(), "alpha".into()]);
+        assert_eq!(names(&chain), ["zeta", "alpha"]);
     }
 
     #[test]

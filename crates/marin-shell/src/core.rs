@@ -199,6 +199,28 @@ impl CoreHandle {
         result
     }
 
+    /// Sets the order the enabled plugins load and their filters run in, as the user set it in
+    /// the settings' プラグイン page or a plugin with `Marin.run({ type: "setPluginOrder" })`.
+    #[cfg(feature = "js")]
+    pub fn set_plugin_order(&self, order: Vec<String>) {
+        self.shared.filters.set_plugin_order(order);
+        crate::capture::filters_changed();
+    }
+
+    #[cfg(not(feature = "js"))]
+    pub fn set_plugin_order(&self, _order: Vec<String>) {}
+
+    /// The order the plugins load and their filters run in, first to last.
+    #[cfg(feature = "js")]
+    pub fn plugin_order(&self) -> Vec<String> {
+        self.shared.filters.plugin_order()
+    }
+
+    #[cfg(not(feature = "js"))]
+    pub fn plugin_order(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// The plugins' requests for samples of the frames shown (`Marin.sampleFrames`).
     #[cfg(feature = "js")]
     pub fn sampler(&self) -> &marin_plugins::filter::Sampler {

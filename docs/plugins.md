@@ -125,7 +125,7 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 | UI | `registerCommand(spec, run)` (palette and keymap; `shortcuts` take keys and the mouse buttons `mousemiddle`, `mouseback`, `mouseforward`), `addButton({ id, label, place }, run)`, `openPanel(id)` / `closePanel(id)`, overlays, `openWindow(id)` / `closeWindow(id)`, `notify(text, level?)` |
 | Capture | `captureImage(options?): Promise<CaptureImage \| null>`, `captureImages(options?): Promise<CaptureImage[]>` (`options.caption`: `"none"` / `"burned"` for `captureImage` (1 image), plus `"both"` for `captureImages` (1–2 images); omit to follow the capture window's setting) |
 | Frames | `sampleFrames(region, { count?, everyMs?, timeoutMs? }): Promise<FrameSample[]>` (regions of the frames shown, read only) |
-| Pipelines | `provideEnricher`, `provideTitleNormalizer`, `provideChapters`, `provideSink`, `setFilters(filters)`, `provideRegionProcessor` |
+| Pipelines | `provideEnricher`, `provideTitleNormalizer`, `provideChapters`, `provideSink`, `setFilters(filters)`, `pluginOrder()` (the order enabled plugins load and their filters run; change it with `run({ type: "setPluginOrder" })`), `provideRegionProcessor` |
 | System | `openUrl(url)` (http/https), `ipcConnect(name, onData, onClose)`, `ipcWrite(handle, bytes)`, `ipcClose(handle)`, plus nsh's `fetch` / WebSocket / files / clipboard per `capabilities` |
 
 ### State
@@ -157,6 +157,7 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 | `seekCapture` | `positionMs` | Open the capture window's session around a position: a file or recording's time, or `Timeshift` ms while live (`state.capture.positionMs` is the selected frame's place in a file or recording). |
 | `setAppSetting` | `key`, `value` | Change one of marin's settings (`appSettings()` keys); a value that does not fit is refused. |
 | `openSettings` | `page?` (`appearance`, `connection`, `playback`, `capture`, `fileName`, `keyboard`, `plugins`, `about`) | Open the settings window at a page. |
+| `setPluginOrder` | `order` | Puts the enabled plugins in this order: they load in it and their filters run in it. |
 
 Settings that `setVolume`, `setMuted` and `setAppSetting` change are saved once they stop changing for 0.5 s.
 
@@ -234,6 +235,7 @@ Nothing is written to the capture folder. The capture window shows the button bu
   - `color` (`{ brightness?: -100..100, contrast?: 0..200, saturation?: 0..200, gamma?: 0.1..10 }`, defaults `0`, `100`, `100`, `1`) adjusts limited-range luma and chroma through lookup tables. A plane whose parameters are neutral is left untouched.
   - `sharpen` (`{ amount?: 0..300 }`, default `100`) adds `amount`% of the luma's difference from its 3×3 Gaussian blur back to the luma (unsharp mask); chroma is left alone and `0` leaves the frame untouched. About 2 ms for 1440×1080 in release builds.
   - `scope` (`"all"` default, `"playback"`, `"capture"`) picks the frames a spec runs on: the frames shown, or captures and the capture window's preview.
+  - The enabled plugins load, and their filters run, in the order set in 設定 → プラグイン → プラグインの順序 (drag a row). It is saved in `plugins/host.json` (`enabled`) and applies to both the frames shown and captures. Enabled plugins left out by `setPluginOrder` follow in their earlier order (and anything outside `enabled` follows by id), so calling `setFilters` again does not move them. `Marin.pluginOrder()` reads the order (plugin ids, first to last) and `Marin.run({ type: "setPluginOrder", order })` changes it. The JS region processor still runs after every native filter, whatever the order.
   - Each engine (`main`, a panel, an overlay, a window) keeps its own filters: `setFilters` replaces only that engine's, and they go when it ends (a window closed, a panel switched away), as its commands and buttons do. A filter that should outlive a window belongs to `main`, which the window can tell with `postMessage` or `setSettings`.
   - When a plugin changes its filters, the capture window shows the selected frame through the new ones at once (decoded at full resolution once, then filtered again per change), and decodes its session through them again 400 ms after the changes stop.
   - On the playback video thread, filters share an 8.3 ms per-frame budget (`FilterChain::apply_within`). Any filter whose previous execution exceeded the remaining budget is skipped for that frame and its estimated cost halves until retried.
@@ -272,7 +274,7 @@ Under `MARIN_STATE_DIR` (or the OS application data directory):
 | `plugins/<id>/source.json` | Source `owner/repo` (or `owner/repo/<name>` for a monorepo's plugin) and release tag for update checks. |
 | `plugins/<id>/settings.json`, `data/` | User settings and plugin storage (preserved across updates). |
 | `plugins-dev/<id>/` | Unsigned built folders loaded when developer mode is enabled. |
-| `plugins/host.json` | Enabled plugin IDs and developer mode state. |
+| `plugins/host.json` | Enabled plugin IDs in the order they load and their filters run, and developer mode state. |
 
 ### Bundled Plugins
 
