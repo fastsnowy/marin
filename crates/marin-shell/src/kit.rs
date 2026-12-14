@@ -3,6 +3,7 @@
 
 use std::rc::Rc;
 
+use nsh_core::element::desktop::{MenuItem, popup_menu as desktop_popup_menu, popup_menu_at};
 use nsh_core::element::{Input, input, scroll};
 use nsh_core::prelude::*;
 
@@ -12,7 +13,23 @@ use crate::theme::{ACCENT, ACCENT_SOFT, BODY, BORDER, CAPTION, FILL, FILL_ACTIVE
 pub type Action = Rc<dyn Fn()>;
 
 pub fn button(label: &str, glyph: Option<Icon>, primary: bool, on_press: impl Fn() + 'static) -> View {
+    button_with(label, glyph, primary, None, on_press)
+}
+
+/// Like [`button`], capped at `max_w` points with an ellipsis when the label does not fit.
+pub fn capped_button(label: &str, max_w: f32, on_press: impl Fn() + 'static) -> View {
+    button_with(label, None, false, Some(max_w), on_press)
+}
+
+fn button_with(label: &str, glyph: Option<Icon>, primary: bool, max_w: Option<f32>, on_press: impl Fn() + 'static) -> View {
     let fg = if primary { 0x04121EFF } else { TEXT };
+    let label_text = text(label.to_owned()).text_size(px(BODY)).font_weight(FontWeight::MEDIUM).text_color(c(fg));
+    let label_text = if let Some(w) = max_w {
+        let text_max = (w - 28. - if glyph.is_some() { 22. } else { 0. }).max(0.);
+        label_text.max_w(px(text_max)).min_w_0().whitespace_nowrap().truncate()
+    } else {
+        label_text
+    };
     view()
         .flex_none()
         .flex_row()
@@ -27,9 +44,10 @@ pub fn button(label: &str, glyph: Option<Icon>, primary: bool, on_press: impl Fn
         .border_color(c(if primary { ACCENT } else { BORDER }))
         .hover(move |s| s.bg(c(if primary { 0x62C2FFFF } else { FILL_HOVER })))
         .cursor(Cursor::Pointer)
+        .map(|v| if let Some(w) = max_w { v.max_w(px(w)).overflow_hidden() } else { v })
         .on_press(on_press)
         .child(glyph.map(|g| icon(g, 15., fg)))
-        .child(text(label.to_owned()).text_size(px(BODY)).font_weight(FontWeight::MEDIUM).text_color(c(fg)))
+        .child(label_text)
 }
 
 /// A round button holding one icon; `glyph` and `on` (drawn highlighted) may change.
@@ -216,6 +234,8 @@ pub fn segmented(items: Vec<(String, bool, Action)>) -> View {
             .map(|(label, selected, action)| {
                 view()
                     .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
                     .h(px(26.))
                     .px(px(12.))
                     .items_center()
@@ -224,7 +244,7 @@ pub fn segmented(items: Vec<(String, bool, Action)>) -> View {
                     .bg(c(if selected { FILL_ACTIVE } else { 0x00000000 }))
                     .cursor(Cursor::Pointer)
                     .on_press(move || action())
-                    .child(text(label).text_size(px(BODY)).text_color(c(if selected { TEXT } else { TEXT_2 })))
+                    .child(text(label).min_w_0().whitespace_nowrap().truncate().text_size(px(BODY)).text_color(c(if selected { TEXT } else { TEXT_2 })))
             })
             .collect::<Vec<_>>(),
     )
@@ -261,4 +281,148 @@ pub fn logo_box(uri: std::sync::Arc<str>, w: f32, h: f32) -> View {
         .overflow_hidden()
         .bg(c(0xFFFFFF10))
         .child(image(SharedString::from(uri)).size_full().object_fit(ResizeMode::Stretch))
+}
+
+/// Conservative rendered width in points for `s` at `font_size`.
+pub fn estimate_text_width(s: &str, font_size: f32) -> f32 {
+    s.chars()
+        .map(|ch| {
+            if !ch.is_ascii() {
+                font_size * 1.05
+            } else if ch.is_ascii_uppercase() || matches!(ch, 'm' | 'w' | 'M' | 'W' | '@' | '%') {
+                font_size * 0.78
+            } else if matches!(ch, 'i' | 'l' | 'I' | 'j' | 't' | 'f' | 'r' | '1' | '.' | ',' | ':' | ';' | ' ' | '-' | '|') {
+                font_size * 0.42
+            } else {
+                font_size * 0.62
+            }
+        })
+        .sum()
+}
+
+/// Estimated width of a pill/tab/button with `pad_x` horizontal padding on each side, capped at `max_w`.
+pub fn estimate_item_width(label: &str, font_size: f32, pad_x: f32, max_w: f32) -> f32 {
+    (pad_x * 2.0 + estimate_text_width(label, font_size) + 4.0).min(max_w)
+}
+
+/// Picks the indices that fit in `budget` (with `gap` between items), reserving `overflow_w` when
+/// any item does not fit. When `pinned` is `Some(i)`, item `i` is kept visible even if earlier
+/// items must yield to the overflow menu.
+pub fn fit_indices(widths: &[f32], budget: f32, gap: f32, overflow_w: f32, pinned: Option<usize>) -> (Vec<usize>, bool) {
+    let n = widths.len();
+    if n == 0 {
+        return (Vec::new(), false);
+    }
+    let total: f32 = widths.iter().sum::<f32>() + gap * (n.saturating_sub(1) as f32);
+    if total <= budget {
+        return ((0..n).collect(), false);
+    }
+
+    let avail = (budget - overflow_w - gap).max(0.0);
+    let mut visible = Vec::new();
+    let mut used = 0.0_f32;
+    for (i, &w) in widths.iter().enumerate() {
+        let step = if visible.is_empty() { w } else { gap + w };
+        if used + step <= avail {
+            visible.push(i);
+            used += step;
+        } else {
+            break;
+        }
+    }
+
+    if let Some(sel) = pinned.filter(|&s| s < n)
+        && !visible.contains(&sel)
+    {
+        let w = widths[sel];
+        while !visible.is_empty() {
+            let step = gap + w;
+            if used + step <= avail {
+                break;
+            }
+            if let Some(last) = visible.pop() {
+                used -= widths[last] + if visible.is_empty() { 0.0 } else { gap };
+            }
+        }
+        visible.push(sel);
+    }
+
+    (visible, true)
+}
+
+/// A compact "…" button that opens a native overflow menu via `on_press`.
+pub fn overflow_button(size: f32, bordered: bool, on_press: impl Fn(&PressEvent) + 'static) -> View {
+    let dots = view()
+        .flex_row()
+        .items_center()
+        .gap(px(2.5))
+        .child(view().w(px(3.)).h(px(3.)).rounded_full().bg(c(TEXT_2)))
+        .child(view().w(px(3.)).h(px(3.)).rounded_full().bg(c(TEXT_2)))
+        .child(view().w(px(3.)).h(px(3.)).rounded_full().bg(c(TEXT_2)));
+    let base = view()
+        .flex_none()
+        .h(px(size))
+        .items_center()
+        .justify_center()
+        .cursor(Cursor::Pointer)
+        .on_press(on_press)
+        .child(dots);
+    if bordered {
+        base.px(px(10.))
+            .rounded(px(R_MD))
+            .bg(c(FILL))
+            .border_1()
+            .border_color(c(BORDER))
+            .hover(|s| s.bg(c(FILL_HOVER)))
+    } else {
+        base.w(px(size))
+            .rounded_full()
+            .hover(|s| s.bg(c(FILL_HOVER)))
+            .active(|s| s.bg(c(FILL_ACTIVE)))
+    }
+}
+
+/// Opens an OS popup menu anchored below the pressed control (or at the pointer for keyboard activation).
+pub fn popup_at_press(items: Vec<MenuItem>, e: &PressEvent, height: f32) {
+    if e.clicks == 0 {
+        drop(desktop_popup_menu(items));
+    } else {
+        let at = point(px(e.page_position.x.0 - e.position.x.0), px(e.page_position.y.0 - e.position.y.0 + height));
+        drop(popup_menu_at(items, at));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_indices_keeps_all_when_within_budget() {
+        let (vis, overflow) = fit_indices(&[60., 70., 80.], 220., 4., 28., None);
+        assert_eq!(vis, vec![0, 1, 2]);
+        assert!(!overflow);
+    }
+
+    #[test]
+    fn fit_indices_overflows_sequentially_and_drops_to_empty_when_tiny() {
+        let (vis, overflow) = fit_indices(&[80., 80., 80.], 160., 4., 32., None);
+        assert_eq!(vis, vec![0]);
+        assert!(overflow);
+
+        let (vis, overflow) = fit_indices(&[80., 80.], 40., 4., 32., None);
+        assert!(vis.is_empty());
+        assert!(overflow);
+    }
+
+    #[test]
+    fn fit_indices_keeps_pinned_tab_visible_by_evicting_tail() {
+        let widths = [80., 80., 80., 80., 80.];
+        let (vis, overflow) = fit_indices(&widths, 256., 4., 28., Some(4));
+        assert!(overflow);
+        assert_eq!(vis, vec![0, 4]);
+
+        let (vis, overflow) = fit_indices(&[128., 128., 128.], 256., 4., 28., Some(2));
+        assert!(overflow);
+        assert_eq!(vis, vec![2]);
+    }
 }

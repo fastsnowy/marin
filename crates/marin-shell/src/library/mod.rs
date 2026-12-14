@@ -460,6 +460,7 @@ fn LibraryRoot() -> impl IntoElement {
 }
 
 fn title_bar(st: State) -> View {
+    let bar_w = signal(1120.);
     let tabs = dynamic(move || {
         let tab = st.tab.get();
         let item = |label: &str, target: Tab| -> (String, bool, crate::kit::Action) { (label.to_owned(), tab == target, Rc::new(move || st.set_tab(target))) };
@@ -469,7 +470,7 @@ fn title_bar(st: State) -> View {
         let tab = st.tab.get();
         let loading = st.loading.get()[tab.index()];
         let (line, warn) = model::status(loading, st.note.get().as_deref(), tab, st.errors.get().as_deref())?;
-        Some(text(line).truncate().text_size(px(CAPTION)).text_color(c(if warn { WARN } else { TEXT_3 })))
+        Some(text(line).min_w_0().truncate().text_size(px(CAPTION)).text_color(c(if warn { WARN } else { TEXT_3 })))
     });
     crate::windows::moves_window(view(), KIND)
         .flex_none()
@@ -482,10 +483,20 @@ fn title_bar(st: State) -> View {
         .bg(c(BAR_BG))
         .border_b_1()
         .border_color(c(BORDER))
+        .on_layout(move |b: &Bounds<Points>| {
+            let w = b.size.width.0;
+            if w > 1. && (w - bar_w.get_untracked()).abs() > 0.5 {
+                bar_w.set(w);
+            }
+        })
         .child(tabs)
         .child(text("ライブラリ").flex_none().text_size(px(BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)))
         .child(view().flex_1().min_w(px(0.)).child(status))
-        .child(text_input(st.query, "シリーズ・タイトルを検索", || {}).w(px(200.)).h(px(30.)))
+        .child(
+            text_input(st.query, "シリーズ・タイトルを検索", || {})
+                .style_with(move |s| s.w(px(if bar_w.get() < 860. { 164. } else { 200. })))
+                .h(px(30.)),
+        )
         .child(icon_button(30., || Icon::Forward, || false, move || st.refresh()))
         .child(button("フォルダを開く", Some(Icon::FolderOpen), false, move || st.open_folder()).h(px(30.)))
 }
@@ -503,25 +514,39 @@ fn header(st: State, listing: Memo<Listing>) -> View {
             .filter(|f| sources.available(*f))
             .map(|f| -> (String, bool, crate::kit::Action) { (f.label().to_owned(), on == f, Rc::new(move || st.set_filter(f))) })
             .collect();
-        Some(segmented(items).w(px(380.)))
+        Some(segmented(items).w(px(372.)).max_w(relative(1.0)))
     });
+    let heading = view()
+        .flex_1()
+        .min_w(px(180.))
+        .max_w(relative(1.0))
+        .overflow_hidden()
+        .flex_row()
+        .items_baseline()
+        .gap(px(10.))
+        .child(
+            view().flex_shrink(1.).min_w_0().overflow_hidden().child(
+                text(move || listing.with(|l| l.selected.clone()).unwrap_or_else(|| "すべて".into()))
+                    .min_w_0()
+                    .whitespace_nowrap()
+                    .truncate()
+                    .text_size(px(TITLE))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(TEXT)),
+            ),
+        )
+        .child(text(move || format!("{} 件", listing.with(|l| l.indices.len()))).flex_none().text_size(px(SMALL)).text_color(c(TEXT_3)));
     view()
         .flex_none()
         .flex_row()
+        .flex_wrap()
         .px(px(CONTENT_PAD))
         .pt(px(16.))
         .pb(px(12.))
         .items_center()
         .gap(px(10.))
-        .child(
-            text(move || listing.with(|l| l.selected.clone()).unwrap_or_else(|| "すべて".into()))
-                .truncate()
-                .text_size(px(TITLE))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(c(TEXT)),
-        )
-        .child(text(move || format!("{} 件", listing.with(|l| l.indices.len()))).flex_none().text_size(px(SMALL)).text_color(c(TEXT_3)))
-        .child(view().flex_1().min_w(px(0.)).flex_row().justify_end().child(chips))
+        .child(heading)
+        .child(view().flex_none().max_w(relative(1.0)).ml(nsh_core::geometry::auto()).child(chips))
 }
 
 /// Shown instead of the rows while there are none.

@@ -6,17 +6,22 @@ use marin_player_core::playback::clock_label;
 use marin_player_core::player::Command;
 use marin_player_core::state::ToolbarItem;
 use marin_player_core::timeshift::Goal;
+use nsh_core::element::desktop::MenuItem;
 use nsh_core::prelude::*;
 
 use super::{Panel, Ui, core, open_file};
 use crate::icons::Icon;
-use crate::kit::{icon_button, slider};
+use crate::kit::{capped_button, estimate_item_width, fit_indices, icon_button, overflow_button, popup_at_press, slider};
 use crate::theme::{ACCENT, ACCENT_SOFT, BAR, BODY, CAPTION, FILL, LIVE, SMALL, TEXT, TEXT_2, TEXT_3, WARN, c};
 use crate::windows;
 
 /// Left padding that clears the traffic lights on macOS.
 const LEADING: f32 = if cfg!(target_os = "macos") { 78. } else { 16. };
 const CM_SPAN: u32 = (WARN & 0xFFFFFF00) | 0x59;
+const MAX_PLUGIN_BTN_W: f32 = 128.;
+const RIGHT_MIN_W: f32 = 148.;
+const TOOLBAR_ICON_W: f32 = 32.;
+const CONTROL_GAP: f32 = 4.;
 
 pub fn bars(ui: Ui) -> AnyElement {
     when(
@@ -90,11 +95,13 @@ fn top_bar(ui: Ui) -> View {
             move || {
                 view()
                     .flex_none()
+                    .max_w(px(180.))
+                    .overflow_hidden()
                     .px(px(10.))
                     .py(px(4.))
                     .rounded_full()
                     .bg(c(FILL))
-                    .child(text(move || status.get().unwrap_or_default()).text_size(px(CAPTION)).text_color(c(TEXT_2)))
+                    .child(text(move || status.get().unwrap_or_default()).max_w(px(160.)).min_w_0().whitespace_nowrap().truncate().text_size(px(CAPTION)).text_color(c(TEXT_2)))
             },
         ))
         .children(windows::window_buttons(super::KIND))
@@ -103,6 +110,15 @@ fn top_bar(ui: Ui) -> View {
 fn bottom_bar(ui: Ui) -> View {
     let hover = ui.hover(|h| &mut h.bottom);
     let leave = hover.clone();
+    let inner_w = computed(move || {
+        let w = ui.size.get().0;
+        if w > 1. { (w - 32.).max(0.) } else { 1088. }
+    });
+    let chapters = ui.read(|s| s.has_chapters);
+    let has_time = ui.read(|s| s.position_ms.is_some());
+    let live = ui.read(|s| s.live_source);
+    let cm = ui.read(|s| s.has_commercials);
+    let left_spec = computed(move || compute_left_spec(inner_w.get(), chapters.get(), has_time.get(), live.get(), cm.get()));
     view()
         .flex_none()
         .px(px(16.))
@@ -116,7 +132,63 @@ fn bottom_bar(ui: Ui) -> View {
         .on_mouse_leave(move |_: &MouseEvent| leave(false))
         .on_press(|| {})
         .child(seek_bar(ui))
-        .child(view().flex_row().items_center().justify_between().child(left_controls(ui)).child(right_controls(ui)))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(left_controls(ui, left_spec))
+                .child(right_controls(ui, inner_w, left_spec)),
+        )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LeftSpec {
+    show_chapters: bool,
+    show_time: bool,
+    show_live: bool,
+    show_cm: bool,
+    slider_w: f32,
+    estimated_w: f32,
+}
+
+fn compute_left_spec(inner_w: f32, has_chapters: bool, has_time: bool, has_live: bool, has_cm: bool) -> LeftSpec {
+    // Base: Play (34) + Seek x2 (60) + Spacer (6) + Mute (30) + gaps (16) = ~150pt.
+    let base_w = 150.0_f32;
+    let budget = (inner_w - RIGHT_MIN_W - 8.).max(base_w);
+    let mut used = base_w;
+
+    let mut show_time = false;
+    if has_time && used + 116. <= budget {
+        show_time = true;
+        used += 116.;
+    }
+    let mut show_live = false;
+    if has_live && used + 76. <= budget {
+        show_live = true;
+        used += 76.;
+    }
+    let slider_w = if used + 80. <= budget {
+        used += 80.;
+        76.
+    } else if used + 52. <= budget {
+        used += 52.;
+        48.
+    } else {
+        0.
+    };
+    let mut show_cm = false;
+    if has_cm && used + 92. <= budget {
+        show_cm = true;
+        used += 92.;
+    }
+    let mut show_chapters = false;
+    if has_chapters && used + 68. <= budget {
+        show_chapters = true;
+        used += 68.;
+    }
+    LeftSpec { show_chapters, show_time, show_live, show_cm, slider_w, estimated_w: used }
 }
 
 fn seek_bar(ui: Ui) -> AnyElement {
@@ -203,14 +275,11 @@ fn seek_bar(ui: Ui) -> AnyElement {
     .into_element()
 }
 
-fn left_controls(ui: Ui) -> View {
+fn left_controls(ui: Ui, spec: Memo<LeftSpec>) -> View {
     let paused = ui.read(|s| s.paused);
-    let chapters = ui.read(|s| s.has_chapters);
     let position = ui.read(|s| s.position_ms);
-    let live = ui.read(|s| s.live_source);
     let at_live = ui.read(|s| s.at_live);
     let live_label = ui.read(|s| s.live_label.clone());
-    let cm = ui.read(|s| s.has_commercials);
     let auto_skip = ui.read(|s| s.prefs.auto_skip_cm);
     let level = ui.read(|s| s.prefs.level());
     let step = ui.read(|s| s.prefs.seek_step);
@@ -222,12 +291,14 @@ fn left_controls(ui: Ui) -> View {
     });
     let chapter_button = move |glyph: Icon, forward: bool| {
         when(
-            move || chapters.get(),
+            move || spec.get().show_chapters,
             move || icon_button(30., move || glyph, || false, move || core().command(Command::JumpChapter { forward })),
         )
     };
     view()
         .flex_row()
+        .min_w_0()
+        .overflow_hidden()
         .items_center()
         .gap(px(4.))
         .child(icon_button(34., move || if paused.get() { Icon::Play } else { Icon::Pause }, || false, move || ui.run(Key::TogglePause)))
@@ -236,17 +307,17 @@ fn left_controls(ui: Ui) -> View {
         .child(icon_button(30., || Icon::Forward, || false, move || core().command(Command::SeekRelative(step.get_untracked()))))
         .child(chapter_button(Icon::ChevronsRight, true))
         .child(when(
-            move || time.with(Option::is_some),
-            move || text(move || time.get().unwrap_or_default()).px(px(6.)).text_size(px(CAPTION)).text_color(c(TEXT_2)),
+            move || spec.get().show_time && time.with(Option::is_some),
+            move || text(move || time.get().unwrap_or_default()).min_w_0().truncate().px(px(6.)).text_size(px(CAPTION)).text_color(c(TEXT_2)),
         ))
         .child(when(
-            move || live.get(),
+            move || spec.get().show_live,
             move || {
                 pill(move || at_live.get(), LIVE, 0xFF453A2E, move || live_label.get(), || core().command(Command::SeekTimeshift(Goal::Live)))
             },
         ))
         .child(when(
-            move || cm.get(),
+            move || spec.get().show_cm,
             move || {
                 pill(move || auto_skip.get(), ACCENT, ACCENT_SOFT, || "CMスキップ".to_owned(), || {
                     core().command(Command::ResetAutoCmSkip);
@@ -265,24 +336,27 @@ fn left_controls(ui: Ui) -> View {
             || false,
             || core().edit(true, |s| s.muted = !s.muted),
         ))
-        .child(
-            slider(
-                move || level.get(),
-                move |f| {
-                    ui.dragging.set(true);
-                    core().edit(false, move |s| {
-                        s.volume = f;
-                        s.muted = f <= 0.001;
-                    });
-                },
-                move || {
-                    ui.dragging.set(false);
-                    println!("volume: set {:.2}", level.get_untracked());
-                    core().send(crate::core::Msg::SaveSettings);
-                },
-            )
-            .w(px(76.)),
-        )
+        .child(dynamic(move || {
+            let w = spec.get().slider_w;
+            (w > 0.).then(|| {
+                slider(
+                    move || level.get(),
+                    move |f| {
+                        ui.dragging.set(true);
+                        core().edit(false, move |s| {
+                            s.volume = f;
+                            s.muted = f <= 0.001;
+                        });
+                    },
+                    move || {
+                        ui.dragging.set(false);
+                        println!("volume: set {:.2}", level.get_untracked());
+                        core().send(crate::core::Msg::SaveSettings);
+                    },
+                )
+                .w(px(w))
+            })
+        }))
 }
 
 /// A rounded toggle with a dot: `on` draws it in `color` over `bg`.
@@ -308,142 +382,311 @@ fn pill(
         .child(text(label).text_size(px(CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(move || c(if on() { TEXT } else { TEXT_2 })))
 }
 
-fn right_controls(ui: Ui) -> View {
+fn right_controls(ui: Ui, inner_w: Memo<f32>, left_spec: Memo<LeftSpec>) -> View {
     let toolbar = ui.read(|s| s.prefs.toolbar.clone());
+    let has_tracks = ui.read(|s| !s.tracks.is_empty());
+    let has_mirakurun = ui.read(|s| s.has_mirakurun);
+    let live_source = ui.read(|s| s.live_source);
+    let recording = ui.read(|s| s.record_label.is_some());
+    let on_top = ui.read(|s| s.prefs.always_on_top);
     view()
+        .flex_none()
         .flex_row()
         .items_center()
-        .gap(px(4.))
+        .gap(px(CONTROL_GAP))
         .child(dynamic(move || {
-            toolbar
-                .get()
-                .into_iter()
-                .flat_map(|item| toolbar_controls(ui, item))
-                .collect::<Vec<_>>()
+            let budget = (inner_w.get() - left_spec.get().estimated_w - 8.).max(68.);
+            let items = toolbar.get();
+            let active_builtin = |item: ToolbarItem| match item {
+                ToolbarItem::Tracks => has_tracks.get(),
+                ToolbarItem::Channels | ToolbarItem::Guide => has_mirakurun.get(),
+                ToolbarItem::Record => live_source.get(),
+                ToolbarItem::Plugins => false,
+                _ => true,
+            };
+            let (has_panels, plugin_btns) = plugin_snapshot(ui);
+            let show_plugins = items.contains(&ToolbarItem::Plugins) && (has_panels || !plugin_btns.is_empty());
+
+            // Count fixed 32pt icon slots (built-in active items + plugin drawer icon if panels exist).
+            let mut slot_items: Vec<ToolbarItem> = Vec::new();
+            let mut has_fullscreen = false;
+            for &item in &items {
+                if item == ToolbarItem::Fullscreen {
+                    has_fullscreen = true;
+                } else if item == ToolbarItem::Plugins {
+                    if show_plugins {
+                        slot_items.push(item);
+                    }
+                } else if active_builtin(item) {
+                    slot_items.push(item);
+                }
+            }
+
+            let icon_slots = slot_items
+                .iter()
+                .filter(|&&it| it != ToolbarItem::Plugins || has_panels)
+                .count()
+                + usize::from(has_fullscreen);
+            let icons_w = if icon_slots == 0 {
+                0.
+            } else {
+                icon_slots as f32 * TOOLBAR_ICON_W + (icon_slots - 1) as f32 * CONTROL_GAP
+            };
+            let plugin_budget = if !plugin_btns.is_empty() {
+                let extra_gap = if icon_slots > 0 { CONTROL_GAP } else { 0. };
+                (budget - icons_w - extra_gap).max(0.)
+            } else {
+                0.
+            };
+            let plugin_widths: Vec<f32> = plugin_btns
+                .iter()
+                .map(|(_, label)| estimate_item_width(label, BODY, 14., MAX_PLUGIN_BTN_W))
+                .collect();
+            let (vis_plugins, plugins_overflow) = fit_indices(&plugin_widths, plugin_budget, CONTROL_GAP, TOOLBAR_ICON_W, None);
+            let plugin_needs_overflow_btn = plugins_overflow && plugin_budget >= TOOLBAR_ICON_W;
+
+            // Built-in slots fit as long as icons_w <= budget AND either no plugin buttons need a
+            // separate `…` icon or plugin_budget already had room for it.
+            let icons_fit = icons_w <= budget && (!plugins_overflow || plugin_needs_overflow_btn);
+            if icons_fit {
+                let mut out = Vec::new();
+                for &item in &items {
+                    if item == ToolbarItem::Plugins {
+                        if has_panels {
+                            out.push(plugin_drawer_button(ui));
+                        }
+                        if !plugin_btns.is_empty() {
+                            out.extend(render_plugin_buttons(&plugin_btns, &vis_plugins, plugin_needs_overflow_btn));
+                        }
+                    } else if item == ToolbarItem::Fullscreen || active_builtin(item) {
+                        out.push(builtin_control(ui, item, recording, on_top));
+                    }
+                }
+                return out;
+            }
+
+            // Narrow width: keep Fullscreen pinned at the right end (when enabled) and fold any
+            // overflowing built-in items and all plugin buttons into a single `…` menu.
+            let pinned_fs_w = if has_fullscreen { TOOLBAR_ICON_W + CONTROL_GAP } else { 0. };
+            let non_fs_budget = (budget - pinned_fs_w).max(0.);
+            let slot_widths: Vec<f32> = slot_items
+                .iter()
+                .filter(|&&it| it != ToolbarItem::Plugins || has_panels)
+                .map(|_| TOOLBAR_ICON_W)
+                .collect();
+            let icon_slots_list: Vec<ToolbarItem> = slot_items
+                .iter()
+                .copied()
+                .filter(|&it| it != ToolbarItem::Plugins || has_panels)
+                .collect();
+            let (vis_slots, _) = fit_indices(&slot_widths, non_fs_budget, CONTROL_GAP, TOOLBAR_ICON_W, None);
+            let mut out: Vec<AnyElement> = vis_slots
+                .iter()
+                .map(|&idx| {
+                    let item = icon_slots_list[idx];
+                    if item == ToolbarItem::Plugins {
+                        plugin_drawer_button(ui)
+                    } else {
+                        builtin_control(ui, item, recording, on_top)
+                    }
+                })
+                .collect();
+
+            let hidden_builtins: Vec<ToolbarItem> = icon_slots_list
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| !vis_slots.contains(idx))
+                .map(|(_, &item)| item)
+                .collect();
+            let has_menu = !hidden_builtins.is_empty() || !plugin_btns.is_empty();
+            if has_menu {
+                let rec = recording.get_untracked();
+                let top = on_top.get_untracked();
+                let panel_now = ui.panel.get_untracked();
+                let buttons_for_menu = plugin_btns.clone();
+                out.push(
+                    overflow_button(TOOLBAR_ICON_W, false, move |e| {
+                        let mut menu = Vec::new();
+                        for &item in &hidden_builtins {
+                            menu.push(builtin_menu_item(ui, item, panel_now, rec, top));
+                        }
+                        if !hidden_builtins.is_empty() && !buttons_for_menu.is_empty() {
+                            menu.push(MenuItem::separator());
+                        }
+                        append_plugin_menu_items(&mut menu, &buttons_for_menu);
+                        popup_at_press(menu, e, TOOLBAR_ICON_W);
+                    })
+                    .into_element(),
+                );
+            }
+            if has_fullscreen {
+                out.push(builtin_control(ui, ToolbarItem::Fullscreen, recording, on_top));
+            }
+            out
         }))
 }
 
-fn toolbar_controls(ui: Ui, item: ToolbarItem) -> Vec<AnyElement> {
+fn builtin_control(ui: Ui, item: ToolbarItem, recording: Memo<bool>, on_top: Memo<bool>) -> AnyElement {
     let panel = ui.panel;
     match item {
-        ToolbarItem::Tracks => {
-            let has_tracks = ui.read(|s| !s.tracks.is_empty());
-            vec![
-                when(
-                    move || has_tracks.get(),
-                    move || icon_button(32., || Icon::Sliders, move || panel.get() == Panel::Tracks, move || ui.toggle(Panel::Tracks)),
-                )
-                .into_element(),
-            ]
-        }
-        ToolbarItem::Channels => {
-            let mirakurun = ui.read(|s| s.has_mirakurun);
-            vec![
-                when(
-                    move || mirakurun.get(),
-                    move || icon_button(32., || Icon::Channels, move || panel.get() == Panel::Channels, move || ui.toggle(Panel::Channels)),
-                )
-                .into_element(),
-            ]
-        }
-        ToolbarItem::Guide => {
-            let mirakurun = ui.read(|s| s.has_mirakurun);
-            vec![
-                when(
-                    move || mirakurun.get(),
-                    move || icon_button(32., || Icon::Guide, || false, move || ui.run(Key::OpenGuide)),
-                )
-                .into_element(),
-            ]
-        }
-        ToolbarItem::Library => vec![icon_button(32., || Icon::Storage, || false, move || ui.run(Key::OpenLibrary)).into_element()],
-        ToolbarItem::OpenFile => vec![icon_button(32., || Icon::FolderOpen, || false, open_file).into_element()],
-        ToolbarItem::Info => vec![icon_button(32., || Icon::Info, move || panel.get() == Panel::Info, move || ui.toggle(Panel::Info)).into_element()],
-        ToolbarItem::Plugins => plugin_controls(ui),
-        ToolbarItem::Record => {
-            let live = ui.read(|s| s.live_source);
-            let recording = ui.read(|s| s.record_label.is_some());
-            vec![
-                when(
-                    move || live.get(),
-                    move || {
-                        icon_button(
-                            32.,
-                            move || if recording.get() { Icon::Square } else { Icon::Record },
-                            move || recording.get(),
-                            move || ui.run(Key::ToggleRecording),
-                        )
-                    },
-                )
-                .into_element(),
-            ]
-        }
-        ToolbarItem::Capture => vec![icon_button(32., || Icon::Camera, || false, move || ui.run(Key::Capture)).into_element()],
-        ToolbarItem::Settings => vec![icon_button(32., || Icon::Settings, || false, move || ui.run(Key::OpenSettings)).into_element()],
-        ToolbarItem::AlwaysOnTop => {
-            let on_top = ui.read(|s| s.prefs.always_on_top);
-            vec![icon_button(32., || Icon::Pin, move || on_top.get(), move || ui.run(Key::ToggleAlwaysOnTop)).into_element()]
-        }
-        ToolbarItem::Fullscreen => vec![
-            icon_button(32., || Icon::Maximize, || false, || {
-                windows::toggle_fullscreen(super::KIND);
-            })
-            .into_element(),
-        ],
+        ToolbarItem::Tracks => icon_button(32., || Icon::Sliders, move || panel.get() == Panel::Tracks, move || ui.toggle(Panel::Tracks)).into_element(),
+        ToolbarItem::Channels => icon_button(32., || Icon::Channels, move || panel.get() == Panel::Channels, move || ui.toggle(Panel::Channels)).into_element(),
+        ToolbarItem::Guide => icon_button(32., || Icon::Guide, || false, move || ui.run(Key::OpenGuide)).into_element(),
+        ToolbarItem::Library => icon_button(32., || Icon::Storage, || false, move || ui.run(Key::OpenLibrary)).into_element(),
+        ToolbarItem::OpenFile => icon_button(32., || Icon::FolderOpen, || false, open_file).into_element(),
+        ToolbarItem::Info => icon_button(32., || Icon::Info, move || panel.get() == Panel::Info, move || ui.toggle(Panel::Info)).into_element(),
+        ToolbarItem::Plugins => plugin_drawer_button(ui),
+        ToolbarItem::Record => icon_button(
+            32.,
+            move || if recording.get() { Icon::Square } else { Icon::Record },
+            move || recording.get(),
+            move || ui.run(Key::ToggleRecording),
+        )
+        .into_element(),
+        ToolbarItem::Capture => icon_button(32., || Icon::Camera, || false, move || ui.run(Key::Capture)).into_element(),
+        ToolbarItem::Settings => icon_button(32., || Icon::Settings, || false, move || ui.run(Key::OpenSettings)).into_element(),
+        ToolbarItem::AlwaysOnTop => icon_button(32., || Icon::Pin, move || on_top.get(), move || ui.run(Key::ToggleAlwaysOnTop)).into_element(),
+        ToolbarItem::Fullscreen => icon_button(32., || Icon::Maximize, || false, || windows::toggle_fullscreen(super::KIND)).into_element(),
     }
 }
 
-#[cfg(feature = "js")]
-fn plugin_controls(ui: Ui) -> Vec<AnyElement> {
-    vec![plugin_button(ui), plugin_buttons(ui)]
-}
-
-#[cfg(not(feature = "js"))]
-fn plugin_controls(_: Ui) -> Vec<AnyElement> {
-    Vec::new()
-}
-
-/// Opens the plugin panel drawer, while an enabled plugin has a panel.
-#[cfg(feature = "js")]
-fn plugin_button(ui: Ui) -> AnyElement {
-    let panel = ui.panel;
-    when(
-        move || ui.plugins.with(|l| !l.panels(marin_plugins::api::Place::Player).is_empty()),
-        move || icon_button(32., || Icon::Plugin, move || panel.get() == Panel::Plugins, move || ui.toggle(Panel::Plugins)),
-    )
-    .into_element()
-}
-
-/// The enabled plugins' player buttons; a press runs the plugin's handler off the UI thread.
-#[cfg(feature = "js")]
-fn plugin_buttons(ui: Ui) -> AnyElement {
-    dynamic(move || {
-        let buttons = ui.plugins.with(|l| l.buttons(marin_plugins::api::Place::Player));
-        (!buttons.is_empty()).then(|| {
-            view().flex_row().gap(px(4.)).child(
-                buttons
-                    .into_iter()
-                    .map(|(plugin, spec)| {
-                        let shown = spec.label.clone();
-                        crate::kit::button(&shown, None, false, move || {
-                            let (plugin, id, label) = (plugin.clone(), spec.id.clone(), spec.label.clone());
-                            std::thread::spawn(move || {
-                                if let Some(host) = crate::plugins::host()
-                                    && let Err(e) = host.press_button(&plugin, &id, None)
-                                {
-                                    host.notice(&plugin, format!("{label}: 失敗: {e}"), marin_plugins::api::NotifyLevel::Error);
-                                }
-                            });
-                        })
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        })
+fn builtin_menu_item(ui: Ui, item: ToolbarItem, panel: Panel, recording: bool, on_top: bool) -> MenuItem {
+    let base = match item {
+        ToolbarItem::Plugins => MenuItem::new("プラグインパネル").checked(panel == Panel::Plugins),
+        ToolbarItem::Tracks => MenuItem::new(item.label()).checked(panel == Panel::Tracks),
+        ToolbarItem::Channels => MenuItem::new(item.label()).checked(panel == Panel::Channels),
+        ToolbarItem::Info => MenuItem::new(item.label()).checked(panel == Panel::Info),
+        ToolbarItem::Record => MenuItem::new(if recording { "録画を停止" } else { "録画を開始" }).checked(recording),
+        ToolbarItem::AlwaysOnTop => MenuItem::new(item.label()).checked(on_top),
+        _ => MenuItem::new(item.label()),
+    };
+    base.on_select(move || match item {
+        ToolbarItem::Tracks => ui.toggle(Panel::Tracks),
+        ToolbarItem::Channels => ui.toggle(Panel::Channels),
+        ToolbarItem::Guide => ui.run(Key::OpenGuide),
+        ToolbarItem::Library => ui.run(Key::OpenLibrary),
+        ToolbarItem::OpenFile => open_file(),
+        ToolbarItem::Info => ui.toggle(Panel::Info),
+        ToolbarItem::Plugins => ui.toggle(Panel::Plugins),
+        ToolbarItem::Record => ui.run(Key::ToggleRecording),
+        ToolbarItem::Capture => ui.run(Key::Capture),
+        ToolbarItem::Settings => ui.run(Key::OpenSettings),
+        ToolbarItem::AlwaysOnTop => ui.run(Key::ToggleAlwaysOnTop),
+        ToolbarItem::Fullscreen => windows::toggle_fullscreen(super::KIND),
     })
-    .into_element()
+}
+
+#[cfg(feature = "js")]
+type PluginButtonItem = ((String, String), String);
+
+#[cfg(not(feature = "js"))]
+type PluginButtonItem = ((String, String), String);
+
+#[cfg(feature = "js")]
+fn plugin_snapshot(ui: Ui) -> (bool, Vec<PluginButtonItem>) {
+    ui.plugins.with(|l| {
+        let has_panels = !l.panels(marin_plugins::api::Place::Player).is_empty();
+        let buttons = l
+            .buttons(marin_plugins::api::Place::Player)
+            .into_iter()
+            .map(|(plugin, spec)| ((plugin, spec.id), spec.label))
+            .collect();
+        (has_panels, buttons)
+    })
 }
 
 #[cfg(not(feature = "js"))]
-fn plugin_buttons(_: Ui) -> Option<AnyElement> {
-    None
+fn plugin_snapshot(_: Ui) -> (bool, Vec<PluginButtonItem>) {
+    (false, Vec::new())
+}
+
+#[cfg(feature = "js")]
+fn plugin_drawer_button(ui: Ui) -> AnyElement {
+    let panel = ui.panel;
+    icon_button(32., || Icon::Plugin, move || panel.get() == Panel::Plugins, move || ui.toggle(Panel::Plugins)).into_element()
+}
+
+#[cfg(not(feature = "js"))]
+fn plugin_drawer_button(_: Ui) -> AnyElement {
+    view().into_element()
+}
+
+#[cfg(feature = "js")]
+fn press_plugin_button(plugin: String, id: String, label: String) {
+    std::thread::spawn(move || {
+        if let Some(host) = crate::plugins::host()
+            && let Err(e) = host.press_button(&plugin, &id, None)
+        {
+            host.notice(&plugin, format!("{label}: 失敗: {e}"), marin_plugins::api::NotifyLevel::Error);
+        }
+    });
+}
+
+#[cfg(not(feature = "js"))]
+fn press_plugin_button(_: String, _: String, _: String) {}
+
+fn render_plugin_buttons(buttons: &[PluginButtonItem], visible: &[usize], has_overflow: bool) -> Vec<AnyElement> {
+    let mut out: Vec<AnyElement> = visible
+        .iter()
+        .map(|&idx| {
+            let ((plugin, id), label) = buttons[idx].clone();
+            let shown = label.clone();
+            capped_button(&shown, MAX_PLUGIN_BTN_W, move || press_plugin_button(plugin.clone(), id.clone(), label.clone())).into_element()
+        })
+        .collect();
+    if has_overflow {
+        let overflow: Vec<PluginButtonItem> = buttons
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| !visible.contains(idx))
+            .map(|(_, item)| item.clone())
+            .collect();
+        out.push(
+            overflow_button(TOOLBAR_ICON_W, false, move |e| {
+                let mut menu = Vec::new();
+                append_plugin_menu_items(&mut menu, &overflow);
+                popup_at_press(menu, e, TOOLBAR_ICON_W);
+            })
+            .into_element(),
+        );
+    }
+    out
+}
+
+fn append_plugin_menu_items(menu: &mut Vec<MenuItem>, buttons: &[PluginButtonItem]) {
+    let mut last_plugin: Option<&str> = None;
+    for ((plugin, id), label) in buttons {
+        if let Some(prev) = last_plugin
+            && prev != plugin
+        {
+            menu.push(MenuItem::separator());
+        }
+        last_plugin = Some(plugin.as_str());
+        let (plugin, id, label_for_run) = (plugin.clone(), id.clone(), label.clone());
+        menu.push(MenuItem::new(label).on_select(move || press_plugin_button(plugin.clone(), id.clone(), label_for_run.clone())));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrow_left_spec_shrinks_within_448pt_budget() {
+        let spec = compute_left_spec(448., true, true, true, true);
+        assert!(spec.estimated_w + RIGHT_MIN_W + 8. <= 448. + 1.);
+        assert!(!spec.show_chapters);
+        assert!(!spec.show_cm);
+        assert_eq!(spec.slider_w, 0.);
+    }
+
+    #[test]
+    fn wide_left_spec_keeps_all_controls() {
+        let spec = compute_left_spec(1088., true, true, true, true);
+        assert!(spec.show_chapters);
+        assert!(spec.show_time);
+        assert!(spec.show_live);
+        assert!(spec.show_cm);
+        assert_eq!(spec.slider_w, 76.);
+    }
 }

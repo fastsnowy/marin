@@ -386,7 +386,7 @@ pub fn preview(st: State) -> AnyElement {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .child(text(entry.series_title.clone()).flex_1().truncate().text_size(px(BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)))
+                    .child(text(entry.series_title.clone()).flex_1().min_w_0().truncate().text_size(px(BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)))
                     .child(icon_button(28., || Icon::Close, || false, move || st.preview.set(None))),
             )
             .child(scroll().flex_1().min_h(px(0.)).child(view().gap(px(12.)).child(field_rows)))

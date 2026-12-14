@@ -16,9 +16,9 @@ use super::State;
 use super::rows::{self, RowDrag, block, group_heading, item, note, segmented};
 use crate::filters::rank;
 use crate::icons::{Icon, icon};
-use crate::kit::{Action, badge, button, switch, text_input};
+use crate::kit::{Action, badge, button, popup_at_press, switch, text_input};
 use crate::plugins::{Item, Listing, Preview, host};
-use crate::theme::{ACCENT, ACCENT_SOFT, BODY, BORDER, CAPTION, FILL, FILL_ACTIVE, R_MD, SMALL, TEXT, TEXT_2, TEXT_3, WARN, c};
+use crate::theme::{ACCENT, ACCENT_SOFT, BODY, BORDER, CAPTION, FILL, FILL_ACTIVE, FILL_HOVER, R_MD, SMALL, TEXT, TEXT_2, TEXT_3, WARN, c};
 
 /// What the page shows besides the listing: the last action's result and the repository typed.
 #[derive(Clone, Copy)]
@@ -348,9 +348,18 @@ fn card(s: State, item: Item) -> AnyElement {
         .child(
             view()
                 .flex_1()
+                .min_w_0()
                 .gap(px(3.))
-                .child(view().flex_row().items_center().gap(px(8.)).child(text(item.name.clone()).text_size(px(BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT))).child(badges))
-                .child(text(item.id.clone()).text_size(px(CAPTION)).text_color(c(TEXT_3))),
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(text(item.name.clone()).min_w_0().truncate().text_size(px(BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)))
+                        .child(badges),
+                )
+                .child(text(item.id.clone()).min_w_0().truncate().text_size(px(CAPTION)).text_color(c(TEXT_3))),
         )
         .child(item.update.clone().map(|version| {
             let id = id.clone();
@@ -456,11 +465,18 @@ fn form(id: String, fields: Vec<SettingField>, values: Map<String, JsonValue>) -
             .child(
                 view()
                     .flex_1()
+                    .min_w_0()
                     .gap(px(2.))
                     .child(text(field.label.clone()).text_size(px(SMALL)).text_color(c(TEXT)))
                     .child(field.description.clone().map(|d| text(d).text_size(px(CAPTION)).text_color(c(TEXT_3)).into_element())),
             )
-            .child(if matches!(field.kind, SettingType::Boolean | SettingType::Select) { view().flex_none().child(control) } else { view().flex_none().w(px(260.)).child(control) })
+            .child(if matches!(field.kind, SettingType::Boolean) {
+                view().flex_none().child(control)
+            } else if matches!(field.kind, SettingType::Select) {
+                view().flex_none().max_w(px(260.)).child(control)
+            } else {
+                view().flex_none().w(px(260.)).child(control)
+            })
     });
     view()
         .gap(px(2.))
@@ -485,21 +501,70 @@ fn control(field: &SettingField, value: JsonValue, save: Rc<dyn Fn(JsonValue)>) 
         SettingType::Select => {
             let current = signal(value.as_str().unwrap_or_default().to_owned());
             let options = field.options.clone();
-            dynamic(move || {
-                let on = current.get();
-                segmented(
-                    options
+            let total_chars: usize = options.iter().map(|o| o.label.chars().count()).sum();
+            if options.len() <= 3 && total_chars <= 18 {
+                dynamic(move || {
+                    let on = current.get();
+                    segmented(
+                        options
+                            .iter()
+                            .map(|o| {
+                                let (v, save) = (o.value.clone(), save.clone());
+                                (o.label.clone(), on == o.value, Rc::new(move || {
+                                    current.set(v.clone());
+                                    save(JsonValue::String(v.clone()));
+                                }) as Action)
+                            })
+                            .collect(),
+                    )
+                })
+            } else {
+                dynamic(move || {
+                    let on = current.get();
+                    let shown = options
                         .iter()
-                        .map(|o| {
-                            let (v, save) = (o.value.clone(), save.clone());
-                            (o.label.clone(), on == o.value, Rc::new(move || {
-                                current.set(v.clone());
-                                save(JsonValue::String(v.clone()));
-                            }) as Action)
+                        .find(|o| o.value == on)
+                        .or_else(|| options.first())
+                        .map(|o| o.label.clone())
+                        .unwrap_or(on);
+                    let opts = options.clone();
+                    let save = save.clone();
+                    view()
+                        .flex_row()
+                        .h(px(30.))
+                        .max_w(px(260.))
+                        .overflow_hidden()
+                        .px(px(10.))
+                        .gap(px(8.))
+                        .items_center()
+                        .justify_between()
+                        .rounded(px(R_MD - 2.))
+                        .bg(c(FILL_ACTIVE))
+                        .border_1()
+                        .border_color(c(BORDER))
+                        .hover(|s| s.bg(c(FILL_HOVER)))
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |e: &PressEvent| {
+                            let now = current.get_untracked();
+                            let items = opts
+                                .iter()
+                                .map(|o| {
+                                    let (v, save) = (o.value.clone(), save.clone());
+                                    nsh_core::element::desktop::MenuItem::new(&o.label)
+                                        .checked(now == o.value)
+                                        .on_select(move || {
+                                            current.set(v.clone());
+                                            save(JsonValue::String(v.clone()));
+                                        })
+                                })
+                                .collect();
+                            popup_at_press(items, e, 30.);
                         })
-                        .collect(),
-                )
-            })
+                        .child(text(shown).flex_1().min_w_0().max_w(px(218.)).whitespace_nowrap().truncate().text_size(px(SMALL)).text_color(c(TEXT)))
+                        .child(icon(Icon::ChevronDown, 13., TEXT_2))
+                        .into_element()
+                })
+            }
         }
         SettingType::Number | SettingType::Integer => {
             let text_value = signal(value.as_f64().map(|n| if n.fract() == 0.0 { format!("{}", n as i64) } else { n.to_string() }).unwrap_or_default());
