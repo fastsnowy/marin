@@ -80,6 +80,9 @@ pub struct Item {
 pub struct Listing {
     pub plugins: Vec<Item>,
     pub dev_mode: bool,
+    /// Enabled plugin ids, first to last, as the user ordered them: they load in this order, and
+    /// their filters run in it.
+    pub plugin_order: Vec<String>,
     pub enrichment: Option<Enrichment>,
     pub preview: Option<Preview>,
     pub busy: bool,
@@ -225,6 +228,7 @@ pub fn init(core: CoreHandle, install: Option<&Path>) {
         println!("plugins: installing the bundled plugins: {e}");
     }
     let config = Config::load(&layout);
+    core.set_plugin_order(config.enabled.clone());
     let host = Host {
         layout,
         inner: Mutex::new(Inner {
@@ -285,6 +289,8 @@ impl Host {
             let entry = self.open(found);
             inner.entries.push(entry);
         }
+        let order = inner.config.enabled.clone();
+        sort_entries(&mut inner.entries, &order);
         let ids: Vec<String> = inner.entries.iter().map(|e| e.manifest.id.clone()).collect();
         for id in ids {
             self.start_if_enabled(&mut inner, &id);
@@ -323,7 +329,7 @@ impl Host {
     }
 
     fn start_if_enabled(&self, inner: &mut Inner, id: &str) {
-        let enabled = inner.config.enabled.contains(id);
+        let enabled = inner.config.is_enabled(id);
         let state = inner.observed.state.clone();
         let Some(entry) = inner.entries.iter_mut().find(|e| e.manifest.id == id) else { return };
         let Some(plugin) = entry.plugin.clone().filter(|_| enabled && entry.headless.is_none()) else { return };
@@ -349,13 +355,17 @@ impl Host {
     pub fn set_enabled(&self, id: &str, on: bool) {
         let mut inner = self.inner.lock().unwrap();
         if on {
-            inner.config.enabled.insert(id.to_owned());
+            if !inner.config.is_enabled(id) {
+                inner.config.enabled.push(id.to_owned());
+            }
         } else {
-            inner.config.enabled.remove(id);
+            inner.config.enabled.retain(|p| p != id);
         }
         if let Err(e) = inner.config.save(&self.layout) {
             println!("plugins: saving the host state: {e}");
         }
+        let order = inner.config.enabled.clone();
+        self.core.set_plugin_order(order);
         if on {
             self.start_if_enabled(&mut inner, id);
         } else if let Some(entry) = inner.entries.iter_mut().find(|e| e.manifest.id == id) {
@@ -366,6 +376,27 @@ impl Host {
             let _ = self.core.set_filters(id, Vec::new());
         }
         drop(inner);
+        self.publish();
+    }
+
+    /// Sets the order the enabled plugins load and their native filters (`Marin.setFilters`) run
+    /// in, as the settings' プラグイン page or `Marin.run({ type: "setPluginOrder" })` asks. The
+    /// ids named run first; the enabled plugins left out follow, so an order that names only some
+    /// of them still holds every one. Here and on later starts (`host.json`).
+    pub fn set_plugin_order(&self, order: Vec<String>) {
+        let mut inner = self.inner.lock().unwrap();
+        let order: Vec<String> =
+            store::merged_plugin_order(order, &inner.config.enabled).into_iter().filter(|id| inner.config.is_enabled(id)).collect();
+        if order == inner.config.enabled {
+            return;
+        }
+        inner.config.enabled = order.clone();
+        if let Err(e) = inner.config.save(&self.layout) {
+            println!("plugins: saving the host state: {e}");
+        }
+        drop(inner);
+        println!("plugins: plugin order {order:?}");
+        self.core.set_plugin_order(order);
         self.publish();
     }
 
@@ -527,7 +558,8 @@ impl Host {
         let id = entry.manifest.id.clone();
         inner.entries.retain(|e| e.manifest.id != id);
         inner.entries.push(entry);
-        inner.entries.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
+        let order = inner.config.enabled.clone();
+        sort_entries(&mut inner.entries, &order);
         self.start_if_enabled(&mut inner, &id);
         drop(inner);
         self.publish();
@@ -566,9 +598,11 @@ impl Host {
         }
         let mut inner = self.inner.lock().unwrap();
         inner.entries.retain(|e| e.manifest.id != id);
-        inner.config.enabled.remove(id);
+        inner.config.enabled.retain(|p| p != id);
         inner.updates.remove(id);
         inner.config.save(&self.layout)?;
+        let order = inner.config.enabled.clone();
+        self.core.set_plugin_order(order);
         let removed = store::uninstall(&self.layout, id);
         drop(inner);
         let _ = self.core.set_filters(id, Vec::new());
@@ -637,7 +671,7 @@ impl Host {
     /// The enabled plugins, with or without `main`: their views hear the player too.
     fn enabled(&self) -> Vec<Arc<Plugin>> {
         let inner = self.inner.lock().unwrap();
-        inner.entries.iter().filter(|e| inner.config.enabled.contains(&e.manifest.id)).filter_map(|e| e.plugin.clone()).collect()
+        inner.entries.iter().filter(|e| inner.config.is_enabled(&e.manifest.id)).filter_map(|e| e.plugin.clone()).collect()
     }
 
     fn emit(&self, event: Event) {
@@ -978,6 +1012,7 @@ impl Host {
             Listing {
                 plugins: inner.entries.iter().map(|e| item(e, &inner)).collect(),
                 dev_mode: inner.config.dev_mode,
+                plugin_order: inner.config.enabled.clone(),
                 enrichment: inner.enrichment.as_ref().map(|(_, e)| e.clone()),
                 preview: inner.preview.clone(),
                 busy: inner.busy,
@@ -1017,8 +1052,13 @@ fn newer(installed: &str, latest: &str) -> bool {
     }
 }
 
+/// Puts `entries` in `order`, with the plugins it leaves out after it by id.
+fn sort_entries(entries: &mut [Entry], order: &[String]) {
+    entries.sort_by(|a, b| crate::filters::rank(order, &a.manifest.id).cmp(&crate::filters::rank(order, &b.manifest.id)));
+}
+
 fn any_enabled(inner: &Inner) -> bool {
-    inner.entries.iter().any(|e| e.plugin.is_some() && inner.config.enabled.contains(&e.manifest.id))
+    inner.entries.iter().any(|e| e.plugin.is_some() && inner.config.is_enabled(&e.manifest.id))
 }
 
 fn item(e: &Entry, inner: &Inner) -> Item {
@@ -1034,7 +1074,7 @@ fn item(e: &Entry, inner: &Inner) -> Item {
         bundled: store::is_bundled(&m.id) && !e.dev,
         repo: e.source.as_ref().map(|s| s.repo.clone()),
         update: inner.updates.get(&m.id).map(|p| p.manifest.version.clone()),
-        enabled: config.enabled.contains(&m.id),
+        enabled: config.is_enabled(&m.id),
         running: e.headless.is_some(),
         error: e.error.clone().or_else(|| e.runtime_error.clone()),
         capabilities: store::capability_labels(&m.capabilities),

@@ -279,6 +279,13 @@ impl Marin {
         data(|d| d.commands())
     }
 
+    /// The order the enabled plugins load in and their native filters (`setFilters`) run in, as
+    /// the user set it in the settings' プラグイン page or with `run({ type: "setPluginOrder" })`:
+    /// plugin ids, first to last.
+    pub fn plugin_order() -> Vec<String> {
+        data(|d| d.plugin_order())
+    }
+
     /// The services of the connected Mirakurun, in guide order.
     pub fn services() -> Vec<Service> {
         data(|d| d.services())

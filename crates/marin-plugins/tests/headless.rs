@@ -232,6 +232,9 @@ impl HostData for Data {
     fn commands(&self) -> Vec<CommandInfo> {
         vec![CommandInfo { id: "toggle-pause".into(), label: "再生 / 一時停止".into(), ..Default::default() }]
     }
+    fn plugin_order(&self) -> Vec<String> {
+        vec!["dev.test.control".into()]
+    }
     fn app_settings(&self) -> serde_json::Value {
         json!({ "format": "png" })
     }
@@ -310,6 +313,16 @@ fn a_plugin_reads_the_state_and_the_host_data_and_runs_actions() {
         r#"{"title":"テスト番組","paused":true,"services":["TOKYO MX1"],"programs":"32391/23608","commands":["toggle-pause"],"format":"png","image":"a.png 1920x1080","samples":"3 64x32 66ms","recordings":["epgstation:12 録画"],"captures":["/c/a.png"],"reserved":"32391-23608-7 7","reservations":[],"update":"2","bad":["no built-in command `jump`","no settings page `general`","volume 2 is not 0 to 1","only http and https URLs open","no panel `nope` in plugin.json","Konomitv is not set up","a region is 1 to 262144 pixels"]}"#
     );
     assert_eq!(all_notices[1], r#"{"imageBurned":true,"images":["a.png:clean","a_sub.png:sub"]}"#);
+}
+
+#[test]
+fn a_plugin_reads_and_changes_the_plugin_order() {
+    let plugin = Plugin::open(&fixture("plugin-order")).unwrap();
+    plugin.set_host_data(std::sync::Arc::new(Data));
+    let _engine = plugin.start_headless().unwrap();
+    let out = wait_outgoing(&plugin, 1);
+    let runs: Vec<_> = out.iter().filter_map(|o| if let Outgoing::Run { action, .. } = o { Some(serde_json::to_value(action).unwrap()) } else { None }).collect();
+    assert_eq!(runs, [json!({ "type": "setPluginOrder", "order": ["dev.test.plugin-order", "dev.test.control"] })]);
 }
 
 #[test]

@@ -14,7 +14,8 @@ use marin_plugins::filter::{FilterChain, NativeFilters, Sampler, Skipped, YuvFra
 /// so decoding and drawing keep the other half.
 pub const BUDGET: Duration = Duration::from_micros(8_300);
 
-/// Every plugin's filters, in the order the plugins set them.
+/// Every plugin's filters, in the order the user set for the plugins in the settings' プラグイン
+/// page.
 #[derive(Default)]
 pub struct Filters {
     /// Some filter runs on the frames shown.
@@ -22,6 +23,9 @@ pub struct Filters {
     /// Some filter runs on captures.
     capture_on: AtomicBool,
     generation: AtomicU64,
+    /// Plugin ids, first to last, as `host.json` keeps the enabled plugins. A plugin left out
+    /// follows the others by id, so the order never depends on when a plugin called `setFilters`.
+    order: Mutex<Vec<String>>,
     specs: Mutex<Vec<(String, Vec<FilterSpec>)>>,
     playing: Mutex<FilterChain>,
     meter: Mutex<Meter>,
@@ -35,12 +39,15 @@ impl Filters {
     pub fn set(&self, plugin: &str, specs: Vec<FilterSpec>) -> Result<(), Vec<String>> {
         let (shown, captured): (Vec<FilterSpec>, Vec<FilterSpec>) = specs.iter().cloned().partition(|s| s.scope.covers(FilterScope::Playback));
         let mut all = self.specs.lock().unwrap();
+        let order = self.order.lock().unwrap().clone();
         all.retain(|(p, _)| p != plugin);
         if !specs.is_empty() {
             all.push((plugin.to_owned(), specs));
         }
+        all.sort_by(|(a, _), (b, _)| rank(&order, a).cmp(&rank(&order, b)));
         let mut playing = self.playing.lock().unwrap();
         let mut errors = playing.set(plugin, &shown, &NativeFilters).err().unwrap_or_default();
+        playing.reorder(&order);
         // Specs that skip playback are configured here only to report their errors.
         errors.extend(FilterChain::default().set(plugin, &captured, &NativeFilters).err().unwrap_or_default());
         let on = !playing.is_empty();
@@ -52,6 +59,20 @@ impl Filters {
         let names: Vec<_> = all.iter().flat_map(|(p, s)| s.iter().map(move |s| format!("{p}/{}", s.name))).collect();
         println!("filters: set {plugin} active=[{}] errors={errors:?}", names.join(","));
         if errors.is_empty() { Ok(()) } else { Err(errors) }
+    }
+
+    /// Sets the order the plugins' filters run in: the ids named run first, the rest follow by id.
+    /// Reorders what already runs, and the captures build their chain in it from then on.
+    pub fn set_plugin_order(&self, order: Vec<String>) {
+        *self.order.lock().unwrap() = order.clone();
+        self.specs.lock().unwrap().sort_by(|(a, _), (b, _)| rank(&order, a).cmp(&rank(&order, b)));
+        self.playing.lock().unwrap().reorder(&order);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The order the plugins' filters run in (`host.json`).
+    pub fn plugin_order(&self) -> Vec<String> {
+        self.order.lock().unwrap().clone()
     }
 
     /// Runs the filters on a frame about to be shown, leaving out those that would overrun
@@ -102,6 +123,12 @@ impl Filters {
 pub fn load(path: &Path) -> Result<Vec<FilterSpec>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Where a plugin's filters sort: its place in `order` (`host.json`), and the plugins `order`
+/// leaves out after them, by id.
+pub(crate) fn rank<'a>(order: &[String], plugin: &'a str) -> (usize, &'a str) {
+    (order.iter().position(|p| p == plugin).unwrap_or(usize::MAX), plugin)
 }
 
 /// The chain of `all` that runs on frames of `stage`.
@@ -199,6 +226,10 @@ mod tests {
         FilterSpec { name: "delogo".into(), params, ..Default::default() }
     }
 
+    fn color() -> FilterSpec {
+        FilterSpec { name: "color".into(), params: serde_json::json!({ "brightness": 20 }), ..Default::default() }
+    }
+
     #[test]
     fn playback_and_captures_apply_the_same_filters_and_leave_frames_alone_when_none_are_on() {
         let input = std::fs::read(delogo_fixture("input.yuv")).unwrap();
@@ -257,6 +288,30 @@ mod tests {
         let samples = got.lock().unwrap().take().expect("answered after one frame");
         assert!(samples[0].data == input, "the decoded frame, not the delogoed one");
         assert!(frame != frame_of(&input), "the screen still gets the filtered frame");
+    }
+
+    #[test]
+    fn the_order_the_user_set_decides_which_plugin_runs_first_and_captures_follow_it() {
+        let input = std::fs::read(delogo_fixture("input.yuv")).unwrap();
+        let filters = Arc::new(Filters::default());
+        let capture = filters.capture_filter();
+        let run = |f: &dyn Fn(&mut VideoFrame)| {
+            let mut frame = frame_of(&input);
+            f(&mut frame);
+            frame
+        };
+        filters.set("p", vec![delogo()]).unwrap();
+        filters.set("q", vec![color()]).unwrap();
+        let by_id = run(&|f| filters.play(f));
+
+        filters.set_plugin_order(vec!["q".into(), "p".into()]);
+        assert_eq!(filters.plugin_order(), ["q", "p"]);
+        let ordered = run(&|f| filters.play(f));
+        assert!(ordered != by_id, "the colour now runs before the logo is removed");
+        assert!(run(&*capture) == ordered, "captures run them in the same order");
+
+        filters.set("p", vec![delogo()]).unwrap();
+        assert!(run(&|f| filters.play(f)) == ordered, "setting them again does not move them");
     }
 
     #[test]

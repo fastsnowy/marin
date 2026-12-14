@@ -13,7 +13,7 @@ use nsh_core::element::scroll;
 use nsh_core::prelude::*;
 
 use super::model::{self, FontTarget};
-use super::rows::{self, Probe, block, group_heading, item, note, probe_note, segmented};
+use super::rows::{self, Probe, RowDrag, block, group_heading, item, note, probe_note, segmented};
 use super::{CAPTURE_DIR, State, Test, edit, fonts, probe};
 use crate::icons::{Icon, icon, toolbar_icon};
 use crate::kit::{Action, button, switch, text_input};
@@ -94,35 +94,6 @@ pub fn appearance(s: State) -> AnyElement {
 /// The height of a toolbar editor row, fixed so a drag knows which slot the pointer is over.
 const TOOLBAR_ROW_H: f32 = 52.;
 
-/// A toolbar editor row being dragged: where it started and how far the pointer has moved.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct RowDrag {
-    from: usize,
-    dy: f32,
-}
-
-impl RowDrag {
-    /// The slot the row would drop into among `len` rows.
-    fn to(self, len: usize) -> usize {
-        (self.from as f32 + (self.dy / TOOLBAR_ROW_H).round()).clamp(0., len.saturating_sub(1) as f32) as usize
-    }
-
-    /// How far row `idx` is drawn from its place: the dragged row follows the pointer, and the rows
-    /// between its start and its slot make room.
-    fn offset(self, idx: usize, len: usize) -> f32 {
-        let to = self.to(len);
-        if idx == self.from {
-            self.dy.clamp(-(self.from as f32) * TOOLBAR_ROW_H, (len.saturating_sub(1) - self.from) as f32 * TOOLBAR_ROW_H)
-        } else if self.from < to && (self.from + 1..=to).contains(&idx) {
-            -TOOLBAR_ROW_H
-        } else if to < self.from && (to..self.from).contains(&idx) {
-            TOOLBAR_ROW_H
-        } else {
-            0.
-        }
-    }
-}
-
 fn toolbar_editor(s: State) -> View {
     let entries = s.read(|st| {
         st.effective_toolbar_order()
@@ -187,7 +158,7 @@ fn toolbar_row(item: ToolbarItem, visible: bool, idx: usize, len: usize, drag: S
         .on_responder_grant(move |_: &ResponderEvent| drag.set(Some(RowDrag { from: idx, dy: 0. })))
         .on_responder_move(move |e: &ResponderEvent| drag.set(Some(RowDrag { from: idx, dy: e.gesture.delta.y.0 })))
         .on_responder_release(move |e: &ResponderEvent| {
-            let to = RowDrag { from: idx, dy: e.gesture.delta.y.0 }.to(len);
+            let to = RowDrag { from: idx, dy: e.gesture.delta.y.0 }.to(len, TOOLBAR_ROW_H);
             if to == idx {
                 drag.set(None);
             } else {
@@ -225,7 +196,7 @@ fn toolbar_row(item: ToolbarItem, visible: bool, idx: usize, len: usize, drag: S
         .px(px(12.))
         .bg(move || c(if lifted() { FILL_ACTIVE } else { 0x00000000 }))
         .z_index(move || if lifted() { 1 } else { 0 })
-        .style_with(move |st| st.translate_y(px(drag.get().map_or(0., |d| d.offset(idx, len)))))
+        .style_with(move |st| st.translate_y(px(drag.get().map_or(0., |d| d.offset(idx, len, TOOLBAR_ROW_H)))))
         .map(|v| if idx + 1 == len { v } else { v.border_b_1().border_color(c(BORDER)) })
         .child(handle)
         .child(item.hideable().then(|| switch(visible, move || edit(move |st| st.set_toolbar_item_visible(item, !visible)))))
@@ -762,17 +733,23 @@ mod tests {
     fn a_dragged_row_drops_into_the_slot_under_it_and_the_rows_between_make_room() {
         let len = 5;
         let down = RowDrag { from: 1, dy: 2.4 * TOOLBAR_ROW_H };
-        assert_eq!(down.to(len), 3);
-        assert_eq!((0..len).map(|i| down.offset(i, len)).collect::<Vec<_>>(), [0., 2.4 * TOOLBAR_ROW_H, -TOOLBAR_ROW_H, -TOOLBAR_ROW_H, 0.]);
+        assert_eq!(down.to(len, TOOLBAR_ROW_H), 3);
+        assert_eq!(
+            (0..len).map(|i| down.offset(i, len, TOOLBAR_ROW_H)).collect::<Vec<_>>(),
+            [0., 2.4 * TOOLBAR_ROW_H, -TOOLBAR_ROW_H, -TOOLBAR_ROW_H, 0.]
+        );
 
         let up = RowDrag { from: 3, dy: -3.6 * TOOLBAR_ROW_H };
-        assert_eq!(up.to(len), 0);
+        assert_eq!(up.to(len, TOOLBAR_ROW_H), 0);
         // The dragged row stops at the top edge; every row above it moves down one.
-        assert_eq!((0..len).map(|i| up.offset(i, len)).collect::<Vec<_>>(), [TOOLBAR_ROW_H, TOOLBAR_ROW_H, TOOLBAR_ROW_H, -3. * TOOLBAR_ROW_H, 0.]);
+        assert_eq!(
+            (0..len).map(|i| up.offset(i, len, TOOLBAR_ROW_H)).collect::<Vec<_>>(),
+            [TOOLBAR_ROW_H, TOOLBAR_ROW_H, TOOLBAR_ROW_H, -3. * TOOLBAR_ROW_H, 0.]
+        );
 
         let nudge = RowDrag { from: 2, dy: 0.3 * TOOLBAR_ROW_H };
-        assert_eq!(nudge.to(len), 2);
-        assert_eq!(RowDrag { from: 4, dy: 9. * TOOLBAR_ROW_H }.to(len), 4);
+        assert_eq!(nudge.to(len, TOOLBAR_ROW_H), 2);
+        assert_eq!(RowDrag { from: 4, dy: 9. * TOOLBAR_ROW_H }.to(len, TOOLBAR_ROW_H), 4);
     }
 }
 

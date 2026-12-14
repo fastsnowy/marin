@@ -175,6 +175,10 @@ impl HostData for Data {
         builtin.chain(plugins).collect()
     }
 
+    fn plugin_order(&self) -> Vec<String> {
+        self.core.plugin_order()
+    }
+
     fn sample_frames(&self, request: marin_plugins::filter::SampleRequest, reply: marin_plugins::filter::SampleReply) {
         println!("plugins: sample {} frames of {:?}", request.count, request.region);
         self.core.sampler().add(request, reply);
@@ -326,6 +330,9 @@ pub fn run(core: &CoreHandle, data: &Data, mode: PlaybackMode, plugin: &str, act
         Action::OpenSettings { page } => {
             let page = page.as_deref().map_or(Some(Category::Appearance), Category::parse).ok_or("no such settings page")?;
             crate::settings::open(core.clone(), page);
+        }
+        Action::SetPluginOrder { order } => {
+            host().ok_or("no plugin host")?.set_plugin_order(order);
         }
         Action::PlayRecording { source, id, new_window: true } => data.play_in_new_window(source, &id)?,
         Action::PlayRecording { source, id, new_window: false } => data.play(plugin, source, id)?,

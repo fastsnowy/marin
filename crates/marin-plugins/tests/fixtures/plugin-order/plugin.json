@@ -1,0 +1,8 @@
+{
+  "id": "dev.test.plugin-order",
+  "name": "Plugin order",
+  "version": "0.1.0",
+  "api": 2,
+  "main": "main.ts",
+  "capabilities": {}
+}
