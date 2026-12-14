@@ -21,7 +21,7 @@ pub fn status(ui: Ui) -> AnyElement {
     when(
         move || status.with(Option::is_some),
         move || {
-            view().absolute().inset_0().items_center().justify_center().pointer_events(PointerEvents::BoxNone).child(
+            view().absolute().inset_0().px(px(16.)).items_center().justify_center().pointer_events(PointerEvents::BoxNone).child(
                 panel()
                     .max_w(px(520.))
                     .px(px(18.))
@@ -31,10 +31,11 @@ pub fn status(ui: Ui) -> AnyElement {
                     .child(
                         view()
                             .flex_row()
+                            .max_w(relative(1.0))
                             .gap(px(8.))
                             .items_center()
                             .child(dynamic(move || if failed.get() { icon(Icon::Alert, 16., WARN) } else { icon(Icon::Channels, 16., ACCENT) }))
-                            .child(text(move || status.get().unwrap_or_default()).text_size(px(BODY)).text_color(c(TEXT))),
+                            .child(text(move || status.get().unwrap_or_default()).flex_1().min_w_0().text_size(px(BODY)).text_color(c(TEXT))),
                     )
                     .child(when(move || failed.get(), || button("再試行", Some(Icon::Back), true, || core().command(Command::Retry)))),
             )
@@ -50,6 +51,7 @@ pub fn corner(ui: Ui) -> AnyElement {
     view()
         .absolute()
         .top(px(64.))
+        .left(px(16.))
         .right(px(16.))
         .gap(px(6.))
         .items_end()
@@ -61,7 +63,7 @@ pub fn corner(ui: Ui) -> AnyElement {
                     Level::Warn => (Icon::Alert, WARN),
                     Level::Error => (Icon::Alert, LIVE),
                 };
-                corner_pill().max_w(px(520.)).child(icon(glyph, 13., color)).child(text(text_).truncate().text_size(px(SMALL)).text_color(c(TEXT)))
+                corner_pill().max_w(px(520.)).child(icon(glyph, 13., color)).child(text(text_).min_w_0().truncate().text_size(px(SMALL)).text_color(c(TEXT)))
             })
         }))
         .child(when(
