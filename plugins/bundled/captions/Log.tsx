@@ -70,8 +70,8 @@ async function copy() {
 
 function ToolButton(props: { label: string; onPress: () => void; on?: () => boolean }) {
   return (
-    <View role="button" onPress={props.onPress} class={() => `rounded-md px-2 py-1 ${props.on?.() ? "bg-primary" : "bg-muted"}`}>
-      <Text class={() => `text-xs ${props.on?.() ? "text-primary-foreground" : "text-foreground"}`}>{props.label}</Text>
+    <View role="button" onPress={props.onPress} class={`rounded-md px-2 py-1 ${props.on?.() ? "bg-primary" : "bg-muted"}`}>
+      <Text class={`text-xs ${props.on?.() ? "text-primary-foreground" : "text-foreground"}`}>{props.label}</Text>
     </View>
   );
 }
