@@ -63,7 +63,7 @@ ael.Invariant("image_bt709_pipeline") {
     category = "consistency"
     scope = [ref.component("image")]
     title = "Pure YUV-to-RGB and SAR Pipeline"
-    statement = "Renders YUV420p frames through BT.709/BT.601 conversion, bounded crop, and SAR Lanczos3 resize into PNG iTXt or JPEG without FFmpeg."
+    statement = "Renders YUV420p frames through BT.709/BT.601 conversion, bounded crop, and SAR Lanczos3 resize into PNG iTXt or JPEG (COM and EXIF) without FFmpeg."
 }
 
 impl.Bind(ref.invariant("image_bt709_pipeline")) {
@@ -76,7 +76,7 @@ impl.Bind(ref.invariant("image_bt709_pipeline")) {
 
 ael.Operation(ref.component("image"), "render_and_encode") {
     title = "Render RGB and Encode Still"
-    statement = "Converts a VideoFrame to RGB, applies optional crop and Lanczos3 resize, and encodes PNG with iTXt metadata or JPEG."
+    statement = "Converts a VideoFrame to RGB, applies optional crop and Lanczos3 resize, and encodes PNG with iTXt metadata or JPEG with COM metadata and an EXIF date taken."
     effects = { forbids = ["io", "blocking"] }
     errors = {
         CropOutOfBounds = "Returned when crop rectangle exceeds source frame bounds."

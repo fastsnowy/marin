@@ -339,10 +339,27 @@ fn encoding_in_memory_gives_the_bytes_and_name_a_save_writes() {
     let dir = std::env::temp_dir().join(format!("marin-capture-encode-{}", std::process::id()));
     let saved = save_with(&frame, &meta, &dir, &options).unwrap();
     let encoded = encode_with_caption(&frame, &meta, &options, None, None).unwrap();
-    assert!(encoded.data == std::fs::read(&saved.path).unwrap(), "the same JPEG as the saved file");
+    let (pixels, json) = split_jpeg_comment(&encoded.data);
+    let (saved_pixels, saved_json) = split_jpeg_comment(&std::fs::read(&saved.path).unwrap());
+    assert!(pixels == saved_pixels, "the same JPEG as the saved file, apart from its capture time");
+    for json in [json, saved_json] {
+        assert_eq!(json["broadcast_time"], "2026-12-05T21:00:00.000+09:00");
+        assert_eq!(json["service"], "マリンテレビ");
+    }
     assert_eq!(encoded.name, saved.path.file_name().unwrap().to_string_lossy());
     assert_eq!((encoded.width, encoded.height), (1920, 1080));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A JPEG without its COM segment, and the segment parsed as JSON.
+fn split_jpeg_comment(bytes: &[u8]) -> (Vec<u8>, serde_json::Value) {
+    let mut at = 2;
+    while bytes[at + 1] != 0xFE {
+        at += 2 + u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]) as usize;
+    }
+    let end = at + 2 + u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]) as usize;
+    let json = serde_json::from_slice(&bytes[at + 4..end]).unwrap();
+    ([&bytes[..at], &bytes[end..]].concat(), json)
 }
 
 fn plane_bytes(f: &VideoFrame) -> usize {

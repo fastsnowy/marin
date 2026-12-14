@@ -209,7 +209,7 @@ The library asks once per scan with every title in one message; an open library 
 
 | Field | Meaning |
 | --- | --- |
-| `data`, `mime` | Encoded bytes (`image/png` with the capture metadata, or `image/jpeg`). |
+| `data`, `mime` | Encoded bytes (`image/png` or `image/jpeg`, both with the capture metadata). |
 | `name` | The file name a save would use. |
 | `path` | The same bytes in `<temp>/marin-capture-actions/<unique>/<name>`, for apps that import by path (such as Eagle's `addFromPath`). Removed by a later press once 10 minutes old. |
 | `width`, `height`, `captioned`, `broadcastTimeMs`, `program`, `enrichment` | Image size, whether a caption was burned in, the frame's TOT time, and the programme playing with its merged enrichment. |

@@ -1,4 +1,4 @@
-//! Writing a captured frame: 1920x1080 PNG with the capture metadata as iTXt JSON, and the
+//! Writing a captured frame: 1920x1080 PNG or JPEG with the capture metadata as JSON, and the
 //! clipboard copy.
 
 use std::borrow::Cow;
@@ -73,8 +73,8 @@ pub enum Format {
     /// Lossless, with the capture metadata in an iTXt chunk.
     #[default]
     Png,
-    /// Smaller files at quality 95 (4:4:4). JPEG has no place for the metadata, so it is left
-    /// out.
+    /// Smaller files at quality 95 (4:4:4), with the capture metadata in a COM segment and the
+    /// broadcast time as EXIF `DateTimeOriginal`.
     Jpeg,
 }
 
@@ -260,7 +260,7 @@ impl<'a> Plan<'a> {
 /// - `Both`: the clean image at the template's path and the captioned one next to it with
 ///   `burn.suffix` before the extension (`foo.png` and `foo_sub.png`).
 ///
-/// A captioned file records `"caption": true` in its PNG metadata and carries [`CAPTION_TAG`] in
+/// A captioned file records `"caption": true` in its metadata and carries [`CAPTION_TAG`] in
 /// its tags.
 pub fn save_with_caption(
     frame: &VideoFrame,
@@ -429,7 +429,8 @@ impl Output<'_> {
         Ok(Saved { path, image, meta })
     }
 
-    /// The file bytes in `options.format`; a PNG carries the metadata as iTXt JSON.
+    /// The file bytes in `options.format`, carrying the metadata as JSON: a PNG iTXt chunk or a
+    /// JPEG COM segment.
     fn encode(&self, meta: &Meta, image: &RgbImage, captioned: bool) -> Result<Vec<u8>, Error> {
         let frame = self.frame;
         let mut json = json!({
@@ -456,9 +457,23 @@ impl Output<'_> {
             .options
             .jpeg_quality
             .clamp(MIN_JPEG_QUALITY, MAX_JPEG_QUALITY);
+        let json = json.to_string();
         match self.options.format {
-            Format::Png => marin_image::encode_png(image, &json.to_string()),
-            Format::Jpeg => marin_image::encode_jpeg(image, quality),
+            Format::Png => marin_image::encode_png(image, &json),
+            Format::Jpeg => {
+                // EXIF's date taken is the broadcast time, else the capture time.
+                let taken = meta
+                    .broadcast_time
+                    .unwrap_or(self.captured)
+                    .to_zoned_datetime(jst());
+                let local = taken.strftime("%Y:%m:%d %H:%M:%S").to_string();
+                let offset = taken.strftime("%:z").to_string();
+                let taken = marin_image::ExifTime {
+                    local: &local,
+                    offset: &offset,
+                };
+                marin_image::encode_jpeg(image, quality, &json, Some(taken))
+            }
         }
         .map_err(Error::Image)
     }
