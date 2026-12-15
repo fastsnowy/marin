@@ -201,7 +201,7 @@ fn SettingsRoot() -> impl IntoElement {
     let page = CONTEXT.lock().unwrap().as_ref().map_or(Category::Appearance, |c| c.page);
     let s = &first.settings;
     #[cfg(feature = "js")]
-    let found = crate::update::found().map(|u| (u.available, crate::update::summary(&u)));
+    let found = crate::update::shown();
     #[cfg(not(feature = "js"))]
     let found: Option<(bool, String)> = None;
     let state = State {
@@ -239,7 +239,10 @@ fn SettingsRoot() -> impl IntoElement {
     });
     on_host_event("update", move |e| {
         state.update_available.set(e[0].as_bool() == Some(true));
-        state.update.set(Probe::Done(Ok(e[1].as_str().unwrap_or_default().to_owned())));
+        // A check or install the user started reports its own result; keep its progress showing.
+        if !state.update.get_untracked().running() {
+            state.update.set(Probe::Done(Ok(e[1].as_str().unwrap_or_default().to_owned())));
+        }
     });
     on_host_event("probe", move |e| {
         let test = match e[0].as_str() {

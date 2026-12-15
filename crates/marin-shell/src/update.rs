@@ -25,7 +25,8 @@ const MAX_MANIFEST: usize = 1 << 20;
 /// How long after start the first check waits, so it does not compete with tuning.
 const START_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
 
-static STAGED: Mutex<Option<Staged>> = Mutex::new(None);
+/// The update unpacked this run and its version, swapped in by [`finish`].
+static STAGED: Mutex<Option<(String, Staged)>> = Mutex::new(None);
 /// What the last check found, for the settings window to show when it opens.
 static FOUND: Mutex<Option<AppUpdate>> = Mutex::new(None);
 static RESTART: AtomicBool = AtomicBool::new(false);
@@ -90,9 +91,13 @@ pub fn check() -> Result<AppUpdate, String> {
     Ok(update)
 }
 
-/// What the last check found.
-pub fn found() -> Option<AppUpdate> {
-    FOUND.lock().unwrap().clone()
+/// What the settings show when they open: whether a newer release is out, and the line for it.
+/// An update waiting for marin to quit comes first.
+pub fn shown() -> Option<(bool, String)> {
+    if let Some((version, _)) = &*STAGED.lock().unwrap() {
+        return Some((true, Installed::AtQuit(version.clone()).message()));
+    }
+    FOUND.lock().unwrap().as_ref().map(|u| (u.available, summary(u)))
 }
 
 /// Checks once, shortly after start, when this is a release build, not a player window of its own
@@ -150,19 +155,30 @@ impl Installed {
 /// the network.
 pub fn install(recording: impl FnOnce() -> bool) -> Result<Installed, String> {
     static BUSY: AtomicBool = AtomicBool::new(false);
+    /// Lets the next install go ahead however this one ends, a panic included.
+    struct Idle;
+    impl Drop for Idle {
+        fn drop(&mut self) {
+            BUSY.store(false, Ordering::Release);
+        }
+    }
     if BUSY.swap(true, Ordering::AcqRel) {
         return Err("更新を準備しています".into());
     }
-    let result = install_release(recording);
-    BUSY.store(false, Ordering::Release);
-    result
+    let _idle = Idle;
+    install_release(recording)
 }
 
 fn install_release(recording: impl FnOnce() -> bool) -> Result<Installed, String> {
     let tag = RELEASE_TAG.ok_or("開発版のビルドは更新できません")?;
+    // A recording's own player process cannot see the main one's recording or close it, and
+    // would replace the app under it.
+    if std::env::var_os(crate::start::CHILD_PROCESS_ENV).is_some() {
+        return Err("このウインドウからは更新できません。メインのウインドウの設定から更新してください".into());
+    }
     let (version, staged) = stage(&config(tag.trim_start_matches('v'))?, &installation()?)?;
     let Some(staged) = staged else { return Ok(Installed::UpToDate(version)) };
-    *STAGED.lock().unwrap() = Some(staged);
+    *STAGED.lock().unwrap() = Some((version.clone(), staged));
     if recording() {
         println!("update: {version} staged for quit");
         return Ok(Installed::AtQuit(version));
@@ -223,7 +239,7 @@ pub fn remove_leftovers() {
 /// Swaps in the update staged this run, once the core has shut down, and starts it when the
 /// update asked to restart.
 pub fn finish() {
-    let Some(staged) = STAGED.lock().unwrap().take() else { return };
+    let Some((_, staged)) = STAGED.lock().unwrap().take() else { return };
     match staged.finish() {
         Ok(executable) => {
             println!("update: installed {}", executable.display());
@@ -359,6 +375,19 @@ mod tests {
         for exe in [executable, executable2] {
             assert_eq!(std::fs::read_to_string(exe).unwrap(), "old");
         }
+    }
+
+    #[test]
+    fn an_update_waiting_for_quit_is_what_the_settings_show() {
+        let release = Release::publish("0.2.0", "waiting", SECRET);
+        let (installation, _) = release.installed("old");
+        let (version, staged) = stage(&release.config("0.1.0"), &installation).unwrap();
+        *FOUND.lock().unwrap() = Some(AppUpdate { current: "0.1.0".into(), latest: "0.2.0".into(), available: true, url: String::new() });
+        *STAGED.lock().unwrap() = Some((version, staged.unwrap()));
+        let shown = shown();
+        STAGED.lock().unwrap().take();
+        assert_eq!(shown, Some((true, "0.2.0 を準備しました。録画中のため、marin の終了時に更新します".into())));
+        assert_eq!(super::shown(), Some((true, "新しいバージョン 0.2.0 があります".into())));
     }
 
     #[test]

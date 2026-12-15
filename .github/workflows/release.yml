@@ -327,7 +327,7 @@ jobs:
           set -euo pipefail
           # macOS .dmg is mounted and verified with check-release-licenses.sh in build-macos.
           test -s "release-assets/marin-${TAG}-macos-arm64.dmg"
-          test -s "release-assets/marin-${TAG}-macos-arm64.app.tar.gz"
+          scripts/check-release-licenses.sh app "release-assets/marin-${TAG}-macos-arm64.app.tar.gz"
           scripts/check-release-licenses.sh app "release-assets/marin-${TAG}-windows-x86_64.zip"
 
       - name: Generate SHA256 checksums
@@ -345,9 +345,14 @@ jobs:
           TAG: ${{ needs.preflight.outputs.tag }}
           VERSION: ${{ needs.preflight.outputs.version }}
           SIGNING_KEY: ${{ secrets.MARIN_UPDATE_SIGNING_KEY }}
+          PUBLISH: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
         run: |
           set -euo pipefail
           if [[ -z "$SIGNING_KEY" ]]; then
+            if [[ "$PUBLISH" != "true" ]]; then
+              echo "::notice::MARIN_UPDATE_SIGNING_KEY is not set; skipping latest.json in a run that does not publish"
+              exit 0
+            fi
             echo "::error::MARIN_UPDATE_SIGNING_KEY is not set; marin cannot update to a release without a signed latest.json"
             exit 1
           fi

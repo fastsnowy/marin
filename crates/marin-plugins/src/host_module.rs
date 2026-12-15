@@ -655,8 +655,8 @@ impl Marin {
     /// signature and installs it, as the settings' 更新して再起動 button does. Resolves `true`
     /// when marin quits now to restart into it; `false` when it is already up to date, or when a
     /// recording is running and the update replaces marin once it quits. Rejects when the
-    /// release cannot be checked or installed (a build made outside a release, a folder marin
-    /// cannot write to).
+    /// release cannot be checked or installed (a build made outside a release, a recording's own
+    /// player window, a folder marin cannot write to).
     pub async fn install_update() -> Result<bool, String> {
         ask(|d, reply| d.install_update(reply)).await
     }
