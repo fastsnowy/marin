@@ -1,12 +1,13 @@
 //! The Windows windows: top-level Win32 windows without the system's title bar. Each draws its
 //! own caption strip (title, minimize, maximize, close) across the top of its client area and
 //! holds the nsh view as a child below it; a screen with its own caption gets no strip. Work
-//! from other threads reaches the UI thread as a thread message.
+//! from other threads reaches the UI thread through a hidden message-only window.
 
 use std::cell::RefCell;
+use std::ffi::c_void;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 use nsh_platform_windows::windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use nsh_platform_windows::windows::Win32::Foundation::COLORREF;
@@ -19,7 +20,6 @@ use nsh_platform_windows::windows::Win32::Graphics::Gdi::{
 use nsh_platform_windows::windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use nsh_platform_windows::windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use nsh_platform_windows::windows::Win32::System::Ole::OleInitialize;
-use nsh_platform_windows::windows::Win32::System::Threading::GetCurrentThreadId;
 use nsh_platform_windows::windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use nsh_platform_windows::windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
@@ -31,9 +31,9 @@ use nsh_platform_windows::windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use nsh_platform_windows::windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
 use nsh_platform_windows::windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_STYLE, GetClientRect, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, HTCAPTION, HTCLIENT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
-    IDC_ARROW, IsChild, IsZoomed, LoadCursorW, LoadIconW, MINMAXINFO, MSG, MoveWindow, NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage,
-    PostThreadMessageW, RegisterClassW, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, HTCAPTION, HTCLIENT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOP,
+    HWND_TOPMOST, IDC_ARROW, IsChild, IsIconic, IsZoomed, LoadCursorW, LoadIconW, MINMAXINFO, MSG, MoveWindow, NCCALCSIZE_PARAMS, PostMessageW,
+    PostQuitMessage, RegisterClassW, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
     SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
     WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST,
@@ -45,6 +45,7 @@ use nsh_platform_windows::{AppOptions, AppView};
 use super::Screen;
 
 const CLASS: PCWSTR = w!("MarinShell");
+const MSG_CLASS: PCWSTR = w!("MarinShellMsg");
 
 /// The caption strip's height and a caption button's width, in points.
 const CAPTION_H: f64 = 32.;
@@ -82,7 +83,7 @@ impl Button {
     }
 }
 
-static UI_THREAD: AtomicU32 = AtomicU32::new(0);
+static MSG_WINDOW: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 struct Entry {
     kind: &'static str,
@@ -96,6 +97,8 @@ struct Entry {
     own_caption: bool,
     /// Style and frame restored when leaving full screen.
     restore: Option<(isize, RECT)>,
+    /// Floats above other windows outside full screen.
+    always_on_top: bool,
     hover: Option<Button>,
     pressed: Option<Button>,
     active: bool,
@@ -105,7 +108,8 @@ thread_local! {
     static WINDOWS: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Prepares the process before its first window: DPI awareness, OLE, the window class.
+/// Prepares the process before its first window: DPI awareness, OLE, the window classes, and the
+/// message-only window used by [`on_main`].
 pub fn init() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -121,7 +125,31 @@ pub fn init() {
             ..Default::default()
         };
         assert_ne!(RegisterClassW(&wc), 0, "RegisterClassW");
-        UI_THREAD.store(GetCurrentThreadId(), Ordering::Release);
+        let msg_wc = WNDCLASSW {
+            lpfnWndProc: Some(msg_window_proc),
+            hInstance: instance,
+            lpszClassName: MSG_CLASS,
+            ..Default::default()
+        };
+        assert_ne!(RegisterClassW(&msg_wc), 0, "RegisterClassW(msg)");
+        // Message-only window ensures `on_main` callbacks are dispatched even during Win32 modal
+        // loops (window move/resize, menus, file dialogs), which drop thread messages.
+        let msg_hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            MSG_CLASS,
+            PCWSTR::null(),
+            WINDOW_STYLE::default(),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            Some(instance),
+            None,
+        )
+        .expect("CreateWindowExW(msg)");
+        MSG_WINDOW.store(msg_hwnd.0, Ordering::Release);
     }
 }
 
@@ -129,26 +157,38 @@ pub fn init() {
 pub fn run() {
     let mut msg = MSG::default();
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
-        if msg.hwnd.is_invalid() && msg.message == WM_APP {
-            let f = unsafe { Box::from_raw(msg.lParam.0 as *mut Box<dyn FnOnce() + Send>) };
-            f();
-            continue;
-        }
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
+    let raw = MSG_WINDOW.swap(std::ptr::null_mut(), Ordering::AcqRel);
+    if !raw.is_null() {
+        let _ = unsafe { DestroyWindow(HWND(raw)) };
+    }
 }
 
 /// Runs `f` on the UI thread, from any thread.
 pub fn on_main(f: impl FnOnce() + Send + 'static) {
+    let hwnd = MSG_WINDOW.load(Ordering::Acquire);
+    if hwnd.is_null() {
+        return;
+    }
     let f: Box<Box<dyn FnOnce() + Send>> = Box::new(Box::new(f));
     let raw = Box::into_raw(f);
-    let sent = unsafe { PostThreadMessageW(UI_THREAD.load(Ordering::Acquire), WM_APP, WPARAM(0), LPARAM(raw as isize)) };
+    let sent = unsafe { PostMessageW(Some(HWND(hwnd)), WM_APP, WPARAM(0), LPARAM(raw as isize)) };
     if sent.is_err() {
         drop(unsafe { Box::from_raw(raw) });
     }
+}
+
+unsafe extern "system" fn msg_window_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_APP {
+        let f = unsafe { Box::from_raw(lparam.0 as *mut Box<dyn FnOnce() + Send>) };
+        f();
+        return LRESULT(0);
+    }
+    unsafe { DefWindowProcW(window, msg, wparam, lparam) }
 }
 
 /// Opens `screen` in a new window and shows it. UI thread only.
@@ -187,6 +227,7 @@ pub fn open(screen: impl Screen + 'static) {
             min_size: spec.min_size,
             own_caption: spec.own_caption,
             restore: None,
+            always_on_top: false,
             hover: None,
             pressed: None,
             active: true,
@@ -217,7 +258,12 @@ pub fn hwnd_of(kind: &str) -> Option<HWND> {
 /// Brings the window of `kind` forward; false when none is open. Main thread only.
 pub fn raise(kind: &str) -> bool {
     let Some(window) = window_of(kind) else { return false };
-    let _ = unsafe { SetForegroundWindow(window) };
+    unsafe {
+        if IsIconic(window).as_bool() {
+            let _ = ShowWindow(window, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(window);
+    }
     true
 }
 
@@ -241,10 +287,15 @@ pub fn set_title(kind: &'static str, title: String) {
 
 pub fn set_on_top(kind: &'static str, on_top: bool) {
     on_main(move || {
-        if let Some(window) = window_of(kind) {
-            let after = if on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
-            let _ = unsafe { SetWindowPos(window, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
-        }
+        let Some(window) = WINDOWS.with_borrow_mut(|w| {
+            let e = w.iter_mut().find(|e| e.kind == kind)?;
+            e.always_on_top = on_top;
+            Some(e.window)
+        }) else {
+            return;
+        };
+        let after = if on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        let _ = unsafe { SetWindowPos(window, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
     });
 }
 
@@ -252,22 +303,30 @@ pub fn set_on_top(kind: &'static str, on_top: bool) {
 /// Its entry changes before the window does, so that the caption follows the new size.
 pub fn toggle_fullscreen(kind: &'static str) {
     on_main(move || {
-        let Some((window, restore)) = WINDOWS.with_borrow_mut(|w| w.iter_mut().find(|e| e.kind == kind).map(|e| (e.window, e.restore.take())))
-        else {
+        let Some((window, restore, always_on_top)) = WINDOWS.with_borrow_mut(|w| {
+            w.iter_mut()
+                .find(|e| e.kind == kind)
+                .map(|e| (e.window, e.restore.take(), e.always_on_top))
+        }) else {
             return;
         };
         unsafe {
             match restore {
                 Some((style, frame)) => {
                     SetWindowLongPtrW(window, GWL_STYLE, style);
+                    let (after, flags) = if always_on_top {
+                        (Some(HWND_TOPMOST), SWP_FRAMECHANGED)
+                    } else {
+                        (None, SWP_NOZORDER | SWP_FRAMECHANGED)
+                    };
                     let _ = SetWindowPos(
                         window,
-                        None,
+                        after,
                         frame.left,
                         frame.top,
                         frame.right - frame.left,
                         frame.bottom - frame.top,
-                        SWP_NOZORDER | SWP_FRAMECHANGED,
+                        flags,
                     );
                 }
                 None => {

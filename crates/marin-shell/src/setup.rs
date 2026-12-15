@@ -67,6 +67,10 @@ fn save_capture_dir(raw: &str) {
 fn play(origin: Origin, title: String) {
     let context = CONTEXT.get().expect("set on load");
     let core = core::spawn(origin, state::load_settings(), context.launched);
+    #[cfg(feature = "js")]
+    if !crate::plugins::is_disabled() {
+        crate::plugins::init(core.clone(), None);
+    }
     windows::open(PlayerScreen::new(core, title));
     windows::close(KIND);
 }

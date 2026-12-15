@@ -47,10 +47,19 @@ fn core() -> CoreHandle {
     CONTEXT.lock().unwrap().as_ref().expect("set on load").core.clone()
 }
 
-/// Opens the settings window on `page`, or brings the open one forward. From any thread.
+/// Opens the settings window on `page`, or brings the open one forward and switches to `page`.
+/// From any thread.
 pub fn open(core: CoreHandle, page: Category) {
     windows::on_main(move || {
-        if !windows::raise(KIND) {
+        if windows::raise(KIND) {
+            let host = CONTEXT.lock().unwrap().as_mut().map(|c| {
+                c.page = page;
+                c.host.clone()
+            });
+            if let Some(host) = host {
+                let _ = host.send("page", JsonValue::String(format!("{page:?}")));
+            }
+        } else {
             println!("settings: open {page:?}");
             windows::open(SettingsScreen { core, page });
         }
@@ -74,10 +83,16 @@ impl Screen for SettingsScreen {
             plugins.subscribe(KIND, host.clone());
         }
         let events = host.clone();
-        self.core.subscribe(move || {
+        self.core.subscribe_keyed(KIND, move || {
             let _ = events.send("core", JsonValue::Null);
         });
         view.load(Root::of::<SettingsRoot>().into());
+    }
+
+    fn closed(&self) {
+        println!("settings: closed");
+        self.core.unsubscribe(KIND);
+        CONTEXT.lock().unwrap().take();
     }
 }
 
@@ -198,6 +213,11 @@ fn SettingsRoot() -> impl IntoElement {
         let next = core.settings();
         if !state.view.with_untracked(|v| Arc::ptr_eq(v, &next)) {
             state.view.set(next);
+        }
+    });
+    on_host_event("page", move |e| {
+        if let Some(page) = e.as_str().and_then(Category::parse) {
+            state.go_to(page);
         }
     });
     on_host_event("probe", move |e| {

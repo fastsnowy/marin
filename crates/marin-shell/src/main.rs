@@ -6,8 +6,9 @@
 //! plays the saved Mirakurun, or opens the setup window when there is none or it does not answer.
 //! `--settings PAGE` opens a settings page over the player; `--install-plugin DIR|OWNER/REPO`
 //! installs a built plugin folder (developer mode) or opens the GitHub release install prompt;
-//! `--kit` opens the component kit; `--bars FILE.ts` checks the video shader's colours (macOS);
-//! `--filters FILE.json` turns on native filters (`FilterSpec[]`) without a plugin.
+//! `--no-plugins` starts in safe mode without loading plugins; `--kit` opens the component kit;
+//! `--bars FILE.ts` checks the video shader's colours (macOS); `--filters FILE.json` turns on
+//! native filters (`FilterSpec[]`) without a plugin.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -97,7 +98,12 @@ fn main() -> std::process::ExitCode {
     capture::set_out(args.out.clone());
     windows::init();
     #[cfg(feature = "js")]
-    plugins::init_views();
+    {
+        plugins::set_disabled(args.no_plugins);
+        if !args.no_plugins {
+            plugins::init_views();
+        }
+    }
     match args.mode {
         Mode::Kit => windows::open(kit_demo::KitScreen),
         _ => match start::start(&args, &settings, launched) {
@@ -117,9 +123,12 @@ fn main() -> std::process::ExitCode {
                     return std::process::ExitCode::FAILURE;
                 }
                 #[cfg(feature = "js")]
-                plugins::init(core.clone(), args.install_plugin.as_deref());
+                if !args.no_plugins {
+                    plugins::init(core.clone(), args.install_plugin.as_deref());
+                }
                 #[cfg(feature = "js")]
-                let repo = args.install_plugin.as_deref().is_some_and(plugins::is_repo).then_some(crate::settings::model::Category::Plugins);
+                let repo = (!args.no_plugins && args.install_plugin.as_deref().is_some_and(plugins::is_repo))
+                    .then_some(crate::settings::model::Category::Plugins);
                 #[cfg(not(feature = "js"))]
                 let repo = None;
                 if let Some(page) = args.settings.as_deref().and_then(crate::settings::model::Category::parse).or(repo) {
@@ -135,6 +144,7 @@ fn main() -> std::process::ExitCode {
         },
     }
     windows::run();
+    core::shutdown();
     state::flush();
     std::process::ExitCode::SUCCESS
 }

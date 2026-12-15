@@ -31,10 +31,10 @@ use crate::windows::AppView;
 pub const NAME: &str = "marin-video";
 
 /// What the core hands this component.
-pub type Frame = Picture;
+pub type Frame = Option<Picture>;
 
 pub fn present(frame: VideoFrame) -> Frame {
-    picture_of(frame)
+    try_picture_of(frame)
 }
 
 /// Keeps the video drawing while the window shows it.
@@ -58,16 +58,20 @@ pub struct Picture {
 }
 
 /// Converts with the frame's matrix and range; runs on the video thread.
-pub fn picture_of(frame: VideoFrame) -> Picture {
+/// Returns `None` for zero-sized or malformed frames instead of panicking.
+pub fn try_picture_of(frame: VideoFrame) -> Option<Picture> {
     let (w, h) = (frame.width, frame.height);
+    if w == 0 || h == 0 {
+        return None;
+    }
     let [y, u, v] = &frame.planes;
     let planar = YuvPlanarImage {
         y_plane: &y.data,
-        y_stride: y.stride as u32,
+        y_stride: u32::try_from(y.stride).ok()?,
         u_plane: &u.data,
-        u_stride: u.stride as u32,
+        u_stride: u32::try_from(u.stride).ok()?,
         v_plane: &v.data,
-        v_stride: v.stride as u32,
+        v_stride: u32::try_from(v.stride).ok()?,
         width: w,
         height: h,
     };
@@ -79,9 +83,16 @@ pub fn picture_of(frame: VideoFrame) -> Picture {
         ColorMatrix::Bt709 => YuvStandardMatrix::Bt709,
         ColorMatrix::Bt601 => YuvStandardMatrix::Bt601,
     };
-    let mut bgra = vec![0u8; w as usize * h as usize * 4];
-    yuvutils_rs::yuv420_to_bgra(&planar, &mut bgra, w * 4, range, matrix).expect("planes cover the frame");
-    Picture { bgra, width: w, height: h, aspect: frame.display_width() as f32 / h as f32 }
+    let len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    let stride = w.checked_mul(4)?;
+    let mut bgra = vec![0u8; len];
+    yuvutils_rs::yuv420_to_bgra(&planar, &mut bgra, stride, range, matrix).ok()?;
+    Some(Picture { bgra, width: w, height: h, aspect: frame.display_width() as f32 / h as f32 })
+}
+
+/// Converts with the frame's matrix and range; falls back to an empty picture for malformed frames.
+pub fn picture_of(frame: VideoFrame) -> Picture {
+    try_picture_of(frame).unwrap_or(Picture { bgra: Vec::new(), width: 0, height: 0, aspect: 1.0 })
 }
 
 /// A caption rasterized by `marin_capture::render_caption` (premultiplied RGBA, `w` x `h`) as a
@@ -115,6 +126,12 @@ impl Screen {
         self.redraw();
     }
 
+    fn clear(&self) {
+        *self.picture.lock().unwrap() = None;
+        *self.caption.lock().unwrap() = None;
+        self.redraw();
+    }
+
     fn redraw(&self) {
         for (_, view) in self.views.lock().unwrap().iter() {
             view.redraw();
@@ -143,12 +160,15 @@ fn start(core: CoreHandle, screen: Arc<Screen>) -> Pacer {
                     if feed.generation() != generation {
                         (generation, tap) = feed.source();
                         if tap.is_none() {
-                            screen.show(None);
+                            captions.clear();
+                            screen.clear();
                         }
                     }
                     if let Some(due) = tap.as_ref().and_then(|t| t.frame_for_display()) {
                         let start = Instant::now();
-                        screen.show(Some(Arc::new(due.frame)));
+                        if let Some(picture) = due.frame {
+                            screen.show(Some(Arc::new(picture)));
+                        }
                         core.send(Msg::Presented {
                             due: Due { pts: due.pts, clock: due.clock, epoch: due.epoch, frame: (), dropped: due.dropped },
                             upload: start.elapsed(),
@@ -219,6 +239,12 @@ impl Captions {
             })
             .expect("spawn caption thread");
         Self { shown: None, jobs, done, pending: false }
+    }
+
+    fn clear(&mut self) {
+        self.shown = None;
+        self.pending = false;
+        *self.done.lock().unwrap() = None;
     }
 
     /// Follows `wanted` at `size`. Returns the caption to show when it changed.
@@ -330,6 +356,9 @@ pub fn draw(
     picture: &Arc<Picture>,
     caption: Option<&Arc<Picture>>,
 ) -> Result<(u32, u32)> {
+    if picture.width == 0 || picture.height == 0 {
+        return Ok((0, 0));
+    }
     let dest = picture_rect(size, picture.aspect);
     unsafe {
         let device = dc.GetDevice()?;
@@ -741,5 +770,27 @@ mod tests {
 
         drawn_with(&dc, &mut cache, size, &picture, None);
         assert_eq!(read_back(&dc, &target, w, h), plain, "no caption: the plain picture");
+    }
+
+    #[test]
+    fn try_picture_of_skips_zero_and_malformed_frames() {
+        let color = ColorInfo { matrix: ColorMatrix::Bt709, range: ColorRange::Limited };
+        let empty = VideoFrame {
+            pts: Pts90k::new(0),
+            width: 0,
+            height: 0,
+            sar: (1, 1),
+            color,
+            planes: [
+                Plane { data: Vec::new(), stride: 0 },
+                Plane { data: Vec::new(), stride: 0 },
+                Plane { data: Vec::new(), stride: 0 },
+            ],
+        };
+        assert!(try_picture_of(empty).is_none());
+
+        let mut truncated = bars(64, 64, (1, 1), color);
+        truncated.planes[0].data.truncate(16);
+        assert!(try_picture_of(truncated).is_none());
     }
 }

@@ -28,6 +28,9 @@ pub struct Args {
     /// Built plugin folder (developer mode) or GitHub repository (`owner/repo`).
     #[cfg_attr(not(feature = "js"), allow(dead_code))]
     pub install_plugin: Option<PathBuf>,
+    /// Safe mode: start without loading or running plugins (`--no-plugins`).
+    #[cfg_attr(not(feature = "js"), allow(dead_code))]
+    pub no_plugins: bool,
 }
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
@@ -45,6 +48,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--settings" => out.settings = Some(value()?),
             "--filters" => out.filters = Some(value()?.into()),
             "--install-plugin" => out.install_plugin = Some(value()?.into()),
+            "--no-plugins" => out.no_plugins = true,
             "--bars" => out.mode = Mode::Bars(value()?),
             _ if arg.starts_with("--") => return Err(format!("unknown option {arg}")),
             _ => out.file = Some(arg.into()),
@@ -82,9 +86,19 @@ pub fn recording_args(source: RecordingSource, id: &str, out: Option<PathBuf>) -
     args
 }
 
+/// Environment variable set on child processes spawned by [`play_in_new_process`].
+pub const CHILD_PROCESS_ENV: &str = "MARIN_CHILD_PROCESS";
+
 /// Starts another marin process that plays a library recording in a player window of its own.
 pub fn play_in_new_process(source: RecordingSource, id: &str, out: Option<PathBuf>) -> std::io::Result<()> {
-    let mut child = std::process::Command::new(std::env::current_exe()?).args(recording_args(source, id, out)).spawn()?;
+    let mut child = std::process::Command::new(std::env::current_exe()?)
+        .args(recording_args(source, id, out))
+        // Do not inherit the parent's log-tee pipes, or the parent blocks on exit waiting for EOF.
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .env(CHILD_PROCESS_ENV, "1")
+        .spawn()?;
     // Reaped so it does not linger as a zombie on macOS after it exits.
     std::thread::spawn(move || child.wait());
     Ok(())
@@ -215,5 +229,13 @@ mod tests {
                 _ => assert_eq!(parsed.recording, Some((source, id.to_owned()))),
             }
         }
+    }
+
+    #[test]
+    fn no_plugins_flag_enables_safe_mode() {
+        assert!(!args(&[]).unwrap().no_plugins);
+        let a = args(&["--no-plugins", "a.ts"]).unwrap();
+        assert!(a.no_plugins);
+        assert_eq!(a.file, Some("a.ts".into()));
     }
 }

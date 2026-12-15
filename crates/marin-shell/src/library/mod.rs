@@ -87,7 +87,7 @@ impl Screen for LibraryScreen {
             thumbs: Arc::new(Mutex::new(Cache::new(thumbs::CACHE_CAP))),
         });
         let events = host.clone();
-        self.core.subscribe(move || {
+        self.core.subscribe_keyed(KIND, move || {
             let _ = events.send("core", JsonValue::Null);
         });
         view.load(Root::of::<LibraryRoot>().into());
@@ -95,6 +95,7 @@ impl Screen for LibraryScreen {
 
     fn closed(&self) {
         println!("library: closed");
+        self.core.unsubscribe(KIND);
         if let Some(context) = CONTEXT.lock().unwrap().take() {
             context.thumbs.lock().unwrap().clear();
         }
