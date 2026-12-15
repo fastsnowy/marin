@@ -758,3 +758,146 @@ mount(() => (
         ]
     );
 }
+
+fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let mut msg = data.to_vec();
+    let bit_len = (data.len() as u64) * 8;
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6),
+            };
+            let temp = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        for (hi, v) in h.iter_mut().zip([a, b, c, d, e]) {
+            *hi = hi.wrapping_add(v);
+        }
+    }
+    let mut out = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+        out.push(TABLE[b0 >> 2] as char);
+        out.push(TABLE[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+        out.push(if chunk.len() > 1 { TABLE[((b1 & 0x0F) << 2) | (b2 >> 6)] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[b2 & 0x3F] as char } else { '=' });
+    }
+    out
+}
+
+fn spawn_ws_echo_once() -> (u16, std::thread::JoinHandle<()>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut key = String::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = trimmed.split_once(':')
+                && name.eq_ignore_ascii_case("Sec-WebSocket-Key")
+            {
+                key = value.trim().to_owned();
+            }
+        }
+        assert!(!key.is_empty(), "missing Sec-WebSocket-Key");
+        let accept = base64_encode(&sha1_digest(format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes()));
+        write!(
+            stream,
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        )
+        .unwrap();
+        stream.flush().unwrap();
+
+        // Read one masked client text frame and echo it back unmasked, then send a close frame.
+        let mut header = [0u8; 2];
+        reader.read_exact(&mut header).unwrap();
+        let len = (header[1] & 0x7F) as usize;
+        assert!(len < 126);
+        let mut mask = [0u8; 4];
+        reader.read_exact(&mut mask).unwrap();
+        let mut payload = vec![0u8; len];
+        reader.read_exact(&mut payload).unwrap();
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i % 4];
+        }
+        stream.write_all(&[0x81, payload.len() as u8]).unwrap();
+        stream.write_all(&payload).unwrap();
+        stream.write_all(&[0x88, 0x02, 0x03, 0xE8]).unwrap();
+        stream.flush().unwrap();
+    });
+    (port, handle)
+}
+
+#[test]
+fn websocket_connects_when_declared_and_denies_undeclared_hosts() {
+    let (port, server) = spawn_ws_echo_once();
+    let main_ts = format!(
+        r#"import {{ Marin }} from "@marin/host";
+const blocked = new WebSocket("ws://127.0.0.1:9/");
+let blockedError = "";
+blocked.onerror = (e: any) => {{ blockedError = String(e.message ?? ""); }};
+blocked.onclose = (e: any) => {{
+  const ws = new WebSocket("ws://127.0.0.1:{port}/");
+  let got = "";
+  ws.onopen = () => ws.send("jikkyo");
+  ws.onmessage = (m: any) => {{ got = String(m.data); }};
+  ws.onerror = (err: any) => Marin.notify(`ws-err:${{err.message}}`);
+  ws.onclose = (c: any) => Marin.notify(JSON.stringify({{ blockedCode: e.code, blockedError, got, code: c.code, clean: c.wasClean }}));
+}};
+"#
+    );
+    let dir = inline_plugin(
+        "websocket-cap",
+        &format!(r#"{{"id":"dev.test.websocket-cap","name":"WS","version":"0.1.0","api":2,"main":"main.ts","capabilities":{{"network":{{"http":[{{"host":"127.0.0.1","port":{port}}}]}}}}}}"#),
+        &[("main.ts", &main_ts)],
+    );
+    let plugin = Plugin::open(&dir).unwrap();
+    let _engine = plugin.start_headless().unwrap();
+    let report: serde_json::Value = serde_json::from_str(&wait_notice(&plugin)).unwrap();
+    assert_eq!(report["blockedCode"], 1006);
+    assert!(report["blockedError"].as_str().unwrap_or_default().contains("capabilities.network"), "{report}");
+    assert_eq!(report["got"], "jikkyo");
+    assert_eq!(report["code"], 1000);
+    assert_eq!(report["clean"], true);
+    server.join().unwrap();
+}

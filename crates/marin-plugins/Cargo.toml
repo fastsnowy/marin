@@ -50,7 +50,7 @@ marin-core = { path = "../marin-core" }
 nsh-base = { version = "=0.9.0", default-features = false }
 nsh-bundler = { version = "=0.9.0", optional = true }
 nsh-core = { version = "=0.9.0", default-features = false }
-nsh-engine = { version = "=0.9.0", default-features = false, features = ["js-core", "net"], optional = true }
+nsh-engine = { version = "=0.9.0", default-features = false, features = ["js", "net", "websocket"], optional = true }
 nsh-js = { version = "=0.9.0", default-features = false, optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

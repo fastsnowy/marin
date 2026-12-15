@@ -30,7 +30,7 @@ yuvutils-rs = "0.8"
 [features]
 default = ["js"]
 # nsh's QuickJS (quickjs-jit), which TSX plugins run on, and the native filters they turn on.
-js = ["nsh-platform-macos/js", "nsh-platform-windows/js", "nsh-platform-windows/net", "dep:marin-plugins", "dep:reqwest", "dep:rustls", "dep:semver", "dep:nsh-updater"]
+js = ["nsh-platform-macos/js", "nsh-platform-macos/zlib", "nsh-platform-macos/crypto", "nsh-platform-macos/websocket", "nsh-platform-windows/js", "nsh-platform-windows/zlib", "nsh-platform-windows/crypto", "nsh-platform-windows/net", "nsh-platform-windows/websocket", "dep:marin-plugins", "dep:reqwest", "dep:rustls", "dep:semver", "dep:nsh-updater"]
 
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
 nsh-core = { version = "=0.9.0", default-features = false }
