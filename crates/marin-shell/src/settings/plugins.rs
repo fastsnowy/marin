@@ -88,7 +88,7 @@ pub fn page(s: State) -> AnyElement {
         .child(group_heading("インストール"))
         .child(block(
             "プラグインを追加",
-            Some(note("GitHub リポジトリの最新リリースからインストールします。モノレポのプラグインは owner/repo/<プラグイン名> と入力すると、タグ <プラグイン名>@v1.0.0 の最新版から入ります。ビルド済みのフォルダは開発者モードでのみ読み込めます").into_element()),
+            Some(note("GitHub リポジトリの最新リリースからインストールします（owner/repo、owner/repo/<プラグイン名> または URL）。ビルド済みのフォルダは開発者モードでのみ読み込めます").into_element()),
             view().gap(px(10.)).child(install).child(busy_note(p)).child(result_note(p)).child(preview_prompt(p)),
         ))
         .child(item(
