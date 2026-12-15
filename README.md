@@ -10,33 +10,46 @@
   <img src="https://img.shields.io/badge/UI-Native%20Shell-084CCF?style=flat-square" alt="Native Shell">
   <img src="https://img.shields.io/badge/FFmpeg-9.1-007808?style=flat-square&logo=ffmpeg&logoColor=white" alt="FFmpeg 9.1">
   <img src="https://img.shields.io/badge/Plugins-TSX-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="Plugins: TSX">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="License: MIT"></a>
 </p>
 
 <p align="center">
   日本語 | <a href="README.en.md">English</a>
 </p>
 
-[Mirakurun](https://github.com/Chinachu/Mirakurun) サーバーにつないで地デジ・BS・CS を見る、デスクトップ向けの DTV アプリです。
+[Mirakurun](https://github.com/Chinachu/Mirakurun) サーバーに接続して地デジ・BS・CS を視聴する、デスクトップ向け DTV アプリです。
 
 ![プレーヤー](docs/assets/screenshots/player.png)
 
 ## 機能
 
-- **Plugin-first**: 機能を TSX の[プラグイン](#プラグイン)で拡張できる
-- **キャプチャ**: 再生を止めずに 1 フィールド単位でフレームを選び、保存・コピーできる
-- **ネイティブ UI**: macOS は AppKit + Metal、Windows は Win32 + Direct2D で描画する
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <a href="#プラグイン"><img src="https://img.shields.io/badge/Plugin--first-TSX%20%2B%20QuickJS-3178C6?style=for-the-badge&logo=typescript&logoColor=white" alt="Plugin-first: TSX + QuickJS"></a><br><br>
+      <strong>TSX プラグインで拡張可能</strong><br>
+      パネル・オーバーレイ・映像フィルタ・チャプター連携まで拡張
+    </td>
+    <td width="50%" align="center">
+      <img src="https://img.shields.io/badge/Capture-1--Frame%20Precision-0E8A16?style=for-the-badge" alt="Capture: 1-Frame Precision"><br><br>
+      <strong>過去へ遡って 1 フレーム単位で選択</strong><br>
+      タイムシフトを遡ってシークし、好きな瞬間を保存・コピー
+    </td>
+  </tr>
+</table>
 
 | 機能 | 内容 |
 |---|---|
-| 視聴 | ライブ放送、ローカルの `.ts` ファイル、EPGStation / KonomiTV の録画番組 |
-| タイムシフト | ライブ中の一時停止・巻き戻し |
-| 字幕 | ARIB 字幕の表示。音声・字幕トラックの切替 |
-| 録画 | 視聴中のチャンネルを、画面に映っている位置から `.ts` に保存。チューナーを追加で使わない。番組終了で自動停止できる |
-| キャプチャ | 再生を止めずに 1 フィールド単位でフレームを選び、PNG / JPEG で保存・コピー。字幕の焼き込みに対応 |
-| 番組表 | 地デジ / BS / CS を別ウィンドウで表示。プリセット・ジャンル絞り込み・検索。EPGStation / KonomiTV への録画予約 |
-| ライブラリ | 録画（ローカル / EPGStation / KonomiTV）とキャプチャをシリーズごとに一覧 |
-| チャプター | KonomiTV の CM 区間、またはローカル `.ts` と同名のチャプターファイル（OGM / `.edl` など）から作成。CM スキップ |
-| プラグイン | TSX で機能を追加・変更。GitHub のリポジトリを登録してインストール・更新 |
+| 視聴 | ライブ放送、ローカルの `.ts` ファイル、EPGStation / KonomiTV の録画番組を再生 |
+| タイムシフト | ライブ視聴中の一時停止・巻き戻し |
+| 字幕 | ARIB 字幕表示、音声・字幕トラック切替 |
+| 録画 | 視聴中のチャンネルを表示位置から `.ts` 保存（追加チューナー不要、番組終了で自動停止可能） |
+| キャプチャ | 過去へ遡ってシークし 1 フレーム単位で選択、PNG / JPEG 保存・コピー（字幕焼き込み対応） |
+| 番組表 | 地デジ / BS / CS の別ウィンドウ表示、プリセット・ジャンル絞り込み・検索、EPGStation / KonomiTV への録画予約 |
+| ライブラリ | 録画（ローカル / EPGStation / KonomiTV）とキャプチャのシリーズ別一覧 |
+| チャプター | KonomiTV の CM 区間やローカル `.ts` 同名のチャプターファイル（OGM / `.edl` 等）から作成、CM スキップ |
+| プラグイン | TSX による機能拡張、GitHub リポジトリからのインストール・更新 |
+| ネイティブ UI | macOS は AppKit + Metal、Windows は Win32 + Direct2D で描画 |
 
 | 番組表 | キャプチャ |
 |---|---|
@@ -49,41 +62,45 @@
 
 ## 必要なもの
 
-- チューナー付きの [Mirakurun](https://github.com/Chinachu/Mirakurun) サーバー（同じネットワーク上）
-- macOS（Apple Silicon）または Windows（x86_64）
-- 録画番組の再生・録画予約を使う場合は [EPGStation](https://github.com/l3tnun/EPGStation) v2 か [KonomiTV](https://github.com/tsukumijima/KonomiTV)
+- ![必須](https://img.shields.io/badge/必須-Mirakurun-084CCF?style=flat-square) チューナー付きの [Mirakurun](https://github.com/Chinachu/Mirakurun) サーバー（同一ネットワーク上）
+- ![対応OS](https://img.shields.io/badge/OS-macOS%20arm64%20%7C%20Windows%20x86__64-555555?style=flat-square) macOS（Apple Silicon）または Windows（x86_64）
+- ![任意](https://img.shields.io/badge/任意-録画連携-6e7781?style=flat-square) [EPGStation](https://github.com/l3tnun/EPGStation) v2 または [KonomiTV](https://github.com/tsukumijima/KonomiTV)（録画番組の再生・録画予約を使う場合）
 
 > [!IMPORTANT]
-> marin 自体に予約録画の機能はありません。marin で録画できるのは視聴中のチャンネルだけです。予約は EPGStation か KonomiTV（EDCB バックエンドのみ）に登録します。
+> marin 自体に予約録画機能はありません。marin で録画できるのは視聴中のチャンネルのみです。予約は EPGStation または KonomiTV（EDCB バックエンドのみ）に登録します。
 
 ## クイックスタート
 
 1. [Releases](https://github.com/fastsnowy/marin/releases) からパッケージをダウンロードします。
-   - **macOS:** `marin-v<version>-macos-arm64.dmg` を開き、`marin.app` を `Applications` にドラッグ
-   - **Windows:** `marin-v<version>-windows-x86_64.zip` を展開し（`marin/` フォルダに展開されます）、`marin\marin.exe` を起動
-2. 歯車アイコンから設定を開き、**接続・録画サーバー** に Mirakurun の URL（例: `http://192.168.1.10:40772`）を入れ、「接続テスト＆適用」を押します。EPGStation / KonomiTV も同じページで設定します。
+   - ![macOS](https://img.shields.io/badge/macOS-arm64-333333?style=flat-square) `marin-v<version>-macos-arm64.dmg` を開き、`marin.app` を `Applications` にドラッグ
+   - ![Windows](https://img.shields.io/badge/Windows-x86__64-0078D4?style=flat-square) `marin-v<version>-windows-x86_64.zip` を展開し（`marin/` フォルダに展開されます）、`marin\marin.exe` を起動
+2. 歯車アイコンから設定を開き、**接続・録画サーバー** に Mirakurun の URL（例: `http://192.168.1.10:40772`）を入力して「接続テスト＆適用」を実行します（EPGStation / KonomiTV も同ページで設定可能）。
 
 > [!WARNING]
-> macOS 版は Ad-hoc 署名のみで、公証を受けていません。Gatekeeper に止められたら、右クリック →「開く」か、次を実行します。
+> macOS 版は Ad-hoc 署名のみで公証を受けていません。Gatekeeper に止められた場合は、次を実行してください。
 >
 > ```bash
 > xattr -dr com.apple.quarantine /Applications/marin.app
 > ```
 >
-> Windows 版も未署名です。SmartScreen の警告が出たら、「詳細情報」→「実行」を選びます。
+> Windows 版も未署名です。SmartScreen の警告が表示された場合は、「詳細情報」→「実行」を選択してください。
 
 > [!TIP]
-> ダウンロードしたファイルは `SHA256SUMS.txt` で検証できます。
+> ダウンロードしたファイルはリリースに添付された `SHA256SUMS.txt` で検証できます。
 
-コマンドラインからも起動できます（macOS の DMG 版は `/Applications/marin.app/Contents/MacOS/marin`）。
+### コマンドラインからの起動
+
+macOS の DMG 版は `/Applications/marin.app/Contents/MacOS/marin` から起動できます。
 
 ```bash
 marin --mirakurun http://192.168.1.10:40772   # Mirakurun に接続
 marin path/to/recording.ts                    # ローカルの MPEG-TS を再生
-marin --no-plugins                            # プラグインを読み込まずに起動（セーフモード）
+marin --no-plugins                            # プラグイン無効で起動（セーフモード）
 ```
 
-| 保存先 | macOS | Windows |
+### 保存先
+
+| 種類 | macOS | Windows |
 |---|---|---|
 | 録画 | `~/Movies/marin` | `~/Videos/marin` |
 | キャプチャ | `~/Pictures/marin` | `~/Pictures/marin` |
@@ -91,46 +108,36 @@ marin --no-plugins                            # プラグインを読み込ま�
 
 ### キー操作
 
-操作はすべてマウスでできます。映像の上でマウスを動かすと操作バーが出ます。キーは設定の **ホットキー** で変更できます。
-
-| キー | 動作 |
-|---|---|
-| `Space` | 再生 / 一時停止 |
-| `↑` / `↓` | チャンネル切替 |
-| `G` | 番組表（`/` 検索、`Tab` 放送波切替、`Home` 現在時刻） |
-| `L` | ライブラリ |
-| `C` | キャプチャ（`←` / `→` 1 フィールド、`PgUp` / `PgDn` ±1 秒、`Enter` 保存） |
-| `R` | 録画を開始 / 停止 |
-| `I` | 番組情報 |
-| `[` / `]` | 前 / 次のチャプター |
-| `T` | 最前面に固定 |
-| `Cmd+O` / `Ctrl+O` | TS ファイルを開く |
-| `Esc` | パネル・ウィンドウを閉じる |
+操作はすべてマウスで行えます。映像上でマウスを動かすと操作バーが表示されます。キー割り当ては設定の **ホットキー** から変更できます。
 
 ## プラグイン
 
-プラグインは TSX で書き、Native Shell の QuickJS で動きます。設定の **プラグイン** の「プラグインを追加」にプラグインの GitHub リポジトリ（`owner/repo`、モノレポは `owner/repo/<name>`、または URL）を入力して追加し、スイッチで有効にします。最新のリリースからインストールされ、インストール前にプラグインの ID と要求する権限（ネットワーク、クリップボード、ファイル、IPC）が表示されます。新しいリリースが出ると「更新」ボタンが表示されます。有効なプラグインの読み込み順とフィルタ適用順は、同じ設定画面で並べ替えられます。同梱プラグインとして `キャプチャ色調補正`（[plugins/capture-tone](plugins/capture-tone)）が入っており、スイッチをオンにすると使えます。プラグインに署名はなく、marin は中身を確認しません。信頼できるリポジトリのものだけを入れてください。ビルド済みのフォルダは開発者モードでのみ読み込めます。
+### 追加方法
+
+設定の **プラグイン** →「プラグインを追加」に `owner/repo`、`owner/repo/<プラグイン名>` または GitHub の URL を入力して追加し、スイッチで有効にします（同梱の `キャプチャ色調補正`（[plugins/capture-tone](plugins/capture-tone)）も同画面で有効化できます）。
+
+> [!WARNING]
+> プラグインに署名はなく、marin は中身を検証しません。信頼できるプラグインのみを追加してください。
+
+### 開発クイックスタート
+
+TSX でプラグインを作成し、設定で開発者モードを有効にして読み込みます。
 
 ```bash
-pnpm add -D marin-plugin-sdk typescript   # tsconfig.json は marin-plugin-sdk/tsconfig.base.json を extends する
+pnpm add -D marin-plugin-sdk typescript   # tsconfig.json で marin-plugin-sdk/tsconfig.base.json を extends
 pnpm tsc -p .                             # 型チェック
 pnpm marin-plugin build . dist            # バンドル
-pnpm marin-plugin dev .                   # 保存のたびにビルドし、開発者モードの marin に反映
+pnpm marin-plugin dev .                   # 変更を監視して開発者モードの marin に反映
 ```
 
-リポジトリからも試せます。サンプルは [plugins/hello](plugins/hello) にあります。
-
-```bash
-cargo run -p marin-plugins --bin marin-plugin -- types sdk/generated            # 型定義を生成
-cargo run -p marin-plugins --bin marin-plugin -- build plugins/hello target/plugins/hello
-cargo run --release -p marin-shell -- --install-plugin target/plugins/hello      # 開発者モードで読み込む
-```
-
-API とマニフェストは [docs/plugins.md](docs/plugins.md)（英語）を参照してください。
+API とマニフェスト仕様は [docs/plugins.md](docs/plugins.md)（英語）、サンプルは [plugins/hello](plugins/hello) を参照してください。
 
 ## ソースからのビルド
 
-Rust 1.100.1（`rust-toolchain.toml` で固定）と FFmpeg 9.1 が必要です。
+### Prerequisites
+
+- ![Rust](https://img.shields.io/badge/Rust-1.100.1-000000?style=flat-square&logo=rust&logoColor=white) `rust-toolchain.toml` で固定
+- ![FFmpeg](https://img.shields.io/badge/FFmpeg-9.1-007808?style=flat-square&logo=ffmpeg&logoColor=white) + `pkg-config`（macOS は Homebrew の `ffmpeg`・`pkg-config` など）
 
 ```bash
 brew install ffmpeg pkg-config        # macOS
@@ -138,11 +145,11 @@ cargo build --release -p marin-shell  # アプリ本体（target/release/marin�
 scripts/make-fixture.sh fixtures/sample.ts
 scripts/make-tot-fixture.sh fixtures/sample.ts fixtures/sample_tot.ts
 scripts/make-tracks-fixture.sh fixtures/tracks.ts
-cargo test --workspace -- --test-threads=2  # 上で作ったフィクスチャを使う
+cargo test --workspace -- --test-threads=2  # 上で作ったフィクスチャを使用
 ```
 
-> [!TIP]
-> 開発には Homebrew の FFmpeg で足ります。リリース版と同じ LGPL の FFmpeg でビルドするときは `scripts/build-ffmpeg.sh macos <prefix>` を実行し、`PKG_CONFIG_PATH=<prefix>/lib/pkgconfig` を設定します。
+> [!NOTE]
+> リリース版と同じ LGPL の FFmpeg でビルドする場合は、`scripts/build-ffmpeg.sh macos <prefix>` を実行し、`PKG_CONFIG_PATH=<prefix>/lib/pkgconfig` を設定してください。
 
 ## 謝辞
 
