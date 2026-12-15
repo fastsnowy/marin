@@ -253,6 +253,15 @@ impl HostData for Data {
         answer(reply, crate::update::check);
     }
 
+    fn install_update(&self, reply: HostReply<bool>) {
+        let core = self.core.clone();
+        answer(reply, move || {
+            let installed = crate::update::install(|| core.snapshot().record_label.is_some())?;
+            println!("plugins: install update: {}", installed.message());
+            Ok(matches!(installed, crate::update::Installed::Restarting(_)))
+        });
+    }
+
     fn cancel_reservation(&self, id: String, reply: HostReply<()>) {
         match self.reservation_client() {
             Ok(client) => answer(reply, move || {

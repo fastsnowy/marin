@@ -203,11 +203,16 @@ jobs:
 
           scripts/check-release-licenses.sh app "$DMG_PATH"
 
+          # The in-app updater unpacks this archive; COPYFILE_DISABLE keeps AppleDouble files out.
+          COPYFILE_DISABLE=1 tar -czf "dist/marin-${TAG}-macos-arm64.app.tar.gz" -C dist marin.app
+
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v7.0.2
         with:
           name: marin-macos-arm64
-          path: dist/marin-${{ needs.preflight.outputs.tag }}-macos-arm64.dmg
+          path: |
+            dist/marin-${{ needs.preflight.outputs.tag }}-macos-arm64.dmg
+            dist/marin-${{ needs.preflight.outputs.tag }}-macos-arm64.app.tar.gz
           if-no-files-found: error
 
   build-windows:
@@ -322,6 +327,7 @@ jobs:
           set -euo pipefail
           # macOS .dmg is mounted and verified with check-release-licenses.sh in build-macos.
           test -s "release-assets/marin-${TAG}-macos-arm64.dmg"
+          scripts/check-release-licenses.sh app "release-assets/marin-${TAG}-macos-arm64.app.tar.gz"
           scripts/check-release-licenses.sh app "release-assets/marin-${TAG}-windows-x86_64.zip"
 
       - name: Generate SHA256 checksums
@@ -329,7 +335,51 @@ jobs:
           TAG: ${{ needs.preflight.outputs.tag }}
         run: |
           set -euo pipefail
-          (cd release-assets && sha256sum "marin-${TAG}-macos-arm64.dmg" "marin-${TAG}-windows-x86_64.zip" > SHA256SUMS.txt)
+          (cd release-assets && sha256sum "marin-${TAG}-macos-arm64.dmg" "marin-${TAG}-macos-arm64.app.tar.gz" "marin-${TAG}-windows-x86_64.zip" > SHA256SUMS.txt)
+
+      # latest.json is what marin's updater reads: the archive per platform (nsh-updater's
+      # `<os>-<arch>` keys), signed as nsh-updater verifies it (Ed25519 over a context prefix and
+      # the file). The key must be the one crates/marin-shell/src/update.rs trusts.
+      - name: Write and sign the update manifest
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          SIGNING_KEY: ${{ secrets.MARIN_UPDATE_SIGNING_KEY }}
+          PUBLISH: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$SIGNING_KEY" ]]; then
+            if [[ "$PUBLISH" != "true" ]]; then
+              echo "::notice::MARIN_UPDATE_SIGNING_KEY is not set; skipping latest.json in a run that does not publish"
+              exit 0
+            fi
+            echo "::error::MARIN_UPDATE_SIGNING_KEY is not set; marin cannot update to a release without a signed latest.json"
+            exit 1
+          fi
+          key="$RUNNER_TEMP/update-signing-key.pem"
+          (umask 077 && printf '%s\n' "$SIGNING_KEY" > "$key")
+          trusted="$(sed -n 's/^const PUBLIC_KEY: &str = "\(.*\)";$/\1/p' crates/marin-shell/src/update.rs)"
+          signing="$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | base64 -w0)"
+          if [[ -z "$trusted" || "$signing" != "$trusted" ]]; then
+            echo "::error::MARIN_UPDATE_SIGNING_KEY's public key ${signing} is not PUBLIC_KEY in update.rs (${trusted})"
+            exit 1
+          fi
+
+          cd release-assets
+          base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          entry() {
+            jq -n --arg url "${base}/$1" --arg sha256 "$(sha256sum "$1" | cut -d' ' -f1)" --argjson size "$(stat -c %s "$1")" \
+              '{url: $url, sha256: $sha256, size: $size}'
+          }
+          jq -n --arg version "$VERSION" \
+            --argjson mac "$(entry "marin-${TAG}-macos-arm64.app.tar.gz")" \
+            --argjson win "$(entry "marin-${TAG}-windows-x86_64.zip")" \
+            '{id: "dev.marin.app", version: $version, platforms: {"macos-aarch64": $mac, "windows-x86_64": $win}}' > latest.json
+          { printf 'nsh-updater-manifest\0'; cat latest.json; } > "$RUNNER_TEMP/latest.framed"
+          openssl pkeyutl -sign -rawin -inkey "$key" -in "$RUNNER_TEMP/latest.framed" -out "$RUNNER_TEMP/latest.sig"
+          base64 -w0 "$RUNNER_TEMP/latest.sig" > latest.json.sig
+          rm -f "$key"
+          cat latest.json
 
       # Artifact attestations on private repositories require GitHub Enterprise Cloud.
       - name: Attest build provenance
@@ -338,6 +388,7 @@ jobs:
         with:
           subject-path: |
             release-assets/marin-${{ needs.preflight.outputs.tag }}-macos-arm64.dmg
+            release-assets/marin-${{ needs.preflight.outputs.tag }}-macos-arm64.app.tar.gz
             release-assets/marin-${{ needs.preflight.outputs.tag }}-windows-x86_64.zip
 
       - name: Create GitHub Release
@@ -348,5 +399,8 @@ jobs:
           generate_release_notes: true
           files: |
             release-assets/marin-${{ needs.preflight.outputs.tag }}-macos-arm64.dmg
+            release-assets/marin-${{ needs.preflight.outputs.tag }}-macos-arm64.app.tar.gz
             release-assets/marin-${{ needs.preflight.outputs.tag }}-windows-x86_64.zip
             release-assets/SHA256SUMS.txt
+            release-assets/latest.json
+            release-assets/latest.json.sig

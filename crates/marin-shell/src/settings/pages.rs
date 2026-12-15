@@ -704,6 +704,14 @@ pub fn about(s: State) -> AnyElement {
         s.update.set(Probe::Running);
         probe(Test::Update, || crate::update::check().map(|u| crate::update::summary(&u)));
     };
+    let install = move || {
+        if s.update.get_untracked().running() {
+            return;
+        }
+        s.update.set(Probe::Running);
+        let core = super::core();
+        probe(Test::Update, move || crate::update::install(|| core.snapshot().record_label.is_some()).map(|i| i.message()));
+    };
     let releases = || crate::plugins::open_url("https://github.com/fastsnowy/marin/releases/latest");
     page()
         .child(group_heading("marin"))
@@ -718,9 +726,15 @@ pub fn about(s: State) -> AnyElement {
                         .flex_row()
                         .gap(px(8.))
                         .child(button("最新版を確認", Some(Icon::Search), true, check))
+                        .child(button("更新して再起動", Some(Icon::Save), false, install))
                         .child(button("リリースページを開く", Some(Icon::Network), false, releases)),
                 )
                 .child(probe_note(s.update)),
+        ))
+        .child(item(
+            "起動時に更新を確認",
+            Some("起動の数秒後に GitHub の最新リリースを確認し、新しいバージョンがあればプレイヤーに通知する"),
+            toggle(s, |st| st.check_updates_at_start, |st| st.check_updates_at_start = !st.check_updates_at_start),
         ))
         .into_element()
 }

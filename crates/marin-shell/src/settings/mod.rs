@@ -22,7 +22,7 @@ use nsh_engine::{HostChannel, Root};
 
 use crate::core::{CoreHandle, SettingsView};
 use crate::icons::icon;
-use crate::theme::{BORDER, CAPTION, CONTENT_BG, TEXT, TEXT_2, TEXT_3, TITLE, c};
+use crate::theme::{ACCENT, ACCENT_SOFT, BORDER, CAPTION, CONTENT_BG, TEXT, TEXT_2, TEXT_3, TITLE, c};
 use crate::windows::{self, AppView, Screen, TITLE_BAR, WindowSpec};
 use model::{Category, FontTarget};
 use rows::Probe;
@@ -64,6 +64,16 @@ pub fn open(core: CoreHandle, page: Category) {
             windows::open(SettingsScreen { core, page });
         }
     });
+}
+
+/// Shows what an update check found in the open settings window: the 情報 page's line and the
+/// sidebar's badge. From any thread.
+#[cfg(feature = "js")]
+pub fn show_update(update: &marin_plugins::api::AppUpdate) {
+    let host = CONTEXT.lock().unwrap().as_ref().map(|c| c.host.clone());
+    if let Some(host) = host {
+        let _ = host.send("update", JsonValue::Array(vec![update.available.into(), crate::update::summary(update).into()]));
+    }
 }
 
 struct SettingsScreen {
@@ -142,6 +152,8 @@ pub struct State {
     epgstation: (Signal<String>, Signal<Probe>),
     konomitv: (Signal<String>, Signal<Probe>),
     update: Signal<Probe>,
+    /// Whether the last update check found a newer release.
+    update_available: Signal<bool>,
     buffer_dir: Signal<String>,
     record_dir: Signal<String>,
     capture_dir: Signal<String>,
@@ -188,6 +200,10 @@ fn SettingsRoot() -> impl IntoElement {
     let first = core.settings();
     let page = CONTEXT.lock().unwrap().as_ref().map_or(Category::Appearance, |c| c.page);
     let s = &first.settings;
+    #[cfg(feature = "js")]
+    let found = crate::update::shown();
+    #[cfg(not(feature = "js"))]
+    let found: Option<(bool, String)> = None;
     let state = State {
         view: signal(first.clone()),
         page: signal(page),
@@ -195,7 +211,8 @@ fn SettingsRoot() -> impl IntoElement {
         connection: signal(Probe::Idle),
         epgstation: (signal(s.effective_epgstation_url().unwrap_or_default().to_owned()), signal(Probe::Idle)),
         konomitv: (signal(s.effective_konomitv_url().unwrap_or_default().to_owned()), signal(Probe::Idle)),
-        update: signal(Probe::Idle),
+        update: signal(found.as_ref().map_or(Probe::Idle, |(_, line)| Probe::Done(Ok(line.clone())))),
+        update_available: signal(found.as_ref().is_some_and(|(available, _)| *available)),
         buffer_dir: signal(path_text(s.buffer_dir.as_ref())),
         record_dir: signal(path_text(s.record_dir.as_ref())),
         capture_dir: signal(path_text(s.capture_dir.as_ref())),
@@ -218,6 +235,13 @@ fn SettingsRoot() -> impl IntoElement {
     on_host_event("page", move |e| {
         if let Some(page) = e.as_str().and_then(Category::parse) {
             state.go_to(page);
+        }
+    });
+    on_host_event("update", move |e| {
+        state.update_available.set(e[0].as_bool() == Some(true));
+        // A check or install the user started reports its own result; keep its progress showing.
+        if !state.update.get_untracked().running() {
+            state.update.set(Probe::Done(Ok(e[1].as_str().unwrap_or_default().to_owned())));
         }
     });
     on_host_event("probe", move |e| {
@@ -244,7 +268,14 @@ fn SettingsRoot() -> impl IntoElement {
         .child(view().px(px(10.)).pt(px(4.)).pb(px(6.)).child(text("オプション").text_size(px(CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT_3))))
         .child(dynamic(move || {
             let on = state.page.get();
-            Category::ALL.into_iter().map(|category| rows::nav_item(category.icon(), category.label(), on == category, move || state.go_to(category))).collect::<Vec<_>>()
+            let update = state.update_available.get();
+            Category::ALL
+                .into_iter()
+                .map(|category| {
+                    let row = rows::nav_item(category.icon(), category.label(), on == category, move || state.go_to(category));
+                    if category == Category::About && update { row.child(crate::kit::badge("更新", ACCENT, ACCENT_SOFT)) } else { row }
+                })
+                .collect::<Vec<_>>()
         }));
 
     let pane = scroll().flex_1().h_full().bg(c(CONTENT_BG)).child(

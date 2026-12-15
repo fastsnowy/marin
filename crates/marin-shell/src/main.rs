@@ -93,6 +93,8 @@ fn main() -> std::process::ExitCode {
         }
         _ => {}
     }
+    #[cfg(feature = "js")]
+    std::thread::spawn(update::remove_leftovers);
     let settings = state::load_settings();
     theme::set_ui_font(settings.ui_font.as_deref());
     capture::set_out(args.out.clone());
@@ -127,6 +129,8 @@ fn main() -> std::process::ExitCode {
                     plugins::init(core.clone(), args.install_plugin.as_deref());
                 }
                 #[cfg(feature = "js")]
+                update::check_at_start(core.clone());
+                #[cfg(feature = "js")]
                 let repo = (!args.no_plugins && args.install_plugin.as_deref().is_some_and(plugins::is_repo))
                     .then_some(crate::settings::model::Category::Plugins);
                 #[cfg(not(feature = "js"))]
@@ -146,6 +150,8 @@ fn main() -> std::process::ExitCode {
     windows::run();
     core::shutdown();
     state::flush();
+    #[cfg(feature = "js")]
+    update::finish();
     std::process::ExitCode::SUCCESS
 }
 
