@@ -1,6 +1,7 @@
 # cargo-about configuration for THIRD-PARTY-NOTICES.txt in the release archives
-# (scripts/stage-licenses.sh): the crates compiled into marin on the release targets.
-targets = ["aarch64-apple-darwin", "x86_64-pc-windows-msvc"]
+# (scripts/stage-licenses.sh) and marin-plugin-sdk CLI packages: the crates
+# compiled on the release targets.
+targets = ["aarch64-apple-darwin", "x86_64-pc-windows-msvc", "x86_64-unknown-linux-musl"]
 ignore-dev-dependencies = true
 ignore-build-dependencies = true
 # marin's own crates are covered by LICENSE.
