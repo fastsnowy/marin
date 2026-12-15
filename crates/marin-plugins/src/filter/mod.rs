@@ -103,6 +103,12 @@ impl FilterChain {
         if errors.is_empty() { Ok(()) } else { Err(errors) }
     }
 
+    /// Replaces `plugin`'s filters with those already configured in `built`.
+    pub fn replace(&mut self, plugin: &str, built: FilterChain) {
+        self.active.retain(|a| a.plugin != plugin);
+        self.active.extend(built.active);
+    }
+
     pub fn is_empty(&self) -> bool {
         self.active.is_empty()
     }

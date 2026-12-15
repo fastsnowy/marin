@@ -85,12 +85,12 @@ fn start_pump(cx: &CallCx<'_>) {
                 bridge.inbox.unshift(message);
                 return;
             }
-            deliver(message).await;
+            deliver(&bridge, message).await;
         }
     });
 }
 
-async fn deliver(message: ToPlugin) {
+async fn deliver(bridge: &Bridge, message: ToPlugin) {
     match message {
         ToPlugin::Event(event) => {
             let name = event.name();
@@ -101,6 +101,7 @@ async fn deliver(message: ToPlugin) {
             for listener in listeners {
                 if let Err(e) = listener.call_async(data.clone()).await {
                     log::warn!("listener of {name}: {e}");
+                    bridge.record_error(format!("listener of {name}: {e}"));
                 }
             }
         }
@@ -109,6 +110,7 @@ async fn deliver(message: ToPlugin) {
                 && let Err(e) = run.call_async(()).await
             {
                 log::warn!("command {id}: {e}");
+                bridge.record_error(format!("command {id}: {e}"));
             }
         }
         ToPlugin::Enrich { program, reply } => {
@@ -127,6 +129,7 @@ async fn deliver(message: ToPlugin) {
                             Ok(p) => parts.push(p.0),
                             Err(e) => {
                                 log::warn!("title normalizer: {e}");
+                                bridge.record_error(format!("title normalizer: {e}"));
                                 parts.push(None);
                             }
                         }
@@ -250,6 +253,11 @@ impl Marin {
         bridge().map(|b| b.plugin_id.clone()).unwrap_or_default()
     }
 
+    /// The running marin version (e.g. `0.1.0`).
+    pub fn host_version() -> String {
+        env!("CARGO_PKG_VERSION").to_owned()
+    }
+
     /// Everything the player shows now; the `state` event brings changes.
     pub fn state() -> State {
         bridge().map(|b| b.shared.state.lock().unwrap().clone()).unwrap_or_default()
@@ -307,6 +315,9 @@ impl Marin {
         if !(url.starts_with("https://") || url.starts_with("http://")) {
             return Err("only http and https URLs open".into());
         }
+        if url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '"') {
+            return Err("URL contains invalid characters".into());
+        }
         let b = bridge().ok_or("not attached to a plugin")?;
         b.send_out(|plugin| Outgoing::OpenUrl { plugin, url });
         Ok(())
@@ -324,6 +335,13 @@ impl Marin {
     ) -> Result<u32, String> {
         #[cfg(feature = "runtime")]
         {
+            let b = bridge().ok_or("not attached to a plugin")?;
+            if !b.capabilities.allows_ipc(&name) {
+                return Err(format!("ipc \"{name}\" is not allowed by capabilities.ipc"));
+            }
+            if LOCAL.with(|l| l.borrow().ipc.len() >= crate::ipc::MAX_CONNECTIONS) {
+                return Err(format!("too many open IPC connections (max {})", crate::ipc::MAX_CONNECTIONS));
+            }
             let (conn, mut data) = crate::ipc::connect(&name)?;
             let handle = LOCAL.with(|l| {
                 let mut l = l.borrow_mut();
@@ -336,6 +354,7 @@ impl Marin {
                 while let Some(chunk) = data.recv().await {
                     if let Err(e) = on_data.call_async(chunk).await {
                         log::warn!("ipc {name}: {e}");
+                        b.record_error(format!("ipc {name}: {e}"));
                     }
                 }
                 LOCAL.with(|l| l.borrow_mut().ipc.remove(&handle));
@@ -475,10 +494,12 @@ impl Marin {
 
     /// Makes `enrich` the plugin's enricher: given a programme, it returns metadata to merge, or
     /// `null` when it knows nothing.
-    pub fn provide_enricher(#[args(program)] enrich: Callback<Program, MaybeAsync<Option<Enrichment>>>, cx: CallCx<'_>) {
+    pub fn provide_enricher(#[args(program)] enrich: Callback<Program, MaybeAsync<Option<Enrichment>>>, cx: CallCx<'_>) -> Result<(), String> {
+        let b = require_main("provideEnricher")?;
         LOCAL.with(|l| l.borrow_mut().enricher = Some(enrich));
-        provided(|p| p.enricher = true);
+        b.provides.lock().unwrap().enricher = true;
         start_pump(&cx);
+        Ok(())
     }
 
     /// Makes `normalize` the plugin's title normalizer: given an EPG title, it returns the series
@@ -489,10 +510,12 @@ impl Marin {
     pub fn provide_title_normalizer(
         #[args(title)] normalize: Callback<String, MaybeAsync<Option<TitleParts>>>,
         cx: CallCx<'_>,
-    ) {
+    ) -> Result<(), String> {
+        let b = require_main("provideTitleNormalizer")?;
         LOCAL.with(|l| l.borrow_mut().titles = Some(normalize));
-        provided(|p| p.titles = true);
+        b.provides.lock().unwrap().titles = true;
         start_pump(&cx);
+        Ok(())
     }
 
     /// Reads an EPG title as marin's own rules do, without asking title normalizers: the series
@@ -508,17 +531,21 @@ impl Marin {
 
     /// Makes `provide` the plugin's chapter provider: given a file, it returns chapters for the
     /// player's timeline.
-    pub fn provide_chapters(#[args(media)] provide: Callback<MediaInfo, MaybeAsync<Vec<Chapter>>>, cx: CallCx<'_>) {
+    pub fn provide_chapters(#[args(media)] provide: Callback<MediaInfo, MaybeAsync<Vec<Chapter>>>, cx: CallCx<'_>) -> Result<(), String> {
+        let b = require_main("provideChapters")?;
         LOCAL.with(|l| l.borrow_mut().chapters = Some(provide));
-        provided(|p| p.chapters = true);
+        b.provides.lock().unwrap().chapters = true;
         start_pump(&cx);
+        Ok(())
     }
 
     /// Makes `send` the plugin's sink: it gets each capture or recording the user sends to it.
-    pub fn provide_sink(#[args(file)] send: Callback<SinkFile, Settles>, cx: CallCx<'_>) {
+    pub fn provide_sink(#[args(file)] send: Callback<SinkFile, Settles>, cx: CallCx<'_>) -> Result<(), String> {
+        let b = require_main("provideSink")?;
         LOCAL.with(|l| l.borrow_mut().sink = Some(send));
-        provided(|p| p.sink = true);
+        b.provides.lock().unwrap().sink = true;
         start_pump(&cx);
+        Ok(())
     }
 
     /// Makes `process` the processor of `region` of each frame (at most 512×512 pixels): it gets
@@ -529,11 +556,12 @@ impl Marin {
         #[args(frame, width, height)] process: RegionProcessor,
         cx: CallCx<'_>,
     ) -> Result<(), String> {
+        let b = require_main("provideRegionProcessor")?;
         if region.width == 0 || region.height == 0 || region.width.saturating_mul(region.height) > MAX_REGION_PIXELS {
             return Err(format!("a region is 1 to {MAX_REGION_PIXELS} pixels"));
         }
         LOCAL.with(|l| l.borrow_mut().region = Some(process));
-        provided(|p| p.region = Some(region));
+        b.provides.lock().unwrap().region = Some(region);
         start_pump(&cx);
         Ok(())
     }
@@ -711,10 +739,12 @@ fn panel_bridge(id: &str) -> Result<Arc<Bridge>, String> {
     Ok(b)
 }
 
-fn provided(set: impl FnOnce(&mut crate::bridge::Provides)) {
-    if let Some(b) = bridge() {
-        set(&mut b.provides.lock().unwrap());
+fn require_main(name: &str) -> Result<Arc<Bridge>, String> {
+    let b = bridge().ok_or("not attached to a plugin")?;
+    if !b.is_headless {
+        return Err(format!("{name} can only be called from main"));
     }
+    Ok(b)
 }
 
 #[cfg(test)]

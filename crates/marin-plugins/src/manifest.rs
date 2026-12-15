@@ -22,6 +22,9 @@ pub struct Manifest {
     pub version: String,
     /// The `@marin/host` API it is written against.
     pub api: u32,
+    /// Minimum marin version required (`major.minor.patch`, with an optional `-pre` suffix).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_marin_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Logic without a view: events, commands and the extension points.
@@ -111,6 +114,9 @@ pub struct Capabilities {
     /// Files outside the plugin's data directory: nsh's `fs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<Files>,
+    /// Local IPC sockets or named pipes (`Marin.ipcConnect`): exact names or prefix patterns with a trailing `*`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ipc: Vec<String>,
 }
 
 /// Roots a plugin may read or write (`${dataDir}`, `${home}/Pictures`).
@@ -147,6 +153,11 @@ impl Capabilities {
         }
         serde_json::from_value(JsonValue::Object(obj)).map_err(|e| format!("capabilities: {e}"))
     }
+
+    /// Whether `capabilities.ipc` allows connecting to socket or pipe `name`.
+    pub fn allows_ipc(&self, name: &str) -> bool {
+        self.ipc.iter().any(|pattern| ipc_pattern_matches(pattern, name))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -177,7 +188,19 @@ impl Manifest {
     pub fn parse(text: &str) -> Result<Manifest, String> {
         let manifest: Manifest = serde_json::from_str(text).map_err(|e| e.to_string())?;
         manifest.validate().map_err(|errors| errors.join("; "))?;
+        manifest.check_host_version(env!("CARGO_PKG_VERSION"))?;
         Ok(manifest)
+    }
+
+    /// Checks whether a marin host of `host_version` satisfies `min_marin_version`, if declared.
+    pub fn check_host_version(&self, host_version: &str) -> Result<(), String> {
+        let Some(min) = &self.min_marin_version else { return Ok(()) };
+        let required = SemVer::parse(min).ok_or_else(|| format!("minMarinVersion `{min}` is not major.minor.patch"))?;
+        let host = SemVer::parse(host_version).ok_or_else(|| format!("invalid host version `{host_version}`"))?;
+        if host < required {
+            return Err(format!("requires marin {min} or newer (running {host_version}); please update marin"));
+        }
+        Ok(())
     }
 
     pub fn surfaces(&self) -> Vec<(Surface, &str)> {
@@ -209,6 +232,11 @@ impl Manifest {
         if self.api != API_VERSION {
             errors.push(format!("api {} is not supported (this marin has {API_VERSION})", self.api));
         }
+        if let Some(min) = &self.min_marin_version
+            && !valid_version(min)
+        {
+            errors.push(format!("minMarinVersion `{min}` is not major.minor.patch"));
+        }
         if self.surfaces().is_empty() {
             errors.push("no main, panels, overlays or windows".into());
         }
@@ -236,6 +264,11 @@ impl Manifest {
         if let Err(e) = nsh_core::access::Capabilities::from_json(&self.capabilities.to_nsh()) {
             errors.push(format!("capabilities: {e}"));
         }
+        for pattern in &self.capabilities.ipc {
+            if !valid_ipc_pattern(pattern) {
+                errors.push(format!("capabilities.ipc `{pattern}` is not 1-100 of A-Z a-z 0-9 . _ - with an optional trailing *"));
+            }
+        }
         errors.extend(crate::settings::validate_schema(&self.settings));
         if errors.is_empty() { Ok(()) } else { Err(errors) }
     }
@@ -254,10 +287,110 @@ fn valid_view_id(id: &str) -> bool {
     (1..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+fn valid_ipc_pattern(pattern: &str) -> bool {
+    if !(1..=100).contains(&pattern.len()) || pattern == "." || pattern == ".." {
+        return false;
+    }
+    let base = pattern.strip_suffix('*').unwrap_or(pattern);
+    !base.is_empty() && base.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn ipc_pattern_matches(pattern: &str, name: &str) -> bool {
+    if !valid_ipc_pattern(pattern) {
+        return false;
+    }
+    match pattern.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => name == pattern,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SemVer<'a> {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Option<&'a str>,
+}
+
+impl<'a> SemVer<'a> {
+    fn parse(version: &'a str) -> Option<Self> {
+        let without_build = version.split_once('+').map_or(version, |(v, _)| v);
+        let (core, pre) = match without_build.split_once('-') {
+            Some((core, pre)) => {
+                if pre.is_empty()
+                    || !pre.split('.').all(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+                {
+                    return None;
+                }
+                (core, Some(pre))
+            }
+            None => (without_build, None),
+        };
+        let mut parts = core.split('.');
+        let major = parse_part(parts.next()?)?;
+        let minor = parse_part(parts.next()?)?;
+        let patch = parse_part(parts.next()?)?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(SemVer { major, minor, patch, pre })
+    }
+}
+
+fn parse_part(s: &str) -> Option<u64> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then_some(s)?.parse().ok()
+}
+
+impl PartialEq for SemVer<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for SemVer<'_> {}
+
+impl PartialOrd for SemVer<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SemVer<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch)).then_with(|| match (self.pre, other.pre) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(_), None) => Ordering::Less,
+            (Some(a), Some(b)) => {
+                let mut ai = a.split('.');
+                let mut bi = b.split('.');
+                loop {
+                    match (ai.next(), bi.next()) {
+                        (None, None) => return Ordering::Equal,
+                        (None, Some(_)) => return Ordering::Less,
+                        (Some(_), None) => return Ordering::Greater,
+                        (Some(x), Some(y)) => {
+                            let ord = match (parse_part(x), parse_part(y)) {
+                                (Some(xn), Some(yn)) => xn.cmp(&yn),
+                                (Some(_), None) => Ordering::Less,
+                                (None, Some(_)) => Ordering::Greater,
+                                (None, None) => x.cmp(y),
+                            };
+                            if ord != Ordering::Equal {
+                                return ord;
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    }
+}
+
 fn valid_version(version: &str) -> bool {
-    let core = version.split_once('-').map_or(version, |(core, _)| core);
-    let parts: Vec<_> = core.split('.').collect();
-    parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    !version.contains('+') && SemVer::parse(version).is_some()
 }
 
 #[cfg(test)]
@@ -327,5 +460,47 @@ mod tests {
             .replace(r#""api": 2"#, r#""api": 3"#);
         let err = Manifest::parse(&bad).unwrap_err();
         assert!(err.contains("id `Hello`") && err.contains("version `1`") && err.contains("api 3"), "{err}");
+    }
+
+    #[test]
+    fn min_marin_version_validates_format_and_compares_semver() {
+        let with = |min: &str| HELLO.replace(r#""api": 2,"#, &format!(r#""api": 2, "minMarinVersion": "{min}","#));
+        let ok = Manifest::parse(&with("0.1.0")).unwrap();
+        assert_eq!(ok.min_marin_version.as_deref(), Some("0.1.0"));
+        assert!(ok.check_host_version("0.1.0").is_ok());
+        assert!(ok.check_host_version("0.2.0").is_ok());
+        assert!(ok.check_host_version("0.1.0-beta.9").unwrap_err().contains("requires marin 0.1.0"));
+
+        let pre = Manifest::parse(&with("0.1.0-beta.9")).unwrap();
+        assert!(pre.check_host_version("0.1.0-beta.9").is_ok());
+        assert!(pre.check_host_version("0.1.0-beta.10").is_ok());
+        assert!(pre.check_host_version("0.1.0").is_ok());
+        assert!(pre.check_host_version("0.1.0-beta.8").is_err());
+
+        let too_new = Manifest::parse(&with("99.0.0")).unwrap_err();
+        assert!(too_new.contains("requires marin 99.0.0") && too_new.contains("update marin"), "{too_new}");
+
+        let invalid = Manifest::parse(&with("not-a-version")).unwrap_err();
+        assert!(invalid.contains("minMarinVersion `not-a-version`"), "{invalid}");
+        assert!(Manifest::parse(&with("0.1.0-")).is_err());
+    }
+
+    #[test]
+    fn ipc_capabilities_validate_and_match_patterns() {
+        let with_ipc = |ipc: &str| HELLO.replace(r#""clipboard": true"#, &format!(r#""clipboard": true, "ipc": {ipc}"#));
+        let m = Manifest::parse(&with_ipc(r#"["discord-ipc-*", "my_app.sock"]"#)).unwrap();
+        assert!(m.capabilities.to_nsh().get("ipc").is_none());
+        assert!(m.capabilities.allows_ipc("discord-ipc-0"));
+        assert!(m.capabilities.allows_ipc("discord-ipc-9"));
+        assert!(m.capabilities.allows_ipc("my_app.sock"));
+        assert!(!m.capabilities.allows_ipc("other-ipc-0"));
+        assert!(!m.capabilities.allows_ipc("my_app.sock2"));
+        assert!(!Capabilities::default().allows_ipc("discord-ipc-0"));
+        assert!(!Capabilities { ipc: vec!["*".into()], ..Default::default() }.allows_ipc("discord-ipc-0"));
+
+        let long = format!("\"{}\"", "a".repeat(101));
+        for bad in [r#"["*"]"#, r#"[""]"#, r#"["."]"#, r#"[".."]"#, r#"["a*b"]"#, r#"["a**"]"#, r#"["../x"]"#, r#"["a/b"]"#, r#"["x y"]"#, &format!("[{long}]")] {
+            assert!(Manifest::parse(&with_ipc(bad)).is_err(), "{bad}");
+        }
     }
 }

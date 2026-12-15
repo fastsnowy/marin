@@ -163,17 +163,33 @@ pub type HostReply<T> = Box<dyn FnOnce(Result<T, String>) + Send>;
 /// What `HostData::capture_images` answers with.
 pub type CaptureImagesReply = HostReply<Vec<CaptureImage>>;
 
+/// Maximum number of errors retained per plugin.
+pub const MAX_ERRORS: usize = 50;
+
+pub(crate) fn push_error(errors: &Mutex<VecDeque<String>>, message: String) {
+    let mut errors = errors.lock().unwrap();
+    while errors.len() >= MAX_ERRORS {
+        errors.pop_front();
+    }
+    errors.push_back(message);
+}
+
 /// State every engine of a plugin reads.
 #[derive(Default)]
 pub struct Shared {
     pub state: Mutex<State>,
     pub settings: Mutex<Map<String, serde_json::Value>>,
     pub data: Mutex<Option<Arc<dyn HostData>>>,
+    pub(crate) errors: Mutex<VecDeque<String>>,
 }
 
 /// One engine's end: its inbox, what it registered, and the plugin's shared state.
 pub struct Bridge {
     pub plugin_id: String,
+    /// True for the headless `main` engine; false for panel, overlay, and window views.
+    pub(crate) is_headless: bool,
+    /// Capabilities declared by the plugin manifest.
+    pub(crate) capabilities: crate::manifest::Capabilities,
     /// The ids of the windows the manifest declares.
     pub(crate) windows: Vec<String>,
     /// The ids of the panels the manifest declares.
@@ -194,8 +210,11 @@ pub struct Bridge {
 }
 
 impl Bridge {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         plugin_id: String,
+        is_headless: bool,
+        capabilities: crate::manifest::Capabilities,
         windows: Vec<String>,
         panels: Vec<String>,
         peers: std::sync::Weak<Mutex<Vec<Arc<Bridge>>>>,
@@ -205,6 +224,8 @@ impl Bridge {
     ) -> Arc<Self> {
         Arc::new(Bridge {
             plugin_id,
+            is_headless,
+            capabilities,
             windows,
             panels,
             peers,
@@ -218,6 +239,10 @@ impl Bridge {
             listening: Mutex::default(),
             out,
         })
+    }
+
+    pub(crate) fn record_error(&self, message: String) {
+        push_error(&self.shared.errors, message);
     }
 
     pub(crate) fn send_out(&self, make: impl FnOnce(String) -> Outgoing) {

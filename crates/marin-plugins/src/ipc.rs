@@ -3,12 +3,20 @@
 //! as Discord's `discord-ipc-0`. Reads and writes run on one shared tokio runtime.
 
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::task::JoinHandle;
 
 const READ_CHUNK: usize = 64 * 1024;
+/// Maximum open IPC connections per plugin engine.
+pub const MAX_CONNECTIONS: usize = 8;
+/// Maximum queued messages in each direction on an IPC connection.
+pub const IPC_QUEUE: usize = 256;
+/// Maximum time `connect` waits for a socket or pipe to accept.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -24,15 +32,18 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 
 /// An open connection; dropping it closes it.
 pub struct Conn {
-    writes: UnboundedSender<Vec<u8>>,
+    writes: Sender<Vec<u8>>,
     reader: JoinHandle<()>,
     writer: JoinHandle<()>,
 }
 
 impl Conn {
-    /// Queues `data` to be written; an error once the connection closed.
+    /// Queues `data` to be written; an error once the connection closed or its write queue is full.
     pub fn write(&self, data: Vec<u8>) -> Result<(), String> {
-        self.writes.send(data).map_err(|_| "the connection is closed".to_owned())
+        self.writes.try_send(data).map_err(|e| match e {
+            TrySendError::Full(_) => "IPC write queue is full".to_owned(),
+            TrySendError::Closed(_) => "the connection is closed".to_owned(),
+        })
     }
 }
 
@@ -50,17 +61,28 @@ fn valid_name(name: &str) -> bool {
 
 /// Connects to the socket or pipe `name`. The receiver yields what it sends and ends when it
 /// closes.
-pub fn connect(name: &str) -> Result<(Conn, UnboundedReceiver<Vec<u8>>), String> {
+pub fn connect(name: &str) -> Result<(Conn, Receiver<Vec<u8>>), String> {
     if !valid_name(name) {
         return Err(format!("`{name}` is not 1-100 of A-Z a-z 0-9 . _ -"));
     }
-    let _entered = runtime().enter();
-    let (read, write) = open(name)?;
-    Ok(spawn(read, write))
+    let owned = name.to_owned();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let task = runtime().spawn(async move {
+        let result = open(&owned).await.map(|(read, write)| spawn(read, write));
+        let _ = tx.send(result);
+    });
+    match rx.recv_timeout(CONNECT_TIMEOUT) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            task.abort();
+            Err(format!("ipc `{name}` timed out connecting"))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(format!("ipc `{name}` connect task failed")),
+    }
 }
 
 #[cfg(unix)]
-fn open(name: &str) -> Result<(impl AsyncRead + Send + Unpin + 'static, impl AsyncWrite + Send + Unpin + 'static), String> {
+async fn open(name: &str) -> Result<(impl AsyncRead + Send + Unpin + 'static, impl AsyncWrite + Send + Unpin + 'static), String> {
     let dirs = ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"]
         .iter()
         .filter_map(std::env::var_os)
@@ -69,12 +91,8 @@ fn open(name: &str) -> Result<(impl AsyncRead + Send + Unpin + 'static, impl Asy
     let mut last = None;
     for dir in dirs {
         let path = dir.join(name);
-        match std::os::unix::net::UnixStream::connect(&path) {
-            Ok(stream) => {
-                stream.set_nonblocking(true).map_err(|e| e.to_string())?;
-                let stream = tokio::net::UnixStream::from_std(stream).map_err(|e| e.to_string())?;
-                return Ok(stream.into_split());
-            }
+        match tokio::net::UnixStream::connect(&path).await {
+            Ok(stream) => return Ok(stream.into_split()),
             Err(e) => last = Some(format!("{}: {e}", path.display())),
         }
     }
@@ -82,7 +100,7 @@ fn open(name: &str) -> Result<(impl AsyncRead + Send + Unpin + 'static, impl Asy
 }
 
 #[cfg(windows)]
-fn open(name: &str) -> Result<(impl AsyncRead + Send + Unpin + 'static, impl AsyncWrite + Send + Unpin + 'static), String> {
+async fn open(name: &str) -> Result<(impl AsyncRead + Send + Unpin + 'static, impl AsyncWrite + Send + Unpin + 'static), String> {
     let path = format!(r"\\.\pipe\{name}");
     let pipe = tokio::net::windows::named_pipe::ClientOptions::new().open(&path).map_err(|e| format!("{path}: {e}"))?;
     Ok(tokio::io::split(pipe))
@@ -91,13 +109,13 @@ fn open(name: &str) -> Result<(impl AsyncRead + Send + Unpin + 'static, impl Asy
 fn spawn(
     mut read: impl AsyncRead + Send + Unpin + 'static,
     mut write: impl AsyncWrite + Send + Unpin + 'static,
-) -> (Conn, UnboundedReceiver<Vec<u8>>) {
-    let (data_tx, data_rx) = unbounded_channel();
-    let (writes, mut write_rx) = unbounded_channel::<Vec<u8>>();
+) -> (Conn, Receiver<Vec<u8>>) {
+    let (data_tx, data_rx) = channel(IPC_QUEUE);
+    let (writes, mut write_rx) = channel::<Vec<u8>>(IPC_QUEUE);
     let reader = runtime().spawn(async move {
         let mut buf = vec![0; READ_CHUNK];
         while let Ok(n @ 1..) = read.read(&mut buf).await {
-            if data_tx.send(buf[..n].to_vec()).is_err() {
+            if data_tx.send(buf[..n].to_vec()).await.is_err() {
                 return;
             }
         }
@@ -112,14 +130,15 @@ fn spawn(
     (Conn { writes, reader, writer }, data_rx)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use std::io::{Read, Write};
-
     use super::*;
 
+    #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn a_connection_reads_and_writes_a_unix_socket_in_the_temp_folder() {
+        use std::io::{Read, Write};
+
         let name = format!("marin-ipc-test-{}", std::process::id());
         let dir = std::env::var_os("TMPDIR").map_or_else(|| std::path::PathBuf::from("/tmp"), std::path::PathBuf::from);
         let path = dir.join(&name);
@@ -149,5 +168,20 @@ mod tests {
         for bad in ["", ".", "..", "../x", "a/b", "a\\b", "x y"] {
             assert!(connect(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn write_queue_rejects_when_full() {
+        let (writes, _rx) = channel(IPC_QUEUE);
+        let conn = Conn {
+            writes,
+            reader: runtime().spawn(async {}),
+            writer: runtime().spawn(async {}),
+        };
+        for _ in 0..IPC_QUEUE {
+            conn.write(vec![1]).unwrap();
+        }
+        let err = conn.write(vec![1]).unwrap_err();
+        assert!(err.contains("full"), "{err}");
     }
 }

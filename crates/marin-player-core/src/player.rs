@@ -4,7 +4,7 @@
 //! returns, and draws from [`PlayerCore::view`].
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -18,7 +18,7 @@ use marin_media::{Due, FrameTap, Pid, Selection, Startup, Tracks, VideoFrame};
 use marin_source::{BaseUrl, Client, HttpRangeReader, Program, RecordedProgram, Service};
 use marin_ts::seek::{TsProbe, TsSource};
 
-use crate::feed::{self, Feed};
+use crate::feed::{self, Feed, FeedHandle};
 use crate::jst::now_ms;
 use crate::meter::Meter;
 use crate::model::Playback;
@@ -57,7 +57,7 @@ pub struct Live {
     /// Starts with services only; programmes arrive from `feed`.
     pub guide: Guide,
     pub guide_state: GuideState,
-    feed: mpsc::Receiver<Feed>,
+    feed: FeedHandle,
     /// Changes whenever `guide` does, so the plugin host's copy is replaced only then.
     pub guide_generation: u64,
     /// The service tuned. Kept by value, so a reloaded guide cannot leave it dangling.
@@ -265,6 +265,23 @@ pub struct PlayerView {
     pub capturing: bool,
 }
 
+/// Sets its flag on drop so a superseded background thread can stop early instead of leaking
+/// tuners, buffers, or decoders.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl CancelOnDrop {
+    fn new() -> (Self, Arc<AtomicBool>) {
+        let flag = Arc::new(AtomicBool::new(false));
+        (Self(flag.clone()), flag)
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 struct PendingCapture {
     meta: Meta,
     buffer: RingBuffer,
@@ -272,10 +289,26 @@ struct PendingCapture {
     caption_language: u8,
     recording: Option<CaptureRecording>,
     rx: mpsc::Receiver<Result<Session, marin_capture::Error>>,
+    _cancel: CancelOnDrop,
 }
 
-/// Background work that ends with a `T` or an error message.
-type Pending<T> = Option<mpsc::Receiver<Result<T, String>>>;
+/// Background work that ends with a `T` or an error message; dropping it signals cancellation.
+struct PendingJob<T> {
+    rx: mpsc::Receiver<Result<T, String>>,
+    _cancel: CancelOnDrop,
+}
+
+impl<T> PendingJob<T> {
+    fn new(rx: mpsc::Receiver<Result<T, String>>, cancel: CancelOnDrop) -> Self {
+        Self { rx, _cancel: cancel }
+    }
+
+    fn try_recv(&self) -> Result<Result<T, String>, mpsc::TryRecvError> {
+        self.rx.try_recv()
+    }
+}
+
+type Pending<T> = Option<PendingJob<T>>;
 
 /// Turns each decoded frame into what the UI paints.
 pub type Present<F> = Arc<dyn Fn(VideoFrame) -> F + Send + Sync>;
@@ -443,6 +476,7 @@ impl<F: Send + 'static> PlayerCore<F> {
         self.poll_tuning();
         self.poll_seeking();
         self.poll_relocating();
+        self.poll_receive_error();
         self.poll_capture();
         let recorded = self.tick_recording();
         self.events.extend(recorded);
@@ -836,10 +870,17 @@ impl<F: Send + 'static> PlayerCore<F> {
         let present = self.presenter();
         println!("tune: start {} at {} ms after launch, {} ms after the request", source.describe(), self.launched.elapsed().as_millis(), requested.elapsed().as_millis());
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(Tuned::start(source, buffer_bytes, buffer_dir, Selection::default(), present).map(|t| (PlaybackOrigin::Live, t)));
-        });
-        self.tuning = Some(rx);
+        let (cancel, bg_cancel) = CancelOnDrop::new();
+        std::thread::Builder::new()
+            .name("marin-tune".into())
+            .spawn(move || {
+                let _ = tx.send(
+                    Tuned::start_cancellable(source, buffer_bytes, buffer_dir, Selection::default(), present, bg_cancel)
+                        .map(|t| (PlaybackOrigin::Live, t)),
+                );
+            })
+            .expect("spawn tune thread");
+        self.tuning = Some(PendingJob::new(rx, cancel));
         self.set_status(Some("選局中...".into()));
     }
 
@@ -852,18 +893,22 @@ impl<F: Send + 'static> PlayerCore<F> {
         let (buffer_bytes, buffer_dir) = self.buffer_config();
         let present = self.presenter();
         let (tx, rx) = mpsc::channel();
+        let (cancel, bg_cancel) = CancelOnDrop::new();
         std::thread::Builder::new()
             .name("marin-open".into())
             .spawn(move || {
                 let result = open().and_then(|origin| {
+                    if bg_cancel.load(Ordering::Acquire) {
+                        return Err("cancelled".into());
+                    }
                     let source = origin.seekable_source(0, Vec::new(), 0).ok_or("not seekable")?;
-                    let tuned = Tuned::start(source, buffer_bytes, buffer_dir, Selection::default(), present)?;
+                    let tuned = Tuned::start_cancellable(source, buffer_bytes, buffer_dir, Selection::default(), present, bg_cancel)?;
                     Ok((origin, tuned))
                 });
                 let _ = tx.send(result);
             })
             .expect("spawn open thread");
-        self.tuning = Some(rx);
+        self.tuning = Some(PendingJob::new(rx, cancel));
         self.set_status(Some("読み込み中...".into()));
     }
 
@@ -899,13 +944,21 @@ impl<F: Send + 'static> PlayerCore<F> {
         }
         let launched = self.launched;
         let (tx, rx) = mpsc::channel();
+        let (cancel, bg_cancel) = CancelOnDrop::new();
         std::thread::Builder::new()
             .name("marin-reconnect".into())
             .spawn(move || {
-                let _ = tx.send(Live::connect(&url, None, launched));
+                if bg_cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                let live = Live::connect(&url, None, launched);
+                if bg_cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                let _ = tx.send(live);
             })
             .expect("spawn reconnect thread");
-        self.reconnecting = Some(rx);
+        self.reconnecting = Some(PendingJob::new(rx, cancel));
         if playing_live {
             self.set_status(Some("接続中...".into()));
         }
@@ -963,9 +1016,21 @@ impl<F: Send + 'static> PlayerCore<F> {
         self.tuning = None;
     }
 
+    fn poll_receive_error(&mut self) {
+        if self.is_busy_tuning() || self.relocating.is_some() {
+            return;
+        }
+        let Some(err) = self.tuned.as_ref().and_then(Tuned::receive_error) else { return };
+        let msg = format!("受信エラー: {err}");
+        eprintln!("marin: {msg}");
+        self.stop_playback();
+        self.set_status(Some(msg.clone()));
+        self.events.push(CoreEvent::TuneFailed(msg));
+    }
+
     fn apply_volume(&self) {
         if let Some(t) = &self.tuned {
-            t.head.player.set_volume(if self.settings.muted { 0.0 } else { self.settings.volume });
+            t.head.player.set_volume(if self.settings.muted { 0.0 } else { self.settings.clamped_volume() });
         }
     }
 
@@ -1032,11 +1097,15 @@ impl<F: Send + 'static> PlayerCore<F> {
             let buffer = tuned.buffer.clone();
             let (selection, present) = (self.selection, self.presenter());
             let (tx, rx) = mpsc::channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(Playhead::open(&buffer, offset, Playback::Live, Startup::new(Instant::now()), selection, present));
-            });
+            let (cancel, bg_cancel) = CancelOnDrop::new();
+            std::thread::Builder::new()
+                .name("marin-seek-buf".into())
+                .spawn(move || {
+                    let _ = tx.send(Playhead::open_cancellable(&buffer, offset, Playback::Live, Startup::new(Instant::now()), selection, present, bg_cancel));
+                })
+                .expect("spawn seek thread");
             self.relocating = None;
-            self.seeking = Some(rx);
+            self.seeking = Some(PendingJob::new(rx, cancel));
             self.set_status(Some("シーク中...".into()));
             return;
         }
@@ -1050,19 +1119,23 @@ impl<F: Send + 'static> PlayerCore<F> {
         let (buffer_bytes, buffer_dir) = self.buffer_config();
         let (selection, present) = (self.selection, self.presenter());
         let (tx, rx) = mpsc::channel();
+        let (cancel, bg_cancel) = CancelOnDrop::new();
         std::thread::Builder::new()
             .name("marin-seek".into())
             .spawn(move || {
                 let result = marin_ts::seek::seek_keyframe(&*source, &probe, target_ms).map_err(|e| e.to_string()).and_then(|target| {
+                    if bg_cancel.load(Ordering::Acquire) {
+                        return Err("cancelled".into());
+                    }
                     println!("seek: keyframe at {} ms, offset {}", target.actual_ms, target.byte_offset);
                     let source = Source::Seekable { source, describe, start_offset: target.byte_offset, start_psi: target.psi_packets, start_ms: target.actual_ms };
-                    Tuned::start(source, buffer_bytes, buffer_dir, selection, present)
+                    Tuned::start_cancellable(source, buffer_bytes, buffer_dir, selection, present, bg_cancel)
                 });
                 let _ = tx.send(result);
             })
             .expect("spawn seek thread");
         self.seeking = None;
-        self.relocating = Some(rx);
+        self.relocating = Some(PendingJob::new(rx, cancel));
         self.set_status(Some("シーク中...".into()));
     }
 
@@ -1118,10 +1191,14 @@ impl<F: Send + 'static> PlayerCore<F> {
         let buffer = tuned.buffer.clone();
         let (selection, present) = (self.selection, self.presenter());
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(Playhead::open(&buffer, offset, mode, Startup::new(Instant::now()), selection, present));
-        });
-        self.seeking = Some(rx);
+        let (cancel, bg_cancel) = CancelOnDrop::new();
+        std::thread::Builder::new()
+            .name("marin-timeshift".into())
+            .spawn(move || {
+                let _ = tx.send(Playhead::open_cancellable(&buffer, offset, mode, Startup::new(Instant::now()), selection, present, bg_cancel));
+            })
+            .expect("spawn timeshift thread");
+        self.seeking = Some(PendingJob::new(rx, cancel));
         self.set_status(Some("シーク中...".into()));
     }
 
@@ -1209,16 +1286,21 @@ impl<F: Send + 'static> PlayerCore<F> {
         let bg_buffer = buffer.clone();
         let filter = self.capture_filter.clone();
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let session = if immediate {
-                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                marin_capture::open_preview_session_immediate_with_caption(&bg_buffer, target, capture_window, stop, caption_pid, caption_language, filter.as_ref())
-            } else {
-                marin_capture::open_preview_session_with_caption(&bg_buffer, target, capture_window, caption_pid, caption_language, filter.as_ref())
-            };
-            let _ = tx.send(session);
-        });
-        self.opening_capture = Some(PendingCapture { meta, buffer, caption_pid, caption_language, recording, rx });
+        let (cancel, bg_cancel) = CancelOnDrop::new();
+        std::thread::Builder::new()
+            .name("marin-capture".into())
+            .spawn(move || {
+                let session = if immediate {
+                    marin_capture::open_preview_session_immediate_with_caption(&bg_buffer, target, capture_window, bg_cancel, caption_pid, caption_language, filter.as_ref())
+                } else if bg_cancel.load(Ordering::Acquire) {
+                    Err(marin_capture::Error::Cancelled)
+                } else {
+                    marin_capture::open_preview_session_with_caption(&bg_buffer, target, capture_window, caption_pid, caption_language, filter.as_ref())
+                };
+                let _ = tx.send(session);
+            })
+            .expect("spawn capture thread");
+        self.opening_capture = Some(PendingCapture { meta, buffer, caption_pid, caption_language, recording, rx, _cancel: cancel });
     }
 
     fn poll_capture(&mut self) {
@@ -1245,6 +1327,7 @@ impl<F: Send + 'static> PlayerCore<F> {
                 );
                 self.events.push(CoreEvent::CaptureReady(Box::new(CaptureReady { session, meta, buffer, caption_pid, caption_language, recording })));
             }
+            Err(marin_capture::Error::Cancelled) => {}
             Err(e) => {
                 eprintln!("marin: capture: {e}");
                 self.set_status(Some(format!("capture failed: {e}")));
@@ -1491,5 +1574,86 @@ mod tests {
         let rec_meta = PlayerCore::<()>::recorded_capture_meta(&recorded, "epgstation:1".into());
         assert_eq!(rec_meta.work.as_deref(), Some("公式シリーズ名"));
         assert_eq!(rec_meta.episode.as_deref(), Some("#02"));
+    }
+
+    #[test]
+    fn mid_playback_receive_error_transitions_to_failed_and_retry_recovers() {
+        struct FailingSource {
+            data: Vec<u8>,
+            hold_at: usize,
+            fail_now: Arc<AtomicBool>,
+        }
+
+        impl TsSource for FailingSource {
+            fn len(&self) -> u64 {
+                self.data.len() as u64
+            }
+
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+                let offset = offset as usize;
+                if offset < self.hold_at {
+                    let end = (offset + buf.len()).min(self.hold_at).min(self.data.len());
+                    let n = end.saturating_sub(offset);
+                    buf[..n].copy_from_slice(&self.data[offset..offset + n]);
+                    return Ok(n);
+                }
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !self.fail_now.load(Ordering::Acquire) {
+                    if Instant::now() >= deadline {
+                        return Ok(0);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(std::io::Error::other("simulated disk full"))
+            }
+        }
+
+        struct TriggerOnDrop(Arc<AtomicBool>);
+        impl Drop for TriggerOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let scratch = Scratch::new("receive-error");
+        let data = std::fs::read(fixture_path()).unwrap();
+        let fail_now = Arc::new(AtomicBool::new(false));
+        let mut core = player(&scratch);
+        let _guard = TriggerOnDrop(fail_now.clone());
+
+        let source = Source::Seekable {
+            source: Arc::new(FailingSource { data, hold_at: 188 * 5000, fail_now: fail_now.clone() }),
+            describe: "test://failing".into(),
+            start_offset: 0,
+            start_psi: Vec::new(),
+            start_ms: 0,
+        };
+        let tuned = Tuned::start(source, 4 << 20, scratch.0.clone(), Selection::default(), |_| ())
+            .expect("Tuned::start should succeed before receive error");
+
+        core.last_request = Some(OpenRequest::File(fixture_path()));
+        core.set_tuned(Some(tuned));
+        run_until(&mut core, |_, e| matches!(e, CoreEvent::FirstFrame));
+        assert!(core.has_shown());
+        assert!(core.view().playing && !core.view().failed && core.view().status.is_none());
+
+        fail_now.store(true, Ordering::Release);
+        let events = run_until(&mut core, |_, e| matches!(e, CoreEvent::TuneFailed(_)));
+        assert!(events.iter().any(|e| matches!(e, CoreEvent::PlaybackStopped)));
+        assert!(events.iter().any(|e| matches!(e, CoreEvent::FrameSourceChanged)));
+        let view = core.view();
+        assert!(view.failed);
+        assert!(!view.playing);
+        assert!(!core.has_shown());
+        assert!(core.frame_source().is_none());
+        assert_eq!(view.status.as_deref(), Some("受信エラー: simulated disk full"));
+
+        core.command(Command::Retry);
+        assert!(core.view().busy_tuning);
+        let Some(events) = run_until_opened(&mut core) else { return };
+        assert!(matches!(events.last(), Some(CoreEvent::Opened { live: false })), "{:?}", core.status());
+        let view = core.view();
+        assert!(view.playing && !view.failed && !view.busy_tuning);
+        assert_eq!(view.status, None);
     }
 }

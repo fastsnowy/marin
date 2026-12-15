@@ -96,7 +96,10 @@ fn open_now(plugin: &str, id: &str) {
             windows::open(PluginWindow { plugin: p, id: id.to_owned(), kind, view });
             println!("plugins: opened {plugin} window {id}");
         }
-        Err(e) => println!("plugins: window {plugin}/{id} does not open: {e}"),
+        Err(e) => {
+            println!("plugins: window {plugin}/{id} does not open: {e}");
+            p.record_error(format!("window {id}: {e}"));
+        }
     }
 }
 

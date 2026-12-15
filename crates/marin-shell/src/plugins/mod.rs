@@ -95,6 +95,7 @@ pub struct Preview {
     pub repo: String,
     pub release: remote::Release,
     pub manifest: marin_plugins::Manifest,
+    pub manifest_bytes: Vec<u8>,
     pub capabilities: Vec<String>,
     pub installed: Option<String>,
     /// Capabilities requested by an update beyond the installed version.
@@ -201,6 +202,17 @@ pub struct Host {
 }
 
 static HOST: OnceLock<Host> = OnceLock::new();
+static DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// Disables the plugin host (`--no-plugins` safe mode). Call before [`init`].
+pub fn set_disabled(disabled: bool) {
+    DISABLED.store(disabled, Ordering::Relaxed);
+}
+
+/// Whether plugins were disabled via `--no-plugins`.
+pub fn is_disabled() -> bool {
+    DISABLED.load(Ordering::Relaxed)
+}
 
 /// The plugin host, once [`init`] ran.
 pub fn host() -> Option<&'static Host> {
@@ -222,6 +234,10 @@ pub fn is_repo(arg: &Path) -> bool {
 /// `install` is a built folder to install, or a repository whose release the プラグイン page
 /// offers (`--install-plugin`).
 pub fn init(core: CoreHandle, install: Option<&Path>) {
+    if is_disabled() {
+        println!("plugins: disabled (--no-plugins)");
+        return;
+    }
     let Some(state) = marin_player_core::state::dir() else { return };
     let layout = Layout::new(&state);
     if let Err(e) = store::install_bundled(&layout) {
@@ -366,6 +382,7 @@ impl Host {
         }
         let order = inner.config.enabled.clone();
         self.core.set_plugin_order(order);
+        let mut clear_filters = false;
         if on {
             self.start_if_enabled(&mut inner, id);
         } else if let Some(entry) = inner.entries.iter_mut().find(|e| e.manifest.id == id) {
@@ -373,9 +390,12 @@ impl Host {
             entry.filters.clear();
             entry.filter_errors.clear();
             println!("plugins: disabled {id}");
-            let _ = self.core.set_filters(id, Vec::new());
+            clear_filters = true;
         }
         drop(inner);
+        if clear_filters {
+            let _ = self.core.set_filters(id, Vec::new());
+        }
         self.publish();
     }
 
@@ -501,28 +521,30 @@ impl Host {
     /// The latest release of `repo`, compared with what is installed under its id.
     fn fetch(&self, repo: &remote::Repo) -> Result<Preview, String> {
         let release = remote::latest(&remote::api_base(), repo)?;
-        let manifest = remote::manifest(&release)?;
+        let (manifest, manifest_bytes) = remote::manifest(&release)?;
         let capabilities = store::capability_labels(&manifest.capabilities);
         let inner = self.inner.lock().unwrap();
         let installed = inner.entries.iter().find(|e| e.manifest.id == manifest.id);
         if installed.is_some_and(|e| e.dev) {
             return Err(format!("{} は開発者モードのフォルダとして読み込まれています。先に削除してください", manifest.id));
         }
-        let old = installed.map(|e| store::capability_labels(&e.manifest.capabilities));
+        let added = installed.map(|e| store::added_capabilities(&e.manifest.capabilities, &manifest.capabilities)).unwrap_or_default();
         Ok(Preview {
             repo: repo.to_string(),
             installed: installed.map(|e| e.manifest.version.clone()),
-            added: old.map(|old| capabilities.iter().filter(|c| !old.contains(c)).cloned().collect()).unwrap_or_default(),
+            added,
             capabilities,
             release,
             manifest,
+            manifest_bytes,
         })
     }
 
     fn install(&self, preview: &Preview) -> Result<String, String> {
         let staged = self.layout.staging(&preview.manifest.id);
         let source = Source { repo: preview.repo.clone(), tag: preview.release.tag.clone() };
-        let result = remote::download(&preview.release, &preview.manifest, &staged).and_then(|()| store::install_release(&self.layout, &staged, &source));
+        let result = remote::download(&preview.release, &preview.manifest, &preview.manifest_bytes, &staged)
+            .and_then(|()| store::install_release(&self.layout, &staged, &source));
         let _ = std::fs::remove_dir_all(&staged);
         let id = result?;
         self.inner.lock().unwrap().updates.remove(&id);
@@ -921,6 +943,7 @@ impl Host {
         let mut notices = Vec::new();
         let mut runs = Vec::new();
         let mut settings = Vec::new();
+        let mut pending_filters = Vec::new();
         let mode = {
             let mut inner = self.inner.lock().unwrap();
             for entry in &mut inner.entries {
@@ -944,12 +967,11 @@ impl Host {
                         Outgoing::CloseWindow { plugin, id } => window::close(plugin, id),
                         Outgoing::OpenPanel { plugin, id } => drawer::request(&entry.manifest, plugin, id, true),
                         Outgoing::ClosePanel { plugin, id } => drawer::request(&entry.manifest, plugin, id, false),
-                        Outgoing::Filters { plugin } => {
-                            let filters = entry.plugin.as_ref().map(|p| p.filters()).unwrap_or_default();
-                            println!("plugins: filters of {plugin}: {:?}", filters.iter().map(|f| f.name.as_str()).collect::<Vec<_>>());
-                            entry.filter_errors = self.core.set_filters(&plugin, filters.clone()).err().unwrap_or_default();
-                            entry.filters = filters;
-                            changed = true;
+                        Outgoing::Filters { plugin: id } => {
+                            let filters = plugin.filters();
+                            let plugin_settings = plugin.settings();
+                            pending_filters.retain(|(p, _, _, _)| p != &id);
+                            pending_filters.push((id, filters, entry.manifest.clone(), plugin_settings));
                         }
                         Outgoing::SetSettings { plugin, values } => settings.push((plugin, values)),
                     }
@@ -961,7 +983,7 @@ impl Host {
                     new_providers.1 |= now.1 && !entry.provided.1;
                     entry.provided = now;
                 }
-                let error = plugin.errors().last().cloned();
+                let error = plugin.last_error();
                 if error.is_some() && entry.runtime_error != error {
                     entry.runtime_error = error;
                     changed = true;
@@ -973,6 +995,26 @@ impl Host {
             *self.regions.lock().unwrap() = regions;
             inner.observed.state.mode
         };
+        for (plugin, filters, manifest, plugin_settings) in pending_filters {
+            println!("plugins: filters of {plugin}: {:?}", filters.iter().map(|f| f.name.as_str()).collect::<Vec<_>>());
+            let (allowed, mut errors) = authorize_filters(&plugin, filters, &manifest, &plugin_settings, &self.layout.data(&plugin));
+            if let Err(e) = self.core.set_filters(&plugin, allowed.clone()) {
+                errors.extend(e);
+            }
+            let still_enabled = {
+                let mut inner = self.inner.lock().unwrap();
+                let enabled = inner.config.is_enabled(&plugin);
+                if enabled && let Some(entry) = inner.entries.iter_mut().find(|e| e.manifest.id == plugin) {
+                    entry.filters = allowed;
+                    entry.filter_errors = errors;
+                }
+                enabled
+            };
+            if !still_enabled {
+                let _ = self.core.set_filters(&plugin, Vec::new());
+            }
+            changed = true;
+        }
         for (plugin, values) in settings {
             let result = self.merge_settings(&plugin, values);
             if let Err(e) = result {
@@ -1089,6 +1131,76 @@ fn item(e: &Entry, inner: &Inner) -> Item {
     }
 }
 
+/// Drops any plugin-submitted `delogo` filter whose `lgd` path is outside the plugin's authorized
+/// locations: a current `file` setting value, its data directory, or its declared
+/// `capabilities.files.read` roots.
+fn authorize_filters(
+    plugin: &str,
+    specs: Vec<FilterSpec>,
+    manifest: &marin_plugins::Manifest,
+    settings: &Map<String, JsonValue>,
+    data_dir: &Path,
+) -> (Vec<FilterSpec>, Vec<String>) {
+    let mut allowed = Vec::with_capacity(specs.len());
+    let mut errors = Vec::new();
+    for spec in specs {
+        if spec.name == "delogo"
+            && let Some(raw) = spec.params.get("lgd").and_then(JsonValue::as_str)
+            && !delogo_path_allowed(Path::new(raw), manifest, settings, data_dir)
+        {
+            errors.push(format!("{plugin}: delogo: path `{raw}` is not authorized"));
+            continue;
+        }
+        allowed.push(spec);
+    }
+    (allowed, errors)
+}
+
+fn delogo_path_allowed(lgd: &Path, manifest: &marin_plugins::Manifest, settings: &Map<String, JsonValue>, data_dir: &Path) -> bool {
+    if lgd.as_os_str().is_empty() {
+        return false;
+    }
+    let canon = std::fs::canonicalize(lgd).ok();
+    for field in manifest.settings.iter().filter(|f| f.kind == marin_plugins::settings::SettingType::File) {
+        let Some(val) = settings.get(&field.key).and_then(JsonValue::as_str).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let setting_path = Path::new(val);
+        if setting_path == lgd || (canon.is_some() && std::fs::canonicalize(setting_path).ok() == canon) {
+            return true;
+        }
+    }
+    let Some(canon) = canon else { return false };
+    if let Ok(canon_data) = std::fs::canonicalize(data_dir)
+        && canon.starts_with(&canon_data)
+    {
+        return true;
+    }
+    let Some(files) = &manifest.capabilities.files else { return false };
+    let storage_dir = data_dir.join("data");
+    let storage_dir = std::fs::canonicalize(&storage_dir).unwrap_or(storage_dir);
+    let mut trusted = nsh_core::access::TrustedPaths::default();
+    trusted.home_dir = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from);
+    for root in &files.read {
+        if cfg!(windows) && root == "/" {
+            if matches!(
+                canon.components().next(),
+                Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))
+            ) {
+                return true;
+            }
+            continue;
+        }
+        if let Ok(resolved) = trusted.resolve_root(root, &storage_dir)
+            && let Ok(canon_root) = std::fs::canonicalize(&resolved)
+            && canon.starts_with(&canon_root)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// A plugin that did not load, kept in the list under its id so it can be removed.
 fn placeholder(id: &str) -> marin_plugins::Manifest {
     marin_plugins::Manifest {
@@ -1096,6 +1208,7 @@ fn placeholder(id: &str) -> marin_plugins::Manifest {
         name: id.to_owned(),
         version: "0.0.0".into(),
         api: marin_plugins::API_VERSION,
+        min_marin_version: None,
         description: None,
         main: None,
         panels: Vec::new(),
@@ -1106,14 +1219,42 @@ fn placeholder(id: &str) -> marin_plugins::Manifest {
     }
 }
 
+fn valid_external_url(url: &str) -> bool {
+    (url.starts_with("https://") || url.starts_with("http://"))
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '"')
+}
+
 /// Opens an `http(s)` URL (checked by `Marin.openUrl`) in the default browser.
 pub fn open_url(url: &str) {
+    if !valid_external_url(url) {
+        println!("plugins: refused url {url:?}");
+        return;
+    }
     #[cfg(target_os = "macos")]
-    let result = std::process::Command::new("open").arg(url).spawn();
+    {
+        use std::process::Stdio;
+        let result = std::process::Command::new("open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        if let Err(e) = result {
+            println!("plugins: open {url}: {e}");
+        }
+    }
     #[cfg(windows)]
-    let result = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
-    if let Err(e) = result {
-        println!("plugins: open {url}: {e}");
+    {
+        use nsh_platform_windows::windows::Win32::UI::Shell::ShellExecuteW;
+        use nsh_platform_windows::windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use nsh_platform_windows::windows::core::{HSTRING, PCWSTR, w};
+        let target = HSTRING::from(url);
+        let res = unsafe {
+            ShellExecuteW(None, w!("open"), &target, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL)
+        };
+        if (res.0 as usize) <= 32 {
+            println!("plugins: open {url}: ShellExecuteW returned {}", res.0 as usize);
+        }
     }
 }
 
@@ -1146,7 +1287,11 @@ pub fn player_bindings(listing: &Listing, settings: &Settings) -> Vec<(String, S
 
 #[cfg(test)]
 mod tests {
-    use super::newer;
+    use super::{authorize_filters, newer, placeholder, valid_external_url};
+    use marin_plugins::api::FilterSpec;
+    use marin_plugins::manifest::Files;
+    use marin_plugins::settings::{SettingField, SettingType};
+    use serde_json::{Map, json};
 
     #[test]
     fn only_a_higher_version_is_an_update() {
@@ -1155,5 +1300,97 @@ mod tests {
         assert!(!newer("1.0.0", "1.0.0"));
         assert!(!newer("1.2.0", "1.1.9"));
         assert!(!newer("1.0.0", "not a version"));
+    }
+
+    #[test]
+    fn delogo_path_requires_file_setting_data_dir_or_read_capability() {
+        let base = std::env::temp_dir().join(format!("marin-delogo-auth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let data_dir = base.join("data");
+        let logos_dir = base.join("logos");
+        let outside_dir = base.join("outside");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&logos_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let in_data = data_dir.join("own.lgd");
+        let in_logos = logos_dir.join("ch.lgd");
+        let secret = outside_dir.join("secret.lgd");
+        for f in [&in_data, &in_logos, &secret] {
+            std::fs::write(f, b"stub").unwrap();
+        }
+
+        let spec = |path: &std::path::Path| FilterSpec {
+            name: "delogo".into(),
+            params: json!({ "lgd": path }),
+            ..Default::default()
+        };
+        let color = FilterSpec { name: "color".into(), params: json!({ "brightness": 5 }), ..Default::default() };
+
+        let mut manifest = placeholder("dev.example.delogo");
+        manifest.settings.push(SettingField {
+            key: "lgd".into(),
+            kind: SettingType::File,
+            label: "Logo".into(),
+            description: None,
+            default: None,
+            min: None,
+            max: None,
+            multiline: false,
+            options: Vec::new(),
+            extensions: vec!["lgd".into()],
+        });
+
+        // Unauthorized outside path is rejected while unrelated filters pass through.
+        let (allowed, errors) = authorize_filters("dev.example.delogo", vec![spec(&secret), color.clone()], &manifest, &Map::new(), &data_dir);
+        assert_eq!(allowed.len(), 1);
+        assert_eq!(allowed[0].name, "color");
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("not authorized"), "{errors:?}");
+
+        // Matching a declared `file` setting is allowed.
+        let mut settings = Map::new();
+        settings.insert("lgd".into(), json!(secret.to_string_lossy()));
+        let (allowed, errors) = authorize_filters("dev.example.delogo", vec![spec(&secret)], &manifest, &settings, &data_dir);
+        assert_eq!(allowed.len(), 1);
+        assert!(errors.is_empty(), "{errors:?}");
+
+        // A file inside the plugin's own data_dir is allowed without any `files` capability.
+        let (allowed, errors) = authorize_filters("dev.example.delogo", vec![spec(&in_data)], &manifest, &Map::new(), &data_dir);
+        assert_eq!(allowed.len(), 1);
+        assert!(errors.is_empty(), "{errors:?}");
+
+        // A symlink inside data_dir escaping to an outside file is refused.
+        #[cfg(unix)]
+        {
+            let escape = data_dir.join("escape.lgd");
+            std::os::unix::fs::symlink(&secret, &escape).unwrap();
+            let (allowed, errors) = authorize_filters("dev.example.delogo", vec![spec(&escape)], &manifest, &Map::new(), &data_dir);
+            assert!(allowed.is_empty());
+            assert_eq!(errors.len(), 1);
+        }
+
+        // A path covered by `capabilities.files.read` is allowed; outside still refused.
+        manifest.capabilities.files = Some(Files { read: vec![logos_dir.to_string_lossy().into_owned()], write: Vec::new() });
+        let (allowed, errors) = authorize_filters("dev.example.delogo", vec![spec(&in_logos), spec(&secret)], &manifest, &Map::new(), &data_dir);
+        assert_eq!(allowed.len(), 1);
+        assert_eq!(errors.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn external_url_validation_rejects_unsafe_inputs() {
+        assert!(valid_external_url("https://example.com/path?a=1&b=2"));
+        assert!(valid_external_url("http://localhost:8080/"));
+        for bad in [
+            "file:///etc/passwd",
+            "https://example.com/a b",
+            "https://example.com/a\"b",
+            "https://example.com/a\nb",
+            "javascript:alert(1)",
+        ] {
+            assert!(!valid_external_url(bad), "{bad:?}");
+        }
     }
 }

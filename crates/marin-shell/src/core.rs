@@ -29,6 +29,9 @@ fn present(frame: marin_media::VideoFrame) -> YuvFrame {
 use crate::video::present;
 
 const TICK: Duration = Duration::from_micros(16_667);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+static ACTIVE: Mutex<Option<Sender<Msg>>> = Mutex::new(None);
 
 pub enum Msg {
     Command(Command),
@@ -42,6 +45,8 @@ pub enum Msg {
     SeekChapter(usize),
     Settings { edit: Box<dyn FnOnce(&mut Settings) + Send>, save: bool },
     SaveSettings,
+    /// Stops the core thread so `PlayerCore` drops cleanly, signaling when done.
+    Shutdown(mpsc::SyncSender<()>),
 }
 
 #[derive(Default)]
@@ -153,10 +158,18 @@ struct Shared {
     snapshot: Mutex<Arc<Snapshot>>,
     settings: Mutex<Arc<SettingsView>>,
     guide: crate::guide::GuideFeed,
-    listeners: Mutex<Vec<Listener>>,
+    listeners: Mutex<Vec<(Option<&'static str>, Listener)>>,
     feed: Arc<Feed>,
     #[cfg(feature = "js")]
     filters: Arc<crate::filters::Filters>,
+}
+
+impl Shared {
+    fn notify(&self) {
+        for (_, listener) in self.listeners.lock().unwrap().iter() {
+            listener();
+        }
+    }
 }
 
 /// The windows' side of the core thread. Cheap to clone; usable from any thread.
@@ -256,14 +269,22 @@ impl CoreHandle {
 
     /// Calls `listener` on the core thread after every published snapshot.
     pub fn subscribe(&self, listener: impl Fn() + Send + 'static) {
-        self.shared.listeners.lock().unwrap().push(Box::new(listener));
-        listener_kick(&self.shared);
+        listener();
+        self.shared.listeners.lock().unwrap().push((None, Box::new(listener)));
     }
-}
 
-fn listener_kick(shared: &Shared) {
-    if let Some(last) = shared.listeners.lock().unwrap().last() {
-        last();
+    /// Calls `listener` on the core thread after every published snapshot, replacing any existing
+    /// listener registered under `key`.
+    pub fn subscribe_keyed(&self, key: &'static str, listener: impl Fn() + Send + 'static) {
+        listener();
+        let mut listeners = self.shared.listeners.lock().unwrap();
+        listeners.retain(|(k, _)| *k != Some(key));
+        listeners.push((Some(key), Box::new(listener)));
+    }
+
+    /// Removes the listener registered under `key`, if any.
+    pub fn unsubscribe(&self, key: &'static str) {
+        self.shared.listeners.lock().unwrap().retain(|(k, _)| *k != Some(key));
     }
 }
 
@@ -328,13 +349,26 @@ pub fn spawn(origin: Origin, settings: Settings, launched: Instant) -> CoreHandl
                 core.set_capture_filter(filter);
             }
             core.command(first);
-            run(core, rx, &thread_handle);
+            if let Some(done) = run(core, rx, &thread_handle) {
+                let _ = done.send(());
+            }
         })
         .expect("spawn core thread");
+    *ACTIVE.lock().unwrap() = Some(handle.tx.clone());
     handle
 }
 
-fn run(mut core: PlayerCore<YuvFrame>, rx: mpsc::Receiver<Msg>, this: &CoreHandle) {
+/// Stops the active core thread and waits for `PlayerCore` to drop (finalizing any active
+/// recording and closing streams/decoders).
+pub fn shutdown() {
+    let Some(tx) = ACTIVE.lock().unwrap().take() else { return };
+    let (done_tx, done_rx) = mpsc::sync_channel(1);
+    if tx.send(Msg::Shutdown(done_tx)).is_ok() {
+        let _ = done_rx.recv_timeout(SHUTDOWN_TIMEOUT);
+    }
+}
+
+fn run(mut core: PlayerCore<YuvFrame>, rx: mpsc::Receiver<Msg>, this: &CoreHandle) -> Option<mpsc::SyncSender<()>> {
     let shared = &*this.shared;
     let mut band = None;
     let mut logos = LogoCache::default();
@@ -343,9 +377,13 @@ fn run(mut core: PlayerCore<YuvFrame>, rx: mpsc::Receiver<Msg>, this: &CoreHandl
     let mut settings_changed = true;
     loop {
         match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
+            Ok(Msg::Shutdown(done)) => {
+                shared.feed.set_source(None);
+                return Some(done);
+            }
             Ok(msg) => settings_changed |= handle(&mut core, msg, &mut band, &shared.feed),
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Disconnected) => return None,
         }
         let now = Instant::now();
         if now < next {
@@ -395,9 +433,7 @@ fn run(mut core: PlayerCore<YuvFrame>, rx: mpsc::Receiver<Msg>, this: &CoreHandl
         }
         drop(current);
         if changed {
-            for listener in shared.listeners.lock().unwrap().iter() {
-                listener();
-            }
+            shared.notify();
         }
     }
 }
@@ -439,6 +475,71 @@ fn handle(core: &mut PlayerCore<YuvFrame>, msg: Msg, band: &mut Option<Band>, fe
             return changed;
         }
         Msg::SaveSettings => state::save_settings(core.settings()),
+        Msg::Shutdown(_) => {}
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+
+    fn test_handle() -> CoreHandle {
+        let (tx, _rx) = mpsc::channel();
+        let shared = Arc::new(Shared {
+            snapshot: Mutex::default(),
+            settings: Mutex::default(),
+            guide: Default::default(),
+            listeners: Mutex::default(),
+            feed: Arc::default(),
+            #[cfg(feature = "js")]
+            filters: Arc::default(),
+        });
+        CoreHandle { tx, shared }
+    }
+
+    #[test]
+    fn subscribe_keyed_replaces_duplicates_and_unsubscribe_removes() {
+        let handle = test_handle();
+        let unkeyed = Arc::new(AtomicUsize::new(0));
+        let first = Arc::new(AtomicUsize::new(0));
+        let second = Arc::new(AtomicUsize::new(0));
+
+        handle.subscribe({
+            let hits = unkeyed.clone();
+            move || {
+                hits.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        handle.subscribe_keyed("settings", {
+            let hits = first.clone();
+            move || {
+                hits.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        assert_eq!((unkeyed.load(Ordering::Relaxed), first.load(Ordering::Relaxed)), (1, 1));
+
+        handle.shared.notify();
+        assert_eq!((unkeyed.load(Ordering::Relaxed), first.load(Ordering::Relaxed)), (2, 2));
+
+        handle.subscribe_keyed("settings", {
+            let hits = second.clone();
+            move || {
+                hits.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(second.load(Ordering::Relaxed), 1);
+        assert_eq!(handle.shared.listeners.lock().unwrap().len(), 2);
+
+        handle.shared.notify();
+        assert_eq!((unkeyed.load(Ordering::Relaxed), first.load(Ordering::Relaxed), second.load(Ordering::Relaxed)), (3, 2, 2));
+
+        handle.unsubscribe("settings");
+        assert_eq!(handle.shared.listeners.lock().unwrap().len(), 1);
+
+        handle.shared.notify();
+        assert_eq!((unkeyed.load(Ordering::Relaxed), first.load(Ordering::Relaxed), second.load(Ordering::Relaxed)), (4, 2, 2));
+    }
 }

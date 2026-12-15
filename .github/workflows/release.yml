@@ -20,15 +20,64 @@ permissions:
   contents: read
 
 jobs:
+  preflight:
+    name: Resolve and validate tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Resolve and validate tag against Cargo.toml
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          CARGO_VERSION="$(awk '
+            /^\[workspace\.package\]/ { in_sec = 1; next }
+            /^\[/ { in_sec = 0 }
+            in_sec && /^[[:space:]]*version[[:space:]]*=/ {
+              sub(/^[^"]*"/, "")
+              sub(/".*$/, "")
+              print
+              exit
+            }
+          ' Cargo.toml)"
+          if [[ -z "$CARGO_VERSION" ]]; then
+            echo "::error::Could not read [workspace.package] version from Cargo.toml"
+            exit 1
+          fi
+
+          if [[ -n "$INPUT_TAG" ]]; then
+            TAG="$INPUT_TAG"
+          elif [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            TAG="$GITHUB_REF_NAME"
+          else
+            TAG="v${CARGO_VERSION}"
+          fi
+          [[ "$TAG" == v* ]] || TAG="v${TAG}"
+          VERSION="${TAG#v}"
+          BASE_VERSION="${VERSION%%-*}"
+          if [[ "$BASE_VERSION" != "$CARGO_VERSION" ]]; then
+            echo "::error::Release tag ${TAG} (base version ${BASE_VERSION}) does not match [workspace.package] version (${CARGO_VERSION}) in Cargo.toml"
+            exit 1
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
   ffmpeg-windows:
     name: FFmpeg (Windows)
+    needs: preflight
     uses: ./.github/workflows/ffmpeg-windows.yml
 
   build-macos:
     name: Build macOS (arm64)
     runs-on: macos-15
-    outputs:
-      tag: ${{ steps.meta.outputs.tag }}
+    needs: preflight
     env:
       # Matches LSMinimumSystemVersion and the FFmpeg build.
       MACOSX_DEPLOYMENT_TARGET: '14.0'
@@ -37,28 +86,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
-
-      - name: Resolve tag and version
-        id: meta
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          set -euo pipefail
-          if [[ -n "$INPUT_TAG" ]]; then
-            TAG="$INPUT_TAG"
-          elif [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
-            TAG="$GITHUB_REF_NAME"
-          else
-            VERSION="$(sed -n 's/^version *= *"\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
-            TAG="v${VERSION}"
-          fi
-          [[ "$TAG" == v* ]] || TAG="v${TAG}"
-          VERSION="${TAG#v}"
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+ ]]; then
-            VERSION="$(sed -n 's/^version *= *"\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
-          fi
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Install pkg-config and dylibbundler
         run: brew install pkg-config dylibbundler
@@ -107,7 +134,7 @@ jobs:
 
       - name: Build marin
         env:
-          MARIN_RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          MARIN_RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
         run: cargo build --release --locked -p marin-shell
 
       - name: Generate third-party notices
@@ -115,8 +142,8 @@ jobs:
 
       - name: Package and ad-hoc sign marin.app
         env:
-          TAG: ${{ steps.meta.outputs.tag }}
-          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           set -euo pipefail
 
@@ -180,34 +207,18 @@ jobs:
         uses: actions/upload-artifact@v7.0.2
         with:
           name: marin-macos-arm64
-          path: dist/marin-${{ steps.meta.outputs.tag }}-macos-arm64.dmg
+          path: dist/marin-${{ needs.preflight.outputs.tag }}-macos-arm64.dmg
           if-no-files-found: error
 
   build-windows:
     name: Build Windows (x86_64)
     runs-on: windows-latest
-    needs: ffmpeg-windows
+    needs:
+      - preflight
+      - ffmpeg-windows
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
-
-      - name: Resolve tag
-        id: meta
-        shell: bash
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          set -euo pipefail
-          if [[ -n "$INPUT_TAG" ]]; then
-            TAG="$INPUT_TAG"
-          elif [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
-            TAG="$GITHUB_REF_NAME"
-          else
-            VERSION="$(sed -n 's/^version *= *"\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
-            TAG="v${VERSION}"
-          fi
-          [[ "$TAG" == v* ]] || TAG="v${TAG}"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Download FFmpeg artifact (fallback)
         if: needs.ffmpeg-windows.outputs.prebuilt != 'true'
@@ -252,7 +263,7 @@ jobs:
 
       - name: Build marin
         env:
-          MARIN_RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          MARIN_RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
         run: cargo build --release --locked -p marin-shell
 
       - name: Package Windows bundle and licenses
@@ -261,24 +272,25 @@ jobs:
           set -euo pipefail
           notices="$(cygpath -u "$RUNNER_TEMP")/THIRD-PARTY-NOTICES.txt"
           scripts/generate-notices.sh "$notices"
-          mkdir -p dist/marin-windows-x86_64
-          cp target/release/marin.exe dist/marin-windows-x86_64/marin.exe
-          cp /c/ffmpeg/bin/*.dll dist/marin-windows-x86_64/
-          scripts/stage-licenses.sh dist/marin-windows-x86_64/licenses /c/ffmpeg "$notices"
+          rm -rf dist/marin-windows-x86_64
+          mkdir -p dist/marin-windows-x86_64/marin
+          cp target/release/marin.exe dist/marin-windows-x86_64/marin/marin.exe
+          cp /c/ffmpeg/bin/*.dll dist/marin-windows-x86_64/marin/
+          scripts/stage-licenses.sh dist/marin-windows-x86_64/marin/licenses /c/ffmpeg "$notices"
 
       - name: Compress Windows bundle
         shell: pwsh
         env:
-          TAG: ${{ steps.meta.outputs.tag }}
+          TAG: ${{ needs.preflight.outputs.tag }}
         run: |
           $ErrorActionPreference = "Stop"
-          Compress-Archive -Path "dist\marin-windows-x86_64\*" -DestinationPath "dist\marin-$($env:TAG)-windows-x86_64.zip" -Force
+          Compress-Archive -Path "dist\marin-windows-x86_64\marin" -DestinationPath "dist\marin-$($env:TAG)-windows-x86_64.zip" -Force
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v7.0.2
         with:
           name: marin-windows-x86_64
-          path: dist/marin-${{ steps.meta.outputs.tag }}-windows-x86_64.zip
+          path: dist/marin-${{ needs.preflight.outputs.tag }}-windows-x86_64.zip
           if-no-files-found: error
 
   release:
@@ -289,6 +301,7 @@ jobs:
       id-token: write
       attestations: write
     needs:
+      - preflight
       - build-macos
       - build-windows
     steps:
@@ -304,7 +317,7 @@ jobs:
 
       - name: Check license files and FFmpeg license
         env:
-          TAG: ${{ needs.build-macos.outputs.tag }}
+          TAG: ${{ needs.preflight.outputs.tag }}
         run: |
           set -euo pipefail
           # macOS .dmg is mounted and verified with check-release-licenses.sh in build-macos.
@@ -313,7 +326,7 @@ jobs:
 
       - name: Generate SHA256 checksums
         env:
-          TAG: ${{ needs.build-macos.outputs.tag }}
+          TAG: ${{ needs.preflight.outputs.tag }}
         run: |
           set -euo pipefail
           (cd release-assets && sha256sum "marin-${TAG}-macos-arm64.dmg" "marin-${TAG}-windows-x86_64.zip" > SHA256SUMS.txt)
@@ -324,16 +337,16 @@ jobs:
         uses: actions/attest-build-provenance@v4.2.2
         with:
           subject-path: |
-            release-assets/marin-${{ needs.build-macos.outputs.tag }}-macos-arm64.dmg
-            release-assets/marin-${{ needs.build-macos.outputs.tag }}-windows-x86_64.zip
+            release-assets/marin-${{ needs.preflight.outputs.tag }}-macos-arm64.dmg
+            release-assets/marin-${{ needs.preflight.outputs.tag }}-windows-x86_64.zip
 
       - name: Create GitHub Release
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
         uses: softprops/action-gh-release@v3.0.5
         with:
-          tag_name: ${{ needs.build-macos.outputs.tag }}
+          tag_name: ${{ needs.preflight.outputs.tag }}
           generate_release_notes: true
           files: |
-            release-assets/marin-${{ needs.build-macos.outputs.tag }}-macos-arm64.dmg
-            release-assets/marin-${{ needs.build-macos.outputs.tag }}-windows-x86_64.zip
+            release-assets/marin-${{ needs.preflight.outputs.tag }}-macos-arm64.dmg
+            release-assets/marin-${{ needs.preflight.outputs.tag }}-windows-x86_64.zip
             release-assets/SHA256SUMS.txt

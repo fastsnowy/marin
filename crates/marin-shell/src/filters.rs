@@ -38,18 +38,22 @@ impl Filters {
     /// filter refuses, are left out and returned as errors.
     pub fn set(&self, plugin: &str, specs: Vec<FilterSpec>) -> Result<(), Vec<String>> {
         let (shown, captured): (Vec<FilterSpec>, Vec<FilterSpec>) = specs.iter().cloned().partition(|s| s.scope.covers(FilterScope::Playback));
-        let mut all = self.specs.lock().unwrap();
+        // Build and configure filters (including any `.lgd` disk I/O) before taking the video-thread locks.
+        let mut built = FilterChain::default();
+        let mut errors = built.set(plugin, &shown, &NativeFilters).err().unwrap_or_default();
+        // Specs that skip playback are configured here only to report their errors.
+        errors.extend(FilterChain::default().set(plugin, &captured, &NativeFilters).err().unwrap_or_default());
+
         let order = self.order.lock().unwrap().clone();
+        let mut all = self.specs.lock().unwrap();
         all.retain(|(p, _)| p != plugin);
         if !specs.is_empty() {
             all.push((plugin.to_owned(), specs));
         }
         all.sort_by(|(a, _), (b, _)| rank(&order, a).cmp(&rank(&order, b)));
         let mut playing = self.playing.lock().unwrap();
-        let mut errors = playing.set(plugin, &shown, &NativeFilters).err().unwrap_or_default();
+        playing.replace(plugin, built);
         playing.reorder(&order);
-        // Specs that skip playback are configured here only to report their errors.
-        errors.extend(FilterChain::default().set(plugin, &captured, &NativeFilters).err().unwrap_or_default());
         let on = !playing.is_empty();
         drop(playing);
         let capture_on = all.iter().flat_map(|(_, s)| s).any(|s| s.scope.covers(FilterScope::Capture));
@@ -112,7 +116,8 @@ impl Filters {
             let mut chain = chain.lock().unwrap();
             let generation = filters.generation.load(Ordering::Acquire);
             if chain.0 != generation {
-                *chain = (generation, build(&filters.specs.lock().unwrap(), FilterScope::Capture));
+                let specs = filters.specs.lock().unwrap().clone();
+                *chain = (generation, build(&specs, FilterScope::Capture));
             }
             chain.1.apply(&mut yuv(frame));
         })

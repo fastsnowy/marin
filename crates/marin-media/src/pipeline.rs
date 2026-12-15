@@ -551,6 +551,8 @@ struct AudioResampler {
     in_format: format::Sample,
     in_layout: ChannelLayout,
     in_rate: u32,
+    out_rate: u32,
+    out_channels: usize,
     ctx: ffmpeg::software::resampling::Context,
 }
 
@@ -559,7 +561,8 @@ fn decode_audio<T>(audio: &mut AudioInput, epoch: u32, packet: &Packet, resample
         return;
     }
     let out = &shared.audio;
-    let out_layout = ChannelLayout::default(out.channels as i32);
+    let target = out.format();
+    let out_layout = ChannelLayout::default(target.channels as i32);
     let out_format = format::Sample::F32(format::sample::Type::Packed);
     let mut decoded = frame::Audio::empty();
     while audio.decoder.receive_frame(&mut decoded).is_ok() {
@@ -573,12 +576,25 @@ fn decode_audio<T>(audio: &mut AudioInput, epoch: u32, packet: &Packet, resample
             decoded.channel_layout()
         };
         let in_rate = decoded.rate();
-        let needs_rebuild = resampler
-            .as_ref()
-            .is_none_or(|r| r.in_format != in_format || r.in_layout != in_layout || r.in_rate != in_rate);
+        let needs_rebuild = resampler.as_ref().is_none_or(|r| {
+            r.in_format != in_format
+                || r.in_layout != in_layout
+                || r.in_rate != in_rate
+                || r.out_rate != target.rate
+                || r.out_channels != target.channels
+        });
         if needs_rebuild {
-            match ffmpeg::software::resampling::Context::get(in_format, in_layout, in_rate, out_format, out_layout, out.rate) {
-                Ok(ctx) => *resampler = Some(AudioResampler { in_format, in_layout, in_rate, ctx }),
+            match ffmpeg::software::resampling::Context::get(in_format, in_layout, in_rate, out_format, out_layout, target.rate) {
+                Ok(ctx) => {
+                    *resampler = Some(AudioResampler {
+                        in_format,
+                        in_layout,
+                        in_rate,
+                        out_rate: target.rate,
+                        out_channels: target.channels,
+                        ctx,
+                    })
+                }
                 Err(e) => {
                     eprintln!("marin-media: audio resampler: {e}");
                     *resampler = None;
@@ -587,43 +603,74 @@ fn decode_audio<T>(audio: &mut AudioInput, epoch: u32, packet: &Packet, resample
             }
         }
         let r = &mut resampler.as_mut().expect("resampler set above").ctx;
-        let capacity = decoded.samples() * out.rate as usize / in_rate.max(1) as usize + 256;
+        let capacity = decoded.samples() * target.rate as usize / in_rate.max(1) as usize + 256;
         let mut resampled = frame::Audio::new(out_format, capacity, out_layout);
         if r.run(&decoded, &mut resampled).is_err() {
             continue;
         }
-        let bytes = &resampled.data(0)[..resampled.samples() * out.channels * 4];
+        let bytes = &resampled.data(0)[..resampled.samples() * target.channels * 4];
         let samples = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_ne_bytes(*b)).collect();
         shared.startup.mark_with(Mark::FirstAudio, format_args!("pts={}", pts.ticks()));
-        out.push(Stamp { epoch, pts }, samples);
+        out.push(Stamp { epoch, pts }, target, samples);
+    }
+}
+
+/// Input video parameters the bwdif filter graph was built for. ISDB broadcasts switch
+/// resolution, aspect ratio (4:3 ↔ 16:9), or color metadata at programme/CM boundaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeinterlaceKey {
+    width: u32,
+    height: u32,
+    format: format::Pixel,
+    sar: (i32, i32),
+    color_space: ffmpeg::color::Space,
+    color_range: ffmpeg::color::Range,
+}
+
+impl DeinterlaceKey {
+    fn from_frame(frame: &frame::Video) -> Self {
+        let sar = frame.aspect_ratio();
+        let sar = if sar.numerator() > 0 && sar.denominator() > 0 {
+            (sar.numerator(), sar.denominator())
+        } else {
+            (1, 1)
+        };
+        Self {
+            width: frame.width(),
+            height: frame.height(),
+            format: frame.format(),
+            sar,
+            color_space: frame.color_space(),
+            color_range: frame.color_range(),
+        }
     }
 }
 
 /// bwdif in send_field mode: one output frame per field, so 29.97i becomes 59.94p.
 struct Deinterlacer {
+    key: DeinterlaceKey,
     graph: filter::Graph,
     time_base: Rational,
 }
 
 impl Deinterlacer {
     fn new(first: &frame::Video, time_base: Rational, frame_rate: Rational) -> Result<Self, ffmpeg::Error> {
-        let sar = first.aspect_ratio();
-        let sar = if sar.numerator() > 0 && sar.denominator() > 0 { sar } else { Rational(1, 1) };
+        let key = DeinterlaceKey::from_frame(first);
         let rate = if frame_rate.denominator() > 0 { frame_rate } else { Rational(0, 1) };
-        let pix_fmt: ffmpeg::ffi::AVPixelFormat = first.format().into();
-        let colorspace: ffmpeg::ffi::AVColorSpace = first.color_space().into();
-        let range: ffmpeg::ffi::AVColorRange = first.color_range().into();
+        let pix_fmt: ffmpeg::ffi::AVPixelFormat = key.format.into();
+        let colorspace: ffmpeg::ffi::AVColorSpace = key.color_space.into();
+        let range: ffmpeg::ffi::AVColorRange = key.color_range.into();
         let args = format!(
             "video_size={}x{}:pix_fmt={}:colorspace={}:range={}:time_base={}/{}:pixel_aspect={}/{}:frame_rate={}/{}",
-            first.width(),
-            first.height(),
+            key.width,
+            key.height,
             pix_fmt as i32,
             colorspace as i32,
             range as i32,
             time_base.numerator(),
             time_base.denominator(),
-            sar.numerator(),
-            sar.denominator(),
+            key.sar.0,
+            key.sar.1,
             rate.numerator(),
             rate.denominator(),
         );
@@ -633,11 +680,11 @@ impl Deinterlacer {
         graph.output("in", 0)?.input("out", 0)?.parse(DEINTERLACE)?;
         graph.validate()?;
         let time_base = graph.get("out").expect("sink added above").sink().time_base();
-        Ok(Self { graph, time_base })
+        Ok(Self { key, graph, time_base })
     }
 
-    fn push(&mut self, frame: &frame::Video) {
-        let _ = self.graph.get("in").expect("source added above").source().add(frame);
+    fn push(&mut self, frame: &frame::Video) -> Result<(), ffmpeg::Error> {
+        self.graph.get("in").expect("source added above").source().add(frame)
     }
 
     fn flush(&mut self) {
@@ -658,6 +705,56 @@ impl Deinterlacer {
     }
 }
 
+/// Pushes one decoded video frame through `deint`, flushing and rebuilding the bwdif graph
+/// whenever resolution, pixel format, aspect ratio, or color metadata changes (or if `add` fails).
+/// Returns `false` only when `out` asks to stop.
+fn feed_deinterlacer(
+    deint: &mut Option<Deinterlacer>,
+    decoded: &frame::Video,
+    time_base: Rational,
+    frame_rate: Rational,
+    out: &mut impl FnMut(VideoFrame) -> bool,
+) -> bool {
+    let key = DeinterlaceKey::from_frame(decoded);
+    if deint.as_ref().is_some_and(|d| d.key != key) {
+        let mut old = deint.take().expect("checked above");
+        old.flush();
+        if !old.drain(out) {
+            return false;
+        }
+    }
+    if deint.is_none() {
+        match Deinterlacer::new(decoded, time_base, frame_rate) {
+            Ok(d) => *deint = Some(d),
+            Err(e) => {
+                eprintln!("marin-media: deinterlacer: {e}");
+                return true;
+            }
+        }
+    }
+    let active = deint.as_mut().expect("deinterlacer set above");
+    if let Err(e) = active.push(decoded) {
+        eprintln!("marin-media: deinterlacer push: {e}; rebuilding");
+        *deint = None;
+        match Deinterlacer::new(decoded, time_base, frame_rate) {
+            Ok(mut rebuilt) => {
+                if let Err(e2) = rebuilt.push(decoded) {
+                    eprintln!("marin-media: deinterlacer push after rebuild: {e2}");
+                    return true;
+                }
+                let more = rebuilt.drain(out);
+                *deint = Some(rebuilt);
+                return more;
+            }
+            Err(e2) => {
+                eprintln!("marin-media: deinterlacer rebuild: {e2}");
+                return true;
+            }
+        }
+    }
+    active.drain(out)
+}
+
 /// MPEG-2 decoding followed by bwdif, one `VideoFrame` per field. Playback and
 /// [`crate::decode_video`] both decode through it, so a frame decoded for capture is the frame
 /// playback showed at that PTS.
@@ -674,7 +771,7 @@ impl FieldDecoder {
     }
 
     /// Decodes one packet and passes each finished frame to `out`, in presentation order. `false`
-    /// once `out` asks to stop or the deinterlacer cannot be built.
+    /// once `out` asks to stop.
     pub fn decode(&mut self, packet: &Packet, out: &mut impl FnMut(VideoFrame) -> bool) -> bool {
         let _ = self.input.decoder.send_packet(packet);
         self.receive(out)
@@ -711,18 +808,7 @@ impl FieldDecoder {
             self.decoded += 1;
             let ts = decoded.timestamp();
             decoded.set_pts(ts);
-            if self.deint.is_none() {
-                match Deinterlacer::new(&decoded, self.input.time_base, self.input.frame_rate) {
-                    Ok(d) => self.deint = Some(d),
-                    Err(e) => {
-                        eprintln!("marin-media: deinterlacer: {e}");
-                        return false;
-                    }
-                }
-            }
-            let deint = self.deint.as_mut().expect("deinterlacer set above");
-            deint.push(&decoded);
-            if !deint.drain(out) {
+            if !feed_deinterlacer(&mut self.deint, &decoded, self.input.time_base, self.input.frame_rate, out) {
                 return false;
             }
         }
@@ -1093,5 +1179,90 @@ mod tests {
         assert_eq!(s.queue.len(), 1);
         assert!(s.skipped);
         assert_eq!(s.skipped_epochs, 1);
+    }
+
+    fn make_video_frame(width: u32, height: u32, sar: (i32, i32), pts: i64) -> frame::Video {
+        let mut frame = frame::Video::new(format::Pixel::YUV420P, width, height);
+        for plane in 0..3 {
+            frame.data_mut(plane).fill(0);
+        }
+        frame.set_pts(Some(pts));
+        frame.set_color_space(ffmpeg::color::Space::BT709);
+        frame.set_color_range(ffmpeg::color::Range::MPEG);
+        // SAFETY: `frame` owns a valid allocated `AVFrame`; setting SAR metadata is safe.
+        unsafe {
+            (*frame.as_mut_ptr()).sample_aspect_ratio = ffmpeg::ffi::AVRational { num: sar.0, den: sar.1 };
+        }
+        frame
+    }
+
+    #[test]
+    fn deinterlacer_rebuilds_on_resolution_and_sar_transitions() {
+        ffmpeg::init().unwrap();
+        let tb = Rational(1, 90_000);
+        let fps = Rational(30_000, 1001);
+        let mut deint: Option<Deinterlacer> = None;
+        let mut emitted: Vec<(u32, u32, (u32, u32))> = Vec::new();
+        let mut collect = |f: VideoFrame| {
+            emitted.push((f.width, f.height, f.sar));
+            true
+        };
+
+        // 1440x1080 (ISDB 16:9 HD, SAR 4:3).
+        let hd0 = make_video_frame(1440, 1080, (4, 3), 0);
+        let hd1 = make_video_frame(1440, 1080, (4, 3), 3003);
+        assert!(feed_deinterlacer(&mut deint, &hd0, tb, fps, &mut collect));
+        assert!(feed_deinterlacer(&mut deint, &hd1, tb, fps, &mut collect));
+        assert_eq!(deint.as_ref().unwrap().key, DeinterlaceKey::from_frame(&hd1));
+
+        // Transition to 720x480 (SD 16:9, SAR 32:27): flushes HD and rebuilds bwdif.
+        let sd_wide0 = make_video_frame(720, 480, (32, 27), 6006);
+        let sd_wide1 = make_video_frame(720, 480, (32, 27), 9009);
+        assert!(feed_deinterlacer(&mut deint, &sd_wide0, tb, fps, &mut collect));
+        assert_eq!(deint.as_ref().unwrap().key, DeinterlaceKey::from_frame(&sd_wide0));
+        assert!(feed_deinterlacer(&mut deint, &sd_wide1, tb, fps, &mut collect));
+
+        // Transition SAR only (720x480 16:9 -> 4:3, SAR 8:9): flushes previous and rebuilds.
+        let sd_43_0 = make_video_frame(720, 480, (8, 9), 12012);
+        let sd_43_1 = make_video_frame(720, 480, (8, 9), 15015);
+        assert!(feed_deinterlacer(&mut deint, &sd_43_0, tb, fps, &mut collect));
+        assert_eq!(deint.as_ref().unwrap().key, DeinterlaceKey::from_frame(&sd_43_0));
+        assert!(feed_deinterlacer(&mut deint, &sd_43_1, tb, fps, &mut collect));
+
+        let mut last = deint.take().unwrap();
+        last.flush();
+        assert!(last.drain(&mut collect));
+
+        let hd = (1440, 1080, (4, 3));
+        let wide = (720, 480, (32, 27));
+        let narrow = (720, 480, (8, 9));
+        let first_hd = emitted.iter().position(|&x| x == hd).expect("HD frames emitted");
+        let last_hd = emitted.iter().rposition(|&x| x == hd).expect("HD frames emitted");
+        let first_wide = emitted.iter().position(|&x| x == wide).expect("SD 16:9 frames emitted");
+        let last_wide = emitted.iter().rposition(|&x| x == wide).expect("SD 16:9 frames emitted");
+        let first_narrow = emitted.iter().position(|&x| x == narrow).expect("SD 4:3 frames emitted");
+        assert!(first_hd <= last_hd && last_hd < first_wide, "HD must flush before SD 16:9: {emitted:?}");
+        assert!(first_wide <= last_wide && last_wide < first_narrow, "SD 16:9 must flush before SD 4:3: {emitted:?}");
+    }
+
+    #[test]
+    fn deinterlacer_transition_respects_stop_and_recovers_from_invalid_frame() {
+        ffmpeg::init().unwrap();
+        let tb = Rational(1, 90_000);
+        let fps = Rational(30_000, 1001);
+        let mut deint: Option<Deinterlacer> = None;
+
+        // Invalid empty frame must not panic and leaves deint unset so a valid frame works next.
+        let invalid = frame::Video::empty();
+        assert!(feed_deinterlacer(&mut deint, &invalid, tb, fps, &mut |_| true));
+        assert!(deint.is_none());
+
+        let a0 = make_video_frame(320, 240, (1, 1), 0);
+        let a1 = make_video_frame(320, 240, (1, 1), 3003);
+        let b0 = make_video_frame(160, 120, (1, 1), 6006);
+        assert!(feed_deinterlacer(&mut deint, &a0, tb, fps, &mut |_| true));
+        assert!(feed_deinterlacer(&mut deint, &a1, tb, fps, &mut |_| true));
+        // Stopping during the transition flush must return `false` immediately.
+        assert!(!feed_deinterlacer(&mut deint, &b0, tb, fps, &mut |_| false));
     }
 }

@@ -54,7 +54,7 @@ step_n "$log" "plugins: overlay dev.marin.hello title over the video" 1
 sleep 1
 osascript -e "tell application \"System Events\" to set frontmost of (first process whose unix id is $app_pid) to true" > /dev/null; sleep 0.3
 pointer 630 move 560 400; sleep 0.3; pointer 630 move 900 600; sleep 0.8
-pointer 630 click 943 600
+pointer 630 click 858 600
 step_n "$log" "plugins: opened dev.marin.hello panel main" 1
 
 # 3. A saved change reloads the engine, the overlay and the panel.

@@ -39,7 +39,7 @@ pub use sync::Due;
 pub use tracks::{AudioTrack, CaptionTrack, DualMono, Selection, Tracks, VideoTrack};
 
 use captions::CaptionQueue;
-use output::{AudioQueue, Output};
+use output::{AudioQueue, FALLBACK_FORMAT};
 use pipeline::{FieldDecoder, PacketQueue, VideoThread};
 use sync::{Clock, FrameQueue};
 use tracks::Known;
@@ -140,6 +140,8 @@ pub(crate) struct Shared<T> {
     /// Set once the UI has taken the first frame, so the clock starts when the window shows it
     /// rather than while the window is still opening.
     viewer_ready: AtomicBool,
+    /// Set once initial audio preroll has been satisfied, shared across hardware and silent sinks.
+    audio_primed: AtomicBool,
     startup: Startup,
     packets: PacketQueue,
     frames: FrameQueue<T>,
@@ -154,7 +156,6 @@ pub(crate) struct Shared<T> {
 
 pub struct Player<T> {
     tap: FrameTap<T>,
-    _stream: cpal::Stream,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -177,16 +178,16 @@ impl<T: Send + 'static> Player<T> {
         let audio_idx = tracks.audio_for(selection.audio).map(|t| t.index).ok_or(ffmpeg::Error::StreamNotFound)?;
         let video = pipeline::open_video(&input, video_idx)?;
         let audio = pipeline::open_audio(&input, audio_idx, selection.dual_mono)?;
-        let out = Output::open_default()?;
         let shared = Arc::new(Shared {
             stop,
             paused: AtomicBool::new(false),
             volume: AtomicU32::new(1f32.to_bits()),
             viewer_ready: AtomicBool::new(false),
+            audio_primed: AtomicBool::new(false),
             startup,
             packets: PacketQueue::default(),
             frames: FrameQueue::new(FRAME_QUEUE),
-            audio: out.queue(),
+            audio: AudioQueue::new(FALLBACK_FORMAT),
             clock: Clock::default(),
             stats: Counters::default(),
             tracks: Mutex::new(tracks.clone()),
@@ -194,7 +195,7 @@ impl<T: Send + 'static> Player<T> {
             selection_gen: AtomicU64::new(0),
             captions: CaptionQueue::default(),
         });
-        let stream = out.start(shared.clone())?;
+        let audio_thread = output::spawn_output(shared.clone())?;
         let video_stream = (video.index, video.time_base);
         let demux = {
             let shared = shared.clone();
@@ -206,7 +207,7 @@ impl<T: Send + 'static> Player<T> {
             let thread = VideoThread { fields: FieldDecoder::new(video), present, shared: shared.clone() };
             std::thread::Builder::new().name("marin-video".into()).spawn(move || thread.run())?
         };
-        Ok(Self { tap: FrameTap { shared }, _stream: stream, threads: vec![demux, decode] })
+        Ok(Self { tap: FrameTap { shared }, threads: vec![audio_thread, demux, decode] })
     }
 }
 
@@ -491,6 +492,9 @@ impl<T> Drop for Player<T> {
         shared.stop.store(true, Ordering::Release);
         shared.packets.wake();
         shared.frames.wake();
+        for t in &self.threads {
+            t.thread().unpark();
+        }
         for t in self.threads.drain(..) {
             let _ = t.join();
         }

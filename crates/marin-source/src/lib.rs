@@ -81,10 +81,15 @@ impl std::fmt::Display for BaseUrl {
     }
 }
 
+/// Total request timeout for finite Mirakurun metadata endpoints (`services`, `programs`, `logo`,
+/// `tuners`). Infinite streaming endpoints (`stream`, `events`) do not use this timeout.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
 #[derive(Debug, Clone)]
 pub struct Client {
     http: reqwest::Client,
     base: BaseUrl,
+    request_timeout: Duration,
 }
 
 impl Client {
@@ -100,7 +105,17 @@ impl Client {
             .pool_idle_timeout(Duration::from_secs(30))
             .build()
             .expect("reqwest client with rustls builds");
-        Self { http, base }
+        Self {
+            http,
+            base,
+            request_timeout: REQUEST_TIMEOUT,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
     }
 
     pub fn base(&self) -> &BaseUrl {
@@ -121,7 +136,7 @@ impl Client {
     /// `has_logo_data` have one.
     pub async fn logo(&self, service: ServiceItemId) -> Result<Bytes> {
         let url = self.base.endpoint(&format!("services/{service}/logo"));
-        let response = send(self.http.get(url.clone()), &url).await?;
+        let response = send(self.http.get(url.clone()).timeout(self.request_timeout), &url).await?;
         response
             .bytes()
             .await
@@ -192,7 +207,7 @@ impl Client {
     }
 
     async fn get_json<T: DeserializeOwned>(&self, url: Url) -> Result<T> {
-        let response = send(self.http.get(url.clone()), &url).await?;
+        let response = send(self.http.get(url.clone()).timeout(self.request_timeout), &url).await?;
         let body = response.bytes().await.map_err(|source| Error::Body {
             url: url.clone(),
             source,
@@ -242,5 +257,55 @@ mod tests {
             BaseUrl::parse("ftp://h"),
             Err(Error::BaseUrl { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn metadata_requests_time_out_when_server_hangs() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+
+        let base = BaseUrl::parse(&format!("http://{addr}")).unwrap();
+        let default_client = Client::new(base);
+        assert_eq!(default_client.request_timeout, REQUEST_TIMEOUT);
+
+        let client = default_client.with_request_timeout(Duration::from_millis(150));
+
+        let started = std::time::Instant::now();
+        let err = client
+            .services()
+            .await
+            .expect_err("stalled /api/services must time out");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(&err, Error::Connect { source, .. } if source.is_timeout()),
+            "expected timeout error, got {err:?}"
+        );
+
+        let started = std::time::Instant::now();
+        let err = client
+            .logo(ServiceItemId(1))
+            .await
+            .expect_err("stalled /api/services/1/logo must time out");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(&err, Error::Connect { source, .. } if source.is_timeout()),
+            "expected timeout error, got {err:?}"
+        );
+
+        server.abort();
     }
 }

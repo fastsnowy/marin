@@ -205,13 +205,27 @@ impl Drop for LogGuard {
     }
 }
 
+fn is_child_process() -> bool {
+    std::env::var_os(crate::start::CHILD_PROCESS_ENV).is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Picks the session log file inside `dir`, rotating `marin.log` only for primary processes.
+/// Child processes log to `marin-child-<pid>.log` so they do not rotate or truncate the running
+/// parent's active `marin.log`.
+fn prepare_session_log_path(dir: &Path, is_child: bool, pid: u32) -> PathBuf {
+    if is_child {
+        dir.join(format!("marin-child-{pid}.log"))
+    } else {
+        rotate_session_logs(dir, ROTATED_SESSIONS);
+        dir.join(SESSION_LOG)
+    }
+}
+
 /// Initializes session logging, stdout/stderr teeing, the panic hook, and OS crash handlers.
 pub fn init() -> LogGuard {
     let dir = state::logs_dir();
     let _ = fs::create_dir_all(&dir);
-    rotate_session_logs(&dir, ROTATED_SESSIONS);
-
-    let session_path = dir.join(SESSION_LOG);
+    let session_path = prepare_session_log_path(&dir, is_child_process(), std::process::id());
     let session = match SessionLog::create(&session_path, MAX_SESSION_LOG_BYTES) {
         Ok(mut log) => {
             let now = jst::rfc3339(jst::now_ms());
@@ -1227,5 +1241,22 @@ mod tests {
         assert_eq!(&dec[..n0], b"0");
         let n1 = format_u64_dec(42678, &mut dec);
         assert_eq!(&dec[..n1], b"42678");
+    }
+
+    #[test]
+    fn child_process_uses_own_log_without_rotating_parent_log() {
+        let dir = temp_log_dir("child");
+        let parent_log = dir.join(SESSION_LOG);
+        fs::write(&parent_log, b"parent active log\n").unwrap();
+
+        let child_path = prepare_session_log_path(&dir, true, 4242);
+        assert_eq!(child_path, dir.join("marin-child-4242.log"));
+        assert_eq!(fs::read_to_string(&parent_log).unwrap(), "parent active log\n");
+        assert!(!dir.join("marin.1.log").exists());
+
+        let primary_path = prepare_session_log_path(&dir, false, 1001);
+        assert_eq!(primary_path, parent_log);
+        assert_eq!(fs::read_to_string(dir.join("marin.1.log")).unwrap(), "parent active log\n");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use marin_guide::Guide;
 use marin_player_core::keymap::{self, COMMANDS, Command as Key};
@@ -93,7 +94,9 @@ impl Data {
     /// recording up.
     fn play_in_new_window(&self, source: RecordingSource, id: &str) -> Result<(), String> {
         use marin_player_core::library::RecordingSource as S;
+        static LAST_LAUNCH: Mutex<Option<Instant>> = Mutex::new(None);
         self.recorder(source)?;
+        check_new_window_rate_limit(&LAST_LAUNCH, Instant::now())?;
         let source = match source {
             RecordingSource::Local => S::Local,
             RecordingSource::Epgstation => S::EpgStation,
@@ -130,6 +133,17 @@ impl Data {
         });
         Ok(())
     }
+}
+
+const NEW_WINDOW_COOLDOWN: Duration = Duration::from_secs(1);
+
+fn check_new_window_rate_limit(last: &Mutex<Option<Instant>>, now: Instant) -> Result<(), String> {
+    let mut guard = last.lock().unwrap();
+    if guard.is_some_and(|prev| now.duration_since(prev) < NEW_WINDOW_COOLDOWN) {
+        return Err("新しいウインドウの起動が連続しています".into());
+    }
+    *guard = Some(now);
+    Ok(())
 }
 
 /// Runs `work` on a thread of its own, where it may block on the Tokio runtime, and answers with it.
@@ -282,9 +296,22 @@ pub fn run(core: &CoreHandle, data: &Data, mode: PlaybackMode, plugin: &str, act
         }
         Action::ToggleFullscreen => crate::windows::toggle_fullscreen(crate::player::KIND),
         Action::Retry => core.command(Command::Retry),
-        Action::SeekTo { position_ms } if mode == PlaybackMode::Live => core.command(Command::SeekTimeshift(Goal::At((position_ms * 90.0) as i64))),
-        Action::SeekTo { position_ms } => core.command(Command::SeekTo(position_ms.max(0.0) as u64)),
-        Action::SeekBy { ms } => core.command(Command::SeekRelativeMs(ms as i64)),
+        Action::SeekTo { position_ms } => {
+            if !position_ms.is_finite() {
+                return Err(format!("seek position {position_ms}"));
+            }
+            if mode == PlaybackMode::Live {
+                core.command(Command::SeekTimeshift(Goal::At((position_ms * 90.0) as i64)));
+            } else {
+                core.command(Command::SeekTo(position_ms.max(0.0) as u64));
+            }
+        }
+        Action::SeekBy { ms } => {
+            if !ms.is_finite() {
+                return Err(format!("seek offset {ms}"));
+            }
+            core.command(Command::SeekRelativeMs(ms as i64));
+        }
         Action::GoLive => core.command(Command::SeekTimeshift(Goal::Live)),
         Action::Tune { network_id, service_id } => {
             let service = data.find(network_id, service_id).ok_or_else(|| format!("no service {network_id}/{service_id}"))?;
@@ -439,6 +466,7 @@ mod tests {
             Msg::SeekChapter(_) => Reach::By(Action::SeekTo { position_ms: 0.0 }),
             Msg::Settings { .. } => Reach::By(Action::SetAppSetting { key: String::new(), value: serde_json::Value::Null }),
             Msg::SaveSettings => Reach::Internal("`setAppSetting` saves on its own"),
+            Msg::Shutdown(_) => Reach::Internal("app shutdown cleanup"),
         }
     }
 
@@ -520,5 +548,17 @@ mod tests {
         assert_eq!(next.copy_on_save, !settings.copy_on_save);
         assert!(with_setting(&settings, "no_such_key", serde_json::json!(1)).unwrap_err().contains("no setting"));
         assert!(with_setting(&settings, "copy_on_save", serde_json::json!("yes")).is_err());
+    }
+
+    #[test]
+    fn new_window_launch_enforces_cooldown() {
+        let last = Mutex::new(None);
+        let t0 = Instant::now();
+        assert!(check_new_window_rate_limit(&last, t0).is_ok());
+        assert_eq!(
+            check_new_window_rate_limit(&last, t0 + Duration::from_millis(500)).unwrap_err(),
+            "新しいウインドウの起動が連続しています"
+        );
+        assert!(check_new_window_rate_limit(&last, t0 + NEW_WINDOW_COOLDOWN).is_ok());
     }
 }

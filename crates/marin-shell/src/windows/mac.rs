@@ -9,10 +9,11 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSCursor, NSFloatingWindowLevel, NSNormalWindowLevel,
-    NSOpenPanel, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSCursor, NSEvent, NSEventModifierFlags,
+    NSEventType, NSFloatingWindowLevel, NSNormalWindowLevel, NSOpenPanel, NSWindow, NSWindowDelegate,
+    NSWindowStyleMask, NSWindowTitleVisibility,
 };
-use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSArray, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 
 use super::Screen;
 
@@ -152,6 +153,9 @@ pub fn pick_ts_file(picked: impl FnOnce(PathBuf) + Send + 'static) {
         panel.setCanChooseFiles(true);
         panel.setCanChooseDirectories(false);
         panel.setAllowsMultipleSelection(false);
+        let types = NSArray::from_retained_slice(&[NSString::from_str("ts"), NSString::from_str("m2ts")]);
+        #[allow(deprecated)]
+        panel.setAllowedFileTypes(Some(&types));
         panel.setMessage(Some(&NSString::from_str("MPEG-TS ファイルを選択")));
         if panel.runModal() != 1 {
             return;
@@ -174,7 +178,23 @@ fn closing(window: &NSWindow) {
     let running = WINDOWS.with_borrow(|w| w.iter().any(|e| e.keeps_app));
     if entry.keeps_app && !running {
         let mtm = MainThreadMarker::from(window);
-        NSApplication::sharedApplication(mtm).terminate(None);
+        let app = NSApplication::sharedApplication(mtm);
+        app.stop(None);
+        // `stop:` only exits `run()` after another event is dequeued; post a synthetic event so
+        // `windows::run()` returns immediately for clean shutdown in `main()`.
+        if let Some(event) = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+            NSEventType::ApplicationDefined,
+            NSPoint::new(0.0, 0.0),
+            NSEventModifierFlags::empty(),
+            0.0,
+            0,
+            None,
+            0,
+            0,
+            0,
+        ) {
+            app.postEvent_atStart(&event, true);
+        }
     }
 }
 

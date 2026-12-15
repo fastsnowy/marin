@@ -5,7 +5,9 @@
 //! default settings, and find plugins in `$MARIN_STATE_DIR/plugins`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, mpsc};
 
 use marin_source::{BaseUrl, RecorderClient, RecorderKind, ServiceItemId};
@@ -203,6 +205,29 @@ fn deserialize_toolbar_set<'de, D: serde::Deserializer<'de>>(deserializer: D) ->
     Ok(raw.into_iter().filter_map(|v| serde_json::from_value(v).ok()).filter(|&item: &ToolbarItem| item.hideable()).collect())
 }
 
+pub const DEFAULT_VOLUME: f32 = 1.0;
+
+fn default_volume() -> f32 {
+    DEFAULT_VOLUME
+}
+
+fn normalize_volume(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(0.0, 1.0) } else { DEFAULT_VOLUME }
+}
+
+fn deserialize_volume<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
+    let raw = Option::<f32>::deserialize(deserializer)?;
+    Ok(raw.map_or(DEFAULT_VOLUME, normalize_volume))
+}
+
+fn deserialize_keys<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<Command, Vec<String>>, D::Error> {
+    let raw = BTreeMap::<String, Vec<String>>::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|(k, v)| serde_json::from_value::<Command>(serde_json::Value::String(k)).ok().map(|cmd| (cmd, v)))
+        .collect())
+}
+
 pub const DEFAULT_TIMESHIFT_BUFFER_MB: u32 = 1024;
 pub const MIN_TIMESHIFT_BUFFER_MB: u32 = 256;
 pub const MAX_TIMESHIFT_BUFFER_MB: u32 = 8192;
@@ -264,6 +289,7 @@ pub struct Settings {
     pub capture_size: CaptureSize,
     /// Whether saving a capture also copies it to the clipboard.
     pub copy_on_save: bool,
+    #[serde(default = "default_volume", deserialize_with = "deserialize_volume")]
     pub volume: f32,
     pub muted: bool,
     /// Whether ARIB closed captions are shown when the broadcast carries them.
@@ -281,6 +307,7 @@ pub struct Settings {
     /// Half-width of the capture decode window in milliseconds (clamped to `250..=5000`).
     pub capture_window_ms: u32,
     /// Keyboard shortcut overrides; absent commands use defaults, an empty list unbinds.
+    #[serde(default, deserialize_with = "deserialize_keys")]
     pub keys: BTreeMap<Command, Vec<String>>,
     /// Shortcuts the user gave TSX plugin commands, keyed `plugin-id/command-id`; absent commands
     /// use the shortcuts the plugin registered, an empty list unbinds.
@@ -294,6 +321,10 @@ pub struct Settings {
 }
 
 impl Settings {
+    pub fn clamped_volume(&self) -> f32 {
+        normalize_volume(self.volume)
+    }
+
     pub fn clamped_timeshift_buffer_mb(&self) -> u32 {
         self.timeshift_buffer_mb.clamp(MIN_TIMESHIFT_BUFFER_MB, MAX_TIMESHIFT_BUFFER_MB)
     }
@@ -470,7 +501,7 @@ impl Default for Settings {
             jpeg_quality: DEFAULT_JPEG_QUALITY,
             capture_size: CaptureSize::Fhd,
             copy_on_save: true,
-            volume: 1.0,
+            volume: DEFAULT_VOLUME,
             muted: false,
             captions: false,
             always_on_top: false,
@@ -516,39 +547,113 @@ pub fn flush() {
     let _ = rx.recv();
 }
 
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state");
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        NEXT_TMP.fetch_add(1, Ordering::Relaxed),
+    ));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        #[cfg(windows)]
+        {
+            if path.exists() && std::fs::remove_file(path).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+                return Ok(());
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn backup_corrupt_settings(path: &Path) -> Option<PathBuf> {
+    let mut bak_name = path.file_name()?.to_os_string();
+    bak_name.push(".bak");
+    let bak = path.with_file_name(bak_name);
+    match std::fs::copy(path, &bak) {
+        Ok(_) => Some(bak),
+        Err(e) => {
+            eprintln!("marin: failed to back up corrupt settings {} to {}: {e}", path.display(), bak.display());
+            None
+        }
+    }
+}
+
+fn load_settings_from(path: &Path) -> Settings {
+    match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
+            Ok(mut settings) => {
+                settings.volume = settings.clamped_volume();
+                settings
+            }
+            Err(e) => {
+                if let Some(bak) = backup_corrupt_settings(path) {
+                    eprintln!(
+                        "marin: {}: {e}; backed up corrupt file to {} and using the defaults",
+                        path.display(),
+                        bak.display(),
+                    );
+                } else {
+                    eprintln!("marin: {}: {e}; using the defaults", path.display());
+                }
+                Settings::default()
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+        Err(e) => {
+            eprintln!("marin: reading {}: {e}; using the defaults", path.display());
+            Settings::default()
+        }
+    }
+}
+
 pub fn load_settings() -> Settings {
     flush();
     let Some(path) = dir().map(|d| d.join(SETTINGS)) else { return Settings::default() };
-    match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
-            eprintln!("marin: {}: {e}; using the defaults", path.display());
-            Settings::default()
-        }),
-        Err(_) => Settings::default(),
-    }
+    load_settings_from(&path)
 }
 
 /// Best effort, like the last service.
 pub fn save_settings(settings: &Settings) {
     let Some(dir) = dir() else { return };
-    let text = serde_json::to_string_pretty(settings).expect("settings serialize");
+    let mut sanitized = settings.clone();
+    sanitized.volume = sanitized.clamped_volume();
+    let text = serde_json::to_string_pretty(&sanitized).expect("settings serialize");
     write_later(move || {
-        if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join(SETTINGS), text)) {
+        if let Err(e) = write_atomic(&dir.join(SETTINGS), text.as_bytes()) {
             eprintln!("marin: saving settings in {}: {e}", dir.display());
         }
     });
 }
 
 /// One line per server: `<base url>\t<service id>`.
-fn read() -> Vec<(String, String)> {
-    let Some(text) = dir().and_then(|d| std::fs::read_to_string(d.join(LAST_SERVICE)).ok()) else { return Vec::new() };
+fn read_last_services(dir: &Path) -> Vec<(String, String)> {
+    let Some(text) = std::fs::read_to_string(dir.join(LAST_SERVICE)).ok() else { return Vec::new() };
     text.lines().filter_map(|l| l.split_once('\t')).map(|(a, b)| (a.to_owned(), b.to_owned())).collect()
 }
 
 pub fn last_service(base: &BaseUrl) -> Option<ServiceItemId> {
     flush();
     let base = base.to_string();
-    read().into_iter().find(|(b, _)| *b == base).and_then(|(_, id)| id.parse().ok()).map(ServiceItemId)
+    let dir = dir()?;
+    read_last_services(&dir).into_iter().find(|(b, _)| *b == base).and_then(|(_, id)| id.parse().ok()).map(ServiceItemId)
 }
 
 /// Best effort: a read-only home folder only costs the memory of the channel.
@@ -556,11 +661,11 @@ pub fn save_last_service(base: &BaseUrl, id: ServiceItemId) {
     let Some(dir) = dir() else { return };
     let base = base.to_string();
     write_later(move || {
-        let mut lines = read();
+        let mut lines = read_last_services(&dir);
         lines.retain(|(b, _)| *b != base);
         lines.push((base, id.to_string()));
         let text: String = lines.iter().map(|(b, id)| format!("{b}\t{id}\n")).collect();
-        if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join(LAST_SERVICE), text)) {
+        if let Err(e) = write_atomic(&dir.join(LAST_SERVICE), text.as_bytes()) {
             eprintln!("marin: saving the last service in {}: {e}", dir.display());
         }
     });
@@ -731,5 +836,98 @@ mod tests {
         s.reset_toolbar();
         assert!(!s.is_toolbar_customized());
         assert_eq!(s.visible_toolbar_items(), ToolbarItem::ALL);
+    }
+
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("marin-state-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn write_atomic_saves_and_reloads_without_leaving_temp_files() {
+        let dir = ScratchDir::new("atomic");
+        let path = dir.0.join(SETTINGS);
+
+        let first = Settings { volume: 0.35, format: Format::Jpeg, ..Settings::default() };
+        write_atomic(&path, serde_json::to_string_pretty(&first).unwrap().as_bytes()).unwrap();
+        assert_eq!(load_settings_from(&path), first);
+
+        // Overwrite existing file atomically.
+        let second = Settings { volume: 0.8, muted: true, ..Settings::default() };
+        write_atomic(&path, serde_json::to_string_pretty(&second).unwrap().as_bytes()).unwrap();
+        assert_eq!(load_settings_from(&path), second);
+
+        let entries: Vec<_> = std::fs::read_dir(&dir.0).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from(SETTINGS)]);
+    }
+
+    #[test]
+    fn lenient_keys_skips_unknown_command_entries() {
+        let loaded: Settings = serde_json::from_str(
+            r#"{
+                "keys": {
+                    "toggle-pause": ["Space"],
+                    "removed-legacy-command": ["X"],
+                    "capture": ["S", "F12"],
+                    "future-unknown-command": []
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(loaded.keys.len(), 2);
+        assert_eq!(loaded.keys.get(&Command::TogglePause), Some(&vec!["Space".to_owned()]));
+        assert_eq!(loaded.keys.get(&Command::Capture), Some(&vec!["S".to_owned(), "F12".to_owned()]));
+    }
+
+    #[test]
+    fn volume_guards_non_finite_and_out_of_range_values() {
+        assert_eq!(Settings { volume: f32::NAN, ..Settings::default() }.clamped_volume(), DEFAULT_VOLUME);
+        assert_eq!(Settings { volume: f32::INFINITY, ..Settings::default() }.clamped_volume(), DEFAULT_VOLUME);
+        assert_eq!(Settings { volume: f32::NEG_INFINITY, ..Settings::default() }.clamped_volume(), DEFAULT_VOLUME);
+        assert_eq!(Settings { volume: -0.5, ..Settings::default() }.clamped_volume(), 0.0);
+        assert_eq!(Settings { volume: 2.5, ..Settings::default() }.clamped_volume(), 1.0);
+
+        // JSON null (e.g. from serialized NaN) and f32 overflow become DEFAULT_VOLUME; out-of-range clamps.
+        let from_null: Settings = serde_json::from_str(r#"{"volume": null}"#).unwrap();
+        assert_eq!(from_null.volume, DEFAULT_VOLUME);
+        let from_inf: Settings = serde_json::from_str(r#"{"volume": 1e40}"#).unwrap();
+        assert_eq!(from_inf.volume, DEFAULT_VOLUME);
+        let from_neg: Settings = serde_json::from_str(r#"{"volume": -0.25}"#).unwrap();
+        assert_eq!(from_neg.volume, 0.0);
+        let from_high: Settings = serde_json::from_str(r#"{"volume": 1.75}"#).unwrap();
+        assert_eq!(from_high.volume, 1.0);
+        let from_missing: Settings = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(from_missing.volume, DEFAULT_VOLUME);
+    }
+
+    #[test]
+    fn corrupt_settings_creates_backup_before_falling_back_to_defaults() {
+        let dir = ScratchDir::new("corrupt");
+        let path = dir.0.join(SETTINGS);
+        let corrupt = b"{ invalid json \xff";
+        std::fs::write(&path, corrupt).unwrap();
+
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded, Settings::default());
+
+        let bak = dir.0.join("settings.json.bak");
+        assert!(bak.exists(), "expected corrupt settings backup at {}", bak.display());
+        assert_eq!(std::fs::read(&bak).unwrap(), corrupt);
+
+        // Subsequent atomic save to settings.json must not clobber the backup.
+        write_atomic(&path, serde_json::to_string_pretty(&loaded).unwrap().as_bytes()).unwrap();
+        assert_eq!(std::fs::read(&bak).unwrap(), corrupt);
     }
 }

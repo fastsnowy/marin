@@ -60,7 +60,7 @@ A desktop DTV app for watching terrestrial, BS and CS broadcasts from a [Mirakur
 
 1. Download a package from [Releases](https://github.com/fastsnowy/marin/releases).
    - **macOS:** open `marin-v<version>-macos-arm64.dmg` and drag `marin.app` into `Applications`
-   - **Windows:** unpack `marin-v<version>-windows-x86_64.zip` and run `marin.exe`
+   - **Windows:** unpack `marin-v<version>-windows-x86_64.zip` (extracts to a `marin/` folder) and run `marin\marin.exe`
 2. Open settings (gear icon) → **接続・録画サーバー** (Connection and recorders), enter your Mirakurun URL such as `http://192.168.1.10:40772`, and press 接続テスト＆適用 (Test and apply). EPGStation / KonomiTV are set on the same page.
 
 > [!WARNING]
@@ -69,20 +69,25 @@ A desktop DTV app for watching terrestrial, BS and CS broadcasts from a [Mirakur
 > ```bash
 > xattr -dr com.apple.quarantine /Applications/marin.app
 > ```
+>
+> The Windows build is also unsigned. If SmartScreen warns about an unrecognized app, choose **More info** → **Run anyway**.
 
 > [!TIP]
 > Downloads can be checked against `SHA256SUMS.txt`.
 
-From the command line:
+From the command line (on macOS DMG installs, the binary is `/Applications/marin.app/Contents/MacOS/marin`):
 
 ```bash
 marin --mirakurun http://192.168.1.10:40772   # connect to Mirakurun
 marin path/to/recording.ts                    # play a local MPEG-TS file
+marin --no-plugins                            # start in safe mode without loading plugins
 ```
 
 | Saved to | macOS | Windows |
 |---|---|---|
 | Recordings | `~/Movies/marin` | `~/Videos/marin` |
+| Captures | `~/Pictures/marin` | `~/Pictures/marin` |
+| Settings & logs | `~/Library/Application Support/marin` | `%APPDATA%\marin` |
 
 ### Keys
 
@@ -104,7 +109,7 @@ Everything works with the mouse; moving it over the video shows the controls. Ke
 
 ## Plugins
 
-Plugins are written in TSX and run on Native Shell's QuickJS. Enter a plugin's GitHub repository (`owner/repo` or its URL) in settings → **プラグイン** → プラグインを追加 (Add plugin) and turn it on with its switch. marin installs the latest release, and first shows the plugin's id and the capabilities it asks for (network, clipboard, files). A newer release shows an Update button. Plugins are not signed and marin does not review them; install only from repositories you trust. Built folders load only in developer mode.
+Plugins are written in TSX and run on Native Shell's QuickJS. Enter a plugin's GitHub repository (`owner/repo`, `owner/repo/<name>` for a monorepo, or its URL) in settings → **プラグイン** → プラグインを追加 (Add plugin) and turn it on with its switch. marin installs the latest release, and first shows the plugin's id and the capabilities it asks for (network, clipboard, files, IPC). A newer release shows an Update button. The load and filter order of enabled plugins can be rearranged on the same settings page. A bundled plugin, `capture-tone` (キャプチャ色調補正, [plugins/capture-tone](plugins/capture-tone)), is included and can be enabled with its switch. Plugins are not signed and marin does not review them; install only from repositories you trust. Built folders load only in developer mode.
 
 ```bash
 pnpm add -D marin-plugin-sdk typescript   # tsconfig.json extends marin-plugin-sdk/tsconfig.base.json
@@ -132,7 +137,8 @@ brew install ffmpeg pkg-config        # macOS
 cargo build --release -p marin-shell  # the app (target/release/marin)
 scripts/make-fixture.sh fixtures/sample.ts
 scripts/make-tot-fixture.sh fixtures/sample.ts fixtures/sample_tot.ts
-cargo test --workspace                # tests read the fixtures above
+scripts/make-tracks-fixture.sh fixtures/tracks.ts
+cargo test --workspace -- --test-threads=2  # tests read the fixtures above
 ```
 
 > [!TIP]

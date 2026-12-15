@@ -46,7 +46,6 @@ pub struct Plugin {
     bridges: Bridges,
     out_tx: Sender<Outgoing>,
     out_rx: Mutex<Receiver<Outgoing>>,
-    errors: Arc<Mutex<Vec<String>>>,
     /// What the user allows this plugin at most; `None`: what it declares.
     pub granted: Option<Capabilities>,
     pub limits: Limits,
@@ -69,7 +68,6 @@ impl Plugin {
             bridges: Arc::default(),
             out_tx,
             out_rx: Mutex::new(out_rx),
-            errors: Arc::default(),
             granted: None,
             limits: default_limits(),
             queue: DEFAULT_QUEUE,
@@ -102,11 +100,21 @@ impl Plugin {
         Ok(bundle)
     }
 
-    fn register(&self, token: Option<String>) -> (Arc<Bridge>, Registration) {
+    fn register(&self, token: Option<String>, is_headless: bool) -> (Arc<Bridge>, Registration) {
         let windows = self.manifest.windows.iter().map(|w| w.id.clone()).collect();
         let panels = self.manifest.panels.iter().map(|p| p.id.clone()).collect();
         let peers = Arc::downgrade(&self.bridges);
-        let bridge = Bridge::new(self.manifest.id.clone(), windows, panels, peers, self.shared.clone(), self.out_tx.clone(), self.queue);
+        let bridge = Bridge::new(
+            self.manifest.id.clone(),
+            is_headless,
+            self.manifest.capabilities.clone(),
+            windows,
+            panels,
+            peers,
+            self.shared.clone(),
+            self.out_tx.clone(),
+            self.queue,
+        );
         self.bridges.lock().unwrap().push(bridge.clone());
         if let Some(token) = &token {
             offer(token.clone(), bridge.clone());
@@ -119,7 +127,7 @@ impl Plugin {
     /// stops the engine and its VM.
     pub fn start_headless(&self) -> Result<Headless, String> {
         let bundle = self.bundle(&Surface::Main)?;
-        let (bridge, registration) = self.register(None);
+        let (bridge, registration) = self.register(None, true);
         let config = EngineConfig {
             ui_sets: crate::ui_sets(),
             limits: self.limits,
@@ -128,7 +136,7 @@ impl Plugin {
             data_dir: self.storage_dir(),
             ..EngineConfig::new(bundle)
         };
-        let sink = Sink { plugin: self.manifest.id.clone(), errors: self.errors.clone() };
+        let sink = Sink { plugin: self.manifest.id.clone(), shared: self.shared.clone() };
         let engine = Engine::start(config, || nsh_core::ApproxTextEngine, sink).map_err(|e| e.to_string())?;
         Ok(Headless { engine, _registration: registration })
     }
@@ -145,7 +153,7 @@ impl Plugin {
         };
         let bundle = self.bundle(&surface)?;
         let token = format!("{}#{kind}.{id}#{:032x}", self.manifest.id, unique());
-        let (_, registration) = self.register(Some(token.clone()));
+        let (_, registration) = self.register(Some(token.clone()), false);
         let host = HostChannel::new();
         let mut params = Map::new();
         params.insert("marin".into(), JsonValue::String(token));
@@ -331,9 +339,20 @@ impl Plugin {
         self.out_rx.lock().unwrap().try_iter().collect()
     }
 
+    /// Records an error for this plugin (e.g. a view launch or runtime failure), keeping the most
+    /// recent entries up to the error buffer cap.
+    pub fn record_error(&self, message: String) {
+        crate::bridge::push_error(&self.shared.errors, message);
+    }
+
+    /// The most recent error reported for this plugin, without cloning the whole error list.
+    pub fn last_error(&self) -> Option<String> {
+        self.shared.errors.lock().unwrap().back().cloned()
+    }
+
     /// Errors its engines reported.
     pub fn errors(&self) -> Vec<String> {
-        self.errors.lock().unwrap().clone()
+        self.shared.errors.lock().unwrap().iter().cloned().collect()
     }
 }
 
@@ -410,7 +429,7 @@ fn unique() -> u128 {
 
 struct Sink {
     plugin: String,
-    errors: Arc<Mutex<Vec<String>>>,
+    shared: Arc<Shared>,
 }
 
 impl MountSink for Sink {
@@ -418,6 +437,34 @@ impl MountSink for Sink {
 
     fn report(&self, error: &AppError) {
         log::warn!("plugin {}: {error}", self.plugin);
-        self.errors.lock().unwrap().push(error.to_string());
+        crate::bridge::push_error(&self.shared.errors, error.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::MAX_ERRORS;
+
+    #[test]
+    fn record_error_caps_history_and_last_error_returns_newest() {
+        let dir = std::env::temp_dir().join(format!("marin-runtime-errors-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("plugin.json"),
+            r#"{"id":"dev.example.err","name":"Err","version":"0.1.0","api":2,"main":"main.ts","capabilities":{}}"#,
+        )
+        .unwrap();
+        let plugin = Plugin::open(&dir).unwrap();
+        assert_eq!(plugin.last_error(), None);
+        for i in 0..(MAX_ERRORS + 10) {
+            plugin.record_error(format!("err-{i}"));
+        }
+        let errors = plugin.errors();
+        assert_eq!(errors.len(), MAX_ERRORS);
+        assert_eq!(errors.first().map(String::as_str), Some("err-10"));
+        assert_eq!(plugin.last_error().as_deref(), Some("err-59"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
