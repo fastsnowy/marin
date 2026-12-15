@@ -108,9 +108,9 @@ pub fn format_duration_ja(secs: u64) -> String {
     }
 }
 
-/// `現在の遡及可能時間: …`: how far back the buffer reaches, from its retained seconds and size.
+/// `現在のタイムシフト可能時間: …`: how far back the buffer reaches, from its retained seconds and size.
 pub fn retained_label(retained_secs: u64, buffer_mb: u32) -> String {
-    format!("現在の遡及可能時間: {} / 最大目安 約{}分", format_duration_ja(retained_secs), (buffer_mb / 128).max(1))
+    format!("現在のタイムシフト可能時間: {} / 最大目安 約{}分", format_duration_ja(retained_secs), (buffer_mb / 128).max(1))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -314,8 +314,8 @@ mod tests {
         assert_eq!(format_duration_ja(45), "45秒");
         assert_eq!(format_duration_ja(83), "1分23秒");
         assert_eq!(format_duration_ja(3661), "1時間1分1秒");
-        assert_eq!(retained_label(83, 1024), "現在の遡及可能時間: 1分23秒 / 最大目安 約8分");
-        assert_eq!(retained_label(0, 64), "現在の遡及可能時間: 0秒 / 最大目安 約1分");
+        assert_eq!(retained_label(83, 1024), "現在のタイムシフト可能時間: 1分23秒 / 最大目安 約8分");
+        assert_eq!(retained_label(0, 64), "現在のタイムシフト可能時間: 0秒 / 最大目安 約1分");
     }
 
     #[test]
