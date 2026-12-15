@@ -318,6 +318,8 @@ pub struct Settings {
     /// Player bottom-bar action icons hidden by the user.
     #[serde(default, deserialize_with = "deserialize_toolbar_set")]
     pub toolbar_hidden: BTreeSet<ToolbarItem>,
+    /// Whether a release build looks for a newer marin release shortly after it starts.
+    pub check_updates_at_start: bool,
 }
 
 impl Settings {
@@ -514,6 +516,7 @@ impl Default for Settings {
             plugin_command_keys: BTreeMap::new(),
             toolbar_order: Vec::new(),
             toolbar_hidden: BTreeSet::new(),
+            check_updates_at_start: true,
         }
     }
 }
@@ -712,6 +715,14 @@ mod tests {
         assert_eq!(partial.sink_caption_mode, SinkCaptionMode::FollowSave);
         assert!(!partial.auto_skip_cm);
         assert!(partial.record_by_series);
+    }
+
+    #[test]
+    fn a_settings_file_from_before_the_option_checks_for_updates_at_start() {
+        let old: Settings = serde_json::from_str(r#"{"format":"jpeg"}"#).unwrap();
+        assert!(old.check_updates_at_start);
+        let off: Settings = serde_json::from_str(r#"{"check_updates_at_start":false}"#).unwrap();
+        assert!(!off.check_updates_at_start);
     }
 
     #[test]

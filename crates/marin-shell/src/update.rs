@@ -22,7 +22,12 @@ const REPO: &str = "fastsnowy/marin";
 const PUBLIC_KEY: &str = "x4tQbmmIVKNvznHT/gpXpgUiMxUzAJNyU1p0C1o+TU8=";
 const MAX_MANIFEST: usize = 1 << 20;
 
+/// How long after start the first check waits, so it does not compete with tuning.
+const START_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+
 static STAGED: Mutex<Option<Staged>> = Mutex::new(None);
+/// What the last check found, for the settings window to show when it opens.
+static FOUND: Mutex<Option<AppUpdate>> = Mutex::new(None);
 static RESTART: AtomicBool = AtomicBool::new(false);
 
 /// The running version as the settings show it: the release's, or the crate's with `-dev`.
@@ -69,16 +74,46 @@ fn latest(config: &Config) -> Result<(String, Option<nsh_updater::Available>), S
     Ok((version, available))
 }
 
-/// Asks GitHub for the latest release. Blocks on the network.
+/// Asks GitHub for the latest release, and shows what it found in the settings window. Blocks on
+/// the network.
 pub fn check() -> Result<AppUpdate, String> {
     let running = RELEASE_TAG.map_or(env!("CARGO_PKG_VERSION"), |t| t.trim_start_matches('v'));
     let (latest, available) = latest(&config(running)?)?;
-    Ok(AppUpdate {
+    let update = AppUpdate {
         current: version(),
         available: RELEASE_TAG.is_some() && available.is_some(),
         url: format!("https://github.com/{REPO}/releases/tag/v{latest}"),
         latest,
-    })
+    };
+    *FOUND.lock().unwrap() = Some(update.clone());
+    crate::settings::show_update(&update);
+    Ok(update)
+}
+
+/// What the last check found.
+pub fn found() -> Option<AppUpdate> {
+    FOUND.lock().unwrap().clone()
+}
+
+/// Checks once, shortly after start, when this is a release build, not a player window of its own
+/// (`start::CHILD_PROCESS_ENV`), and the user leaves the setting on; tells the player when a newer
+/// release is out.
+pub fn check_at_start(core: crate::core::CoreHandle) {
+    if RELEASE_TAG.is_none() || std::env::var_os(crate::start::CHILD_PROCESS_ENV).is_some() || !core.settings().settings.check_updates_at_start {
+        return;
+    }
+    std::thread::spawn(move || {
+        std::thread::sleep(START_DELAY);
+        match check() {
+            Ok(update) if update.available => {
+                println!("update: {} is out", update.latest);
+                let text = format!("marin {} が公開されています。設定の「情報」から更新できます", update.latest);
+                core.command(marin_player_core::player::Command::Notify { text, level: marin_player_core::player::NotifyLevel::Info });
+            }
+            Ok(_) => {}
+            Err(e) => println!("update: check at start: {e}"),
+        }
+    });
 }
 
 /// The line the settings show for `update`.

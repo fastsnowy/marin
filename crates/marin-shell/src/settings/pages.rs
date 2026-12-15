@@ -731,6 +731,11 @@ pub fn about(s: State) -> AnyElement {
                 )
                 .child(probe_note(s.update)),
         ))
+        .child(item(
+            "起動時に更新を確認",
+            Some("起動の数秒後に GitHub の最新リリースを確認し、新しいバージョンがあればプレイヤーに通知する"),
+            toggle(s, |st| st.check_updates_at_start, |st| st.check_updates_at_start = !st.check_updates_at_start),
+        ))
         .into_element()
 }
 

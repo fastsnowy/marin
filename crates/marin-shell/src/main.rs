@@ -129,6 +129,8 @@ fn main() -> std::process::ExitCode {
                     plugins::init(core.clone(), args.install_plugin.as_deref());
                 }
                 #[cfg(feature = "js")]
+                update::check_at_start(core.clone());
+                #[cfg(feature = "js")]
                 let repo = (!args.no_plugins && args.install_plugin.as_deref().is_some_and(plugins::is_repo))
                     .then_some(crate::settings::model::Category::Plugins);
                 #[cfg(not(feature = "js"))]
