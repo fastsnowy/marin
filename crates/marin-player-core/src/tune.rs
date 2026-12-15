@@ -5,6 +5,7 @@
 //! Timeshift replaces the playhead: a new player opens on the buffer at a keyframe, while the
 //! receive thread keeps writing. The old player plays on until the new one has opened.
 
+use std::io::Read;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -13,6 +14,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
+use futures_util::future::{Either, select};
 use marin_buffer::{AtEnd, RingBuffer, Writer};
 use marin_media::{Mark, Player, Selection, Startup, VideoFrame};
 use marin_source::{Client, HttpRangeReader, Service};
@@ -53,6 +55,44 @@ impl Source {
     }
 }
 
+/// Wraps a `Read` stream so `Player::open` returns EOF promptly if `cancel` is set before opening
+/// finishes. Once `opened` is set, `cancel` is ignored so dropping a superseded-job handle after
+/// handoff never interrupts normal playback.
+struct OpenCancelRead<R> {
+    inner: R,
+    cancel: Arc<AtomicBool>,
+    opened: Arc<AtomicBool>,
+}
+
+impl<R: Read> Read for OpenCancelRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if !self.opened.load(Ordering::Acquire) && self.cancel.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        self.inner.read(buf)
+    }
+}
+
+fn should_stop(stop: &AtomicBool, cancel: &AtomicBool, opened: &AtomicBool) -> bool {
+    stop.load(Ordering::Acquire) || (!opened.load(Ordering::Acquire) && cancel.load(Ordering::Acquire))
+}
+
+async fn run_until_stop<F: Future>(stop: &AtomicBool, cancel: &AtomicBool, opened: &AtomicBool, fut: F) -> Option<F::Output> {
+    if should_stop(stop, cancel, opened) {
+        return None;
+    }
+    let check = std::pin::pin!(async {
+        while !should_stop(stop, cancel, opened) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let fut = std::pin::pin!(fut);
+    match select(check, fut).await {
+        Either::Left(((), _)) => None,
+        Either::Right((val, _)) => Some(val),
+    }
+}
+
 /// A player reading the buffer from some offset on, presenting each frame as an `F`.
 pub struct Playhead<F> {
     pub player: Player<F>,
@@ -72,9 +112,38 @@ impl<F: Send + 'static> Playhead<F> {
         selection: Selection,
         present: impl FnMut(VideoFrame) -> F + Send + 'static,
     ) -> Result<Self, String> {
+        Self::open_cancellable(buffer, at, mode, startup, selection, present, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Like [`Self::open`], aborting early if `cancel` is set before opening completes.
+    pub fn open_cancellable(
+        buffer: &RingBuffer,
+        at: u64,
+        mode: Playback,
+        startup: Startup,
+        selection: Selection,
+        present: impl FnMut(VideoFrame) -> F + Send + 'static,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
+        if cancel.load(Ordering::Acquire) {
+            return Err("cancelled".into());
+        }
         let stream = buffer.stream(at, AtEnd::Follow).map_err(|e| format!("buffer: {e}"))?;
         let read_position = stream.position();
-        let player = Player::open(stream, startup, selection, present).map_err(|e| format!("player: {e}"))?;
+        let opened = Arc::new(AtomicBool::new(false));
+        let reader = OpenCancelRead { inner: stream, cancel: cancel.clone(), opened: opened.clone() };
+        let player = Player::open(reader, startup, selection, present).map_err(|e| {
+            if cancel.load(Ordering::Acquire) {
+                "cancelled".to_owned()
+            } else {
+                format!("player: {e}")
+            }
+        })?;
+        opened.store(true, Ordering::Release);
+        if cancel.load(Ordering::Acquire) {
+            drop(player);
+            return Err("cancelled".into());
+        }
         Ok(Playhead { player, read_position, mode })
     }
 }
@@ -89,6 +158,7 @@ pub struct Tuned<F> {
     pub base_elapsed_ms: u64,
     /// The read position the file pump paces itself by: the current playhead's.
     pace: Arc<Mutex<Arc<AtomicU64>>>,
+    receive_error: Arc<Mutex<Option<String>>>,
     _receiver: Receiver,
 }
 
@@ -102,7 +172,23 @@ impl<F: Send + 'static> Tuned<F> {
         selection: Selection,
         present: impl FnMut(VideoFrame) -> F + Send + 'static,
     ) -> Result<Self, String> {
+        Self::start_cancellable(source, buffer_bytes, buffer_dir, selection, present, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Like [`Self::start`], stopping the receive thread and aborting `Player::open` early if
+    /// `cancel` is set before opening completes.
+    pub fn start_cancellable(
+        source: Source,
+        buffer_bytes: u64,
+        buffer_dir: PathBuf,
+        selection: Selection,
+        present: impl FnMut(VideoFrame) -> F + Send + 'static,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
+        if cancel.load(Ordering::Acquire) {
+            return Err("cancelled".into());
+        }
         let started = Instant::now();
         let startup = Startup::new(started);
         let name = format!("marin-{}-{}.buf", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
@@ -118,6 +204,7 @@ impl<F: Send + 'static> Tuned<F> {
         let read_position = stream.position();
         let pace = Arc::new(Mutex::new(read_position.clone()));
         let stop = Arc::new(AtomicBool::new(false));
+        let opened = Arc::new(AtomicBool::new(false));
         let receive_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let describe = source.describe();
         let live = matches!(source, Source::Mirakurun { .. });
@@ -126,13 +213,20 @@ impl<F: Send + 'static> Tuned<F> {
             Source::Mirakurun { .. } => 0,
         };
         let thread = {
-            let (stop, pace, startup, receive_error) = (stop.clone(), pace.clone(), startup.clone(), receive_error.clone());
+            let (stop, cancel, opened, pace, startup, receive_error) = (
+                stop.clone(),
+                cancel.clone(),
+                opened.clone(),
+                pace.clone(),
+                startup.clone(),
+                receive_error.clone(),
+            );
             std::thread::Builder::new()
                 .name("marin-receive".into())
                 .spawn(move || {
                     let result = match &source {
-                        Source::Seekable { source, start_offset, .. } => pump_seekable(&**source, *start_offset, writer, &stop, &pace),
-                        Source::Mirakurun { client, service } => receive_stream(client, service, writer, &stop, &startup),
+                        Source::Seekable { source, start_offset, .. } => pump_seekable(&**source, *start_offset, writer, &stop, &cancel, &opened, &pace),
+                        Source::Mirakurun { client, service } => receive_stream(client, service, writer, &stop, &cancel, &opened, &startup),
                     };
                     if let Err(e) = result {
                         eprintln!("marin: receive {}: {e}", source.describe());
@@ -145,24 +239,41 @@ impl<F: Send + 'static> Tuned<F> {
         // read `receive_error`, avoiding a race between `writer` drop waking the player and the
         // thread storing its error.
         let receiver = Receiver { stop, thread: Some(thread) };
-        let player = match Player::open(stream, startup, selection, present) {
+        let reader = OpenCancelRead { inner: stream, cancel: cancel.clone(), opened: opened.clone() };
+        let player = match Player::open(reader, startup, selection, present) {
             Ok(player) => player,
             Err(e) => {
                 drop(receiver);
+                if cancel.load(Ordering::Acquire) {
+                    return Err("cancelled".into());
+                }
                 if let Some(recv_err) = receive_error.lock().unwrap_or_else(PoisonError::into_inner).clone() {
                     return Err(format!("受信エラー: {recv_err}"));
                 }
                 return Err(format!("player: {e}"));
             }
         };
+        opened.store(true, Ordering::Release);
+        if cancel.load(Ordering::Acquire) {
+            drop(player);
+            drop(receiver);
+            return Err("cancelled".into());
+        }
         println!("tune: {describe} opened in {} ms", started.elapsed().as_millis());
-        Ok(Tuned { buffer, head: Playhead { player, read_position, mode: Playback::Live }, live, base_elapsed_ms, pace, _receiver: receiver })
+        Ok(Tuned { buffer, head: Playhead { player, read_position, mode: Playback::Live }, live, base_elapsed_ms, pace, receive_error, _receiver: receiver })
     }
 
     /// Swaps in a playhead opened on this buffer; the old player stops as it drops.
     pub fn replace_head(&mut self, head: Playhead<F>) {
         *self.pace.lock().unwrap_or_else(PoisonError::into_inner) = head.read_position.clone();
         self.head = head;
+    }
+}
+
+impl<F> Tuned<F> {
+    /// The receive or buffer write error that ended the receive thread, if any.
+    pub fn receive_error(&self) -> Option<String> {
+        self.receive_error.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 }
 
@@ -184,11 +295,19 @@ impl Drop for Receiver {
 
 /// Copies the recording from `start` into the buffer as the player reads it, at most half the
 /// buffer ahead, so the half behind the player stays available for capture and rewinding.
-fn pump_seekable(source: &dyn TsSource, start: u64, mut writer: Writer, stop: &AtomicBool, pace: &Mutex<Arc<AtomicU64>>) -> Result<(), String> {
+fn pump_seekable(
+    source: &dyn TsSource,
+    start: u64,
+    mut writer: Writer,
+    stop: &AtomicBool,
+    cancel: &AtomicBool,
+    opened: &AtomicBool,
+    pace: &Mutex<Arc<AtomicU64>>,
+) -> Result<(), String> {
     let buffer = writer.buffer();
     let mut chunk = vec![0; 188 * 1024];
     let mut pos = start;
-    while !stop.load(Ordering::Acquire) {
+    while !should_stop(stop, cancel, opened) {
         let read = pace.lock().unwrap_or_else(PoisonError::into_inner).load(Ordering::Acquire);
         if buffer.retained().end.saturating_sub(read) > buffer.capacity() / 2 {
             std::thread::sleep(Duration::from_millis(10));
@@ -209,22 +328,33 @@ fn pump_seekable(source: &dyn TsSource, start: u64, mut writer: Writer, stop: &A
 /// bytes were received (e.g. a tuner briefly busy or warming up on first launch).
 const INITIAL_RETRY_BACKOFFS: [Duration; 2] = [Duration::from_millis(300), Duration::from_millis(800)];
 
-/// Appends the service's stream until `stop` is set or the server ends it.
-fn receive_stream(client: &Client, service: &Service, mut writer: Writer, stop: &AtomicBool, startup: &Startup) -> Result<(), String> {
+/// Appends the service's stream until `stop` (or pre-open `cancel`) is set or the server ends it.
+fn receive_stream(
+    client: &Client,
+    service: &Service,
+    mut writer: Writer,
+    stop: &AtomicBool,
+    cancel: &AtomicBool,
+    opened: &AtomicBool,
+    startup: &Startup,
+) -> Result<(), String> {
     crate::tokio_runtime().block_on(async {
         let mut received_any = false;
         let mut attempt = 0usize;
         loop {
-            if stop.load(Ordering::Acquire) {
+            if should_stop(stop, cancel, opened) {
                 return Ok(());
             }
-            let err = match client.stream(service.id, 0).await {
+            let Some(stream_res) = run_until_stop(stop, cancel, opened, client.stream(service.id, 0)).await else {
+                return Ok(());
+            };
+            let err = match stream_res {
                 Ok(mut stream) => {
                     startup.mark(Mark::ResponseHeaders);
                     let mut stream_err = None;
-                    while !stop.load(Ordering::Acquire) {
-                        // Wake now and then to see `stop` even if the server goes quiet.
-                        match tokio::time::timeout(Duration::from_millis(200), stream.next()).await {
+                    while !should_stop(stop, cancel, opened) {
+                        // Wake now and then to see `stop`/`cancel` even if the server goes quiet.
+                        match tokio::time::timeout(Duration::from_millis(50), stream.next()).await {
                             Err(_) => {}
                             Ok(None) => {
                                 stream_err = Some("the server ended the stream".to_owned());
@@ -253,16 +383,103 @@ fn receive_stream(client: &Client, service: &Service, mut writer: Writer, stop: 
                 Err(e) => e.to_string(),
             };
 
-            if received_any || stop.load(Ordering::Acquire) || attempt >= INITIAL_RETRY_BACKOFFS.len() {
+            if should_stop(stop, cancel, opened) {
+                return Ok(());
+            }
+            if received_any || attempt >= INITIAL_RETRY_BACKOFFS.len() {
                 return Err(err);
             }
             let wait = INITIAL_RETRY_BACKOFFS[attempt];
             attempt += 1;
             eprintln!("marin: receive {} attempt {attempt} failed before first bytes ({err}); retrying in {} ms", service.id, wait.as_millis());
             let slept_until = Instant::now() + wait;
-            while Instant::now() < slept_until && !stop.load(Ordering::Acquire) {
+            while Instant::now() < slept_until && !should_stop(stop, cancel, opened) {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+
+    use marin_source::{BaseUrl, NetworkId, ServiceId, ServiceItemId};
+
+    use super::*;
+
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("marin-tune-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn start_cancellable_aborts_promptly_when_cancelled_during_stalled_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+        let (closed_tx, closed_rx) = mpsc::channel();
+
+        let server = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            let mut req = Vec::new();
+            let mut chunk = [0u8; 512];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => req.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let _ = accepted_tx.send(());
+            // Hold the response open without headers until the client drops the connection.
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut drain = [0u8; 32];
+            let _ = stream.read(&mut drain);
+            let _ = closed_tx.send(());
+        });
+
+        let scratch = ScratchDir::new("cancel");
+        let client = Client::new(BaseUrl::parse(&format!("http://{addr}")).unwrap());
+        let service = Service {
+            id: ServiceItemId(1),
+            service_id: ServiceId(1),
+            network_id: NetworkId(1),
+            name: "Test".into(),
+            service_type: 1,
+            logo_id: None,
+            has_logo_data: false,
+            remote_control_key_id: None,
+            channel: None,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let bg_cancel = cancel.clone();
+        let dir = scratch.0.clone();
+
+        let tune = std::thread::spawn(move || {
+            Tuned::start_cancellable(Source::Mirakurun { client, service }, 1 << 20, dir, Selection::default(), |_| (), bg_cancel)
+        });
+
+        accepted_rx.recv_timeout(Duration::from_secs(5)).expect("client should connect to stream endpoint");
+        let cancelled_at = Instant::now();
+        cancel.store(true, Ordering::Release);
+
+        let result = tune.join().unwrap();
+        assert!(result.is_err(), "cancelled tune must not succeed");
+        assert!(cancelled_at.elapsed() < Duration::from_secs(1), "cancelled tune took too long: {:?}", cancelled_at.elapsed());
+        assert!(closed_rx.recv_timeout(Duration::from_secs(1)).is_ok(), "stalled stream socket should close on cancel");
+        let _ = server.join();
+    }
 }
