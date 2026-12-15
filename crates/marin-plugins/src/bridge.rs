@@ -155,6 +155,10 @@ pub trait HostData: Send + Sync {
     fn cancel_reservation(&self, id: String, reply: HostReply<()>);
     /// Asks GitHub for marin's latest release, as the settings' 最新版を確認 button does.
     fn check_update(&self, reply: HostReply<AppUpdate>);
+    /// Updates marin to its latest release, as the settings' 更新して再起動 button does: `true`
+    /// once marin quits to restart into it, `false` when it replaces marin at quit (a recording
+    /// is running) or marin is already up to date.
+    fn install_update(&self, reply: HostReply<bool>);
 }
 
 /// How the host answers a query, from any thread.

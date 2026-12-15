@@ -2829,6 +2829,7 @@ dependencies = [
  "base64 0.22.1",
  "dispatch2",
  "embed-resource",
+ "flate2",
  "image",
  "marin-buffer",
  "marin-capture",
@@ -2844,6 +2845,7 @@ dependencies = [
  "nsh-engine",
  "nsh-platform-macos",
  "nsh-platform-windows",
+ "nsh-updater",
  "objc2",
  "objc2-app-kit",
  "objc2-core-foundation",
@@ -2856,6 +2858,7 @@ dependencies = [
  "rustls",
  "semver",
  "serde_json",
+ "tar",
  "yuvutils-rs",
 ]
 

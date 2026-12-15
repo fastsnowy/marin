@@ -30,7 +30,7 @@ yuvutils-rs = "0.8"
 [features]
 default = ["js"]
 # nsh's QuickJS (quickjs-jit), which TSX plugins run on, and the native filters they turn on.
-js = ["nsh-platform-macos/js", "nsh-platform-windows/js", "nsh-platform-windows/net", "dep:marin-plugins", "dep:reqwest", "dep:rustls", "dep:semver"]
+js = ["nsh-platform-macos/js", "nsh-platform-windows/js", "nsh-platform-windows/net", "dep:marin-plugins", "dep:reqwest", "dep:rustls", "dep:semver", "dep:nsh-updater"]
 
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
 nsh-core = { version = "=0.9.0", default-features = false }
@@ -40,6 +40,7 @@ marin-plugins = { path = "../marin-plugins", default-features = false, features 
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 semver = { version = "1.0.28", optional = true }
+nsh-updater = { version = "=0.9.0", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 nsh-platform-windows = { version = "=0.9.0", default-features = false, features = ["svg"] }
@@ -55,3 +56,7 @@ objc2-core-text = { version = "0.3.2", default-features = false, features = ["st
 objc2-core-video = { version = "0.3.2", features = ["CVDisplayLink", "CVReturn", "CVBase"] }
 objc2-metal = { version = "0.3.2", features = ["MTLDevice", "MTLLibrary", "MTLRenderPipeline", "MTLTexture", "MTLCommandQueue", "MTLCommandBuffer", "MTLRenderCommandEncoder", "MTLCommandEncoder", "MTLRenderPass", "MTLPixelFormat", "MTLTypes", "MTLDrawable", "MTLResource", "MTLSampler", "MTLBlitCommandEncoder"] }
 objc2-quartz-core = { version = "0.3.2", features = ["CAMetalLayer", "CALayer", "objc2-metal"] }
+
+[dev-dependencies]
+flate2 = "1"
+tar = { version = "0.4", default-features = false }

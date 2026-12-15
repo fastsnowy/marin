@@ -645,9 +645,20 @@ impl Marin {
     }
 
     /// Asks GitHub for marin's latest release and compares it with the running version, as the
-    /// settings' 情報 page does. Rejects when GitHub does not answer.
+    /// settings' 情報 page does. Rejects when GitHub does not answer or the release's signature
+    /// does not match.
     pub async fn check_update() -> Result<AppUpdate, String> {
         ask(|d, reply| d.check_update(reply)).await
+    }
+
+    /// Downloads marin's latest release when it is newer than the running one, checks its
+    /// signature and installs it, as the settings' 更新して再起動 button does. Resolves `true`
+    /// when marin quits now to restart into it; `false` when it is already up to date, or when a
+    /// recording is running and the update replaces marin once it quits. Rejects when the
+    /// release cannot be checked or installed (a build made outside a release, a folder marin
+    /// cannot write to).
+    pub async fn install_update() -> Result<bool, String> {
+        ask(|d, reply| d.install_update(reply)).await
     }
 
     /// Copies `region` (at most 512×512 pixels) of the next frames the player shows, as decoded and

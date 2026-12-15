@@ -123,7 +123,7 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 | Data | `services(): Service[]`, `programs(networkId, serviceId): Program[]`, `normalizeTitle(title): NormalizedTitle`, `appSettings()` (marin's `settings.json`, snake_case), `settings()` / `setSettings(values)` (the plugin's own) |
 | Library | `recordings(source): Promise<Recording[]>`, `captures(): Promise<CaptureFile[]>` |
 | Reservations | `reservations(): Promise<Reservation[]>`, `reserve(networkId, serviceId, eventId): Promise<Reservation>`, `cancelReservation(id)` |
-| Updates | `checkUpdate(): Promise<AppUpdate>` (the settings' 情報 page) |
+| Updates | `checkUpdate(): Promise<AppUpdate>`, `installUpdate(): Promise<boolean>` (the settings' 情報 page) |
 | Events | `on(name, listener) => stop`, `postMessage(data)` (to the plugin's other engines) |
 | UI | `registerCommand(spec, run)` (palette and keymap; `shortcuts` take keys and the mouse buttons `mousemiddle`, `mouseback`, `mouseforward`), `addButton({ id, label, place }, run)`, `openPanel(id)` / `closePanel(id)`, overlays, `openWindow(id)` / `closeWindow(id)`, `notify(text, level?)` |
 | Capture | `captureImage(options?): Promise<CaptureImage \| null>`, `captureImages(options?): Promise<CaptureImage[]>` (`options.caption`: `"none"` / `"burned"` for `captureImage` (1 image), plus `"both"` for `captureImages` (1–2 images); omit to follow the capture window's setting) |
@@ -172,7 +172,9 @@ Settings that `setVolume`, `setMuted` and `setAppSetting` change are saved once 
 
 `reservations()`, `reserve` and `cancelReservation` use the recorder the guide reserves with (EPGStation, else KonomiTV) and reject with its error. After `reserve` or `cancelReservation`, an open guide fetches its reservations again.
 
-`checkUpdate()` asks GitHub for marin's latest release, as the 情報 page's 最新版を確認 button does, and resolves with `current`, `latest`, `available` and `url` (the release page). Release builds compare their tag with the latest one; a build made outside a release reports `current` ending in `-dev` and `available: false`. It rejects when GitHub does not answer.
+`checkUpdate()` reads the latest release's `latest.json`, as the 情報 page's 最新版を確認 button does, and resolves with `current`, `latest`, `available` and `url` (the release page). `available` is true when the latest version is higher than the running one (semver); a build made outside a release reports `current` ending in `-dev` and `available: false`. It rejects when GitHub does not answer or the manifest's signature does not match.
+
+`installUpdate()` does what the 更新して再起動 button does: when the latest release is newer, it downloads that platform's archive, checks it against the SHA-256 in the signed `latest.json`, and unpacks it beside marin. Then marin quits and starts the new version, and the promise resolves `true`. While a recording is running, marin keeps running and swaps in the update when it quits; the promise resolves `false`, as it does when marin is already up to date. It rejects on a build made outside a release, when marin's folder is not writable (the user updates from the release page instead), and on a bad signature or download. Older marin versions lack it; plugins that call it set `minMarinVersion` to the first marin release that has it.
 
 ### Programme Titles
 
@@ -307,7 +309,7 @@ marin-plugin build . dist --release   # dist/<name>/ for each plugin
 gh release create hello@v1.0.0 dist/hello/*
 ```
 
-Before installing or applying an update that adds capabilities, marin displays the plugin ID, source repository, and requested capabilities for confirmation. `MARIN_GITHUB_API` overrides the GitHub API base URL for testing.
+Before installing or applying an update that adds capabilities, marin displays the plugin ID, source repository, and requested capabilities for confirmation. `MARIN_GITHUB_API` overrides the GitHub API base URL for testing. `MARIN_UPDATE_URL` points marin's own update check at another `latest.json`, which must still be signed with the release key.
 
 ### CLI (`marin-plugin`) and SDK Release
 

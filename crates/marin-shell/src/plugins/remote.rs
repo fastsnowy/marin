@@ -107,14 +107,29 @@ pub struct Release {
 }
 
 fn client() -> Result<reqwest::Client, String> {
+    builder().timeout(Duration::from_secs(60)).build().map_err(|e| e.to_string())
+}
+
+fn builder() -> reqwest::ClientBuilder {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
-    reqwest::Client::builder()
-        .user_agent(concat!("marin/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|e| e.to_string())
+    reqwest::Client::builder().user_agent(concat!("marin/", env!("CARGO_PKG_VERSION"))).connect_timeout(Duration::from_secs(10))
+}
+
+/// Hands the body of `url` to `chunk` as it arrives. Blocks on the network; a stalled transfer
+/// fails, a slow one is not cut off.
+pub fn stream(url: &str, mut chunk: impl FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
+    marin_player_core::tokio_runtime().block_on(async {
+        let client = builder().read_timeout(Duration::from_secs(30)).build().map_err(|e| e.to_string())?;
+        let mut response = client.get(url).send().await.map_err(|e| format!("{url}: {e}"))?;
+        if !response.status().is_success() {
+            return Err(format!("{url}: HTTP {}", response.status()));
+        }
+        while let Some(bytes) = response.chunk().await.map_err(|e| format!("{url}: {e}"))? {
+            chunk(&bytes)?;
+        }
+        Ok(())
+    })
 }
 
 fn get(url: &str) -> Result<Vec<u8>, String> {

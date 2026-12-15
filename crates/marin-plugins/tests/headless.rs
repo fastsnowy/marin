@@ -278,6 +278,9 @@ impl HostData for Data {
     fn check_update(&self, reply: HostReply<AppUpdate>) {
         reply(Ok(AppUpdate { current: "1".into(), latest: "2".into(), available: true, ..Default::default() }));
     }
+    fn install_update(&self, reply: HostReply<bool>) {
+        std::thread::spawn(move || reply(Ok(true)));
+    }
 }
 
 #[test]
@@ -323,6 +326,14 @@ fn a_plugin_reads_and_changes_the_plugin_order() {
     let out = wait_outgoing(&plugin, 1);
     let runs: Vec<_> = out.iter().filter_map(|o| if let Outgoing::Run { action, .. } = o { Some(serde_json::to_value(action).unwrap()) } else { None }).collect();
     assert_eq!(runs, [json!({ "type": "setPluginOrder", "order": ["dev.test.plugin-order", "dev.test.control"] })]);
+}
+
+#[test]
+fn a_plugin_installs_the_update_and_learns_that_marin_restarts() {
+    let plugin = Plugin::open(&fixture("install-update")).unwrap();
+    plugin.set_host_data(std::sync::Arc::new(Data));
+    let _engine = plugin.start_headless().unwrap();
+    assert_eq!(wait_notice(&plugin), "restarting true");
 }
 
 #[test]
