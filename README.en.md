@@ -23,9 +23,11 @@ A desktop DTV app for watching terrestrial, BS, and CS broadcasts from a [Miraku
 
 ## Features
 
-| **Plugin-first (TSX + QuickJS)** | **Timeshift 1-Frame Capture** |
+| Highlight | Details |
 |---|---|
-| **Extensible with TSX [plugins](#plugins)**<br>Add panels, overlays, video filters, and chapter providers | **Seek back and pick frame by frame**<br>Scrub through timeshift history to save as PNG / JPEG or copy any moment |
+| **Plugin-first** | Extensible with TSX [plugins](#plugins) (panels, overlays, video filters, and chapter providers) |
+| **Timeshift 1-Frame Capture** | Seek back through past playback and pick frame by frame to save as PNG / JPEG or copy |
+| **Native UI** | AppKit + Metal on macOS, Win32 + Direct2D on Windows |
 
 | Feature | What it does |
 |---|---|
@@ -38,7 +40,6 @@ A desktop DTV app for watching terrestrial, BS, and CS broadcasts from a [Miraku
 | Library | Recordings (local / EPGStation / KonomiTV) and captures grouped by series |
 | Chapters | Created from KonomiTV CM sections or sidecar chapter files (OGM, `.edl`, etc.) with CM skip |
 | Plugins | Extend features with TSX, installed and updated from GitHub repositories |
-| Native UI | AppKit + Metal on macOS, Win32 + Direct2D on Windows |
 
 | Guide | Capture |
 |---|---|
