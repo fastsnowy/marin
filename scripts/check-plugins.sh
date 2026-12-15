@@ -35,8 +35,13 @@ keys() {
   local using=""; [ -n "${2:-}" ] && using=" using {$2}"
   osascript -e "tell application \"System Events\" to key code $1$using" > /dev/null
 }
-# The settings window is 880x620; the page scrolls, so every click starts from its top.
-settings_click() { pointer 620 scroll 650 300 2000; sleep 0.3; pointer 620 click "$1" "$2"; }
+# The settings window is 880x620; the page scrolls, so every click starts from its top
+# (with an optional scroll delta to reach cards below bundled plugins).
+settings_click() {
+  pointer 620 scroll 650 300 2000; sleep 0.3
+  if [ -n "${3:-}" ]; then pointer 620 scroll 650 300 "$3"; sleep 0.3; fi
+  pointer 620 click "$1" "$2"
+}
 
 app_pid=
 cleanup() { kill $app_pid 2>/dev/null || true; }
@@ -50,7 +55,7 @@ stop() { kill "$app_pid"; wait "$app_pid" 2>/dev/null || true; }
 log="$out/plugins-dev-mode.log"
 "$bin" --settings plugins fixtures/sample.ts > "$log" 2>&1 & app_pid=$!
 wait_for "$log" "settings: open Plugins" 10; sleep 2; front
-settings_click 831 255
+settings_click 831 285
 step "$log" "plugins: dev mode on"
 stop
 
@@ -59,14 +64,14 @@ log="$out/plugins-install.log"
 "$bin" --install-plugin "$built/hello" --settings plugins fixtures/sample.ts > "$log" 2>&1 & app_pid=$!
 step "$log" "plugins: installed dev.marin.hello from"
 wait_for "$log" "settings: open Plugins" 10; sleep 2; front
-settings_click 727 369
+settings_click 727 350 -550
 step "$log" "plugins: started dev.marin.hello"
 step "$log" 'plugins: commands of dev.marin.hello: \["hello.greet"\]'
 sleep 1
-settings_click 702 527; sleep 0.3
+settings_click 702 527 -550; sleep 0.3
 type_text "やあ"; sleep 0.3; keys 36
 step "$log" 'plugins: setting dev.marin.hello greeting="こんにちはやあ"'
-settings_click 816 573
+settings_click 816 573 -550
 step "$log" "plugins: setting dev.marin.hello mono_logo=true"
 step "$log" 'plugins: filters of dev.marin.hello: \["color"\]'
 sleep 1; capture 880 "$out/settings-plugins-form.png"
@@ -80,7 +85,7 @@ step "$log" "plugins: overlay dev.marin.hello title over the video"
 sleep 1; capture 1120 "$out/player-overlay.png"
 front
 pointer 630 move 560 400; sleep 0.3; pointer 630 move 900 600; sleep 0.8
-pointer 630 click 943 600
+pointer 630 click 858 600
 step "$log" "plugins: opened dev.marin.hello panel main"
 sleep 1.5; capture 1120 "$out/player-drawer.png"
 front; keys 4 "command down, shift down"
@@ -92,7 +97,7 @@ stop
 log="$out/plugins-disable.log"
 "$bin" --settings plugins fixtures/sample.ts > "$log" 2>&1 & app_pid=$!
 wait_for "$log" "plugins: overlay dev.marin.hello" 10; sleep 2; front
-settings_click 727 369
+settings_click 727 433
 step "$log" "plugins: disabled dev.marin.hello"
 step "$log" "plugins: closed dev.marin.hello Overlay"
 stop
@@ -123,15 +128,16 @@ log="$out/plugins-github.log"
 step "$log" "plugins: preview dev.marin.hello 0.2.0 from o/hello"
 wait_for "$log" "settings: open Plugins" 10; sleep 2; front
 capture 880 "$out/settings-plugins-github.png"
-settings_click 333 382
+settings_click 333 416
 step "$log" "plugins: installed dev.marin.hello 0.2.0 from o/hello v0.2.0"
 stop
 release v0.3.0 0.3.0
 "$bin" --settings plugins fixtures/sample.ts >> "$log" 2>&1 & app_pid=$!
 step "$log" "plugins: update dev.marin.hello 0.2.0 -> 0.3.0"
 wait_for "$log" "settings: open Plugins" 10; sleep 2; front
+pointer 620 scroll 650 300 2000; sleep 0.3; pointer 620 scroll 650 300 -550; sleep 0.3
 capture 880 "$out/settings-plugins-update.png"
-settings_click 638 419
+settings_click 638 350 -550
 step "$log" "plugins: installed dev.marin.hello 0.3.0 from o/hello v0.3.0"
 stop
 

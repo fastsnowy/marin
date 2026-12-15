@@ -105,7 +105,7 @@ lib click 909 76
 wait_for "$log" "library: source filter EpgStation" 5 || fail "the EPGStation filter did not apply"
 wait_for "$log" 'query="" series=None groups=1 items=4' 5 || fail "the EPGStation filter did not list 4 recordings"
 sleep 2; capture "$out/library-remote.png"
-lib click 1062 140
+lib click 1020 140
 wait_for "$log" "library: play EpgStation" 5 || fail "再生 did not play the remote recording"
 wait_for "$log" "open: recorded 4 http://$epg/api/videos/4" 5 || fail "the player did not open the remote recording"
 sleep 4
