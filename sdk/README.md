@@ -24,7 +24,7 @@ pnpm add -D marin-plugin-sdk typescript
 
 ```sh
 pnpm tsc -p .                   # type check
-pnpm marin-plugin build . dist  # writes main.js, panel.<id>.js, overlay.<id>.js and plugin.json
+pnpm marin-plugin build . dist  # writes main.js, panel.<id>.js, overlay.<id>.js, window.<id>.js and plugin.json
 pnpm marin-plugin dev .         # rebuilds on each change into marin's developer folders
 ```
 
@@ -43,7 +43,7 @@ Attach the build output to a GitHub Release. Users enter your repository (`owner
 
 ```sh
 pnpm marin-plugin build . dist
-gh release create v1.2.0 dist/*   # plugin.json, main.js, panel.<id>.js, overlay.<id>.js
+gh release create v1.2.0 dist/*   # plugin.json, main.js, panel.<id>.js, overlay.<id>.js, window.<id>.js
 ```
 
 On each tag, with GitHub Actions (`.github/workflows/release.yml`):
