@@ -71,7 +71,8 @@ flowchart TB
   "capabilities": {
     "network": { "hosts": ["api.example.com"] },
     "clipboard": true,
-    "files": { "read": ["${dataDir}"], "write": [] }
+    "files": { "read": ["${dataDir}"], "write": [] },
+    "ipc": ["discord-ipc-*"]
   },
   "settings": [{ "key": "greeting", "type": "string", "label": "あいさつ", "default": "こんにちは" }]
 }
@@ -82,6 +83,7 @@ Validation rules (`Manifest::parse`, unknown fields rejected):
 - `id`: reverse-DNS, 3–64 characters of `a-z 0-9 . -` containing at least one dot.
 - `version`: `major.minor.patch[-pre]`.
 - `api`: must equal `2` (`API_VERSION`).
+- `minMarinVersion` (optional): `major.minor.patch[-pre]`. marin refuses to load or install the plugin when the running marin version is older than this value.
 - Entries: at least one of `main`, `panels`, `overlays`, or `windows`. View `id` values are 1–32 characters of `a-z 0-9 -`, unique per kind. Output bundles are `main.js`, `panel.<id>.js`, `overlay.<id>.js`, and `window.<id>.js`.
 - `panels` entries take an optional `place`: `player` (default) or `capture`.
 - `windows` entries take an optional `width` and `height` in points (200–2000, default 420×560).
@@ -89,6 +91,7 @@ Validation rules (`Manifest::parse`, unknown fields rejected):
   - `network`: `nsh` network rules (`{ "hosts": [...] }` or `{ "http": [...] }`).
   - `clipboard`: boolean.
   - `files`: mapped to `nsh` `fs` (`{ "read": [...], "write": [...] }`, supporting `${dataDir}`, `${home}`, etc.).
+  - `ipc`: array of allowed local socket/pipe names (1–100 characters of `A-Z a-z 0-9 . _ -`, with an optional trailing `*` prefix wildcard such as `"discord-ipc-*"`; bare `"*"` is rejected).
   - Other `nsh` capabilities (`process`, `webview`, `application`, etc.) are rejected.
 
 ## Settings
@@ -110,11 +113,11 @@ Saved values that no longer match the schema after an update fall back to defaul
 
 ## `@marin/host` API v2
 
-v2 exposes what marin's windows show and what they let the user do, through a few uniform surfaces instead of one hook per feature. Control, marin's settings, and local IPC need no capability: an enabled plugin is trusted with the player, and the install dialog and the plugin's row on the settings page say so (宣言不要). `setAppSetting` reaches every field of `settings.json`, folders and server URLs included, and the change is saved.
+v2 exposes what marin's windows show and what they let the user do, through a few uniform surfaces instead of one hook per feature. Player control and marin's settings need no capability: an enabled plugin is trusted with the player, and the install dialog and the plugin's row on the settings page say so (宣言不要). `setAppSetting` reaches every field of `settings.json`, folders and server URLs included, and the change is saved. Local IPC (`ipcConnect`) requires a matching entry in `capabilities.ipc`.
 
 | Surface | Functions |
 | --- | --- |
-| Binding | `attach(token)` (panels, overlays, windows), `id()` |
+| Binding | `attach(token)` (panels, overlays, windows), `id()`, `hostVersion(): string` |
 | State | `state(): State`, `on("state", ...)` |
 | Actions | `run(action: Action)`, `commands(): CommandInfo[]` |
 | Data | `services(): Service[]`, `programs(networkId, serviceId): Program[]`, `normalizeTitle(title): NormalizedTitle`, `appSettings()` (marin's `settings.json`, snake_case), `settings()` / `setSettings(values)` (the plugin's own) |
@@ -126,7 +129,7 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 | Capture | `captureImage(options?): Promise<CaptureImage \| null>`, `captureImages(options?): Promise<CaptureImage[]>` (`options.caption`: `"none"` / `"burned"` for `captureImage` (1 image), plus `"both"` for `captureImages` (1–2 images); omit to follow the capture window's setting) |
 | Frames | `sampleFrames(region, { count?, everyMs?, timeoutMs? }): Promise<FrameSample[]>` (regions of the frames shown, read only) |
 | Pipelines | `provideEnricher`, `provideTitleNormalizer`, `provideChapters`, `provideSink`, `setFilters(filters)`, `pluginOrder()` (the order enabled plugins load and their filters run; change it with `run({ type: "setPluginOrder" })`), `provideRegionProcessor` |
-| System | `openUrl(url)` (http/https), `ipcConnect(name, onData, onClose)`, `ipcWrite(handle, bytes)`, `ipcClose(handle)`, plus nsh's `fetch` / WebSocket / files / clipboard per `capabilities` |
+| System | `openUrl(url)` (http/https), `ipcConnect(name, onData, onClose)` (requires `capabilities.ipc`), `ipcWrite(handle, bytes)`, `ipcClose(handle)`, plus nsh's `fetch` / WebSocket / files / clipboard per `capabilities` |
 
 ### State
 
@@ -138,7 +141,7 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 
 | `type` | Fields | Does |
 | --- | --- | --- |
-| `command` | `command: BuiltinCommand` | Any keymap command (`toggle-pause`, `capture`, `open-guide`, `save-frame`, ... all 32), in the window its context belongs to. `commands()` lists them with labels and current keys. |
+| `command` | `command: BuiltinCommand` | Any keymap command (`toggle-pause`, `capture`, `open-guide`, `save-frame`, ... all 37), in the window its context belongs to. `commands()` lists them with labels and current keys. |
 | `command` | `plugin`, `command` | A plugin's command, as `commands()` lists it. |
 | `setPaused` | `paused` | Pause or resume. |
 | `setVolume` | `volume` (0–1) | Set the volume. |
@@ -219,7 +222,7 @@ Nothing is written to the capture folder. The capture window shows the button bu
 
 ### Local IPC
 
-`ipcConnect(name, onData, onClose)` connects to another app's local socket and returns a handle: on macOS a Unix domain socket `name` in `$XDG_RUNTIME_DIR`, `$TMPDIR`, `$TMP`, `$TEMP` or `/tmp` (the first that accepts), on Windows the named pipe `\\.\pipe\<name>`. `name` is 1–100 of `A-Z a-z 0-9 . _ -`. `onData` gets each chunk read as a `Uint8Array`; `onClose` runs once when either side closes. Connections close with the VM that opened them. Discord Rich Presence (`discord-ipc-0`) is the motivating client.
+`ipcConnect(name, onData, onClose)` connects to another app's local socket and returns a handle: on macOS a Unix domain socket `name` in `$XDG_RUNTIME_DIR`, `$TMPDIR`, `$TMP`, `$TEMP` or `/tmp` (the first that accepts), on Windows the named pipe `\\.\pipe\<name>`. `name` is 1–100 of `A-Z a-z 0-9 . _ -` and must match an entry in `capabilities.ipc` (exact name or trailing `*` prefix wildcard such as `"discord-ipc-*"`). `onData` gets each chunk read as a `Uint8Array`; `onClose` runs once when either side closes. Connections close with the VM that opened them. Discord Rich Presence (`discord-ipc-0`) is the motivating client.
 
 ## Frame Processing
 
@@ -276,6 +279,8 @@ Under `MARIN_STATE_DIR` (or the OS application data directory):
 | `plugins-dev/<id>/` | Unsigned built folders loaded when developer mode is enabled. |
 | `plugins/host.json` | Enabled plugin IDs in the order they load and their filters run, and developer mode state. |
 
+Launch marin with `--no-plugins` to start in safe mode without loading any plugins.
+
 ### Bundled Plugins
 
 marin embeds the built output of the plugins in `crates/marin-shell/bundled/` and writes it to `plugins/<id>/bundle/` on start. A bundled plugin is off until the user turns it on, cannot be removed (only turned off), is not checked for updates, and refuses a GitHub release with its id. `cargo test -p marin-plugins --test bundled` fails until the built output matches its source; rebuild with:
@@ -288,7 +293,7 @@ cargo run -p marin-plugins --no-default-features --features tooling --bin marin-
 
 ### Publishing and Updating
 
-Plugins are distributed unsigned via GitHub Releases (`GET /repos/{owner}/{repo}/releases/latest`). Attach the flat output of `marin-plugin build` (`plugin.json`, `main.js`, `panel.<id>.js`, `overlay.<id>.js`) as release assets:
+Plugins are distributed unsigned via GitHub Releases (`GET /repos/{owner}/{repo}/releases/latest`). Attach the flat output of `marin-plugin build` (`plugin.json`, `main.js`, `panel.<id>.js`, `overlay.<id>.js`, `window.<id>.js`) as release assets:
 
 ```sh
 marin-plugin build . dist --release

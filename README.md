@@ -60,7 +60,7 @@
 
 1. [Releases](https://github.com/fastsnowy/marin/releases) からパッケージをダウンロードします。
    - **macOS:** `marin-v<version>-macos-arm64.dmg` を開き、`marin.app` を `Applications` にドラッグ
-   - **Windows:** `marin-v<version>-windows-x86_64.zip` を展開し、`marin.exe` を起動
+   - **Windows:** `marin-v<version>-windows-x86_64.zip` を展開し（`marin/` フォルダに展開されます）、`marin\marin.exe` を起動
 2. 歯車アイコンから設定を開き、**接続・録画サーバー** に Mirakurun の URL（例: `http://192.168.1.10:40772`）を入れ、「接続テスト＆適用」を押します。EPGStation / KonomiTV も同じページで設定します。
 
 > [!WARNING]
@@ -69,20 +69,25 @@
 > ```bash
 > xattr -dr com.apple.quarantine /Applications/marin.app
 > ```
+>
+> Windows 版も未署名です。SmartScreen の警告が出たら、「詳細情報」→「実行」を選びます。
 
 > [!TIP]
 > ダウンロードしたファイルは `SHA256SUMS.txt` で検証できます。
 
-コマンドラインからも起動できます。
+コマンドラインからも起動できます（macOS の DMG 版は `/Applications/marin.app/Contents/MacOS/marin`）。
 
 ```bash
 marin --mirakurun http://192.168.1.10:40772   # Mirakurun に接続
 marin path/to/recording.ts                    # ローカルの MPEG-TS を再生
+marin --no-plugins                            # プラグインを読み込まずに起動（セーフモード）
 ```
 
 | 保存先 | macOS | Windows |
 |---|---|---|
 | 録画 | `~/Movies/marin` | `~/Videos/marin` |
+| キャプチャ | `~/Pictures/marin` | `~/Pictures/marin` |
+| 設定・ログ | `~/Library/Application Support/marin` | `%APPDATA%\marin` |
 
 ### キー操作
 
@@ -104,7 +109,7 @@ marin path/to/recording.ts                    # ローカルの MPEG-TS を再�
 
 ## プラグイン
 
-プラグインは TSX で書き、Native Shell の QuickJS で動きます。設定の **プラグイン** の「プラグインを追加」にプラグインの GitHub リポジトリ（`owner/repo` か URL）を入力して追加し、スイッチで有効にします。最新のリリースからインストールされ、インストール前にプラグインの ID と要求する権限（ネットワーク、クリップボード、ファイル）が表示されます。新しいリリースが出ると「更新」ボタンが表示されます。プラグインに署名はなく、marin は中身を確認しません。信頼できるリポジトリのものだけを入れてください。ビルド済みのフォルダは開発者モードでのみ読み込めます。
+プラグインは TSX で書き、Native Shell の QuickJS で動きます。設定の **プラグイン** の「プラグインを追加」にプラグインの GitHub リポジトリ（`owner/repo`、モノレポは `owner/repo/<name>`、または URL）を入力して追加し、スイッチで有効にします。最新のリリースからインストールされ、インストール前にプラグインの ID と要求する権限（ネットワーク、クリップボード、ファイル、IPC）が表示されます。新しいリリースが出ると「更新」ボタンが表示されます。有効なプラグインの読み込み順とフィルタ適用順は、同じ設定画面で並べ替えられます。同梱プラグインとして `キャプチャ色調補正`（[plugins/capture-tone](plugins/capture-tone)）が入っており、スイッチをオンにすると使えます。プラグインに署名はなく、marin は中身を確認しません。信頼できるリポジトリのものだけを入れてください。ビルド済みのフォルダは開発者モードでのみ読み込めます。
 
 ```bash
 pnpm add -D marin-plugin-sdk typescript   # tsconfig.json は marin-plugin-sdk/tsconfig.base.json を extends する
@@ -132,7 +137,8 @@ brew install ffmpeg pkg-config        # macOS
 cargo build --release -p marin-shell  # アプリ本体（target/release/marin）
 scripts/make-fixture.sh fixtures/sample.ts
 scripts/make-tot-fixture.sh fixtures/sample.ts fixtures/sample_tot.ts
-cargo test --workspace                # 上で作ったフィクスチャを使う
+scripts/make-tracks-fixture.sh fixtures/tracks.ts
+cargo test --workspace -- --test-threads=2  # 上で作ったフィクスチャを使う
 ```
 
 > [!TIP]
