@@ -76,7 +76,7 @@ A desktop DTV app for watching terrestrial, BS, and CS broadcasts from a [Miraku
 > The Windows build is also unsigned. If SmartScreen warns about an unrecognized app, choose **More info** → **Run anyway**.
 
 > [!TIP]
-> Downloaded archives can be verified against `SHA256SUMS.txt` attached to each release.
+> Downloaded archives can be verified against `SHA256SUMS.txt` attached to each release. See [Code signing policy](CODE_SIGNING.md) for the Windows code signing policy.
 
 ### Launch from CLI
 
