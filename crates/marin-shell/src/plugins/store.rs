@@ -251,14 +251,51 @@ pub fn uninstall(layout: &Layout, id: &str) -> Result<(), String> {
 
 /// What a plugin may reach, in words for the plugin list and the install prompt.
 /// What every plugin may do without declaring it, for the install dialog and the plugin's row.
-pub const ALWAYS: &str = "プレイヤーの操作、marin の設定の読み書き、ローカル IPC（ソケット・名前付きパイプ）";
+pub const ALWAYS: &str = "プレイヤーの操作、marin の設定の読み書き";
+
+fn format_http_grant(rule: &nsh_core::access::HttpGrant) -> String {
+    let target = match rule.port {
+        Some(port) => format!("{}:{port}", rule.host.as_str()),
+        None => rule.host.as_str().to_owned(),
+    };
+    let mut details = Vec::new();
+    if !rule.schemes.is_empty() {
+        details.push(rule.schemes.join("/"));
+    }
+    if !rule.methods.is_empty() {
+        details.push(rule.methods.join(", "));
+    }
+    let mut paths = rule.paths.clone();
+    paths.extend(rule.path_prefixes.iter().map(|p| format!("{p}*")));
+    if !paths.is_empty() {
+        details.push(paths.join(", "));
+    }
+    if details.is_empty() { target } else { format!("{target} ({})", details.join("; ")) }
+}
+
+fn network_items(c: &Capabilities) -> Vec<String> {
+    let Some(network) = &c.network else { return Vec::new() };
+    let mut items = Vec::new();
+    if let Ok(parsed) = nsh_core::access::Capabilities::from_json(&c.to_nsh()) {
+        items.extend(parsed.network.hosts.iter().map(|h| h.as_str().to_owned()));
+        items.extend(parsed.network.http.iter().map(format_http_grant));
+        items.extend(parsed.network.sockets.iter().map(|s| format!("TCP {}", s.to_string_form())));
+    }
+    if let Some(obj) = network.as_object() {
+        for (k, v) in obj {
+            if !matches!(k.as_str(), "hosts" | "http" | "sockets") {
+                items.push(format!("{k}: {v}"));
+            }
+        }
+    }
+    items
+}
 
 pub fn capability_labels(c: &Capabilities) -> Vec<String> {
     let mut out = Vec::new();
-    if let Some(network) = &c.network {
-        let mut hosts: Vec<String> = network["hosts"].as_array().map(|h| h.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect()).unwrap_or_default();
-        hosts.extend(network["http"].as_array().into_iter().flatten().filter_map(|rule| rule["host"].as_str().map(str::to_owned)));
-        out.push(if hosts.is_empty() { "ネットワーク".to_owned() } else { format!("ネットワーク: {}", hosts.join(", ")) });
+    if c.network.is_some() {
+        let items = network_items(c);
+        out.push(if items.is_empty() { "ネットワーク".to_owned() } else { format!("ネットワーク: {}", items.join(", ")) });
     }
     if c.clipboard {
         out.push("クリップボード".to_owned());
@@ -271,7 +308,99 @@ pub fn capability_labels(c: &Capabilities) -> Vec<String> {
             out.push(format!("ファイルの書き込み: {}", files.write.join(", ")));
         }
     }
+    if !c.ipc.is_empty() {
+        out.push(format!("ローカル IPC: {}", c.ipc.join(", ")));
+    }
     out
+}
+
+/// Capabilities `new` requests beyond `old`. Any widening of `network` (hosts, HTTP methods,
+/// paths, schemes, ports, sockets, or extra keys), `clipboard`, `files`, or `ipc` is reported so
+/// an update never grants more access silently.
+pub fn added_capabilities(old: &Capabilities, new: &Capabilities) -> Vec<String> {
+    let mut added = Vec::new();
+    if let Some(new_net_json) = &new.network {
+        match &old.network {
+            None => {
+                let items = network_items(new);
+                added.push(if items.is_empty() { "ネットワーク".to_owned() } else { format!("ネットワーク: {}", items.join(", ")) });
+            }
+            Some(old_net_json) if old_net_json != new_net_json => {
+                let mut items = Vec::new();
+                match (
+                    nsh_core::access::Capabilities::from_json(&old.to_nsh()),
+                    nsh_core::access::Capabilities::from_json(&new.to_nsh()),
+                ) {
+                    (Ok(old_nsh), Ok(new_nsh)) => {
+                        for host in &new_nsh.network.hosts {
+                            if !old_nsh.network.hosts.contains(host) {
+                                items.push(host.as_str().to_owned());
+                            }
+                        }
+                        for rule in &new_nsh.network.http {
+                            if !old_nsh.network.http.contains(rule) && !old_nsh.network.hosts.contains(&rule.host) {
+                                items.push(format_http_grant(rule));
+                            }
+                        }
+                        for sock in &new_nsh.network.sockets {
+                            if !old_nsh.network.sockets.contains(sock) {
+                                items.push(format!("TCP {}", sock.to_string_form()));
+                            }
+                        }
+                        if let Some(new_obj) = new_net_json.as_object() {
+                            let old_obj = old_net_json.as_object();
+                            for (k, v) in new_obj {
+                                if !matches!(k.as_str(), "hosts" | "http" | "sockets") && old_obj.and_then(|o| o.get(k)) != Some(v) {
+                                    items.push(format!("{k}: {v}"));
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        items = network_items(new);
+                        if items.is_empty() {
+                            items.push(new_net_json.to_string());
+                        }
+                    }
+                }
+                if !items.is_empty() {
+                    added.push(format!("ネットワーク: {}", items.join(", ")));
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    if new.clipboard && !old.clipboard {
+        added.push("クリップボード".to_owned());
+    }
+    if let Some(new_files) = &new.files {
+        let old_read = old.files.as_ref().map(|f| f.read.as_slice()).unwrap_or(&[]);
+        let added_read: Vec<&str> = new_files.read.iter().filter(|p| !old_read.contains(p)).map(String::as_str).collect();
+        if !added_read.is_empty() {
+            added.push(format!("ファイルの読み取り: {}", added_read.join(", ")));
+        }
+        let old_write = old.files.as_ref().map(|f| f.write.as_slice()).unwrap_or(&[]);
+        let added_write: Vec<&str> = new_files.write.iter().filter(|p| !old_write.contains(p)).map(String::as_str).collect();
+        if !added_write.is_empty() {
+            added.push(format!("ファイルの書き込み: {}", added_write.join(", ")));
+        }
+    }
+    let added_ipc: Vec<&str> = new
+        .ipc
+        .iter()
+        .filter(|p| {
+            let base = p.strip_suffix('*').unwrap_or(p);
+            !old.ipc.iter().any(|o| match o.strip_suffix('*') {
+                Some(prefix) => base.starts_with(prefix),
+                None => o == *p,
+            })
+        })
+        .map(String::as_str)
+        .collect();
+    if !added_ipc.is_empty() {
+        added.push(format!("ローカル IPC: {}", added_ipc.join(", ")));
+    }
+    added
 }
 
 #[cfg(test)]
@@ -351,8 +480,54 @@ mod tests {
         config.save(&layout).unwrap();
         assert_eq!(Config::load(&layout), config);
         let http = Capabilities::from_nsh(&json!({ "network": { "http": [{ "host": "cal.syoboi.jp", "methods": ["GET"] }] } })).unwrap();
-        assert_eq!(capability_labels(&http), vec!["ネットワーク: cal.syoboi.jp"]);
+        assert_eq!(capability_labels(&http), vec!["ネットワーク: cal.syoboi.jp (GET)"]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn added_capabilities_detects_http_method_path_socket_clipboard_and_file_widening() {
+        let caps = |v: Value| Capabilities::from_nsh(&v).unwrap();
+        let get_v1 = caps(json!({ "network": { "http": [{ "host": "cal.syoboi.jp", "methods": ["GET"], "paths": ["/v1"] }] } }));
+        assert!(added_capabilities(&get_v1, &get_v1).is_empty());
+
+        let post_v1 = caps(json!({ "network": { "http": [{ "host": "cal.syoboi.jp", "methods": ["GET", "POST"], "paths": ["/v1"] }] } }));
+        let added = added_capabilities(&get_v1, &post_v1);
+        assert_eq!(added, vec!["ネットワーク: cal.syoboi.jp (GET, POST; /v1)"]);
+
+        let get_v1_v2 = caps(json!({ "network": { "http": [{ "host": "cal.syoboi.jp", "methods": ["GET"], "paths": ["/v1", "/v2"] }] } }));
+        assert_eq!(added_capabilities(&get_v1, &get_v1_v2), vec!["ネットワーク: cal.syoboi.jp (GET; /v1, /v2)"]);
+
+        let unrestricted_host = caps(json!({ "network": { "hosts": ["cal.syoboi.jp"] } }));
+        assert_eq!(added_capabilities(&get_v1, &unrestricted_host), vec!["ネットワーク: cal.syoboi.jp"]);
+
+        let with_socket = caps(json!({ "network": { "http": [{ "host": "cal.syoboi.jp", "methods": ["GET"], "paths": ["/v1"] }], "sockets": ["cal.syoboi.jp:443"] } }));
+        assert_eq!(added_capabilities(&get_v1, &with_socket), vec!["ネットワーク: TCP cal.syoboi.jp:443"]);
+
+        let with_more = caps(json!({
+            "network": { "http": [{ "host": "cal.syoboi.jp", "methods": ["GET"], "paths": ["/v1"] }] },
+            "clipboard": true,
+            "fs": { "read": ["${dataDir}"], "write": ["${dataDir}"] }
+        }));
+        assert_eq!(
+            added_capabilities(&get_v1, &with_more),
+            vec!["クリップボード", "ファイルの読み取り: ${dataDir}", "ファイルの書き込み: ${dataDir}"]
+        );
+    }
+
+    #[test]
+    fn ipc_capabilities_label_and_added_detection() {
+        assert!(!ALWAYS.contains("IPC"));
+        let empty = Capabilities::default();
+        let exact = Capabilities { ipc: vec!["discord-ipc-0".into()], ..Default::default() };
+        let wild = Capabilities { ipc: vec!["discord-ipc-*".into()], ..Default::default() };
+        let two = Capabilities { ipc: vec!["discord-ipc-0".into(), "discord-ipc-1".into()], ..Default::default() };
+
+        assert_eq!(capability_labels(&wild), vec!["ローカル IPC: discord-ipc-*"]);
+        assert_eq!(added_capabilities(&empty, &wild), vec!["ローカル IPC: discord-ipc-*"]);
+        assert_eq!(added_capabilities(&exact, &wild), vec!["ローカル IPC: discord-ipc-*"]);
+        assert_eq!(added_capabilities(&exact, &two), vec!["ローカル IPC: discord-ipc-1"]);
+        assert!(added_capabilities(&wild, &wild).is_empty());
+        assert!(added_capabilities(&wild, &exact).is_empty(), "narrowing is not an added capability");
     }
 
     #[test]

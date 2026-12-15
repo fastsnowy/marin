@@ -31,6 +31,9 @@ struct Pending {
     reply: SampleReply,
 }
 
+/// Maximum concurrent pending `sampleFrames` requests accepted by [`Sampler`].
+pub const MAX_PENDING: usize = 4;
+
 /// The open requests. `offer` costs one atomic load while there are none.
 #[derive(Default)]
 pub struct Sampler {
@@ -41,8 +44,13 @@ pub struct Sampler {
 impl Sampler {
     pub fn add(&self, request: SampleRequest, reply: SampleReply) {
         let now = Instant::now();
-        let pending = Pending { request, samples: Vec::with_capacity(request.count), next: now, deadline: now + request.timeout, reply };
         let mut all = self.pending.lock().unwrap();
+        if all.len() >= MAX_PENDING {
+            drop(all);
+            reply(Err(format!("too many pending sampleFrames requests (max {MAX_PENDING})")));
+            return;
+        }
+        let pending = Pending { request, samples: Vec::with_capacity(request.count), next: now, deadline: now + request.timeout, reply };
         all.push(pending);
         self.any.store(true, Ordering::Release);
     }
@@ -132,5 +140,31 @@ mod tests {
         let got = request(&sampler, 5, Duration::ZERO);
         sampler.expire();
         assert_eq!(got.lock().unwrap().take().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn rejects_requests_past_max_pending_until_slot_frees() {
+        let sampler = Sampler::default();
+        let region = Region { x: 2, y: 2, width: 4, height: 2 };
+        let mut pending = Vec::new();
+        for _ in 0..MAX_PENDING {
+            pending.push(request(&sampler, 1, Duration::from_secs(10)));
+        }
+        let rejected = Arc::new(Mutex::new(None));
+        let sink = rejected.clone();
+        sampler.add(
+            SampleRequest { region, count: 1, every: Duration::ZERO, timeout: Duration::from_secs(10) },
+            Box::new(move |r| *sink.lock().unwrap() = Some(r)),
+        );
+        let err = rejected.lock().unwrap().take().expect("immediately rejected").unwrap_err();
+        assert!(err.contains("too many"), "{err}");
+
+        offer(&sampler, 42, 0.0);
+        for slot in &pending {
+            assert_eq!(slot.lock().unwrap().as_ref().unwrap().len(), 1);
+        }
+        let after = request(&sampler, 1, Duration::from_secs(10));
+        offer(&sampler, 99, 33.0);
+        assert_eq!(after.lock().unwrap().as_ref().unwrap()[0].data[0], 99);
     }
 }

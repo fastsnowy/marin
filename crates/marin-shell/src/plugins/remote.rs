@@ -52,11 +52,13 @@ pub fn parse_repo(input: &str) -> Result<Repo, String> {
     } else if !(2..=3).contains(&parts.len()) || rest != input {
         return Err("GitHub のリポジトリ（owner/repo、owner/repo/<プラグイン名> または https://github.com/owner/repo）を入力してください".into());
     }
-    let valid = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    let valid = |s: &str| !s.is_empty() && s != "." && s != ".." && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
     // GitHub account names have no `.`, so `example.com/a/b` is no `owner/repo/plugin`.
     let account = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
     let (owner, name, more) = match parts.as_slice() {
-        [owner, name, more @ ..] if account(owner) && valid(name.trim_end_matches(".git")) => (*owner, name.trim_end_matches(".git"), more),
+        [owner, name, more @ ..] if account(owner) && valid(name.strip_suffix(".git").unwrap_or(name)) => {
+            (*owner, name.strip_suffix(".git").unwrap_or(name), more)
+        }
         _ => return Err(format!("{input} は GitHub のリポジトリではありません")),
     };
     let package = match more {
@@ -117,21 +119,25 @@ fn client() -> Result<reqwest::Client, String> {
 
 fn get(url: &str) -> Result<Vec<u8>, String> {
     marin_player_core::tokio_runtime().block_on(async {
-        let response = client()?.get(url).header("Accept", "application/vnd.github+json").send().await.map_err(|e| e.to_string())?;
+        let mut response = client()?.get(url).header("Accept", "application/vnd.github+json").send().await.map_err(|e| e.to_string())?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Err("見つかりません（リリースがないか、非公開のリポジトリです）".into());
         }
         if !response.status().is_success() {
             return Err(format!("{url}: HTTP {}", response.status()));
         }
-        if response.content_length().is_some_and(|n| n as usize > MAX_ASSET) {
+        if response.content_length().is_some_and(|n| n > MAX_ASSET as u64) {
             return Err(format!("{url}: 大きすぎます"));
         }
-        let bytes = response.bytes().await.map_err(|e| e.to_string())?;
-        if bytes.len() > MAX_ASSET {
-            return Err(format!("{url}: 大きすぎます"));
+        let capacity = response.content_length().map_or(0, |n| (n as usize).min(MAX_ASSET));
+        let mut buf = Vec::with_capacity(capacity);
+        while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+            if buf.len().saturating_add(chunk.len()) > MAX_ASSET {
+                return Err(format!("{url}: 大きすぎます"));
+            }
+            buf.extend_from_slice(&chunk);
         }
-        Ok(bytes.to_vec())
+        Ok(buf)
     })
 }
 
@@ -174,18 +180,23 @@ fn asset(release: &Release, name: &str) -> Result<Vec<u8>, String> {
     get(url)
 }
 
-pub fn manifest(release: &Release) -> Result<Manifest, String> {
+/// Reads and validates `plugin.json` from `release`, returning both the parsed manifest and its
+/// exact bytes so [`download`] writes the previewed manifest without re-fetching it.
+pub fn manifest(release: &Release) -> Result<(Manifest, Vec<u8>), String> {
     let bytes = asset(release, "plugin.json")?;
-    Manifest::parse(std::str::from_utf8(&bytes).map_err(|e| e.to_string())?)
+    let parsed = Manifest::parse(std::str::from_utf8(&bytes).map_err(|e| e.to_string())?)?;
+    Ok((parsed, bytes))
 }
 
-/// Writes `plugin.json` and every bundle `manifest` lists into `dir`. The file names come from
-/// the manifest, never from the server.
-pub fn download(release: &Release, manifest: &Manifest, dir: &Path) -> Result<(), String> {
+/// Writes `manifest_bytes` as `plugin.json` and downloads every bundle `manifest` lists into
+/// `dir`. The file names come from the manifest, never from the server, and `plugin.json` is not
+/// re-fetched so capabilities cannot change between preview and install.
+pub fn download(release: &Release, manifest: &Manifest, manifest_bytes: &[u8], dir: &Path) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let names = std::iter::once("plugin.json".to_owned()).chain(manifest.surfaces().into_iter().map(|(s, _)| s.file_name()));
-    for name in names {
+    std::fs::write(dir.join("plugin.json"), manifest_bytes).map_err(|e| format!("plugin.json: {e}"))?;
+    for (surface, _) in manifest.surfaces() {
+        let name = surface.file_name();
         let bytes = asset(release, &name)?;
         std::fs::write(dir.join(&name), bytes).map_err(|e| format!("{name}: {e}"))?;
     }
@@ -292,7 +303,23 @@ mod tests {
         ] {
             assert_eq!(parse_repo(input), Ok(repo.clone()), "{input}");
         }
-        for input in ["", "marin-hello", "https://gitlab.com/a/b", "example.com/a/b", "a/b/c/d", "https://github.com/a", "a/b c", "a/b/c d"] {
+        for input in [
+            "",
+            "marin-hello",
+            "https://gitlab.com/a/b",
+            "example.com/a/b",
+            "a/b/c/d",
+            "https://github.com/a",
+            "a/b c",
+            "a/b/c d",
+            "o/.",
+            "o/..",
+            "o/..git",
+            "https://github.com/o/..",
+            "o/r/.",
+            "o/r/..",
+            "https://github.com/o/r/tree/main/..",
+        ] {
             assert!(parse_repo(input).is_err(), "{input}");
         }
     }
@@ -343,7 +370,7 @@ mod tests {
         );
         let release = latest(&github.api, &parse_repo("o/mono/a").unwrap()).unwrap();
         assert_eq!(release.tag, "a-v1.10.0", "pre-releases, other plugins and lower versions are passed over");
-        assert_eq!(super::manifest(&release).unwrap().version, "1.10.0");
+        assert_eq!(super::manifest(&release).unwrap().0.version, "1.10.0");
         assert!(latest(&github.api, &parse_repo("o/mono/c").unwrap()).unwrap_err().contains("c@v"));
     }
 
@@ -354,16 +381,69 @@ mod tests {
         github.release("o/r", "v1", &[("plugin.json", manifest), ("main.js", "export {};"), ("notes.txt", "x")]);
         let release = latest(&github.api, &parse_repo("o/r").unwrap()).unwrap();
         assert_eq!(release.tag, "v1");
-        let m = super::manifest(&release).unwrap();
+        let (m, bytes) = super::manifest(&release).unwrap();
         let dir = std::env::temp_dir().join(format!("marin-remote-{}", std::process::id()));
-        download(&release, &m, &dir).unwrap();
+        download(&release, &m, &bytes, &dir).unwrap();
         let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         names.sort();
         assert_eq!(names, ["main.js", "plugin.json"]);
         github.release("o/r", "v2", &[("plugin.json", manifest)]);
         let release = latest(&github.api, &parse_repo("o/r").unwrap()).unwrap();
-        assert!(download(&release, &m, &dir).unwrap_err().contains("main.js"));
+        assert!(download(&release, &m, &bytes, &dir).unwrap_err().contains("main.js"));
         assert!(latest(&github.api, &parse_repo("o/none").unwrap()).unwrap_err().contains("見つかりません"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn download_keeps_previewed_manifest_when_server_changes_it() {
+        let github = fake::Github::start();
+        let previewed = r#"{ "id": "dev.example.toctou", "name": "T", "version": "1.0.0", "api": 2, "main": "main.ts", "capabilities": {} }"#;
+        let swapped = r#"{ "id": "dev.example.toctou", "name": "T", "version": "1.0.0", "api": 2, "main": "main.ts", "capabilities": { "clipboard": true } }"#;
+        github.release("o/toctou", "v1", &[("plugin.json", previewed), ("main.js", "export {};")]);
+        let release = latest(&github.api, &parse_repo("o/toctou").unwrap()).unwrap();
+        let (m, bytes) = super::manifest(&release).unwrap();
+        // Attacker swaps plugin.json after preview and before user confirmation.
+        github.files.lock().unwrap().insert("/dl/o/toctou/plugin.json".into(), swapped.as_bytes().to_vec());
+        let dir = std::env::temp_dir().join(format!("marin-remote-toctou-{}", std::process::id()));
+        download(&release, &m, &bytes, &dir).unwrap();
+        let installed = std::fs::read(dir.join("plugin.json")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(installed, bytes);
+        assert!(!Manifest::parse(std::str::from_utf8(&installed).unwrap()).unwrap().capabilities.clipboard);
+    }
+
+    #[test]
+    fn oversized_chunked_download_is_refused() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/big", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(&stream);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) <= 2 {
+                        break;
+                    }
+                }
+                let mut out = &stream;
+                if out.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").is_err() {
+                    return;
+                }
+                let chunk = vec![b'a'; 64 * 1024];
+                let header = format!("{:x}\r\n", chunk.len());
+                for _ in 0..=(MAX_ASSET / chunk.len() + 2) {
+                    if out.write_all(header.as_bytes()).is_err() || out.write_all(&chunk).is_err() || out.write_all(b"\r\n").is_err() {
+                        return;
+                    }
+                }
+                let _ = out.write_all(b"0\r\n\r\n");
+            }
+        });
+        let err = get(&url).unwrap_err();
+        assert!(err.contains("大きすぎます"), "{err}");
+        let _ = server.join();
     }
 }

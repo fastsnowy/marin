@@ -111,7 +111,10 @@ pub fn open_panel(place: Place, plugin: String, panel: String) {
                 println!("plugins: opened {plugin} panel {panel} in {place:?}");
                 MOUNTED.with_borrow_mut(|m| m.panels.push(mount));
             }
-            Err(e) => println!("plugins: panel {plugin}/{panel} does not open: {e}"),
+            Err(e) => {
+                println!("plugins: panel {plugin}/{panel} does not open: {e}");
+                p.record_error(format!("panel {panel}: {e}"));
+            }
         }
     });
 }
@@ -135,7 +138,10 @@ pub fn reload_panel(place: Place) {
                     mount.app.load(bundle.into());
                     println!("plugins: reloaded {} {:?}", mount.id(), mount.view.surface);
                 }
-                Err(e) => println!("plugins: reload {}: {e}", mount.id()),
+                Err(e) => {
+                    println!("plugins: reload {}: {e}", mount.id());
+                    mount.plugin.record_error(format!("reload {:?}: {e}", mount.view.surface));
+                }
             }
         });
     });
@@ -185,7 +191,10 @@ pub fn sync() {
                     println!("plugins: overlay {} {id} over the video", item.id);
                     MOUNTED.with_borrow_mut(|m| m.overlays.push(mount));
                 }
-                Err(e) => println!("plugins: overlay {}/{id} does not open: {e}", item.id),
+                Err(e) => {
+                    println!("plugins: overlay {}/{id} does not open: {e}", item.id);
+                    plugin.record_error(format!("overlay {id}: {e}"));
+                }
             }
         }
     }

@@ -567,3 +567,183 @@ fn the_bundled_capture_tone_turns_its_settings_into_capture_filters_and_its_pane
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(plugin.errors(), Vec::<String>::new());
 }
+
+fn inline_plugin(name: &str, manifest: &str, files: &[(&str, &str)]) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let src = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("src-{name}-{n}"));
+    let _ = std::fs::remove_dir_all(&src);
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("plugin.json"), manifest).unwrap();
+    for (file, body) in files {
+        std::fs::write(src.join(file), body).unwrap();
+    }
+    built(name, &src)
+}
+
+#[test]
+fn host_version_returns_running_package_version() {
+    let dir = inline_plugin(
+        "host-version",
+        r#"{"id":"dev.test.host-version","name":"HostVersion","version":"0.1.0","api":2,"main":"main.ts","capabilities":{}}"#,
+        &[(
+            "main.ts",
+            r#"import { Marin } from "@marin/host";
+Marin.notify(Marin.hostVersion());
+"#,
+        )],
+    );
+    let plugin = Plugin::open(&dir).unwrap();
+    let _engine = plugin.start_headless().unwrap();
+    assert_eq!(wait_notice(&plugin), env!("CARGO_PKG_VERSION"));
+}
+
+#[test]
+fn ipc_connect_is_gated_by_capabilities_ipc() {
+    let dir = inline_plugin(
+        "ipc-denied",
+        r#"{"id":"dev.test.ipc-denied","name":"IPC","version":"0.1.0","api":2,"main":"main.ts","capabilities":{}}"#,
+        &[(
+            "main.ts",
+            r#"import { Marin } from "@marin/host";
+try {
+  Marin.ipcConnect("discord-ipc-0", () => {}, () => {});
+  Marin.notify("unexpected");
+} catch (e: any) {
+  Marin.notify(String(e.message ?? e));
+}
+"#,
+        )],
+    );
+    let plugin = Plugin::open(&dir).unwrap();
+    let _engine = plugin.start_headless().unwrap();
+    let msg = wait_notice(&plugin);
+    assert!(msg.contains(r#"ipc "discord-ipc-0" is not allowed by capabilities.ipc"#), "{msg}");
+}
+
+#[cfg(unix)]
+#[test]
+fn ipc_connect_allows_matching_pattern_and_caps_open_connections() {
+    let sock_name = format!("marin-cap-test-{}", std::process::id());
+    let dir_path = std::env::var_os("TMPDIR").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
+    let sock_path = dir_path.join(&sock_name);
+    let _ = std::fs::remove_file(&sock_path);
+    let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+    let server = std::thread::spawn(move || {
+        let mut conns = Vec::new();
+        for _ in 0..8 {
+            conns.push(listener.accept().unwrap().0);
+        }
+        conns
+    });
+
+    let main_ts = format!(
+        r#"import {{ Marin }} from "@marin/host";
+let denied = "";
+try {{
+  Marin.ipcConnect("other-ipc-0", () => {{}}, () => {{}});
+}} catch (e: any) {{
+  denied = String(e.message ?? e);
+}}
+const handles: number[] = [];
+for (let i = 0; i < 8; i++) {{
+  handles.push(Marin.ipcConnect("{sock_name}", () => {{}}, () => {{}}));
+}}
+let capped = "";
+try {{
+  Marin.ipcConnect("{sock_name}", () => {{}}, () => {{}});
+}} catch (e: any) {{
+  capped = String(e.message ?? e);
+}}
+for (const h of handles) Marin.ipcClose(h);
+Marin.notify(JSON.stringify({{ denied, opened: handles.length, capped }}));
+"#
+    );
+    let dir = inline_plugin(
+        "ipc-allowed",
+        r#"{"id":"dev.test.ipc-allowed","name":"IPC","version":"0.1.0","api":2,"main":"main.ts","capabilities":{"ipc":["marin-cap-test-*"]}}"#,
+        &[("main.ts", &main_ts)],
+    );
+    let plugin = Plugin::open(&dir).unwrap();
+    let _engine = plugin.start_headless().unwrap();
+    let report: serde_json::Value = serde_json::from_str(&wait_notice(&plugin)).unwrap();
+    assert!(report["denied"].as_str().unwrap_or_default().contains("not allowed by capabilities.ipc"), "{report}");
+    assert_eq!(report["opened"], 8);
+    assert!(report["capped"].as_str().unwrap_or_default().contains("too many open IPC connections"), "{report}");
+    drop(server.join().unwrap());
+    let _ = std::fs::remove_file(&sock_path);
+}
+
+#[test]
+fn providers_succeed_in_main_and_throw_in_views() {
+    let dir = inline_plugin(
+        "provider-guard",
+        r#"{"id":"dev.test.provider-guard","name":"Guard","version":"0.1.0","api":2,"main":"main.ts","panels":[{"id":"side","title":"Side","entry":"Panel.tsx"}],"capabilities":{}}"#,
+        &[
+            (
+                "main.ts",
+                r#"import { Marin } from "@marin/host";
+Marin.provideEnricher(() => null);
+Marin.provideTitleNormalizer(() => null);
+Marin.provideChapters(() => []);
+Marin.provideSink(() => {});
+Marin.provideRegionProcessor({ x: 0, y: 0, width: 16, height: 16 }, (frame) => frame);
+Marin.notify("main ok");
+"#,
+            ),
+            (
+                "Panel.tsx",
+                r#"import { host, mount, View, Text } from "nsh";
+import { Marin } from "@marin/host";
+
+Marin.attach(host.params.marin as string);
+const errors: string[] = [];
+const attempt = (f: () => void) => {
+  try {
+    f();
+    errors.push("unexpected");
+  } catch (e: any) {
+    errors.push(String(e.message ?? e));
+  }
+};
+attempt(() => Marin.provideEnricher(() => null));
+attempt(() => Marin.provideTitleNormalizer(() => null));
+attempt(() => Marin.provideChapters(() => []));
+attempt(() => Marin.provideSink(() => {}));
+attempt(() => Marin.provideRegionProcessor({ x: 0, y: 0, width: 16, height: 16 }, (frame) => frame));
+Marin.notify(JSON.stringify(errors));
+
+mount(() => (
+  <View>
+    <Text>guard</Text>
+  </View>
+));
+"#,
+            ),
+        ],
+    );
+    let plugin = Plugin::open(&dir).unwrap();
+    let _main = plugin.start_headless().unwrap();
+    assert_eq!(wait_notice(&plugin), "main ok");
+    let provides = plugin.provides();
+    assert!(provides.enricher && provides.titles && provides.chapters && provides.sink && provides.region.is_some());
+
+    let view = plugin.open_view(Surface::Panel("side".into())).unwrap();
+    let config = EngineConfig {
+        ui_sets: marin_plugins::ui_sets(),
+        host: view.host.clone(),
+        ..EngineConfig::new(plugin.bundle(&Surface::Panel("side".into())).unwrap())
+    };
+    let _panel = Engine::start(config, || nsh_core::ApproxTextEngine, Discard).unwrap();
+    let errors: Vec<String> = serde_json::from_str(&wait_notice(&plugin)).unwrap();
+    assert_eq!(
+        errors,
+        [
+            "provideEnricher can only be called from main",
+            "provideTitleNormalizer can only be called from main",
+            "provideChapters can only be called from main",
+            "provideSink can only be called from main",
+            "provideRegionProcessor can only be called from main",
+        ]
+    );
+}
