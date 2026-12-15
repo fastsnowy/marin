@@ -1393,4 +1393,52 @@ mod tests {
             assert!(!valid_external_url(bad), "{bad:?}");
         }
     }
+
+    #[test]
+    fn runtime_exposes_crypto_zlib_and_websocket() {
+        let dir = std::env::temp_dir().join(format!("marin-shell-runtime-features-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("plugin.json"),
+            r#"{"id":"dev.example.runtime-features","name":"RuntimeFeatures","version":"0.1.0","api":2,"main":"main.ts","capabilities":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("main.js"),
+            r#"import { Marin } from "@marin/host";
+import { randomUUID } from "crypto";
+import { gzipSync, gunzipSync } from "zlib";
+
+const uuid = randomUUID();
+const roundtrip = gunzipSync(gzipSync(Buffer.from("marin"))).toString("utf8");
+const ws = new WebSocket("ws://127.0.0.1:9/");
+ws.onerror = (e) => {
+  Marin.notify(JSON.stringify({ uuidLen: uuid.length, globalUuidLen: crypto.randomUUID().length, roundtrip, wsErr: String(e.message ?? "") }));
+};
+"#,
+        )
+        .unwrap();
+
+        let plugin = marin_plugins::Plugin::open(&dir).unwrap();
+        let _engine = plugin.start_headless().unwrap();
+        let notice = (0..300)
+            .find_map(|_| {
+                let found = plugin.take_outgoing().into_iter().find_map(|o| match o {
+                    marin_plugins::Outgoing::Notify { text, .. } => Some(text),
+                    _ => None,
+                });
+                if found.is_none() {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                found
+            })
+            .unwrap_or_else(|| panic!("no notice; errors: {:?}", plugin.errors()));
+        let report: serde_json::Value = serde_json::from_str(&notice).unwrap();
+        assert_eq!(report["uuidLen"], 36);
+        assert_eq!(report["globalUuidLen"], 36);
+        assert_eq!(report["roundtrip"], "marin");
+        assert!(report["wsErr"].as_str().unwrap_or_default().contains("capabilities.network"), "{report}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
