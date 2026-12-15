@@ -23,20 +23,9 @@
 
 ## 機能
 
-<table>
-  <tr>
-    <td width="50%" align="center">
-      <a href="#プラグイン"><img src="https://img.shields.io/badge/Plugin--first-TSX%20%2B%20QuickJS-3178C6?style=for-the-badge&logo=typescript&logoColor=white" alt="Plugin-first: TSX + QuickJS"></a><br><br>
-      <strong>TSX プラグインで拡張可能</strong><br>
-      パネル・オーバーレイ・映像フィルタ・チャプター連携まで拡張
-    </td>
-    <td width="50%" align="center">
-      <img src="https://img.shields.io/badge/Capture-1--Frame%20Precision-0E8A16?style=for-the-badge" alt="Capture: 1-Frame Precision"><br><br>
-      <strong>過去へ遡って 1 フレーム単位で選択</strong><br>
-      タイムシフトを遡ってシークし、好きな瞬間を保存・コピー
-    </td>
-  </tr>
-</table>
+| **Plugin-first（TSX + QuickJS）** | **過去遡及・1 フレーム単位キャプチャ** |
+|---|---|
+| **TSX [プラグイン](#プラグイン)で拡張可能**<br>パネル・オーバーレイ・映像フィルタ・チャプター連携まで拡張 | **過去へ遡って 1 フレーム単位で選択**<br>タイムシフトを遡ってシークし、好きな瞬間を PNG / JPEG 保存・コピー |
 
 | 機能 | 内容 |
 |---|---|
@@ -62,9 +51,9 @@
 
 ## 必要なもの
 
-- ![必須](https://img.shields.io/badge/必須-Mirakurun-084CCF?style=flat-square) チューナー付きの [Mirakurun](https://github.com/Chinachu/Mirakurun) サーバー（同一ネットワーク上）
-- ![対応OS](https://img.shields.io/badge/OS-macOS%20arm64%20%7C%20Windows%20x86__64-555555?style=flat-square) macOS（Apple Silicon）または Windows（x86_64）
-- ![任意](https://img.shields.io/badge/任意-録画連携-6e7781?style=flat-square) [EPGStation](https://github.com/l3tnun/EPGStation) v2 または [KonomiTV](https://github.com/tsukumijima/KonomiTV)（録画番組の再生・録画予約を使う場合）
+- **必須:** チューナー付きの [Mirakurun](https://github.com/Chinachu/Mirakurun) サーバー（同一ネットワーク上）
+- **対応 OS:** macOS（Apple Silicon）または Windows（x86_64）
+- **任意（録画連携）:** [EPGStation](https://github.com/l3tnun/EPGStation) v2 または [KonomiTV](https://github.com/tsukumijima/KonomiTV)（録画番組の再生・録画予約を使う場合）
 
 > [!IMPORTANT]
 > marin 自体に予約録画機能はありません。marin で録画できるのは視聴中のチャンネルのみです。予約は EPGStation または KonomiTV（EDCB バックエンドのみ）に登録します。
@@ -72,8 +61,8 @@
 ## クイックスタート
 
 1. [Releases](https://github.com/fastsnowy/marin/releases) からパッケージをダウンロードします。
-   - ![macOS](https://img.shields.io/badge/macOS-arm64-333333?style=flat-square) `marin-v<version>-macos-arm64.dmg` を開き、`marin.app` を `Applications` にドラッグ
-   - ![Windows](https://img.shields.io/badge/Windows-x86__64-0078D4?style=flat-square) `marin-v<version>-windows-x86_64.zip` を展開し（`marin/` フォルダに展開されます）、`marin\marin.exe` を起動
+   - **macOS (arm64):** `marin-v<version>-macos-arm64.dmg` を開き、`marin.app` を `Applications` にドラッグ
+   - **Windows (x86_64):** `marin-v<version>-windows-x86_64.zip` を展開し（`marin/` フォルダに展開されます）、`marin\marin.exe` を起動
 2. 歯車アイコンから設定を開き、**接続・録画サーバー** に Mirakurun の URL（例: `http://192.168.1.10:40772`）を入力して「接続テスト＆適用」を実行します（EPGStation / KonomiTV も同ページで設定可能）。
 
 > [!WARNING]
@@ -136,8 +125,8 @@ API とマニフェスト仕様は [docs/plugins.md](docs/plugins.md)（英語�
 
 ### Prerequisites
 
-- ![Rust](https://img.shields.io/badge/Rust-1.100.1-000000?style=flat-square&logo=rust&logoColor=white) `rust-toolchain.toml` で固定
-- ![FFmpeg](https://img.shields.io/badge/FFmpeg-9.1-007808?style=flat-square&logo=ffmpeg&logoColor=white) + `pkg-config`（macOS は Homebrew の `ffmpeg`・`pkg-config` など）
+- Rust 1.100.1（`rust-toolchain.toml` で固定）
+- FFmpeg 9.1 + `pkg-config`（macOS は Homebrew の `ffmpeg`・`pkg-config` など）
 
 ```bash
 brew install ffmpeg pkg-config        # macOS

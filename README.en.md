@@ -23,20 +23,9 @@ A desktop DTV app for watching terrestrial, BS, and CS broadcasts from a [Miraku
 
 ## Features
 
-<table>
-  <tr>
-    <td width="50%" align="center">
-      <a href="#plugins"><img src="https://img.shields.io/badge/Plugin--first-TSX%20%2B%20QuickJS-3178C6?style=for-the-badge&logo=typescript&logoColor=white" alt="Plugin-first: TSX + QuickJS"></a><br><br>
-      <strong>Extensible with TSX plugins</strong><br>
-      Add panels, overlays, video filters, and chapter providers
-    </td>
-    <td width="50%" align="center">
-      <img src="https://img.shields.io/badge/Capture-1--Frame%20Precision-0E8A16?style=for-the-badge" alt="Capture: 1-Frame Precision"><br><br>
-      <strong>Seek back and pick frame by frame</strong><br>
-      Scrub through timeshift history to save or copy any moment
-    </td>
-  </tr>
-</table>
+| **Plugin-first (TSX + QuickJS)** | **Timeshift 1-Frame Capture** |
+|---|---|
+| **Extensible with TSX [plugins](#plugins)**<br>Add panels, overlays, video filters, and chapter providers | **Seek back and pick frame by frame**<br>Scrub through timeshift history to save as PNG / JPEG or copy any moment |
 
 | Feature | What it does |
 |---|---|
@@ -62,9 +51,9 @@ A desktop DTV app for watching terrestrial, BS, and CS broadcasts from a [Miraku
 
 ## Requirements
 
-- ![Required](https://img.shields.io/badge/Required-Mirakurun-084CCF?style=flat-square) A [Mirakurun](https://github.com/Chinachu/Mirakurun) server with tuners on your network
-- ![OS](https://img.shields.io/badge/OS-macOS%20arm64%20%7C%20Windows%20x86__64-555555?style=flat-square) macOS (Apple Silicon) or Windows (x86_64)
-- ![Optional](https://img.shields.io/badge/Optional-Recorder-6e7781?style=flat-square) [EPGStation](https://github.com/l3tnun/EPGStation) v2 or [KonomiTV](https://github.com/tsukumijima/KonomiTV) (for recording playback and reservations)
+- **Required:** A [Mirakurun](https://github.com/Chinachu/Mirakurun) server with tuners on your network
+- **OS:** macOS (Apple Silicon) or Windows (x86_64)
+- **Optional (Recording):** [EPGStation](https://github.com/l3tnun/EPGStation) v2 or [KonomiTV](https://github.com/tsukumijima/KonomiTV) (for recording playback and reservations)
 
 > [!IMPORTANT]
 > marin has no scheduled recording of its own; it records only the channel you are watching. Reservations are created on EPGStation or KonomiTV (EDCB backend only).
@@ -72,8 +61,8 @@ A desktop DTV app for watching terrestrial, BS, and CS broadcasts from a [Miraku
 ## Quickstart
 
 1. Download a package from [Releases](https://github.com/fastsnowy/marin/releases).
-   - ![macOS](https://img.shields.io/badge/macOS-arm64-333333?style=flat-square) Open `marin-v<version>-macos-arm64.dmg` and drag `marin.app` into `Applications`
-   - ![Windows](https://img.shields.io/badge/Windows-x86__64-0078D4?style=flat-square) Extract `marin-v<version>-windows-x86_64.zip` (unpacks to a `marin/` folder) and run `marin\marin.exe`
+   - **macOS (arm64):** Open `marin-v<version>-macos-arm64.dmg` and drag `marin.app` into `Applications`
+   - **Windows (x86_64):** Extract `marin-v<version>-windows-x86_64.zip` (unpacks to a `marin/` folder) and run `marin\marin.exe`
 2. Open settings (gear icon) → **接続・録画サーバー** (Connection and recorders), enter your Mirakurun URL (e.g., `http://192.168.1.10:40772`), and click 接続テスト＆適用 (Test and apply). EPGStation / KonomiTV can be configured on the same page.
 
 > [!WARNING]
@@ -136,8 +125,8 @@ See [docs/plugins.md](docs/plugins.md) for the API and manifest reference, and [
 
 ### Prerequisites
 
-- ![Rust](https://img.shields.io/badge/Rust-1.100.1-000000?style=flat-square&logo=rust&logoColor=white) Pinned via `rust-toolchain.toml`
-- ![FFmpeg](https://img.shields.io/badge/FFmpeg-9.1-007808?style=flat-square&logo=ffmpeg&logoColor=white) + `pkg-config` (e.g., Homebrew `ffmpeg` and `pkg-config` on macOS)
+- Rust 1.100.1 (pinned via `rust-toolchain.toml`)
+- FFmpeg 9.1 + `pkg-config` (e.g., Homebrew `ffmpeg` and `pkg-config` on macOS)
 
 ```bash
 brew install ffmpeg pkg-config        # macOS
