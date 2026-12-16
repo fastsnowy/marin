@@ -61,13 +61,15 @@ A desktop DTV app for watching terrestrial, BS, and CS broadcasts from a [Miraku
 
 ## Quickstart
 
-1. Download a package from [Releases](https://github.com/fastsnowy/marin/releases).
+1. Install with a package manager, or download a package from [Releases](https://github.com/fastsnowy/marin/releases).
+   - **Homebrew (macOS):** `brew install --cask fastsnowy/tap/marin`
+   - **Scoop (Windows):** `scoop bucket add marin https://github.com/fastsnowy/scoop-bucket` → `scoop install marin`
    - **macOS (arm64):** Open `marin-v<version>-macos-arm64.dmg` and drag `marin.app` into `Applications`
    - **Windows (x86_64):** Extract `marin-v<version>-windows-x86_64.zip` (unpacks to a `marin/` folder) and run `marin\marin.exe`
 2. Open settings (gear icon) → **接続・録画サーバー** (Connection and recorders), enter your Mirakurun URL (e.g., `http://192.168.1.10:40772`), and click 接続テスト＆適用 (Test and apply). EPGStation / KonomiTV can be configured on the same page.
 
 > [!WARNING]
-> The macOS build is ad-hoc signed and not notarized. If Gatekeeper blocks it, run:
+> The macOS build is ad-hoc signed and not notarized. If Gatekeeper blocks a DMG install, run the following (the Homebrew cask clears the quarantine flag on install):
 >
 > ```bash
 > xattr -dr com.apple.quarantine /Applications/marin.app
