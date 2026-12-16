@@ -291,6 +291,8 @@ pub const COMMANDS: &[Spec] = &[
     Spec { command: Command::PrevChannel, context: "Player && !Search", group: "再生", label: "前のチャンネル", defaults: &["up"] },
     Spec { command: Command::NextChannel, context: "Player && !Search", group: "再生", label: "次のチャンネル", defaults: &["down"] },
     Spec { command: Command::Capture, context: "Player && !Search", group: "再生", label: "キャプチャを開く", defaults: &["c"] },
+    Spec { command: Command::QuickCapture, context: "Player && !Search", group: "再生", label: "今すぐキャプチャ", defaults: &["shift-c"] },
+    Spec { command: Command::QuickCopy, context: "Player && !Search", group: "再生", label: "今すぐコピー", defaults: &["secondary-shift-c"] },
     Spec { command: Command::ToggleRecording, context: "Player && !Search", group: "再生", label: "録画を開始/停止", defaults: &["r"] },
     Spec { command: Command::ToggleAlwaysOnTop, context: "Player && !Search", group: "再生", label: "最前面に固定", defaults: &["t"] },
     Spec { command: Command::OpenGuide, context: "Player && !Search", group: "再生", label: "番組表を開く", defaults: &["g"] },
@@ -326,6 +328,12 @@ pub const COMMANDS: &[Spec] = &[
     Spec { command: Command::SceneForward, context: "Capture && !Search", group: "キャプチャ", label: "次のシーンへ", defaults: &["shift-right"] },
     Spec { command: Command::TimeshiftBack, context: "Capture && !Search", group: "キャプチャ", label: "シーク移動幅だけ戻る", defaults: &["shift-pageup"] },
     Spec { command: Command::TimeshiftForward, context: "Capture && !Search", group: "キャプチャ", label: "シーク移動幅だけ進む", defaults: &["shift-pagedown"] },
+    Spec { command: Command::CaptureTogglePlay, context: "Capture && !Search", group: "キャプチャ", label: "プレビュー再生 / 一時停止", defaults: &["space"] },
+    Spec { command: Command::CaptureShuttleBack, context: "Capture && !Search", group: "キャプチャ", label: "逆方向シャトル", defaults: &["j"] },
+    Spec { command: Command::CaptureShuttleStop, context: "Capture && !Search", group: "キャプチャ", label: "シャトル停止", defaults: &["k"] },
+    Spec { command: Command::CaptureShuttleForward, context: "Capture && !Search", group: "キャプチャ", label: "順方向シャトル", defaults: &["l"] },
+    Spec { command: Command::CaptureZoomIn, context: "Capture && !Search", group: "キャプチャ", label: "タイムラインを拡大", defaults: &["=", "secondary-="] },
+    Spec { command: Command::CaptureZoomOut, context: "Capture && !Search", group: "キャプチャ", label: "タイムラインを縮小", defaults: &["-", "secondary--"] },
 ];
 pub fn spec(command: Command) -> &'static Spec {
     COMMANDS.iter().find(|s| s.command == command).expect("every Command is in COMMANDS")
@@ -476,15 +484,25 @@ mod tests {
     #[test]
     fn defaults_cover_all_commands_without_conflicts() {
         let settings = Settings::default();
-        let os = Os::Mac;
-        let entries = valid_entries(&settings, os);
-        assert_eq!(entries.len(), COMMANDS.iter().map(|s| s.defaults.len()).sum::<usize>());
-        assert!(conflicts(&settings, os).is_empty());
+        for os in [Os::Mac, Os::Windows, Os::Linux] {
+            let entries = valid_entries(&settings, os);
+            assert_eq!(entries.len(), COMMANDS.iter().map(|s| s.defaults.len()).sum::<usize>(), "{os:?}");
+            assert!(conflicts(&settings, os).is_empty(), "{os:?}");
+        }
         assert_eq!(effective_keys(&settings, Command::Capture), vec!["c"]);
+        assert_eq!(effective_keys(&settings, Command::QuickCapture), vec!["shift-c"]);
+        assert_eq!(effective_keys(&settings, Command::QuickCopy), vec!["secondary-shift-c"]);
+        assert_eq!(effective_keys(&settings, Command::CaptureZoomIn), vec!["=", "secondary-="]);
+        assert_eq!(effective_keys(&settings, Command::CaptureZoomOut), vec!["-", "secondary--"]);
         assert_eq!(effective_keys(&settings, Command::ToggleRecording), vec!["r"]);
         assert_eq!(effective_keys(&settings, Command::CloseGuide), vec!["g", "escape"]);
         assert_eq!(effective_keys(&settings, Command::ClosePanel), vec!["escape"]);
         assert_eq!(effective_keys(&settings, Command::CloseCapture), vec!["escape"]);
+        for raw in ["=", "secondary-=", "-", "secondary--", "shift-c", "secondary-shift-c"] {
+            for os in [Os::Mac, Os::Windows, Os::Linux] {
+                assert!(Keystroke::parse(raw, os).is_some(), "{raw} failed to parse on {os:?}");
+            }
+        }
     }
 
     #[test]

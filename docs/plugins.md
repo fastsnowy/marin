@@ -141,7 +141,7 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 
 | `type` | Fields | Does |
 | --- | --- | --- |
-| `command` | `command: BuiltinCommand` | Any keymap command (`toggle-pause`, `capture`, `open-guide`, `save-frame`, ... all 37), in the window its context belongs to. `commands()` lists them with labels and current keys. |
+| `command` | `command: BuiltinCommand` | Any keymap command (`toggle-pause`, `capture`, `quick-capture`, `open-guide`, `save-frame`, ... all 45), in the window its context belongs to. `commands()` lists them with labels and current keys. |
 | `command` | `plugin`, `command` | A plugin's command, as `commands()` lists it. |
 | `setPaused` | `paused` | Pause or resume. |
 | `setVolume` | `volume` (0–1) | Set the volume. |
@@ -158,6 +158,9 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 | `captureNow` | | Open a capture session on the frame on screen without waiting for the frames after it (the capture window's 現在の再生位置). |
 | `selectCaptureFrame` | `index` | Select a frame of the open capture window's session (`state.capture.count` frames). |
 | `seekCapture` | `positionMs` | Open the capture window's session around a position: a file or recording's time, or `Timeshift` ms while live (`state.capture.positionMs` is the selected frame's place in a file or recording). |
+| `quickCapture` | `copyOnly?` | Save (or with `copyOnly: true`, copy to the clipboard) the frame on screen without opening the capture window. |
+| `setCaptureZoom` | `spanMs?` | Set the open capture window's visible timeline span in ms, or fit the full available span when `spanMs` is omitted or `null`. |
+| `setCaptureShuttle` | `rate` | Set the open capture window's preview playback / shuttle rate (`0` pauses, `1` plays 1×, negative plays in reverse). |
 | `setAppSetting` | `key`, `value` | Change one of marin's settings (`appSettings()` keys); a value that does not fit is refused. |
 | `openSettings` | `page?` (`appearance`, `connection`, `playback`, `capture`, `fileName`, `keyboard`, `plugins`, `about`) | Open the settings window at a page. |
 | `setPluginOrder` | `order` | Puts the enabled plugins in this order: they load in it and their filters run in it. |

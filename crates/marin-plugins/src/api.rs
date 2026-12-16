@@ -272,6 +272,8 @@ pub const BUILTIN_COMMANDS: &[&str] = &[
     "prev-channel",
     "next-channel",
     "capture",
+    "quick-capture",
+    "quick-copy",
     "toggle-recording",
     "toggle-always-on-top",
     "open-guide",
@@ -305,6 +307,12 @@ pub const BUILTIN_COMMANDS: &[&str] = &[
     "scene-forward",
     "timeshift-back",
     "timeshift-forward",
+    "capture-toggle-play",
+    "capture-shuttle-back",
+    "capture-shuttle-stop",
+    "capture-shuttle-forward",
+    "capture-zoom-in",
+    "capture-zoom-out",
 ];
 
 /// What a plugin asks the player to do (`Marin.run`).
@@ -373,6 +381,21 @@ pub enum Action {
     /// Opens the capture window's session around `position_ms` (a file or recording's time, or
     /// `Timeshift` ms while live).
     SeekCapture { position_ms: f64 },
+    /// Saves (or with `copy_only`, copies to the clipboard) the frame on screen without opening the
+    /// capture window.
+    QuickCapture {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        copy_only: bool,
+    },
+    /// Sets the open capture window's visible timeline span in ms, or fits the full available
+    /// span when `span_ms` is omitted or `None`.
+    SetCaptureZoom {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        span_ms: Option<f64>,
+    },
+    /// Sets the open capture window's preview playback / shuttle rate (`0` pauses, `1` plays 1x,
+    /// negative plays in reverse).
+    SetCaptureShuttle { rate: f64 },
 }
 
 mod double_option {
@@ -432,7 +455,13 @@ impl JsValue for Action {
                  \x20 /** Selects frame `index` of the open capture window's session (`state.capture`). */\n\
                  \x20 | {{ type: \"selectCaptureFrame\"; index: number }}\n\
                  \x20 /** Opens the capture window's session around `positionMs` (a file or recording's time, or `Timeshift` ms while live). */\n\
-                 \x20 | {{ type: \"seekCapture\"; positionMs: number }};\n\
+                 \x20 | {{ type: \"seekCapture\"; positionMs: number }}\n\
+                 \x20 /** Saves (or with `copyOnly`, copies to the clipboard) the frame on screen without opening the capture window. */\n\
+                 \x20 | {{ type: \"quickCapture\"; copyOnly?: boolean }}\n\
+                 \x20 /** Sets the open capture window's visible timeline span in ms, or fits the full available span when `spanMs` is omitted or `null`. */\n\
+                 \x20 | {{ type: \"setCaptureZoom\"; spanMs?: number | null }}\n\
+                 \x20 /** Sets the open capture window's preview playback / shuttle rate (`0` pauses, `1` plays 1x, negative plays in reverse). */\n\
+                 \x20 | {{ type: \"setCaptureShuttle\"; rate: number }};\n\
                  /** A page of marin's settings window. */\n\
                  export type SettingsPage = {pages};"
             )

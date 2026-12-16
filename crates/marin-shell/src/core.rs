@@ -37,6 +37,8 @@ pub enum Msg {
     Command(Command),
     /// Captures the frame on screen without waiting for live frames after it.
     CaptureImmediate,
+    /// Headless instant capture or clipboard copy of the frame on screen.
+    QuickCapture { copy_only: bool },
     /// `upload` is the time the video thread spent drawing the frame.
     Presented { due: Due<()>, upload: Duration },
     Pick(Pick),
@@ -381,7 +383,7 @@ fn run(mut core: PlayerCore<YuvFrame>, rx: mpsc::Receiver<Msg>, this: &CoreHandl
                 shared.feed.set_source(None);
                 return Some(done);
             }
-            Ok(msg) => settings_changed |= handle(&mut core, msg, &mut band, &shared.feed),
+            Ok(msg) => settings_changed |= handle(&mut core, msg, &mut band, &shared.feed, this),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return None,
         }
@@ -439,10 +441,29 @@ fn run(mut core: PlayerCore<YuvFrame>, rx: mpsc::Receiver<Msg>, this: &CoreHandl
 }
 
 /// Runs `msg`; true when it changed the settings.
-fn handle(core: &mut PlayerCore<YuvFrame>, msg: Msg, band: &mut Option<Band>, feed: &Feed) -> bool {
+fn handle(core: &mut PlayerCore<YuvFrame>, msg: Msg, band: &mut Option<Band>, feed: &Feed, this: &CoreHandle) -> bool {
     match msg {
         Msg::Command(command) => core.command(command),
         Msg::CaptureImmediate => core.capture_immediate(),
+        Msg::QuickCapture { copy_only } => {
+            let Some((mut meta, buffer, target)) = core.current_capture_snapshot() else {
+                core.command(Command::Notify {
+                    text: "キャプチャできる映像がありません".into(),
+                    level: marin_player_core::player::NotifyLevel::Warn,
+                });
+                return false;
+            };
+            meta.broadcast_time = buffer.with_index(|i| i.broadcast_time(target.pts)).or(meta.broadcast_time);
+            #[cfg(feature = "js")]
+            if let Some(plugins) = crate::plugins::host() {
+                plugins.fill_meta(&mut meta);
+            }
+            let caption_track = core.capture_caption_track();
+            let settings = core.settings().clone();
+            let out = crate::capture::out();
+            let filter = this.capture_filter();
+            crate::player::quick::spawn(this.clone(), meta, buffer, target, caption_track, settings, out, filter, copy_only);
+        }
         Msg::Presented { due, upload } => {
             core.presented(&due);
             let cell = &core.meter().upload;
