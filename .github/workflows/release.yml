@@ -404,3 +404,25 @@ jobs:
             release-assets/SHA256SUMS.txt
             release-assets/latest.json
             release-assets/latest.json.sig
+
+      # The tap and bucket also poll every 6 hours, so a failed dispatch only delays the update.
+      - name: Create package manager token
+        id: package-token
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
+        uses: actions/create-github-app-token@v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: homebrew-tap,scoop-bucket
+          permission-actions: write
+
+      - name: Update Homebrew tap and Scoop bucket
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
+        env:
+          GH_TOKEN: ${{ steps.package-token.outputs.token }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          gh workflow run update.yml -R "$OWNER/homebrew-tap"
+          gh workflow run update.yml -R "$OWNER/scoop-bucket"
