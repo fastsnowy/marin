@@ -153,7 +153,7 @@ pub struct State {
 
 /// The capture window's selected frame.
 #[derive(Debug, Clone, Default, PartialEq, JsObject, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct CaptureSelection {
     /// Its place among the session's frames, from 0.
     pub index: u32,
@@ -164,6 +164,10 @@ pub struct CaptureSelection {
     pub position_ms: Option<f64>,
     /// When it went on air, Unix ms from the stream's TOT.
     pub broadcast_time_ms: Option<f64>,
+    /// The preview playback / shuttle rate (`0`: paused, `1`: 1x forward, negative: reverse).
+    pub shuttle_rate: f64,
+    /// The visible timeline span, ms.
+    pub zoom_span_ms: Option<f64>,
 }
 
 /// Where the library's recordings come from.

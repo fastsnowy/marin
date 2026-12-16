@@ -39,3 +39,9 @@ Marin.run({ type: "setCaptureZoom", ms: 5000 });
 Marin.run({ type: "setCaptureShuttle" });
 // @ts-expect-error rate must be a number
 Marin.run({ type: "setCaptureShuttle", rate: "1" });
+
+const sel = Marin.state().capture;
+if (sel) {
+  sel.shuttleRate satisfies number;
+  sel.zoomSpanMs satisfies number | null | undefined;
+}

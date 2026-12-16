@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use marin_buffer::RingBuffer;
 use marin_capture::{FrameFilter, Meta, Screen as Caption, Session, Target};
+use marin_core::Pts90k;
 #[cfg(feature = "js")]
 use marin_player_core::state::CaptureCaptionMode;
 #[cfg(feature = "js")]
@@ -31,8 +32,33 @@ use marin_player_core::timeshift::{SECOND, Timeline, resolve_capture_target};
 use marin_ts::Pid;
 use yuvutils_rs::{YuvPlanarImage, YuvRange, YuvStandardMatrix};
 
-pub const FILMSTRIP_COUNT: usize = 10;
+pub const FILMSTRIP_COUNT: usize = 12;
 const THUMB_TARGET_WIDTH: usize = 360;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SceneKind {
+    Fresh,
+    Jump,
+    Expansion,
+    Slide,
+}
+
+#[derive(Clone)]
+pub enum PendingTarget {
+    Buffer {
+        buffer: RingBuffer,
+        target: Target,
+        meta: Meta,
+        caption_track: (Option<Pid>, u8),
+    },
+    Recording {
+        rec: CaptureRecording,
+        target_ms: u64,
+        buffer_dir: PathBuf,
+        meta: Meta,
+        caption_track: (Option<Pid>, u8),
+    },
+}
 
 pub struct Scene {
     pub session: Session,
@@ -45,13 +71,88 @@ pub struct Scene {
     pub filters: u64,
     /// The whole recording behind `buffer`, when the player plays one with a known duration.
     pub recording: Option<CaptureRecording>,
+    pub kind: SceneKind,
 }
 
 impl Scene {
-    pub fn from_ready(ready: CaptureReady, filters: u64) -> Self {
-        let CaptureReady { session, meta, buffer, caption_pid, caption_language, recording } = ready;
+    pub fn from_ready(ready: CaptureReady, filters: u64, kind: SceneKind) -> Self {
+        let CaptureReady { session, meta, buffer, caption_pid, caption_language, recording, .. } = ready;
         let read_before = session.read_before();
-        Scene { session, meta, buffer, read_before, caption_track: (caption_pid, caption_language), filters, recording }
+        Scene { session, meta, buffer, read_before, caption_track: (caption_pid, caption_language), filters, recording, kind }
+    }
+
+    /// Finds the frame index matching `pts`, falling back to the nearest PTS in the session.
+    pub fn index_for_pts(&self, pts: Pts90k) -> usize {
+        if let Some(idx) = self.session.frames.iter().position(|f| f.pts == pts) {
+            return idx;
+        }
+        (0..self.session.frames.len())
+            .min_by_key(|&i| pts.since(self.session.frames[i].pts).unsigned_abs())
+            .unwrap_or(self.session.selected)
+    }
+
+    /// Sub-millisecond position of every frame in `session.frames` on the scene's domain axis.
+    pub fn all_frame_ms(&self) -> Vec<f64> {
+        let frames = &self.session.frames;
+        if frames.is_empty() {
+            return Vec::new();
+        }
+        let anchor = self.buffer.with_index(|idx| {
+            let sel = self.session.selected.min(frames.len() - 1);
+            if let Some(e) = idx.locate(frames[sel].pts, self.read_before) {
+                return Some((sel, e.elapsed + frames[sel].pts.since(e.pts)));
+            }
+            frames.iter().enumerate().find_map(|(i, f)| {
+                idx.locate(f.pts, self.read_before)
+                    .map(|e| (i, e.elapsed + f.pts.since(e.pts)))
+            })
+        });
+        if let Some(rec) = &self.recording {
+            let duration = rec.probe.duration_ms as f64;
+            return match anchor {
+                Some((ai, a_elapsed)) => {
+                    let a_pts = frames[ai].pts;
+                    frames
+                        .iter()
+                        .map(|f| {
+                            let elapsed = a_elapsed + f.pts.since(a_pts);
+                            (rec.base_elapsed_ms as f64 + elapsed as f64 * 1000.0 / SECOND as f64)
+                                .clamp(0.0, duration)
+                        })
+                        .collect()
+                }
+                None => frames
+                    .iter()
+                    .map(|f| (marin_ts::seek::elapsed_ms(&rec.probe, f.pts) as f64).clamp(0.0, duration))
+                    .collect(),
+            };
+        }
+        let (ai, a_elapsed) = anchor.unwrap_or_else(|| {
+            let fallback = Timeline::read(&self.buffer, None).map_or(0, |t| t.at);
+            (self.session.selected.min(frames.len() - 1), fallback)
+        });
+        let a_pts = frames[ai].pts;
+        frames
+            .iter()
+            .map(|f| (a_elapsed + f.pts.since(a_pts)) as f64 / 90.0)
+            .collect()
+    }
+
+    /// Full timeline `[domain_start_ms, domain_end_ms]` for this scene.
+    pub fn domain_ms(&self, timeline: Option<Timeline>) -> (f64, f64) {
+        if let Some(rec) = &self.recording {
+            return (0.0, rec.probe.duration_ms.max(1) as f64);
+        }
+        if let Some(t) = timeline {
+            let start = t.oldest as f64 / 90.0;
+            let end = (t.live as f64 / 90.0).max(start + 1.0);
+            return (start, end);
+        }
+        let ms = self.all_frame_ms();
+        match (ms.first(), ms.last()) {
+            (Some(&a), Some(&b)) => (a, b.max(a + 1.0)),
+            _ => (0.0, 1000.0),
+        }
     }
 
     /// Where frame `index` is in the buffer.
@@ -86,7 +187,7 @@ impl Scene {
 
     /// Frame `index` as plugins see it (`State.capture`).
     #[cfg(feature = "js")]
-    pub fn selection(&self, index: usize) -> marin_plugins::api::CaptureSelection {
+    pub fn selection(&self, index: usize, shuttle_rate: f64, zoom_span_ms: Option<f64>) -> marin_plugins::api::CaptureSelection {
         let info = self.info(index);
         marin_plugins::api::CaptureSelection {
             index: info.index as u32,
@@ -94,6 +195,8 @@ impl Scene {
             offset_ms: info.rel as f64 / 90.0,
             position_ms: self.position_ms(index).map(|(p, _)| p as f64),
             broadcast_time_ms: self.meta_at(index).broadcast_time.map(|t| t.as_millisecond() as f64),
+            shuttle_rate,
+            zoom_span_ms,
         }
     }
 
@@ -142,16 +245,40 @@ impl Scene {
     /// player's `filter`.
     pub fn job(&self, index: usize, settings: &Settings, out: Option<PathBuf>, filter: Option<FrameFilter>) -> Job {
         Job {
-            frame: self.session.frames[index].clone(),
+            source: JobSource::SessionFrame {
+                frame: self.session.frames[index].clone(),
+                buffer: self.buffer.clone(),
+                read_before: self.read_before,
+                caption: self.caption(index),
+                meta: self.meta_at(index),
+            },
             filter,
-            buffer: self.buffer.clone(),
-            read_before: self.read_before,
-            caption: self.caption(index),
-            meta: self.meta_at(index),
             dir: Prefs::new(settings.clone(), out).capture_dir(),
             settings: settings.clone(),
         }
     }
+}
+
+/// Finds the frame index in `frame_ms` closest to `ms`.
+pub fn index_for_ms(frame_ms: &[f64], ms: f64) -> usize {
+    if frame_ms.is_empty() {
+        return 0;
+    }
+    let pos = frame_ms.partition_point(|&t| t < ms);
+    if pos == 0 {
+        0
+    } else if pos >= frame_ms.len() {
+        frame_ms.len() - 1
+    } else if (frame_ms[pos] - ms).abs() < (ms - frame_ms[pos - 1]).abs() {
+        pos
+    } else {
+        pos - 1
+    }
+}
+
+/// The time in ms at fraction `frac` of a recording `duration_ms` long.
+pub fn recording_ms(frac: f32, duration_ms: u64) -> u64 {
+    (f64::from(frac.clamp(0., 1.)) * duration_ms as f64).round() as u64
 }
 
 /// `at_ms / duration_ms` with `at_ms` in the duration's field widths (`05:06 / 30:00`,
@@ -193,29 +320,21 @@ pub struct LoadedRecording {
     pub recording: CaptureRecording,
 }
 
-/// Loads a session around `target_ms` of `rec`'s recording into a scratch buffer holding the
-/// slice from the keyframe at or before `window` (and 1 s) before it. Blocks; checks `cancel`
-/// while reading.
-pub fn load_recording_session(
+fn load_recording_slice(
     rec: &CaptureRecording,
-    target_ms: u64,
-    window: Duration,
+    seek_from_ms: u64,
+    read_until_ms: u64,
     buffer_dir: &Path,
-    caption: (Option<Pid>, u8),
-    filter: Option<&FrameFilter>,
     cancel: &Arc<AtomicBool>,
-) -> Result<LoadedRecording, String> {
+) -> Result<(RingBuffer, CaptureRecording), String> {
     let cancelled = || cancel.load(Ordering::Acquire).then(|| "cancelled".to_owned());
     let duration = rec.probe.duration_ms;
-    let target_ms = target_ms.min(duration);
-    let window_ms = u64::try_from(window.as_millis()).unwrap_or(u64::MAX);
-    let seek = marin_ts::seek::seek_keyframe(&*rec.source, &rec.probe, target_ms.saturating_sub(window_ms + 1000)).map_err(|e| e.to_string())?;
+    let seek = marin_ts::seek::seek_keyframe(&*rec.source, &rec.probe, seek_from_ms).map_err(|e| e.to_string())?;
     if let Some(e) = cancelled() {
         return Err(e);
     }
-    // Twice the bytes of `2 * window + 8 s` at the recording's average rate, and 8 MiB.
-    let needed_ms = window_ms.saturating_mul(2).saturating_add(8000);
-    let estimated = rec.probe.total_bytes.saturating_mul(needed_ms).checked_div(duration).unwrap_or(0);
+    let needed_ms = read_until_ms.saturating_sub(seek.actual_ms).saturating_add(4000);
+    let estimated = rec.probe.total_bytes.saturating_mul(needed_ms).checked_div(duration.max(1)).unwrap_or(0);
     let capacity_bytes = estimated.saturating_mul(2).saturating_add(8 << 20);
     let packets = NonZeroU64::new((capacity_bytes / 188).max(1024)).expect("nonzero packets");
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -228,8 +347,7 @@ pub fn load_recording_session(
         marin_buffer::create(&path, packets)
     };
     let (mut writer, scratch) = created.map_err(|e| format!("buffer: {e}"))?;
-    // Read until the window after the target is indexed, the source ends, or the buffer would wrap.
-    let need_ticks = ms_to_ticks(target_ms.saturating_sub(seek.actual_ms).saturating_add(window_ms + 500));
+    let need_ticks = ms_to_ticks(read_until_ms.saturating_sub(seek.actual_ms));
     let mut chunk = vec![0u8; 512 * 1024];
     let room = scratch.capacity().saturating_sub(chunk.len() as u64);
     let (mut pos, mut written) = (seek.byte_offset, 0u64);
@@ -256,10 +374,60 @@ pub fn load_recording_session(
     if let Some(e) = cancelled() {
         return Err(e);
     }
-    let target = resolve_capture_target(&scratch, ms_to_ticks(target_ms.saturating_sub(seek.actual_ms))).ok_or("no frame in the loaded slice")?;
+    Ok((scratch, CaptureRecording { base_elapsed_ms: seek.actual_ms, ..rec.clone() }))
+}
+
+/// Fast 1-GOP recording target loader for Phase 1 previews and immediate pending saves. Reads only
+/// from `seek_keyframe(target_ms - 1500)` until `target_ms + 300ms`.
+pub fn load_recording_target_fast(
+    rec: &CaptureRecording,
+    target_ms: u64,
+    buffer_dir: &Path,
+    caption: (Option<Pid>, u8),
+    filter: Option<&FrameFilter>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<LoadedRecording, String> {
+    let target_ms = target_ms.min(rec.probe.duration_ms);
+    let (scratch, loaded_rec) = load_recording_slice(
+        rec,
+        target_ms.saturating_sub(1500),
+        target_ms.saturating_add(300),
+        buffer_dir,
+        cancel,
+    )?;
+    let target = resolve_capture_target(&scratch, ms_to_ticks(target_ms.saturating_sub(loaded_rec.base_elapsed_ms)))
+        .ok_or("no frame in the loaded slice")?;
+    let session = marin_capture::open_target_preview_with_caption(&scratch, target, cancel.clone(), caption.0, caption.1, filter)
+        .map_err(|e| e.to_string())?;
+    Ok(LoadedRecording { session, buffer: scratch, recording: loaded_rec })
+}
+
+/// Loads a session around `target_ms` of `rec`'s recording into a scratch buffer holding the
+/// slice from the keyframe at or before `window` (and 1 s) before it. Blocks; checks `cancel`
+/// while reading.
+pub fn load_recording_session(
+    rec: &CaptureRecording,
+    target_ms: u64,
+    window: Duration,
+    buffer_dir: &Path,
+    caption: (Option<Pid>, u8),
+    filter: Option<&FrameFilter>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<LoadedRecording, String> {
+    let target_ms = target_ms.min(rec.probe.duration_ms);
+    let window_ms = u64::try_from(window.as_millis()).unwrap_or(u64::MAX);
+    let (scratch, loaded_rec) = load_recording_slice(
+        rec,
+        target_ms.saturating_sub(window_ms + 1000),
+        target_ms.saturating_add(window_ms + 500),
+        buffer_dir,
+        cancel,
+    )?;
+    let target = resolve_capture_target(&scratch, ms_to_ticks(target_ms.saturating_sub(loaded_rec.base_elapsed_ms)))
+        .ok_or("no frame in the loaded slice")?;
     let session = marin_capture::open_preview_session_immediate_with_caption(&scratch, target, window, cancel.clone(), caption.0, caption.1, filter)
         .map_err(|e| e.to_string())?;
-    Ok(LoadedRecording { session, buffer: scratch, recording: CaptureRecording { base_elapsed_ms: seek.actual_ms, ..rec.clone() } })
+    Ok(LoadedRecording { session, buffer: scratch, recording: loaded_rec })
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -296,27 +464,96 @@ pub fn bindings(settings: &Settings) -> Vec<(String, Key)> {
         .collect()
 }
 
+enum JobSource {
+    SessionFrame {
+        frame: VideoFrame,
+        buffer: RingBuffer,
+        read_before: u64,
+        caption: Option<Arc<Caption>>,
+        meta: Meta,
+    },
+    PendingBuffer {
+        buffer: RingBuffer,
+        target: Target,
+        caption_track: (Option<Pid>, u8),
+        meta: Meta,
+    },
+    PendingRecording {
+        rec: CaptureRecording,
+        target_ms: u64,
+        buffer_dir: PathBuf,
+        caption_track: (Option<Pid>, u8),
+        meta: Meta,
+    },
+}
+
 /// A save or copy, taken off the engine thread.
 pub struct Job {
-    frame: VideoFrame,
+    source: JobSource,
     filter: Option<FrameFilter>,
-    buffer: RingBuffer,
-    read_before: u64,
-    caption: Option<Arc<Caption>>,
-    meta: Meta,
     dir: PathBuf,
     settings: Settings,
 }
 
 impl Job {
-    /// The frame at full resolution, filtered as it was shown; the session holds what the preview
-    /// decoded.
-    fn full_frame(&self) -> VideoFrame {
-        match marin_capture::decode_frame_with(&self.buffer, Target { pts: self.frame.pts, read_before: self.read_before }, self.filter.as_ref()) {
-            Ok(frame) => frame,
-            Err(e) => {
-                eprintln!("marin: capture: full-res re-decode failed ({e}); falling back to preview frame");
-                self.frame.clone()
+    /// Builds a job directly from a pending jump target so Save/Copy/Plugin Image works with 0ms
+    /// delay even before Phase 1 preview completes.
+    pub fn from_pending(pending: &PendingTarget, settings: &Settings, out: Option<PathBuf>, filter: Option<FrameFilter>) -> Self {
+        let source = match pending {
+            PendingTarget::Buffer { buffer, target, meta, caption_track } => JobSource::PendingBuffer {
+                buffer: buffer.clone(),
+                target: *target,
+                caption_track: *caption_track,
+                meta: meta.clone(),
+            },
+            PendingTarget::Recording { rec, target_ms, buffer_dir, meta, caption_track } => JobSource::PendingRecording {
+                rec: rec.clone(),
+                target_ms: *target_ms,
+                buffer_dir: buffer_dir.clone(),
+                caption_track: *caption_track,
+                meta: meta.clone(),
+            },
+        };
+        Job { source, filter, dir: Prefs::new(settings.clone(), out).capture_dir(), settings: settings.clone() }
+    }
+
+    /// Resolves the full-resolution frame, caption, and metadata for this job.
+    fn resolve(&self) -> Result<(VideoFrame, Option<Arc<Caption>>, Meta), String> {
+        match &self.source {
+            JobSource::SessionFrame { frame, buffer, read_before, caption, meta } => {
+                let full = match marin_capture::decode_frame_with(buffer, Target { pts: frame.pts, read_before: *read_before }, self.filter.as_ref()) {
+                    Ok(full) => full,
+                    Err(e) => {
+                        eprintln!("marin: capture: full-res re-decode failed ({e}); falling back to preview frame");
+                        frame.clone()
+                    }
+                };
+                Ok((full, caption.clone(), meta.clone()))
+            }
+            JobSource::PendingBuffer { buffer, target, caption_track, meta } => {
+                let full = marin_capture::decode_frame_with(buffer, *target, self.filter.as_ref()).map_err(|e| e.to_string())?;
+                let caption = marin_capture::extract_caption_at(buffer, *target, caption_track.0, caption_track.1);
+                let mut meta = meta.clone();
+                meta.broadcast_time = buffer.with_index(|i| i.broadcast_time(full.pts)).or(meta.broadcast_time);
+                Ok((full, caption, meta))
+            }
+            JobSource::PendingRecording { rec, target_ms, buffer_dir, caption_track, meta } => {
+                let cancel = Arc::new(AtomicBool::new(false));
+                let target_ms = (*target_ms).min(rec.probe.duration_ms);
+                let (scratch, loaded_rec) = load_recording_slice(
+                    rec,
+                    target_ms.saturating_sub(1500),
+                    target_ms.saturating_add(300),
+                    buffer_dir,
+                    &cancel,
+                )?;
+                let target = resolve_capture_target(&scratch, ms_to_ticks(target_ms.saturating_sub(loaded_rec.base_elapsed_ms)))
+                    .ok_or("no frame in the loaded slice")?;
+                let full = marin_capture::decode_frame_with(&scratch, target, self.filter.as_ref()).map_err(|e| e.to_string())?;
+                let caption = marin_capture::extract_caption_at(&scratch, target, caption_track.0, caption_track.1);
+                let mut meta = meta.clone();
+                meta.broadcast_time = scratch.with_index(|i| i.broadcast_time(full.pts)).or(meta.broadcast_time);
+                Ok((full, caption, meta))
             }
         }
     }
@@ -324,11 +561,11 @@ impl Job {
     /// Saves to the capture folder, burning the caption as the settings say, and copies the last
     /// image when `copy_on_save` is on. Returns the status line.
     pub fn save(self) -> Result<String, String> {
-        let frame = self.full_frame();
+        let (frame, caption, meta) = self.resolve()?;
         let s = &self.settings;
         let burn = build_burn_options(s.capture_caption_mode, s);
-        let caption = self.caption.as_deref();
-        let saved = marin_capture::save_with_caption(&frame, &self.meta, &self.dir, &s.save_options(), caption, &burn)
+        let caption = caption.as_deref();
+        let saved = marin_capture::save_with_caption(&frame, &meta, &self.dir, &s.save_options(), caption, &burn)
             .map_err(|e| e.to_string())?;
         for file in &saved {
             println!("capture: saved path={} pts={}", file.path.display(), frame.pts.ticks());
@@ -350,9 +587,9 @@ impl Job {
 
     /// Copies the image a save would write, without saving it.
     pub fn copy(self) -> Result<String, String> {
-        let frame = self.full_frame();
+        let (frame, caption, _) = self.resolve()?;
         let s = &self.settings;
-        let caption = self.caption.as_deref().filter(|c| burns_caption(s.capture_caption_mode.into(), Some(c)));
+        let caption = caption.as_deref().filter(|c| burns_caption(s.capture_caption_mode.into(), Some(c)));
         let image = marin_capture::render_with_caption(&frame, &s.save_options(), caption, effective_caption_font(s))
             .map_err(|e| e.to_string())?;
         marin_capture::copy_to_clipboard(&image).map_err(|e| e.to_string())?;
@@ -412,9 +649,9 @@ pub fn resolve_caption_mode(caption: Option<CaptureCaption>, single: bool, defau
 #[cfg(feature = "js")]
 impl Job {
     /// Decodes the full-resolution frame once so multiple image variants can be encoded from it.
-    pub fn prepare(self) -> PreparedJob {
-        let frame = self.full_frame();
-        PreparedJob { frame, caption: self.caption, meta: self.meta, settings: self.settings }
+    pub fn prepare(self) -> Result<PreparedJob, String> {
+        let (frame, caption, meta) = self.resolve()?;
+        Ok(PreparedJob { frame, caption, meta, settings: self.settings })
     }
 
     /// The image a copy would put on the clipboard, encoded as a save would write it, for a
@@ -422,7 +659,7 @@ impl Job {
     /// that import by path; that folder's files go once they are ten minutes old.
     pub fn image(self, program: Option<Program>, enrichment: Option<Enrichment>) -> Result<CaptureImage, String> {
         let mode = resolve_caption_mode(None, true, self.settings.capture_caption_mode);
-        let images = self.prepare().images(program, enrichment, mode)?;
+        let images = self.prepare()?.images(program, enrichment, mode)?;
         images.into_iter().next().ok_or_else(|| "no capture image encoded".to_owned())
     }
 }
@@ -508,7 +745,20 @@ mod tests {
     fn the_window_binds_the_capture_shortcuts_and_follows_overrides() {
         let mut settings = Settings::default();
         let keys = bindings(&settings);
-        for want in [("left", Key::PrevFrame), ("right", Key::NextFrame), ("pageup", Key::BackSecond), ("pagedown", Key::ForwardSecond), ("enter", Key::SaveFrame), ("escape", Key::CloseCapture)] {
+        for want in [
+            ("left", Key::PrevFrame),
+            ("right", Key::NextFrame),
+            ("pageup", Key::BackSecond),
+            ("pagedown", Key::ForwardSecond),
+            ("enter", Key::SaveFrame),
+            ("escape", Key::CloseCapture),
+            ("space", Key::CaptureTogglePlay),
+            ("j", Key::CaptureShuttleBack),
+            ("k", Key::CaptureShuttleStop),
+            ("l", Key::CaptureShuttleForward),
+            ("=", Key::CaptureZoomIn),
+            ("-", Key::CaptureZoomOut),
+        ] {
             assert!(keys.contains(&(want.0.into(), want.1)), "{want:?} in {keys:?}");
         }
         assert!(!keys.iter().any(|(_, k)| *k == Key::TogglePause));
@@ -593,7 +843,7 @@ mod tests {
 
     fn make_scene(session: Session, buffer: RingBuffer, rec: CaptureRecording) -> Scene {
         let read_before = session.read_before();
-        Scene { session, meta: Meta::default(), buffer, read_before, caption_track: (None, 0), filters: 0, recording: Some(rec) }
+        Scene { session, meta: Meta::default(), buffer, read_before, caption_track: (None, 0), filters: 0, recording: Some(rec), kind: SceneKind::Fresh }
     }
 
     #[test]
@@ -657,6 +907,16 @@ mod tests {
 
         cancel.store(true, Ordering::Release);
         assert!(load_recording_session(&rec, 6_000, Duration::from_secs(1), &dir, (None, 0), None, &cancel).is_err());
+
+        // Fast 1-GOP target loader decodes the single target frame without reading the full window.
+        let fast_cancel = Arc::new(AtomicBool::new(false));
+        let fast = load_recording_target_fast(&rec, 6_000, &dir, (None, 0), None, &fast_cancel).unwrap();
+        assert_eq!(fast.session.frames.len(), 1);
+        assert_eq!(fast.session.selected, 0);
+        let fast_scene = make_scene(fast.session, fast.buffer, fast.recording);
+        let (fast_pos, _) = fast_scene.position_ms(0).unwrap();
+        assert!(fast_pos.abs_diff(6_000) <= 100, "fast pos {fast_pos}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -679,5 +939,58 @@ mod tests {
         assert_eq!(position_label(306_000, 5_400_000), "0:05:06 / 1:30:00");
         assert_eq!(position_label(3_723_000, 5_400_000), "1:02:03 / 1:30:00");
         assert_eq!(position_label(9_000_000, 5_400_000), "1:30:00 / 1:30:00");
+    }
+
+    #[test]
+    fn pending_target_jobs_resolve_full_frame_immediately_for_buffer_and_recording() {
+        let dir = scratch_dir("pending-job");
+        let rec = recording();
+        let whole = std::fs::metadata(fixture_path()).unwrap().len();
+        let (_writer, buffer) = written_buffer(&dir, "whole", whole);
+        let target = resolve_capture_target(&buffer, ms_to_ticks(5_000)).unwrap();
+
+        let pending_buf = PendingTarget::Buffer {
+            buffer: buffer.clone(),
+            target,
+            meta: Meta::default(),
+            caption_track: (None, 0),
+        };
+        let job_buf = Job::from_pending(&pending_buf, &Settings::default(), Some(dir.clone()), None);
+        let (frame_buf, _, _) = job_buf.resolve().unwrap();
+        assert_eq!(frame_buf.pts, target.pts);
+        assert_eq!(frame_buf.width, 1440);
+
+        let pending_rec = PendingTarget::Recording {
+            rec: rec.clone(),
+            target_ms: 6_000,
+            buffer_dir: dir.clone(),
+            meta: Meta::default(),
+            caption_track: (None, 0),
+        };
+        let job_rec = Job::from_pending(&pending_rec, &Settings::default(), Some(dir.clone()), None);
+        let (frame_rec, _, _) = job_rec.resolve().unwrap();
+        assert_eq!(frame_rec.width, 1440);
+        let pos_ms = marin_ts::seek::elapsed_ms(&rec.probe, frame_rec.pts);
+        assert!(pos_ms.abs_diff(6_000) <= 100, "pending recording resolved at {pos_ms}ms");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scene_all_frame_ms_is_monotonic_and_index_for_ms_picks_nearest() {
+        let dir = scratch_dir("frame-ms");
+        let rec = recording();
+        let whole = std::fs::metadata(fixture_path()).unwrap().len();
+        let (_writer, buffer) = written_buffer(&dir, "whole", whole);
+        let session = session_at(&buffer, 5_000);
+        let scene = make_scene(session, buffer, rec);
+        let ms = scene.all_frame_ms();
+        assert_eq!(ms.len(), scene.len());
+        assert!(ms.windows(2).all(|w| w[0] <= w[1]));
+        let mid = ms[ms.len() / 2];
+        assert_eq!(index_for_ms(&ms, mid), ms.len() / 2);
+        assert_eq!(index_for_ms(&ms, -100.0), 0);
+        assert_eq!(index_for_ms(&ms, 1_000_000.0), ms.len() - 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

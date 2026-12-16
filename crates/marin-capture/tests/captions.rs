@@ -12,10 +12,11 @@ use std::time::Duration;
 use marin_buffer::{RingBuffer, Writer};
 use marin_caption::{Drcs, Glyph, Rgba, Run, Screen, Size};
 use marin_capture::{
-    CAPTION_TAG, CaptionBurnMode, CaptionBurnOptions, Meta, SaveOptions, Session, Target,
-    burn_caption, extract_caption_at, extract_caption_timeline, open_preview_session_immediate,
+    CAPTION_TAG, CaptionBurnMode, CaptionBurnOptions, CaptionSpan, Meta, SaveOptions, Session, Target,
+    burn_caption, extract_caption_at, extract_caption_timeline, extract_caption_timeline_cancelable,
+    extract_caption_timeline_reader, open_preview_session_immediate,
     open_preview_session_immediate_with_caption, open_preview_session_with_caption, open_session,
-    render_with, render_with_caption, save_with_caption,
+    open_target_preview_with_caption, render_with, render_with_caption, save_with_caption,
 };
 use marin_core::Pts90k;
 use marin_image::RgbImage;
@@ -145,6 +146,71 @@ fn standalone_extraction_matches_the_statements() {
         .collect();
     assert_eq!(starts, [45_000, 225_000, 405_000, 585_000, 765_000]);
     assert!(timeline.entries()[3].1.runs.is_empty(), "the clear");
+
+    let spans = timeline.spans();
+    assert_eq!(
+        spans,
+        vec![
+            CaptionSpan {
+                start_pts: pts0.add_ticks(45_000),
+                end_pts: pts0.add_ticks(225_000),
+                text: "字幕テスト 漢字とカナ ABC 123".into(),
+            },
+            CaptionSpan {
+                start_pts: pts0.add_ticks(225_000),
+                end_pts: pts0.add_ticks(405_000),
+                text: "一行目は白 二行目は黄色".into(),
+            },
+            CaptionSpan {
+                start_pts: pts0.add_ticks(405_000),
+                end_pts: pts0.add_ticks(585_000),
+                text: "〓音楽ちいさなじ".into(),
+            },
+            CaptionSpan {
+                start_pts: pts0.add_ticks(765_000),
+                end_pts: pts0.add_ticks(765_000 + 5 * 90_000),
+                text: "字幕テスト 漢字とカナ ABC 123".into(),
+            },
+        ]
+    );
+
+    let from_reader = extract_caption_timeline_reader(
+        std::io::Cursor::new(tracks()),
+        None,
+        0,
+        &AtomicBool::new(false),
+    );
+    assert_eq!(from_reader.spans(), spans);
+
+    let cancelled_buf = extract_caption_timeline_cancelable(
+        &buf,
+        at(300),
+        Duration::from_secs(10),
+        None,
+        0,
+        &AtomicBool::new(true),
+    );
+    assert!(cancelled_buf.entries().is_empty());
+
+    let cancelled_reader = extract_caption_timeline_reader(
+        std::io::Cursor::new(tracks()),
+        None,
+        0,
+        &AtomicBool::new(true),
+    );
+    assert!(cancelled_reader.entries().is_empty());
+
+    let one = open_target_preview_with_caption(
+        &buf,
+        at(60),
+        Arc::new(AtomicBool::new(false)),
+        None,
+        0,
+        None,
+    )
+    .unwrap();
+    assert_eq!(one.frames.len(), 1);
+    assert_eq!(caption_text(&one, 0).as_deref(), Some(JAPANESE));
 }
 
 fn white() -> Rgba {

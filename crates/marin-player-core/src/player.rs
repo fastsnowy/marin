@@ -195,6 +195,14 @@ pub struct CaptureRecording {
     pub base_elapsed_ms: u64,
 }
 
+/// Parameters for Phase 2 background expansion of a target-first capture session.
+#[derive(Clone, Copy, Debug)]
+pub struct CaptureExpand {
+    pub target: Target,
+    pub window: Duration,
+    pub wait_after: bool,
+}
+
 /// A capture session decoded around the frame that was on screen.
 pub struct CaptureReady {
     pub session: Session,
@@ -203,6 +211,7 @@ pub struct CaptureReady {
     pub caption_pid: Option<Pid>,
     pub caption_language: u8,
     pub recording: Option<CaptureRecording>,
+    pub expand: Option<CaptureExpand>,
 }
 
 /// What happened since the last [`PlayerCore::tick`].
@@ -288,6 +297,7 @@ struct PendingCapture {
     caption_pid: Option<Pid>,
     caption_language: u8,
     recording: Option<CaptureRecording>,
+    expand: CaptureExpand,
     rx: mpsc::Receiver<Result<Session, marin_capture::Error>>,
     _cancel: CancelOnDrop,
 }
@@ -1287,20 +1297,15 @@ impl<F: Send + 'static> PlayerCore<F> {
         let filter = self.capture_filter.clone();
         let (tx, rx) = mpsc::channel();
         let (cancel, bg_cancel) = CancelOnDrop::new();
+        let expand = CaptureExpand { target, window: capture_window, wait_after: !immediate };
         std::thread::Builder::new()
             .name("marin-capture".into())
             .spawn(move || {
-                let session = if immediate {
-                    marin_capture::open_preview_session_immediate_with_caption(&bg_buffer, target, capture_window, bg_cancel, caption_pid, caption_language, filter.as_ref())
-                } else if bg_cancel.load(Ordering::Acquire) {
-                    Err(marin_capture::Error::Cancelled)
-                } else {
-                    marin_capture::open_preview_session_with_caption(&bg_buffer, target, capture_window, caption_pid, caption_language, filter.as_ref())
-                };
+                let session = marin_capture::open_target_preview_with_caption(&bg_buffer, target, bg_cancel, caption_pid, caption_language, filter.as_ref());
                 let _ = tx.send(session);
             })
             .expect("spawn capture thread");
-        self.opening_capture = Some(PendingCapture { meta, buffer, caption_pid, caption_language, recording, rx, _cancel: cancel });
+        self.opening_capture = Some(PendingCapture { meta, buffer, caption_pid, caption_language, recording, expand, rx, _cancel: cancel });
     }
 
     fn poll_capture(&mut self) {
@@ -1313,19 +1318,10 @@ impl<F: Send + 'static> PlayerCore<F> {
                 return;
             }
         };
-        let PendingCapture { meta, buffer, caption_pid, caption_language, recording, .. } = self.opening_capture.take().expect("checked above");
+        let PendingCapture { meta, buffer, caption_pid, caption_language, recording, expand, .. } = self.opening_capture.take().expect("checked above");
         match result {
             Ok(session) => {
-                let f = &session.frames;
-                println!(
-                    "capture: session frames={} first={} last={} selected={} pts={}",
-                    f.len(),
-                    f[0].pts.ticks(),
-                    f[f.len() - 1].pts.ticks(),
-                    session.selected,
-                    f[session.selected].pts.ticks()
-                );
-                self.events.push(CoreEvent::CaptureReady(Box::new(CaptureReady { session, meta, buffer, caption_pid, caption_language, recording })));
+                self.events.push(CoreEvent::CaptureReady(Box::new(CaptureReady { session, meta, buffer, caption_pid, caption_language, recording, expand: Some(expand) })));
             }
             Err(marin_capture::Error::Cancelled) => {}
             Err(e) => {

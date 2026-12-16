@@ -10,7 +10,7 @@ use marin_buffer::{RingBuffer, Writer};
 use marin_capture::{
     Error, Format, Meta, NameTemplate, SaveOptions, Session, Target, decode_frame,
     decode_keyframe_preview, decode_keyframe_preview_reader, encode_with_caption, file_name, open_preview_session, open_preview_session_immediate,
-    open_session, save, save_with,
+    open_session, open_target_preview_with_caption, save, save_with,
 };
 use marin_core::{Pts90k, VideoFrame};
 use marin_ts::PACKET_LEN;
@@ -528,5 +528,63 @@ fn decode_keyframe_preview_reader_decodes_a_stream_from_a_reader() {
     assert_eq!((frame.width, frame.height), (720, 540));
 
     let cancelled = decode_keyframe_preview_reader(Cursor::new(fixture()), Arc::new(AtomicBool::new(true)));
+    assert!(matches!(cancelled, Err(Error::Cancelled)));
+}
+
+#[test]
+fn open_target_preview_returns_single_filtered_frame_fast_without_sleeping() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    let (_w, buf, len) = buffer("target-preview", 1);
+    let pts0 = first_pts(&buf);
+    let target = Target {
+        pts: field_pts(pts0, 301),
+        read_before: len,
+    };
+    let full = open_preview_session(&buf, target, WINDOW).unwrap();
+    let expected = &full.frames[full.selected];
+
+    let one = open_target_preview_with_caption(
+        &buf,
+        target,
+        Arc::new(AtomicBool::new(false)),
+        None,
+        0,
+        None,
+    )
+    .unwrap();
+    assert_eq!(one.frames.len(), 1);
+    assert_eq!(one.selected, 0);
+    assert_eq!(one.frames[0].pts, expected.pts);
+    assert!(one.frames[0] == *expected, "single target preview matches preview session frame byte-for-byte");
+
+    // Near live edge: never sleeps in wait_for_window.
+    let last_frame = buf.with_index(|idx| *idx.frames().next_back().unwrap());
+    let live_target = Target {
+        pts: last_frame.pts,
+        read_before: len,
+    };
+    let live_one = open_target_preview_with_caption(
+        &buf,
+        live_target,
+        Arc::new(AtomicBool::new(false)),
+        None,
+        0,
+        None,
+    )
+    .unwrap();
+    assert_eq!(live_one.frames.len(), 1);
+    assert!((live_one.frames[0].pts.since(live_target.pts)).abs() <= 9000);
+
+    // Pre-cancelled token aborts immediately.
+    let cancelled = open_target_preview_with_caption(
+        &buf,
+        target,
+        Arc::new(AtomicBool::new(true)),
+        None,
+        0,
+        None,
+    );
     assert!(matches!(cancelled, Err(Error::Cancelled)));
 }

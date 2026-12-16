@@ -18,7 +18,10 @@ use marin_buffer::{AtEnd, ReadError, RingBuffer};
 use marin_core::{Plane, Pts90k, VideoFrame};
 use marin_ts::{IndexEntry, StreamIndex};
 
-pub use caption::{CaptionTimeline, burn_caption, extract_caption_at, extract_caption_timeline, render_caption};
+pub use caption::{
+    CaptionSpan, CaptionTimeline, burn_caption, extract_caption_at, extract_caption_timeline,
+    extract_caption_timeline_cancelable, extract_caption_timeline_reader, render_caption,
+};
 pub use jiff::Timestamp;
 pub use marin_caption::Screen;
 pub use save::{
@@ -201,6 +204,27 @@ pub fn open_preview_session_with_caption(
     caption_language: u8,
     filter: Option<&FrameFilter>,
 ) -> Result<Session, Error> {
+    open_preview_session_cancelable_with_caption(
+        buffer,
+        target,
+        window,
+        Arc::default(),
+        caption_pid,
+        caption_language,
+        filter,
+    )
+}
+
+/// Like [`open_preview_session_with_caption`], aborting early when `stop` is set.
+pub fn open_preview_session_cancelable_with_caption(
+    buffer: &RingBuffer,
+    target: Target,
+    window: Duration,
+    stop: Arc<AtomicBool>,
+    caption_pid: Option<marin_ts::Pid>,
+    caption_language: u8,
+    filter: Option<&FrameFilter>,
+) -> Result<Session, Error> {
     let pick = CaptionPick {
         pid: caption_pid,
         language: caption_language,
@@ -211,9 +235,89 @@ pub fn open_preview_session_with_caption(
         window,
         Mode::FULL,
         pick,
-        Arc::default(),
+        stop,
         filtered(filter, downsample_half),
     )
+}
+
+/// Fast 1-frame target preview: decodes only the minimal GOP around `target` (never sleeping in
+/// `wait_for_window`), stops as soon as `target.pts` (or nearest frame within that GOP) is decoded,
+/// filters and half-downsamples only that chosen frame, extracts the caption at that frame, and
+/// returns a valid 1-frame [`Session`] (`selected: 0`).
+pub fn open_target_preview_with_caption(
+    buffer: &RingBuffer,
+    target: Target,
+    stop: Arc<AtomicBool>,
+    caption_pid: Option<marin_ts::Pid>,
+    caption_language: u8,
+    filter: Option<&FrameFilter>,
+) -> Result<Session, Error> {
+    if stop.load(Ordering::Acquire) {
+        return Err(Error::Cancelled);
+    }
+    let start = buffer.with_index(|index| start_point(index, &target, MAX_FRAME_TICKS))?;
+    let mut best: Option<VideoFrame> = None;
+    let mut prev_pts: Option<Pts90k> = None;
+    let decode_stop = stop.clone();
+    marin_media::decode_video_cancelable(
+        buffer.stream(start.offset, AtEnd::Stop)?,
+        decode_stop,
+        |frame| {
+            if stop.load(Ordering::Acquire) {
+                return false;
+            }
+            if frame.pts.since(start.pts) < 0 {
+                return true;
+            }
+            if prev_pts.is_some_and(|last| frame.pts.since(last).abs() > MAX_STEP_TICKS) {
+                return false;
+            }
+            prev_pts = Some(frame.pts);
+            let frame_pts = frame.pts;
+            if frame_pts == target.pts {
+                best = Some(frame);
+                return false;
+            }
+            if best.as_ref().is_none_or(|b| {
+                target.pts.since(frame_pts).unsigned_abs() < target.pts.since(b.pts).unsigned_abs()
+            }) {
+                best = Some(frame);
+            }
+            frame_pts.since(target.pts) <= MAX_FRAME_TICKS
+        },
+    )?;
+    if stop.load(Ordering::Acquire) {
+        return Err(Error::Cancelled);
+    }
+    let mut frame = best.ok_or(Error::FrameMissing(target.pts))?;
+    if let Some(filter) = filter {
+        filter(&mut frame);
+    }
+    let frame = downsample_half(frame);
+    let read_before = end_offset_for(buffer, start.offset, start.pts, frame.pts);
+    let target_time = buffer.with_index(|index| index.broadcast_time(frame.pts));
+    let caption_target = Target {
+        pts: frame.pts,
+        read_before,
+    };
+    let captions = caption::extract(
+        buffer,
+        caption_target,
+        Duration::ZERO,
+        caption_pid,
+        caption_language,
+        &stop,
+    );
+    if stop.load(Ordering::Acquire) {
+        return Err(Error::Cancelled);
+    }
+    Ok(Session {
+        frames: vec![frame],
+        selected: 0,
+        target_time,
+        read_before,
+        captions,
+    })
 }
 
 /// Like [`open_preview_session`], but never waits for future live frames to arrive and aborts
@@ -361,7 +465,7 @@ fn open_session_with(
     }
     let window_ticks = (window.as_secs_f64() * Pts90k::HZ as f64) as i64;
     if wait_after {
-        wait_for_window(buffer, target.pts, window_ticks, window * 2);
+        wait_for_window(buffer, target.pts, window_ticks, window * 2, &stop);
     }
     if stop.load(Ordering::Acquire) {
         return Err(Error::Cancelled);
@@ -410,21 +514,7 @@ fn open_session_with(
         None => return Err(Error::FrameMissing(target.pts)),
     };
     let last_pts = frames.last().expect("selected is in bounds").pts;
-    let read_before = buffer.with_index(|index| {
-        let mut prev_pts = start.pts;
-        let mut end_offset = start.offset.saturating_add(1);
-        for f in index.frames().skip_while(|f| f.offset < start.offset) {
-            if f.pts.since(prev_pts).abs() > MAX_STEP_TICKS {
-                break;
-            }
-            prev_pts = f.pts;
-            if f.pts.since(last_pts) > MAX_FRAME_TICKS {
-                break;
-            }
-            end_offset = end_offset.max(f.offset.saturating_add(1));
-        }
-        end_offset
-    });
+    let read_before = end_offset_for(buffer, start.offset, start.pts, last_pts);
     let caption_target = Target {
         pts: frames[selected].pts,
         read_before,
@@ -547,12 +637,30 @@ fn downsample_plane_even_rows(plane: &Plane, out_w: usize, out_h: usize) -> Plan
 /// Live playback shows pictures soon after they arrive, so the window after the target may still be
 /// on its way. Waits until the buffer holds a picture past it, or `timeout` runs out, as it does
 /// when the buffer has stopped growing or jumped back after the target.
-fn wait_for_window(buffer: &RingBuffer, target: Pts90k, window: i64, timeout: Duration) {
+fn wait_for_window(buffer: &RingBuffer, target: Pts90k, window: i64, timeout: Duration, stop: &AtomicBool) {
     let deadline = Instant::now() + timeout;
     let held = || buffer.with_index(|index| index.frames().next_back().is_some_and(|f| f.pts.since(target) > window + MAX_FRAME_TICKS));
-    while !held() && Instant::now() < deadline {
+    while !stop.load(Ordering::Acquire) && !held() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn end_offset_for(buffer: &RingBuffer, start_offset: u64, start_pts: Pts90k, last_pts: Pts90k) -> u64 {
+    buffer.with_index(|index| {
+        let mut prev_pts = start_pts;
+        let mut end_offset = start_offset.saturating_add(1);
+        for f in index.frames().skip_while(|f| f.offset < start_offset) {
+            if f.pts.since(prev_pts).abs() > MAX_STEP_TICKS {
+                break;
+            }
+            prev_pts = f.pts;
+            if f.pts.since(last_pts) > MAX_FRAME_TICKS {
+                break;
+            }
+            end_offset = end_offset.max(f.offset.saturating_add(1));
+        }
+        end_offset
+    })
 }
 
 /// Where to start decoding: walking back from the read position, find the coded frame that shows

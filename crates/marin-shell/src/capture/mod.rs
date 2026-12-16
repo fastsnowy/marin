@@ -10,6 +10,8 @@ mod preview;
 mod preview;
 mod refilter;
 mod scrub;
+mod thumbs;
+mod timeline;
 mod view;
 
 use std::path::PathBuf;
@@ -22,7 +24,7 @@ use nsh_engine::{HostChannel, Root};
 
 use crate::core::CoreHandle;
 use crate::windows::{self, AppView, Screen, WindowSpec};
-use model::Scene;
+use model::{Scene, SceneKind};
 use preview::Preview;
 
 pub const KIND: &str = "capture";
@@ -135,10 +137,75 @@ pub fn set_out(out: Option<PathBuf>) {
 }
 
 /// Shows `ready` in the capture window, opening it or bringing the open one forward.
+/// When `ready.expand` is set, shows the Phase 1 target frame immediately and spawns Phase 2
+/// full-window decoding in the background.
 pub fn open(core: &CoreHandle, ready: CaptureReady) {
     let _ = CORE.set(core.clone());
-    supersede();
-    deliver(Scene::from_ready(ready, core.filter_generation()));
+    let (load, cancel) = supersede();
+    let expand = ready.expand;
+    let scene = Scene::from_ready(ready, core.filter_generation(), SceneKind::Fresh);
+    let (buffer, meta, caption, recording) = (
+        scene.buffer.clone(),
+        scene.meta.clone(),
+        scene.caption_track,
+        scene.recording.clone(),
+    );
+    deliver(scene);
+    if let Some(exp) = expand {
+        std::thread::Builder::new()
+            .name("marin-capture-expand".into())
+            .spawn(move || {
+                let filters = self::core().filter_generation();
+                let filter = self::core().capture_filter();
+                let result = if exp.wait_after {
+                    marin_capture::open_preview_session_cancelable_with_caption(
+                        &buffer,
+                        exp.target,
+                        exp.window,
+                        cancel,
+                        caption.0,
+                        caption.1,
+                        filter.as_ref(),
+                    )
+                } else {
+                    marin_capture::open_preview_session_immediate_with_caption(
+                        &buffer,
+                        exp.target,
+                        exp.window,
+                        cancel,
+                        caption.0,
+                        caption.1,
+                        filter.as_ref(),
+                    )
+                };
+                if LOADS.load(Ordering::Acquire) != load {
+                    return;
+                }
+                if let Ok(session) = result {
+                    let f = &session.frames;
+                    println!(
+                        "capture: session frames={} first={} last={} selected={} pts={}",
+                        f.len(),
+                        f[0].pts.ticks(),
+                        f[f.len() - 1].pts.ticks(),
+                        session.selected,
+                        f[session.selected].pts.ticks()
+                    );
+                    let read_before = session.read_before();
+                    deliver(Scene {
+                        session,
+                        meta,
+                        buffer,
+                        read_before,
+                        caption_track: caption,
+                        filters,
+                        recording,
+                        kind: SceneKind::Expansion,
+                    });
+                }
+            })
+            .expect("spawn capture expand thread");
+    }
 }
 
 /// Answers `reply` with the selected frame rendered per `caption` (or the window's current
@@ -192,8 +259,16 @@ pub fn filters_changed() {
 }
 
 /// Puts `scene` in the window: the open one takes it, or a new one opens on it.
-fn deliver(scene: Scene) {
-    *INBOX.lock().unwrap() = Some(scene);
+fn deliver(mut scene: Scene) {
+    let mut inbox = INBOX.lock().unwrap();
+    if scene.kind == SceneKind::Expansion
+        && let Some(prev) = inbox.as_ref()
+        && matches!(prev.kind, SceneKind::Fresh | SceneKind::Jump)
+    {
+        scene.kind = prev.kind;
+    }
+    *inbox = Some(scene);
+    drop(inbox);
     windows::on_main(|| {
         if windows::raise(KIND) {
             send("scene", JsonValue::Null);
@@ -225,6 +300,7 @@ impl Screen for CaptureScreen {
     fn closed(&self) {
         supersede();
         stop_scrub();
+        thumbs::clear();
         OPEN.lock().unwrap().take();
         INBOX.lock().unwrap().take();
         #[cfg(feature = "js")]
