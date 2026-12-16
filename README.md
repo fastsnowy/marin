@@ -61,13 +61,28 @@
 
 ## クイックスタート
 
-1. [Releases](https://github.com/fastsnowy/marin/releases) からパッケージをダウンロードします。
-   - **macOS (arm64):** `marin-v<version>-macos-arm64.dmg` を開き、`marin.app` を `Applications` にドラッグ
-   - **Windows (x86_64):** `marin-v<version>-windows-x86_64.zip` を展開し（`marin/` フォルダに展開されます）、`marin\marin.exe` を起動
-2. 歯車アイコンから設定を開き、**接続・録画サーバー** に Mirakurun の URL（例: `http://192.168.1.10:40772`）を入力して「接続テスト＆適用」を実行します（EPGStation / KonomiTV も同ページで設定可能）。
+### 1. インストール
+
+**macOS (Apple Silicon) — Homebrew**
+
+```bash
+brew install --cask fastsnowy/tap/marin
+```
+
+**Windows (x86_64) — Scoop**
+
+```powershell
+scoop bucket add marin https://github.com/fastsnowy/scoop-bucket
+scoop install marin
+```
+
+パッケージマネージャーを使わない場合は、[Releases](https://github.com/fastsnowy/marin/releases) からダウンロードします。
+
+- **macOS:** `marin-v<version>-macos-arm64.dmg` を開き、`marin.app` を `Applications` にドラッグ
+- **Windows:** `marin-v<version>-windows-x86_64.zip` を展開し（`marin/` フォルダに展開されます）、`marin\marin.exe` を起動
 
 > [!WARNING]
-> macOS 版は Ad-hoc 署名のみで公証を受けていません。Gatekeeper に止められた場合は、次を実行してください。
+> macOS 版は Ad-hoc 署名のみで公証を受けていません。DMG から入れて Gatekeeper に止められた場合は、次を実行してください（Homebrew 版はインストール時に解除済みです）。
 >
 > ```bash
 > xattr -dr com.apple.quarantine /Applications/marin.app
@@ -78,9 +93,13 @@
 > [!TIP]
 > ダウンロードしたファイルはリリースに添付された `SHA256SUMS.txt` で検証できます。
 
+### 2. Mirakurun に接続
+
+歯車アイコンから設定を開き、**接続・録画サーバー** に Mirakurun の URL（例: `http://192.168.1.10:40772`）を入力して「接続テスト＆適用」を実行します（EPGStation / KonomiTV も同ページで設定可能）。
+
 ### コマンドラインからの起動
 
-macOS の DMG 版は `/Applications/marin.app/Contents/MacOS/marin` から起動できます。
+macOS 版は `/Applications/marin.app/Contents/MacOS/marin` から起動できます。Scoop 版は `marin` コマンドがそのまま使えます。
 
 ```bash
 marin --mirakurun http://192.168.1.10:40772   # Mirakurun に接続
