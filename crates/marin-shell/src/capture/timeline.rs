@@ -1,8 +1,8 @@
-//! Premiere Pro-style NLE timeline UI:
-//! - Row 1: full-range Navigator / Overview Bar (`timeshift_bar`) with viewport lens box, zoom
-//!   controls (`-`, clickable span badge, `+`), and `現在の再生位置`.
-//! - Row 2: multi-track NLE timeline (`TC` Timecode Ruler, `V1` Video Filmstrip across the full
-//!   zoom range, `字幕` ARIB Caption spans track, `CH` Chapter/CM track, and full-height CTI).
+//! Capture timeline UI:
+//! - Row 1: full-range overview bar (`timeshift_bar`) with viewport lens, zoom controls (`-`,
+//!   clickable span badge, `+`), and `現在の再生位置`.
+//! - Row 2: multi-track timeline (`TC` timecode ruler, `V1` video filmstrip across the visible
+//!   range, `字幕` ARIB caption track, `CH` chapter/commercial track, and full-height playhead).
 
 use marin_core::chapter::ChapterKind as CoreChapterKind;
 use marin_player_core::picker::{format_zoom_span, ruler_ticks};
@@ -160,7 +160,7 @@ pub fn timeshift_bar(cap: Cap) -> View {
                 })),
         )
         .child(
-            // Highlighted viewport lens box showing the zoomed NLE window inside the overview bar.
+            // Viewport lens showing the visible timeline range inside the overview bar.
             view()
                 .absolute()
                 .top(px(3.))
@@ -249,8 +249,8 @@ pub fn timeshift_bar(cap: Cap) -> View {
         )
 }
 
-/// Row 2: Multi-Track NLE Timeline (`TC` Ruler, `V1` Video Filmstrip, `字幕` Caption spans, `CH`
-/// Chapter/CM track, and full-height CTI playhead).
+/// Row 2: multi-track timeline (`TC` ruler, `V1` filmstrip, `字幕` caption spans, `CH`
+/// chapter/commercial track, and full-height playhead).
 pub fn nle_timeline(cap: Cap) -> View {
     let has_chapters = computed(move || {
         cap.generation.get();
@@ -285,12 +285,8 @@ pub fn nle_timeline(cap: Cap) -> View {
         }));
 
     let cti_frac = computed(move || {
-        cap.generation.get();
-        let _ = cap.selected.get();
-        let _ = cap.scrub_ms.get();
-        let _ = cap.pending_ms.get();
         let vp = cap.viewport.get();
-        let ms = cap.cti_ms();
+        let ms = cap.cti_ms_tracked();
         ((vp.start_ms - 1.0)..=(vp.end_ms + 1.0)).contains(&ms).then(|| vp.ms_to_fraction(ms))
     });
 
@@ -308,7 +304,7 @@ pub fn nle_timeline(cap: Cap) -> View {
         .child(caption_track(cap))
         .child(when(move || has_chapters.get(), move || chapter_track(cap)))
         .child(
-            // Full-height Premiere CTI Playhead overlay (non-interactive so track clicks pass through).
+            // Full-height playhead overlay; ignores pointer events so track drags and clicks pass through.
             when(move || cti_frac.get().is_some(), move || {
                 view()
                     .pointer_events(PointerEvents::None)
@@ -423,7 +419,7 @@ fn v1_filmstrip(cap: Cap) -> View {
         let vp = cap.viewport.get();
         let span = vp.span_ms().max(1.0);
         let session_span = cap.session_span_ms();
-        let source_id = cap.source_id.get();
+        let buffer_id = cap.buffer_id.get();
 
         (0..FILMSTRIP_COUNT)
             .map(|slot| {
@@ -443,7 +439,7 @@ fn v1_filmstrip(cap: Cap) -> View {
                             if recording_span_ms_opt(&s.buffer, rec).is_some_and(|(a, b)| (a..=b).contains(&target_ms)) {
                                 let elapsed = (target_ms as i64 - rec.base_elapsed_ms as i64) * SECOND / 1000;
                                 let (offset, _, _) = timeshift::resolve_scrub_keyframe(&s.buffer, elapsed)?;
-                                let key = ThumbKey::Buffer { source_id, offset };
+                                let key = ThumbKey::Buffer { buffer_id, offset };
                                 return thumbs::lookup_or_request(key, || {
                                     Some(ThumbReq::Buffer { key, buffer: s.buffer.clone(), offset })
                                 });
@@ -465,7 +461,7 @@ fn v1_filmstrip(cap: Cap) -> View {
                         } else {
                             let elapsed = (slot_ms * 90.0).round() as i64;
                             let (offset, _, _) = timeshift::resolve_scrub_keyframe(&s.buffer, elapsed)?;
-                            let key = ThumbKey::Buffer { source_id, offset };
+                            let key = ThumbKey::Buffer { buffer_id, offset };
                             thumbs::lookup_or_request(key, || {
                                 Some(ThumbReq::Buffer { key, buffer: s.buffer.clone(), offset })
                             })

@@ -396,16 +396,34 @@ pub fn run(core: &CoreHandle, data: &Data, mode: PlaybackMode, plugin: &str, act
             });
         }
         Action::QuickCapture { copy_only } => core.send(Msg::QuickCapture { copy_only }),
-        Action::SetCaptureZoom { span_ms } => {
+        Action::SetCaptureZoom { span_ms, start_ms } => {
             if let Some(ms) = span_ms
                 && (!ms.is_finite() || ms <= 0.0)
             {
                 return Err(format!("capture zoom {ms}"));
             }
+            if let Some(start) = start_ms
+                && !start.is_finite()
+            {
+                return Err(format!("capture viewport start {start}"));
+            }
             crate::capture::selection().ok_or("キャプチャウインドウが開いていません")?;
             crate::windows::on_main(move || {
                 if let Some(view) = crate::windows::view_of(crate::capture::KIND) {
-                    let _ = view.host().send("zoom", serde_json::json!(span_ms));
+                    let _ = view
+                        .host()
+                        .send("zoom", serde_json::json!({ "spanMs": span_ms, "startMs": start_ms }));
+                }
+            });
+        }
+        Action::PanCapture { delta_ms } => {
+            if !delta_ms.is_finite() {
+                return Err(format!("capture pan {delta_ms}"));
+            }
+            crate::capture::selection().ok_or("キャプチャウインドウが開いていません")?;
+            crate::windows::on_main(move || {
+                if let Some(view) = crate::windows::view_of(crate::capture::KIND) {
+                    let _ = view.host().send("pan", serde_json::json!(delta_ms));
                 }
             });
         }
@@ -595,16 +613,21 @@ mod tests {
         assert_eq!(serde_json::to_value(&quick_copy).unwrap(), quick_copy_json);
         assert_eq!(serde_json::from_value::<Action>(quick_copy_json).unwrap(), quick_copy);
 
-        let zoom_fit = Action::SetCaptureZoom { span_ms: None };
+        let zoom_fit = Action::SetCaptureZoom { span_ms: None, start_ms: None };
         let zoom_fit_json = serde_json::json!({ "type": "setCaptureZoom" });
         assert_eq!(serde_json::to_value(&zoom_fit).unwrap(), zoom_fit_json);
         assert_eq!(serde_json::from_value::<Action>(zoom_fit_json).unwrap(), zoom_fit);
         assert_eq!(serde_json::from_value::<Action>(serde_json::json!({ "type": "setCaptureZoom", "spanMs": null })).unwrap(), zoom_fit);
 
-        let zoom_ms = Action::SetCaptureZoom { span_ms: Some(5000.0) };
-        let zoom_ms_json = serde_json::json!({ "type": "setCaptureZoom", "spanMs": 5000.0 });
+        let zoom_ms = Action::SetCaptureZoom { span_ms: Some(5000.0), start_ms: Some(12000.0) };
+        let zoom_ms_json = serde_json::json!({ "type": "setCaptureZoom", "spanMs": 5000.0, "startMs": 12000.0 });
         assert_eq!(serde_json::to_value(&zoom_ms).unwrap(), zoom_ms_json);
         assert_eq!(serde_json::from_value::<Action>(zoom_ms_json).unwrap(), zoom_ms);
+
+        let pan = Action::PanCapture { delta_ms: -2500.0 };
+        let pan_json = serde_json::json!({ "type": "panCapture", "deltaMs": -2500.0 });
+        assert_eq!(serde_json::to_value(&pan).unwrap(), pan_json);
+        assert_eq!(serde_json::from_value::<Action>(pan_json).unwrap(), pan);
 
         let shuttle = Action::SetCaptureShuttle { rate: -2.0 };
         let shuttle_json = serde_json::json!({ "type": "setCaptureShuttle", "rate": -2.0 });

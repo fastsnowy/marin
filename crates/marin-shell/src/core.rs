@@ -37,7 +37,7 @@ pub enum Msg {
     Command(Command),
     /// Captures the frame on screen without waiting for live frames after it.
     CaptureImmediate,
-    /// Headless instant capture or clipboard copy of the frame on screen.
+    /// Saves or copies the frame on screen without opening the capture window.
     QuickCapture { copy_only: bool },
     /// `upload` is the time the video thread spent drawing the frame.
     Presented { due: Due<()>, upload: Duration },

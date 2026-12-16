@@ -133,7 +133,7 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 
 ### State
 
-`State` is everything the player shows: `mode` (`idle` / `live` / `file` / `recorded`), `title`, `paused`, `busy`, `failed`, `positionMs`, `durationMs`, `broadcastTimeMs` (TOT-based Unix ms of the frame on screen), `timeshift` (`oldestMs`, `liveMs`, `atMs`, `atLive`), `chapters`, `tracks` (video, audio and caption streams, the picks), `service`, `program`, `enrichment` (merged from the enrichers), `recording` (`elapsedMs`, `stopAtMs`, `stopping`), `capturing`, `capture` (the capture window's selected frame while it is open: `index`, `count`, `offsetMs`, `positionMs`, `broadcastTimeMs`, `shuttleRate`, `zoomSpanMs`), `source`, `volume`, `muted` and `alwaysOnTop`.
+`State` is everything the player shows: `mode` (`idle` / `live` / `file` / `recorded`), `title`, `paused`, `busy`, `failed`, `positionMs`, `durationMs`, `broadcastTimeMs` (TOT-based Unix ms of the frame on screen), `timeshift` (`oldestMs`, `liveMs`, `atMs`, `atLive`), `chapters`, `tracks` (video, audio and caption streams, the picks), `service`, `program`, `enrichment` (merged from the enrichers), `recording` (`elapsedMs`, `stopAtMs`, `stopping`), `capturing`, `capture` (the capture window's selected frame and timeline viewport while it is open: `index`, `count`, `offsetMs`, `positionMs`, `broadcastTimeMs`, `shuttleRate`, `viewStartMs`, `viewEndMs`, `domainStartMs`, `domainEndMs`, `zoomSpanMs`), `source`, `volume`, `muted` and `alwaysOnTop`.
 
 `state` is emitted when anything but the time fields changes, or when a time field (`positionMs`, `broadcastTimeMs`, `timeshift`, `recording.elapsedMs`) moves by 1 s or more: about once a second while playing.
 
@@ -159,7 +159,8 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 | `selectCaptureFrame` | `index` | Select a frame of the open capture window's session (`state.capture.count` frames). |
 | `seekCapture` | `positionMs` | Open the capture window's session around a position: a file or recording's time, or `Timeshift` ms while live (`state.capture.positionMs` is the selected frame's place in a file or recording). |
 | `quickCapture` | `copyOnly?` | Save (or with `copyOnly: true`, copy to the clipboard) the frame on screen without opening the capture window. |
-| `setCaptureZoom` | `spanMs?` | Set the open capture window's visible timeline span in ms, or fit the full available span when `spanMs` is omitted or `null`. |
+| `setCaptureZoom` | `spanMs?`, `startMs?` | Set the open capture window's visible timeline viewport: `spanMs` sets the visible span in ms (centered on the playhead unless `startMs` places the left edge), `startMs` alone moves the current span, and omitting both fits the full available range. |
+| `panCapture` | `deltaMs` | Pan the open capture window's visible timeline viewport by `deltaMs` (positive: later, negative: earlier), clamped to the available timeline range. |
 | `setCaptureShuttle` | `rate` | Set the open capture window's preview playback / shuttle rate (`0` pauses, `1` plays 1×, negative plays in reverse). |
 | `setAppSetting` | `key`, `value` | Change one of marin's settings (`appSettings()` keys); a value that does not fit is refused. |
 | `openSettings` | `page?` (`appearance`, `connection`, `playback`, `capture`, `fileName`, `keyboard`, `plugins`, `about`) | Open the settings window at a page. |

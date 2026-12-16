@@ -72,13 +72,30 @@ pub struct Scene {
     /// The whole recording behind `buffer`, when the player plays one with a known duration.
     pub recording: Option<CaptureRecording>,
     pub kind: SceneKind,
+    /// Generation from `LOADS` that produced this scene, used to discard superseded deliveries.
+    pub load_id: u64,
+    /// Half-window (ms) of an in-flight background expansion for `load_id` while this scene holds
+    /// only the initial target frame.
+    pub expanding_window_ms: Option<f64>,
 }
 
 impl Scene {
-    pub fn from_ready(ready: CaptureReady, filters: u64, kind: SceneKind) -> Self {
+    pub fn from_ready(ready: CaptureReady, filters: u64, kind: SceneKind, load_id: u64) -> Self {
+        let expanding_window_ms = ready.expand.as_ref().map(|e| e.window.as_secs_f64() * 1000.0);
         let CaptureReady { session, meta, buffer, caption_pid, caption_language, recording, .. } = ready;
         let read_before = session.read_before();
-        Scene { session, meta, buffer, read_before, caption_track: (caption_pid, caption_language), filters, recording, kind }
+        Scene {
+            session,
+            meta,
+            buffer,
+            read_before,
+            caption_track: (caption_pid, caption_language),
+            filters,
+            recording,
+            kind,
+            load_id,
+            expanding_window_ms,
+        }
     }
 
     /// Finds the frame index matching `pts`, falling back to the nearest PTS in the session.
@@ -185,10 +202,18 @@ impl Scene {
         meta
     }
 
-    /// Frame `index` as plugins see it (`State.capture`).
+    /// Frame `index` and timeline viewport bounds as plugins see them (`State.capture`).
     #[cfg(feature = "js")]
-    pub fn selection(&self, index: usize, shuttle_rate: f64, zoom_span_ms: Option<f64>) -> marin_plugins::api::CaptureSelection {
+    pub fn selection(
+        &self,
+        index: usize,
+        shuttle_rate: f64,
+        view_range_ms: (f64, f64),
+        domain_ms: (f64, f64),
+    ) -> marin_plugins::api::CaptureSelection {
         let info = self.info(index);
+        let (view_start_ms, view_end_ms) = (view_range_ms.0, view_range_ms.1.max(view_range_ms.0));
+        let (domain_start_ms, domain_end_ms) = (domain_ms.0, domain_ms.1.max(domain_ms.0));
         marin_plugins::api::CaptureSelection {
             index: info.index as u32,
             count: info.total as u32,
@@ -196,7 +221,11 @@ impl Scene {
             position_ms: self.position_ms(index).map(|(p, _)| p as f64),
             broadcast_time_ms: self.meta_at(index).broadcast_time.map(|t| t.as_millisecond() as f64),
             shuttle_rate,
-            zoom_span_ms,
+            view_start_ms,
+            view_end_ms,
+            domain_start_ms,
+            domain_end_ms,
+            zoom_span_ms: Some((view_end_ms - view_start_ms).max(0.0)),
         }
     }
 
@@ -377,8 +406,8 @@ fn load_recording_slice(
     Ok((scratch, CaptureRecording { base_elapsed_ms: seek.actual_ms, ..rec.clone() }))
 }
 
-/// Fast 1-GOP recording target loader for Phase 1 previews and immediate pending saves. Reads only
-/// from `seek_keyframe(target_ms - 1500)` until `target_ms + 300ms`.
+/// Loads the single target frame around `target_ms` from one GOP (`target_ms - 1500 ms` to
+/// `target_ms + 300 ms`) for initial target display and unresolved jump saves.
 pub fn load_recording_target_fast(
     rec: &CaptureRecording,
     target_ms: u64,
@@ -451,6 +480,34 @@ pub enum Move {
     Second(i64),
 }
 
+impl Move {
+    /// Approximate signed time delta in milliseconds (`59.94p` field rate for frame steps).
+    pub fn approx_ms(self) -> f64 {
+        match self {
+            Move::Frame(n) => n as f64 * (1000.0 / 59.94),
+            Move::Second(n) => n as f64 * 1000.0,
+        }
+    }
+}
+
+/// Reports whether an in-flight `±window_ms` session expansion around `origin_ms` covers
+/// `goal_ms` inside `domain`, so steps can queue without cancelling the expansion.
+pub fn expansion_covers_goal(
+    origin_ms: f64,
+    window_ms: f64,
+    goal_ms: f64,
+    domain: (f64, f64),
+) -> bool {
+    let d_start = domain.0;
+    let d_end = domain.1.max(d_start);
+    let exp_start = (origin_ms - window_ms).max(d_start);
+    let exp_end = (origin_ms + window_ms).min(d_end);
+    let margin = 50.0;
+    let after_start = exp_start <= d_start + 1.0 || goal_ms >= exp_start + margin;
+    let before_end = exp_end >= d_end - 1.0 || goal_ms <= exp_end - margin;
+    after_start && before_end
+}
+
 pub fn step_frames(from: usize, by: isize, len: usize) -> usize {
     from.saturating_add_signed(by).min(len.saturating_sub(1))
 }
@@ -496,8 +553,8 @@ pub struct Job {
 }
 
 impl Job {
-    /// Builds a job directly from a pending jump target so Save/Copy/Plugin Image works with 0ms
-    /// delay even before Phase 1 preview completes.
+    /// Builds a save or copy job from an unresolved jump target before its preview session finishes
+    /// decoding.
     pub fn from_pending(pending: &PendingTarget, settings: &Settings, out: Option<PathBuf>, filter: Option<FrameFilter>) -> Self {
         let source = match pending {
             PendingTarget::Buffer { buffer, target, meta, caption_track } => JobSource::PendingBuffer {
@@ -843,7 +900,18 @@ mod tests {
 
     fn make_scene(session: Session, buffer: RingBuffer, rec: CaptureRecording) -> Scene {
         let read_before = session.read_before();
-        Scene { session, meta: Meta::default(), buffer, read_before, caption_track: (None, 0), filters: 0, recording: Some(rec), kind: SceneKind::Fresh }
+        Scene {
+            session,
+            meta: Meta::default(),
+            buffer,
+            read_before,
+            caption_track: (None, 0),
+            filters: 0,
+            recording: Some(rec),
+            kind: SceneKind::Fresh,
+            load_id: 1,
+            expanding_window_ms: None,
+        }
     }
 
     #[test]
@@ -991,6 +1059,24 @@ mod tests {
         assert_eq!(index_for_ms(&ms, mid), ms.len() / 2);
         assert_eq!(index_for_ms(&ms, -100.0), 0);
         assert_eq!(index_for_ms(&ms, 1_000_000.0), ms.len() - 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn separate_recording_scratch_buffers_have_distinct_identities_and_expansion_bounds_hold() {
+        let dir = scratch_dir("buf-id");
+        let rec = recording();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let slice_a = load_recording_target_fast(&rec, 2_000, &dir, (None, 0), None, &cancel).unwrap();
+        let slice_b = load_recording_target_fast(&rec, 7_000, &dir, (None, 0), None, &cancel).unwrap();
+        assert!(slice_a.buffer.same(&slice_a.buffer.clone()));
+        assert!(!slice_a.buffer.same(&slice_b.buffer));
+
+        let domain = (0.0, 60_000.0);
+        assert!(expansion_covers_goal(10_000.0, 2_000.0, 10_000.0 + Move::Frame(1).approx_ms(), domain));
+        assert!(expansion_covers_goal(10_000.0, 2_000.0, 10_000.0 + Move::Second(-1).approx_ms(), domain));
+        assert!(!expansion_covers_goal(10_000.0, 2_000.0, 10_000.0 + Move::Second(3).approx_ms(), domain));
+        assert!(expansion_covers_goal(300.0, 2_000.0, 0.0, domain));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -240,10 +240,9 @@ pub fn open_preview_session_cancelable_with_caption(
     )
 }
 
-/// Fast 1-frame target preview: decodes only the minimal GOP around `target` (never sleeping in
-/// `wait_for_window`), stops as soon as `target.pts` (or nearest frame within that GOP) is decoded,
-/// filters and half-downsamples only that chosen frame, extracts the caption at that frame, and
-/// returns a valid 1-frame [`Session`] (`selected: 0`).
+/// Decodes a single-frame preview session at `target` from its enclosing GOP without waiting for
+/// frames after `target`, applying `filter`, half-size downsampling, and caption extraction at
+/// that frame.
 pub fn open_target_preview_with_caption(
     buffer: &RingBuffer,
     target: Target,

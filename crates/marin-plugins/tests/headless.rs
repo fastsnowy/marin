@@ -903,7 +903,7 @@ blocked.onclose = (e: any) => {{
 }
 
 #[test]
-fn quick_capture_and_capture_nle_actions_and_commands_reach_host() {
+fn quick_capture_and_capture_timeline_actions_and_commands_reach_host() {
     let main_ts = r#"import { Marin } from "@marin/host";
 Marin.run({ type: "command", command: "quick-capture" });
 Marin.run({ type: "command", command: "quick-copy" });
@@ -918,6 +918,10 @@ Marin.run({ type: "quickCapture", copyOnly: true });
 Marin.run({ type: "setCaptureZoom" });
 Marin.run({ type: "setCaptureZoom", spanMs: null });
 Marin.run({ type: "setCaptureZoom", spanMs: 5000 });
+Marin.run({ type: "setCaptureZoom", spanMs: 5000, startMs: 12000 });
+Marin.run({ type: "setCaptureZoom", startMs: 8000 });
+Marin.run({ type: "panCapture", deltaMs: 2500 });
+Marin.run({ type: "panCapture", deltaMs: -1500 });
 Marin.run({ type: "setCaptureShuttle", rate: -2 });
 Marin.notify("done");
 "#;
@@ -928,7 +932,7 @@ Marin.notify("done");
     );
     let plugin = Plugin::open(&dir).unwrap();
     let _engine = plugin.start_headless().unwrap();
-    let out = wait_outgoing(&plugin, 15);
+    let out = wait_outgoing(&plugin, 19);
     assert_eq!(notices(out.clone()), ["done"]);
     let runs: Vec<_> = out
         .into_iter()
@@ -950,6 +954,10 @@ Marin.notify("done");
             json!({ "type": "setCaptureZoom" }),
             json!({ "type": "setCaptureZoom" }),
             json!({ "type": "setCaptureZoom", "spanMs": 5000.0 }),
+            json!({ "type": "setCaptureZoom", "spanMs": 5000.0, "startMs": 12000.0 }),
+            json!({ "type": "setCaptureZoom", "startMs": 8000.0 }),
+            json!({ "type": "panCapture", "deltaMs": 2500.0 }),
+            json!({ "type": "panCapture", "deltaMs": -1500.0 }),
             json!({ "type": "setCaptureShuttle", "rate": -2.0 }),
         ]
     );

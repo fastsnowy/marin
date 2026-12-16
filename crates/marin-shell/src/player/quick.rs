@@ -1,4 +1,4 @@
-//! Headless instant capture: decodes a single frame at full resolution, extracts any active
+//! Direct capture from the player: decodes a single frame at full resolution, extracts any active
 //! caption, and saves or copies it without opening the capture window.
 
 use std::path::PathBuf;

@@ -137,13 +137,13 @@ pub fn set_out(out: Option<PathBuf>) {
 }
 
 /// Shows `ready` in the capture window, opening it or bringing the open one forward.
-/// When `ready.expand` is set, shows the Phase 1 target frame immediately and spawns Phase 2
-/// full-window decoding in the background.
+/// When `ready.expand` is set, delivers the target frame first and decodes the surrounding window
+/// on a background thread.
 pub fn open(core: &CoreHandle, ready: CaptureReady) {
     let _ = CORE.set(core.clone());
     let (load, cancel) = supersede();
     let expand = ready.expand;
-    let scene = Scene::from_ready(ready, core.filter_generation(), SceneKind::Fresh);
+    let scene = Scene::from_ready(ready, core.filter_generation(), SceneKind::Fresh, load);
     let (buffer, meta, caption, recording) = (
         scene.buffer.clone(),
         scene.meta.clone(),
@@ -201,6 +201,8 @@ pub fn open(core: &CoreHandle, ready: CaptureReady) {
                         filters,
                         recording,
                         kind: SceneKind::Expansion,
+                        load_id: load,
+                        expanding_window_ms: None,
                     });
                 }
             })
@@ -260,9 +262,16 @@ pub fn filters_changed() {
 
 /// Puts `scene` in the window: the open one takes it, or a new one opens on it.
 fn deliver(mut scene: Scene) {
+    if scene.load_id != LOADS.load(Ordering::Acquire) {
+        return;
+    }
     let mut inbox = INBOX.lock().unwrap();
+    if scene.load_id != LOADS.load(Ordering::Acquire) {
+        return;
+    }
     if scene.kind == SceneKind::Expansion
         && let Some(prev) = inbox.as_ref()
+        && prev.load_id == scene.load_id
         && matches!(prev.kind, SceneKind::Fresh | SceneKind::Jump)
     {
         scene.kind = prev.kind;

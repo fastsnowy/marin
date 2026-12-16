@@ -9,7 +9,7 @@ pub const SECOND_TICKS: i64 = 90_000;
 /// Minimum timeline zoom span (~30 fields at 59.94p).
 pub const MIN_TIMELINE_SPAN_MS: f64 = 500.0;
 
-/// Visible NLE timeline window `[start_ms, end_ms]` over a stream/recording domain.
+/// Visible capture timeline range `[start_ms, end_ms]` over a stream or recording domain.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TimelineViewport {
     pub start_ms: f64,
@@ -152,7 +152,7 @@ impl TimelineViewport {
     }
 }
 
-/// One tick mark on the NLE timecode ruler.
+/// One tick mark on the capture timecode ruler.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RulerTick {
     pub ms: f64,
@@ -166,7 +166,7 @@ const RULER_STEPS_MS: &[f64] = &[
     300_000.0, 600_000.0,
 ];
 
-/// Computes clean major and minor NLE ruler ticks for `[start_ms, end_ms]` across `width_px`.
+/// Computes major and minor ruler ticks for `[start_ms, end_ms]` across `width_px`.
 pub fn ruler_ticks(start_ms: f64, end_ms: f64, width_px: f32) -> (f64, f64, Vec<RulerTick>) {
     let span = end_ms - start_ms;
     if !start_ms.is_finite() || !end_ms.is_finite() || !span.is_finite() || span <= 0.0 || !width_px.is_finite() || width_px <= 0.0 {
