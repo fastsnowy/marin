@@ -167,6 +167,9 @@ const MAX_FRAME_TICKS: i64 = 3600;
 const MAX_STEP_TICKS: i64 = Pts90k::HZ as i64;
 /// Fields per second at 59.94p, rounded up, to bound a session's memory.
 const MAX_FIELDS_PER_SEC: f64 = 60.0;
+/// Matches `marin_ts::index::MAX_REORDER`: frames further apart than this in stream order are in
+/// display order, even with H.264 B-frame reordering.
+const MAX_REORDER: usize = 16;
 
 /// Decodes from the keyframe at or before `target.pts - window` to `target.pts + window`, or as
 /// far as the buffer and the stretch without a timestamp jump allow, through
@@ -265,7 +268,7 @@ pub fn open_target_preview_with_caption(
     let mut best: Option<VideoFrame> = None;
     let mut prev_pts: Option<Pts90k> = None;
     let decode_stop = stop.clone();
-    marin_media::decode_video_cancelable(
+    if let Err(e) = marin_media::decode_video_cancelable(
         buffer.stream(start.offset, AtEnd::Stop)?,
         decode_stop,
         |frame| {
@@ -291,7 +294,12 @@ pub fn open_target_preview_with_caption(
             }
             frame_pts.since(target.pts) <= MAX_FRAME_TICKS
         },
-    )?;
+    ) {
+        if stop.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        return Err(Error::Decode(e));
+    }
     if stop.load(Ordering::Acquire) {
         return Err(Error::Cancelled);
     }
@@ -413,7 +421,11 @@ pub fn decode_keyframe_preview_reader<R: std::io::Read + Send + 'static>(
     if stop.load(Ordering::Acquire) {
         return Err(Error::Cancelled);
     }
-    let frame = marin_media::decode_first_frame(reader, stop.clone())?;
+    let frame = match marin_media::decode_first_frame(reader, stop.clone()) {
+        Ok(frame) => frame,
+        Err(_) if stop.load(Ordering::Acquire) => return Err(Error::Cancelled),
+        Err(e) => return Err(Error::Decode(e)),
+    };
     if stop.load(Ordering::Acquire) {
         return Err(Error::Cancelled);
     }
@@ -488,7 +500,7 @@ fn open_session_with(
         + 2 * MAX_FIELDS_PER_SEC as usize;
     let mut frames: Vec<VideoFrame> = Vec::new();
     let decode_stop = stop.clone();
-    marin_media::decode_video_cancelable(
+    if let Err(e) = marin_media::decode_video_cancelable(
         buffer.stream(start.offset, AtEnd::Stop)?,
         decode_stop,
         |frame| {
@@ -510,7 +522,12 @@ fn open_session_with(
             frames.push(transform(frame));
             frames.len() < cap
         },
-    )?;
+    ) {
+        if stop.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        return Err(Error::Decode(e));
+    }
     if stop.load(Ordering::Acquire) {
         return Err(Error::Cancelled);
     }
@@ -654,21 +671,29 @@ fn wait_for_window(buffer: &RingBuffer, target: Pts90k, window: i64, timeout: Du
 }
 
 fn end_offset_for(buffer: &RingBuffer, start_offset: u64, start_pts: Pts90k, last_pts: Pts90k) -> u64 {
-    buffer.with_index(|index| {
-        let mut prev_pts = start_pts;
-        let mut end_offset = start_offset.saturating_add(1);
-        for f in index.frames().skip_while(|f| f.offset < start_offset) {
-            if f.pts.since(prev_pts).abs() > MAX_STEP_TICKS {
-                break;
-            }
-            prev_pts = f.pts;
-            if f.pts.since(last_pts) > MAX_FRAME_TICKS {
-                break;
-            }
-            end_offset = end_offset.max(f.offset.saturating_add(1));
+    buffer.with_index(|index| end_offset_in_index(index, start_offset, start_pts, last_pts))
+}
+
+fn end_offset_in_index(index: &StreamIndex, start_offset: u64, start_pts: Pts90k, last_pts: Pts90k) -> u64 {
+    let mut prev_pts = start_pts;
+    let mut end_offset = start_offset.saturating_add(1);
+    let mut past = 0usize;
+    for f in index.frames().skip_while(|f| f.offset < start_offset) {
+        if f.pts.since(prev_pts).abs() > MAX_STEP_TICKS {
+            break;
         }
-        end_offset
-    })
+        prev_pts = f.pts;
+        if f.pts.since(last_pts) > MAX_FRAME_TICKS {
+            past += 1;
+            if past > MAX_REORDER {
+                break;
+            }
+            continue;
+        }
+        past = 0;
+        end_offset = end_offset.max(f.offset.saturating_add(1));
+    }
+    end_offset
 }
 
 /// Where to start decoding: walking back from the read position, find the coded frame that shows
@@ -696,4 +721,104 @@ fn start_point(index: &StreamIndex, target: &Target, window: i64) -> Result<Inde
         }
     }
     earliest.ok_or(Error::NoKeyframe(target.pts))
+}
+
+#[cfg(test)]
+mod tests {
+    use marin_ts::{ElementaryStream, Pes, Pid, Pmt, StreamKind, TsEvent, VideoCodec};
+
+    use super::*;
+
+    fn build_index(frames: &[(u64, u64, bool)]) -> StreamIndex {
+        let video_pid = Pid::new(0x100);
+        let mut idx = StreamIndex::new();
+        idx.push(&TsEvent::Pmt(Pmt {
+            program: 1,
+            pcr_pid: video_pid,
+            streams: vec![ElementaryStream {
+                pid: video_pid,
+                stream_type: 0x1B,
+                component_tag: Some(0),
+                kind: StreamKind::Video(VideoCodec::H264),
+            }],
+        }));
+        for &(offset, pts, keyframe) in frames {
+            idx.push(&TsEvent::Pes(Pes {
+                pid: video_pid,
+                offset,
+                pts: Some(Pts90k::new(pts)),
+                dts: None,
+                random_access: keyframe,
+            }));
+        }
+        idx
+    }
+
+    #[test]
+    fn end_offset_covers_ibbpbbp_b_frames_past_reference_picture() {
+        // Stream order: I0=0, P3=9009, B1=3003, B2=6006, P6=18018, B4=12012, B5=15015, P9=27027.
+        let idx = build_index(&[
+            (100, 0, true),
+            (200, 9009, false),
+            (300, 3003, false),
+            (400, 6006, false),
+            (500, 18018, false),
+            (600, 12012, false),
+            (700, 15015, false),
+            (800, 27027, false),
+            (900, 21021, false),
+            (1000, 24024, false),
+        ]);
+        // Target is B4 (12012): P6 (18018) appears before B4 in stream order and exceeds
+        // last_pts + MAX_FRAME_TICKS, so end_offset must scan past P6 and include B4 (offset 600).
+        let read_before = end_offset_in_index(&idx, 100, Pts90k::new(0), Pts90k::new(12012));
+        assert!(read_before > 600, "read_before={read_before} must cover B4 at offset 600");
+        assert!(read_before <= 800, "read_before={read_before} must not include P9 at offset 800");
+        let located = idx.locate(Pts90k::new(12012), read_before).unwrap();
+        assert_eq!(located.offset, 600);
+    }
+
+    #[test]
+    fn end_offset_covers_three_b_frame_reorder_and_stops_after_max_reorder() {
+        // 3-B-frame pyramid: I0, P4, B1, B2, B3, P8, B5, B6, B7, then > MAX_REORDER later frames.
+        let mut frames = vec![
+            (100, 0, true),
+            (200, 12012, false),
+            (300, 3003, false),
+            (400, 6006, false),
+            (500, 9009, false),
+            (600, 24024, false),
+            (700, 15015, false),
+            (800, 18018, false),
+            (900, 21021, false),
+        ];
+        for i in 0..(MAX_REORDER + 5) {
+            frames.push((1000 + i as u64 * 100, 27027 + i as u64 * 3003, false));
+        }
+        // A frame way after MAX_REORDER consecutive future frames that happens to have low PTS
+        // shouldn't be reached because the scan stopped after MAX_REORDER.
+        frames.push((99_000, 15015, false));
+        let idx = build_index(&frames);
+
+        // Target is B5 (15015): P8 (24024) precedes B5 in decode order.
+        let read_before = end_offset_in_index(&idx, 100, Pts90k::new(0), Pts90k::new(15015));
+        assert_eq!(read_before, 801);
+        assert_eq!(idx.locate(Pts90k::new(15015), read_before).unwrap().offset, 700);
+    }
+
+    #[test]
+    fn end_offset_stops_immediately_at_pts_jump() {
+        // Lap 1 ends at 900_000 (10 s) after P6; lap 2 immediately jumps back to 0.
+        let idx = build_index(&[
+            (100, 891_000, true),
+            (200, 900_009, false),
+            (300, 894_003, false),
+            (400, 897_006, false),
+            // Next lap: PTS jumps backward by > MAX_STEP_TICKS.
+            (500, 0, true),
+            (600, 3003, false),
+        ]);
+        let read_before = end_offset_in_index(&idx, 100, Pts90k::new(891_000), Pts90k::new(894_003));
+        assert_eq!(read_before, 401, "must not cross PTS jump into lap 2 at offset 500");
+    }
 }

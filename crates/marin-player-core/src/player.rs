@@ -1323,6 +1323,7 @@ impl<F: Send + 'static> PlayerCore<F> {
             Ok(session) => {
                 if let Some(first) = session.frames.first() {
                     expand.target.pts = first.pts;
+                    expand.target.read_before = session.read_before();
                 }
                 self.events.push(CoreEvent::CaptureReady(Box::new(CaptureReady { session, meta, buffer, caption_pid, caption_language, recording, expand: Some(expand) })));
             }
@@ -1654,5 +1655,57 @@ mod tests {
         let view = core.view();
         assert!(view.playing && !view.failed && !view.busy_tuning);
         assert_eq!(view.status, None);
+    }
+
+    #[test]
+    fn poll_capture_updates_expand_target_pts_and_read_before_from_session() {
+        let scratch = Scratch::new("poll-capture-expand");
+        let ts = std::fs::read(fixture_path()).unwrap();
+        let packets = (ts.len() / marin_ts::PACKET_LEN + 1) as u64;
+        let (mut writer, buf) = marin_buffer::create(&scratch.0.join("ring.buf"), std::num::NonZeroU64::new(packets).unwrap()).unwrap();
+        ts.chunks(50_000).for_each(|c| writer.append(c).unwrap());
+
+        let first_pts = buf.with_index(|i| i.frames().next().unwrap().pts);
+        let original_target = Target { pts: first_pts.add_ticks(1502), read_before: ts.len() as u64 };
+        let session = marin_capture::open_target_preview_with_caption(
+            &buf,
+            original_target,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            0,
+            None,
+        )
+        .unwrap();
+        let expected_pts = session.frames[0].pts;
+        let expected_read_before = session.read_before();
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(session)).unwrap();
+        let (cancel, _bg_cancel) = CancelOnDrop::new();
+        let mut core = player(&scratch);
+        core.opening_capture = Some(PendingCapture {
+            meta: Meta::default(),
+            buffer: buf,
+            caption_pid: None,
+            caption_language: 0,
+            recording: None,
+            expand: CaptureExpand {
+                target: Target { pts: first_pts, read_before: 1 },
+                window: Duration::from_secs(1),
+                wait_after: false,
+            },
+            rx,
+            _cancel: cancel,
+        });
+
+        core.poll_capture();
+        assert!(core.opening_capture.is_none());
+        let ready = core.events.iter().find_map(|e| match e {
+            CoreEvent::CaptureReady(ready) => Some(ready),
+            _ => None,
+        }).expect("CaptureReady event");
+        let expand = ready.expand.expect("expand present");
+        assert_eq!(expand.target.pts, expected_pts);
+        assert_eq!(expand.target.read_before, expected_read_before);
     }
 }

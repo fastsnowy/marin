@@ -332,7 +332,7 @@ pub const COMMANDS: &[Spec] = &[
     Spec { command: Command::CaptureShuttleBack, context: "Capture && !Search", group: "キャプチャ", label: "逆方向シャトル", defaults: &["j"] },
     Spec { command: Command::CaptureShuttleStop, context: "Capture && !Search", group: "キャプチャ", label: "シャトル停止", defaults: &["k"] },
     Spec { command: Command::CaptureShuttleForward, context: "Capture && !Search", group: "キャプチャ", label: "順方向シャトル", defaults: &["l"] },
-    Spec { command: Command::CaptureZoomIn, context: "Capture && !Search", group: "キャプチャ", label: "タイムラインを拡大", defaults: &["=", "secondary-="] },
+    Spec { command: Command::CaptureZoomIn, context: "Capture && !Search", group: "キャプチャ", label: "タイムラインを拡大", defaults: &["=", "secondary-=", "shift-=", "secondary-shift-=", "shift-;", "secondary-shift-;"] },
     Spec { command: Command::CaptureZoomOut, context: "Capture && !Search", group: "キャプチャ", label: "タイムラインを縮小", defaults: &["-", "secondary--"] },
 ];
 pub fn spec(command: Command) -> &'static Spec {
@@ -492,13 +492,16 @@ mod tests {
         assert_eq!(effective_keys(&settings, Command::Capture), vec!["c"]);
         assert_eq!(effective_keys(&settings, Command::QuickCapture), vec!["shift-c"]);
         assert_eq!(effective_keys(&settings, Command::QuickCopy), vec!["secondary-shift-c"]);
-        assert_eq!(effective_keys(&settings, Command::CaptureZoomIn), vec!["=", "secondary-="]);
+        assert_eq!(
+            effective_keys(&settings, Command::CaptureZoomIn),
+            vec!["=", "secondary-=", "shift-=", "secondary-shift-=", "shift-;", "secondary-shift-;"]
+        );
         assert_eq!(effective_keys(&settings, Command::CaptureZoomOut), vec!["-", "secondary--"]);
         assert_eq!(effective_keys(&settings, Command::ToggleRecording), vec!["r"]);
         assert_eq!(effective_keys(&settings, Command::CloseGuide), vec!["g", "escape"]);
         assert_eq!(effective_keys(&settings, Command::ClosePanel), vec!["escape"]);
         assert_eq!(effective_keys(&settings, Command::CloseCapture), vec!["escape"]);
-        for raw in ["=", "secondary-=", "-", "secondary--", "shift-c", "secondary-shift-c"] {
+        for raw in ["=", "secondary-=", "shift-=", "secondary-shift-=", "shift-;", "secondary-shift-;", "-", "secondary--", "shift-c", "secondary-shift-c"] {
             for os in [Os::Mac, Os::Windows, Os::Linux] {
                 assert!(Keystroke::parse(raw, os).is_some(), "{raw} failed to parse on {os:?}");
             }

@@ -559,6 +559,28 @@ fn open_target_preview_returns_single_filtered_frame_fast_without_sleeping() {
     assert_eq!(one.frames[0].pts, expected.pts);
     assert!(one.frames[0] == *expected, "single target preview matches preview session frame byte-for-byte");
 
+    // Verify FrameFilter is invoked before downsampling.
+    let filter_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_ref = filter_calls.clone();
+    let filter: marin_capture::FrameFilter = Arc::new(move |frame: &mut VideoFrame| {
+        calls_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        frame.planes[0].data.fill(200);
+    });
+    let filtered_one = open_target_preview_with_caption(
+        &buf,
+        target,
+        Arc::new(AtomicBool::new(false)),
+        None,
+        0,
+        Some(&filter),
+    )
+    .unwrap();
+    assert_eq!(filter_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert!(
+        filtered_one.frames[0].planes[0].data.iter().all(|&y| y == 200),
+        "FrameFilter output must propagate into the downsampled target preview"
+    );
+
     // Near live edge: never sleeps in wait_for_window.
     let last_frame = buf.with_index(|idx| *idx.frames().next_back().unwrap());
     let live_target = Target {

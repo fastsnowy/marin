@@ -204,6 +204,38 @@ fn standalone_extraction_matches_the_statements() {
     );
     assert!(cancelled_reader.entries().is_empty());
 
+    // Mid-scan cancellation: stop flips after the first caption statements have already been read.
+    struct CancelMidway {
+        data: Vec<u8>,
+        pos: usize,
+        stop: Arc<AtomicBool>,
+        triggered: bool,
+    }
+    impl std::io::Read for CancelMidway {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let chunk = (self.data.len() - self.pos).min(buf.len()).min(PACKET_LEN * 512);
+            buf[..chunk].copy_from_slice(&self.data[self.pos..self.pos + chunk]);
+            self.pos += chunk;
+            if !self.triggered && self.pos >= self.data.len() / 2 {
+                self.triggered = true;
+                self.stop.store(true, std::sync::atomic::Ordering::Release);
+            }
+            Ok(chunk)
+        }
+    }
+    let mid_stop = Arc::new(AtomicBool::new(false));
+    let mid_cancelled = extract_caption_timeline_reader(
+        CancelMidway { data: tracks(), pos: 0, stop: mid_stop.clone(), triggered: false },
+        None,
+        0,
+        &mid_stop,
+    );
+    assert!(mid_stop.load(std::sync::atomic::Ordering::Acquire));
+    assert!(mid_cancelled.entries().is_empty());
+
     let one = open_target_preview_with_caption(
         &buf,
         at(60),

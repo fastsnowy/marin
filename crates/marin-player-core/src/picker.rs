@@ -111,17 +111,15 @@ impl TimelineViewport {
     /// Pans the viewport by `delta_ms` while clamping within `domain`.
     pub fn pan_by(self, delta_ms: f64, domain: (f64, f64)) -> Self {
         let (d_start, d_end) = sanitize_domain(domain);
+        let clamped = self.clamp_to((d_start, d_end));
         let domain_span = d_end - d_start;
-        if !domain_span.is_finite() || domain_span <= 0.0 {
-            return Self { start_ms: d_start, end_ms: d_end };
-        }
-        let span = self.span_ms().min(domain_span);
-        if span >= domain_span {
+        let span = clamped.span_ms();
+        if !domain_span.is_finite() || domain_span <= 0.0 || span >= domain_span {
             return Self { start_ms: d_start, end_ms: d_end };
         }
         let delta = if delta_ms.is_finite() { delta_ms } else { 0.0 };
         let max_start = (d_end - span).max(d_start);
-        let start_ms = clamp_f64(self.start_ms + delta, d_start, max_start);
+        let start_ms = clamp_f64(clamped.start_ms + delta, d_start, max_start);
         let end_ms = (start_ms + span).min(d_end).max(start_ms);
         Self { start_ms, end_ms }
     }
@@ -163,7 +161,7 @@ pub struct RulerTick {
 
 const RULER_STEPS_MS: &[f64] = &[
     50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10_000.0, 15_000.0, 30_000.0, 60_000.0,
-    300_000.0, 600_000.0,
+    300_000.0, 600_000.0, 1_800_000.0, 3_600_000.0, 7_200_000.0,
 ];
 
 /// Computes major and minor ruler ticks for `[start_ms, end_ms]` across `width_px`.
@@ -173,19 +171,34 @@ pub fn ruler_ticks(start_ms: f64, end_ms: f64, width_px: f32) -> (f64, f64, Vec<
         return (1000.0, 200.0, Vec::new());
     }
     let max_major = (f64::from(width_px) / 95.0).max(2.0);
-    let major_step = RULER_STEPS_MS
+    let mut major_step = RULER_STEPS_MS
         .iter()
         .copied()
         .find(|&s| span / s <= max_major)
         .unwrap_or(*RULER_STEPS_MS.last().unwrap());
+    while span / major_step > max_major && (major_step * 2.0).is_finite() {
+        major_step *= 2.0;
+    }
     let subdivs = match major_step as u64 {
         200 | 2000 => 4.0,
         _ => 5.0,
     };
     let minor_step = major_step / subdivs;
+    if !minor_step.is_finite() || minor_step <= 0.0 {
+        return (major_step, 0.0, Vec::new());
+    }
 
-    let first_idx = (start_ms / minor_step).ceil() as i64;
-    let last_idx = (end_ms / minor_step).floor() as i64;
+    let first_f = (start_ms / minor_step).ceil();
+    let last_f = (end_ms / minor_step).floor();
+    if !first_f.is_finite() || !last_f.is_finite() || first_f < i64::MIN as f64 || last_f >= i64::MAX as f64 {
+        return (major_step, minor_step, Vec::new());
+    }
+    let first_idx = first_f as i64;
+    let last_idx = last_f as i64;
+    let max_ticks = (max_major * subdivs).ceil() as u64 + 16;
+    if first_idx > last_idx || first_idx.abs_diff(last_idx) > max_ticks {
+        return (major_step, minor_step, Vec::new());
+    }
     let subdivs_i = subdivs as i64;
     let mut ticks = Vec::new();
     for idx in first_idx..=last_idx {
@@ -220,11 +233,15 @@ pub fn format_smpte_timecode(ms: f64) -> String {
     if !ms.is_finite() {
         return "00:00.00".to_owned();
     }
-    let sign = if ms < -0.5 { "-" } else { "" };
-    let total_ms = ms.abs().round() as u64;
-    let total_secs = total_ms / 1000;
-    let rem_ms = total_ms % 1000;
-    let frame = ((rem_ms as f64 * 59.94 / 1000.0).floor() as u64).min(59);
+    let abs_ms = ms.abs();
+    let mut total_secs = (abs_ms / 1000.0).floor() as u64;
+    let rem_ms = abs_ms - total_secs as f64 * 1000.0;
+    let mut frame = (rem_ms * (60.0 / 1001.0)).round() as u64;
+    if frame >= 60 {
+        total_secs = total_secs.saturating_add(1);
+        frame = 0;
+    }
+    let sign = if ms < 0.0 && (total_secs > 0 || frame > 0) { "-" } else { "" };
     let (h, m, s) = (total_secs / 3600, (total_secs / 60) % 60, total_secs % 60);
     if h > 0 {
         format!("{sign}{h}:{m:02}:{s:02}.{frame:02}")
@@ -236,15 +253,19 @@ pub fn format_smpte_timecode(ms: f64) -> String {
 /// Compact badge label for the timeline zoom span (`2.0s`, `15s`, `2m`, or `全体` when showing the
 /// full domain).
 pub fn format_zoom_span(span_ms: f64, domain_span_ms: f64) -> String {
-    if domain_span_ms > 0.0 && span_ms >= domain_span_ms * 0.98 {
+    if !span_ms.is_finite() || span_ms <= 0.0 {
+        return "0.0s".to_owned();
+    }
+    if domain_span_ms.is_finite() && domain_span_ms > 0.0 && span_ms >= domain_span_ms * 0.98 {
         return "全体".to_owned();
     }
-    if span_ms < 10_000.0 {
-        format!("{:.1}s", span_ms / 1000.0)
-    } else if span_ms < 60_000.0 {
-        format!("{:.0}s", (span_ms / 1000.0).round())
+    let secs = span_ms / 1000.0;
+    if secs < 9.95 {
+        format!("{secs:.1}s")
+    } else if secs.round() < 60.0 {
+        format!("{:.0}s", secs.round())
     } else {
-        let mins = span_ms / 60_000.0;
+        let mins = secs / 60.0;
         if (mins - mins.round()).abs() < 0.05 {
             format!("{:.0}m", mins.round())
         } else {
@@ -528,22 +549,52 @@ mod tests {
         let (sub_major, sub_minor, sub_ticks) = ruler_ticks(0.0, 1_000.0, 950.0);
         assert_eq!(sub_major, 100.0);
         assert_eq!(sub_minor, 20.0);
-        assert!(sub_ticks.iter().any(|t| t.major && t.label.as_deref() == Some("00:00.29")));
+        assert!(sub_ticks.iter().any(|t| t.major && t.label.as_deref() == Some("00:00.30")));
+
+        // 4-hour recording (14_400_000 ms) picks 30-minute major ticks with bounded tick count.
+        let (long_major, _, long_ticks) = ruler_ticks(0.0, 14_400_000.0, 950.0);
+        assert_eq!(long_major, 1_800_000.0);
+        let long_majors = long_ticks.iter().filter(|t| t.major).count();
+        assert!(long_majors <= 11 && long_ticks.len() <= 60, "majors={long_majors} total={}", long_ticks.len());
+
+        // Extreme finite span scales major_step dynamically without hanging or panicking.
+        let (huge_major, _, huge_ticks) = ruler_ticks(0.0, 1e15, 950.0);
+        assert!(huge_major > 7_200_000.0 && huge_major.is_finite());
+        assert!(huge_ticks.len() <= 64, "huge span produced {} ticks", huge_ticks.len());
     }
 
     #[test]
     fn smpte_timecode_and_zoom_span_formatting() {
         assert_eq!(format_smpte_timecode(0.0), "00:00.00");
-        assert_eq!(format_smpte_timecode(500.0), "00:00.29");
+        assert_eq!(format_smpte_timecode(-0.0), "00:00.00");
+        assert_eq!(format_smpte_timecode(-0.1), "00:00.00");
+        assert_eq!(format_smpte_timecode(500.0), "00:00.30");
         assert_eq!(format_smpte_timecode(1000.0), "00:01.00");
         assert_eq!(format_smpte_timecode(65_000.0), "01:05.00");
         assert_eq!(format_smpte_timecode(3_661_000.0), "1:01:01.00");
         assert_eq!(format_smpte_timecode(-1000.0), "-00:01.00");
 
+        // Consecutive 59.94p field steps must advance 00..59 with zero duplicates or skips.
+        for i in 0..60u64 {
+            let ms = i as f64 * (1001.0 / 60.0);
+            assert_eq!(format_smpte_timecode(ms), format!("00:00.{i:02}"), "field {i}");
+        }
+
         assert_eq!(format_zoom_span(60_000.0, 60_000.0), "全体");
         assert_eq!(format_zoom_span(2000.0, 60_000.0), "2.0s");
         assert_eq!(format_zoom_span(15_000.0, 60_000.0), "15s");
+        assert_eq!(format_zoom_span(59_600.0, 300_000.0), "1m");
         assert_eq!(format_zoom_span(90_000.0, 300_000.0), "1.5m");
+        assert_eq!(format_zoom_span(f64::NAN, 60_000.0), "0.0s");
+        assert_eq!(format_zoom_span(-100.0, 60_000.0), "0.0s");
+    }
+
+    #[test]
+    fn pan_by_enforces_min_timeline_span_consistently() {
+        let domain = (1000.0, 11_000.0);
+        let narrow = TimelineViewport::new(3000.0, 3100.0);
+        let panned = narrow.pan_by(500.0, domain);
+        assert_eq!(panned, TimelineViewport::new(3500.0, 3500.0 + MIN_TIMELINE_SPAN_MS));
     }
 
     #[test]
