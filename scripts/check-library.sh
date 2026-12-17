@@ -68,7 +68,7 @@ log="$out/library.log"
 "$bin" fixtures/sample.ts > "$log" 2>&1 & app_pid=$!
 wait_for "$log" "first shown" 10; sleep 1
 pointer 630 move 560 400; sleep 0.3; pointer 630 move 560 600; sleep 0.8
-pointer 630 click 836 600
+pointer 630 click 854 600
 wait_for "$log" "library: open" 5 && echo "open: the ライブラリ button opened the library" || fail "the ライブラリ button opened nothing"
 wait_for "$log" "library: local recordings=306" 10 || fail "the local recordings were not all found"
 wait_for "$log" "library: EPGStation recordings=4" 10 || fail "the EPGStation recordings were not listed"
