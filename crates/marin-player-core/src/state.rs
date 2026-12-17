@@ -304,7 +304,8 @@ pub struct Settings {
     pub seek_step_secs: u32,
     /// Hover controls auto-hide delay in milliseconds (clamped to `500..=15000`).
     pub controls_hide_ms: u32,
-    /// Half-width of the capture decode window in milliseconds (clamped to `250..=5000`).
+    /// Kept so older `settings.json` files round-trip; capture decodes a fixed
+    /// `DEFAULT_CAPTURE_WINDOW_MS` and ignores it.
     pub capture_window_ms: u32,
     /// Keyboard shortcut overrides; absent commands use defaults, an empty list unbinds.
     #[serde(default, deserialize_with = "deserialize_keys")]

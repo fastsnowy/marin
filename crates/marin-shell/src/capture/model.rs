@@ -50,6 +50,7 @@ pub enum PendingTarget {
         target: Target,
         meta: Meta,
         caption_track: (Option<Pid>, u8),
+        recording: Option<CaptureRecording>,
     },
     Recording {
         rec: CaptureRecording,
@@ -444,6 +445,27 @@ fn extract_recording_caption_timeline(
     (!cancel.load(Ordering::Acquire) && !reader.had_error()).then_some(timeline)
 }
 
+/// Captions read from `rec`'s source from 20 seconds before `target` in `buffer` to `after_ms` past
+/// it, when `buffer` holds less than those 20 seconds; `None` when its own captions reach back.
+pub fn recording_caption_lookback(
+    buffer: &RingBuffer,
+    rec: &CaptureRecording,
+    target: Target,
+    after_ms: u64,
+    caption: (Option<Pid>, u8),
+    cancel: &Arc<AtomicBool>,
+) -> Option<marin_capture::CaptionTimeline> {
+    let elapsed = buffer.with_index(|i| i.locate(target.pts, target.read_before).map(|e| e.elapsed + target.pts.since(e.pts)))?;
+    let target_ms = (rec.base_elapsed_ms as i64 + elapsed * 1000 / SECOND).max(0) as u64;
+    let from_ms = target_ms.saturating_sub(RECORDING_CAPTION_LOOKBACK_MS);
+    let (first_kf_ms, _) = recording_span_ms(buffer, rec)?;
+    if (rec.base_elapsed_ms == 0 && buffer.retained().start == 0) || first_kf_ms <= from_ms {
+        return None;
+    }
+    let to_ms = target_ms.saturating_add(after_ms).saturating_add(RECORDING_CAPTION_LOOKAHEAD_MS);
+    extract_recording_caption_timeline(rec, from_ms, to_ms, caption, cancel)
+}
+
 /// Loads the single target frame around `target_ms` from one GOP (`target_ms - 1500 ms` to
 /// `target_ms + 300 ms`) for initial target display and unresolved jump saves, pairing it with a
 /// 20-second caption lookback read directly from `rec.source`.
@@ -597,6 +619,7 @@ enum JobSource {
         target: Target,
         caption_track: (Option<Pid>, u8),
         meta: Meta,
+        recording: Option<CaptureRecording>,
     },
     PendingRecording {
         rec: CaptureRecording,
@@ -620,11 +643,12 @@ impl Job {
     /// decoding.
     pub fn from_pending(pending: &PendingTarget, settings: &Settings, out: Option<PathBuf>, filter: Option<FrameFilter>) -> Self {
         let source = match pending {
-            PendingTarget::Buffer { buffer, target, meta, caption_track } => JobSource::PendingBuffer {
+            PendingTarget::Buffer { buffer, target, meta, caption_track, recording } => JobSource::PendingBuffer {
                 buffer: buffer.clone(),
                 target: *target,
                 caption_track: *caption_track,
                 meta: meta.clone(),
+                recording: recording.clone(),
             },
             PendingTarget::Recording { rec, target_ms, buffer_dir, meta, caption_track } => JobSource::PendingRecording {
                 rec: rec.clone(),
@@ -650,9 +674,13 @@ impl Job {
                 };
                 Ok((full, caption.clone(), meta.clone()))
             }
-            JobSource::PendingBuffer { buffer, target, caption_track, meta } => {
+            JobSource::PendingBuffer { buffer, target, caption_track, meta, recording } => {
                 let full = marin_capture::decode_frame_with(buffer, *target, self.filter.as_ref()).map_err(|e| e.to_string())?;
-                let caption = marin_capture::extract_caption_at(buffer, *target, caption_track.0, caption_track.1);
+                let cancel = Arc::new(AtomicBool::new(false));
+                let caption = match recording.as_ref().and_then(|rec| recording_caption_lookback(buffer, rec, *target, 0, *caption_track, &cancel)) {
+                    Some(timeline) => timeline.shared_at(full.pts).cloned(),
+                    None => marin_capture::extract_caption_at(buffer, *target, caption_track.0, caption_track.1),
+                };
                 let mut meta = meta.clone();
                 meta.broadcast_time = buffer.with_index(|i| i.broadcast_time(full.pts)).or(meta.broadcast_time);
                 Ok((full, caption, meta))
@@ -1107,6 +1135,7 @@ mod tests {
             target,
             meta: Meta::default(),
             caption_track: (None, 0),
+            recording: None,
         };
         let job_buf = Job::from_pending(&pending_buf, &Settings::default(), Some(dir.clone()), None);
         let (frame_buf, _, _) = job_buf.resolve().unwrap();
@@ -1215,6 +1244,33 @@ mod tests {
             Some("Held caption 20s lookback".to_owned()),
             "PendingRecording save/copy job must include caption from 20 s lookback"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pending_jump_in_a_short_recording_buffer_finds_a_caption_from_before_it() {
+        let dir = scratch_dir("buffer-caption-lookback");
+        let ts = crate::capture::captioned_sample_ts_with(&[(0.5, "Held caption before buffer")]);
+        let source: Arc<dyn marin_ts::seek::TsSource> = Arc::new(marin_ts::seek::SliceTsSource(ts));
+        let probe = marin_ts::seek::probe_ts(&*source).unwrap();
+        let rec = CaptureRecording { source, probe, chapters: Vec::new(), base_elapsed_ms: 0 };
+        let cancel = Arc::new(AtomicBool::new(false));
+        // A player buffer that starts 5 s into the recording, after the caption was sent.
+        let (buffer, buffer_rec) = load_recording_slice(&rec, 5_000, 7_500, &dir, &cancel).unwrap();
+        assert!(buffer_rec.base_elapsed_ms > 1_000, "{}", buffer_rec.base_elapsed_ms);
+        let target = resolve_capture_target(&buffer, ms_to_ticks(6_500 - buffer_rec.base_elapsed_ms)).unwrap();
+        assert_eq!(marin_capture::extract_caption_at(&buffer, target, None, 0), None);
+
+        let pending = PendingTarget::Buffer {
+            buffer,
+            target,
+            meta: Meta::default(),
+            caption_track: (None, 0),
+            recording: Some(buffer_rec),
+        };
+        let job = Job::from_pending(&pending, &Settings::default(), Some(dir.clone()), None);
+        let (_, caption, _) = job.resolve().unwrap();
+        assert_eq!(caption.as_deref().map(|s| s.text()), Some("Held caption before buffer".to_owned()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

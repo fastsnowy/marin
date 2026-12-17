@@ -24,7 +24,7 @@ use crate::meter::Meter;
 use crate::model::Playback;
 use crate::playback::{self, PlaybackOrigin};
 use crate::record::{self, Recording};
-use crate::state::{self, Settings};
+use crate::state::{self, DEFAULT_CAPTURE_WINDOW_MS, Settings};
 use crate::timeshift::{self, Goal, Timeline};
 use crate::tune::{Playhead, Source, Tuned};
 
@@ -1291,7 +1291,7 @@ impl<F: Send + 'static> PlayerCore<F> {
         let Some((meta, buffer, target)) = self.current_capture_snapshot() else { return };
         let recording = self.capture_recording();
         println!("capture: shown pts={} read_before={}", target.pts.ticks(), target.read_before);
-        let capture_window = Duration::from_millis(u64::from(self.settings.clamped_capture_window_ms()));
+        let capture_window = Duration::from_millis(u64::from(DEFAULT_CAPTURE_WINDOW_MS));
         let (caption_pid, caption_language) = self.capture_caption_track();
         let bg_buffer = buffer.clone();
         let filter = self.capture_filter.clone();

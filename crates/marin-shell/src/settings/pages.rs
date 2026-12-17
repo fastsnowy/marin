@@ -551,11 +551,6 @@ pub fn capture(s: State) -> AnyElement {
                 .child(dynamic(move || sink.get().map(|label| caption_line(format!("現在: {label}"))))),
         ))
         .child(item("保存時にクリップボードへコピー", None, toggle(s, |st| st.copy_on_save, |st| st.copy_on_save = !st.copy_on_save)))
-        .child(item(
-            "前後デコード範囲",
-            Some("キャプチャ画面で前後に選べるフレームの範囲"),
-            seg(s, model::CAPTURE_WINDOW_PRESETS, |st| st.clamped_capture_window_ms(), |st, v| st.capture_window_ms = v),
-        ))
         .child(block(
             "キャプチャ保存先",
             None,

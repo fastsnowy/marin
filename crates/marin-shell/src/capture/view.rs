@@ -12,7 +12,7 @@ use marin_player_core::picker::{
 };
 use marin_player_core::player::CaptureRecording;
 use marin_player_core::prefs::effective_caption_font;
-use marin_player_core::state::{CaptureCaptionMode, Settings};
+use marin_player_core::state::{CaptureCaptionMode, DEFAULT_CAPTURE_WINDOW_MS, Settings};
 use marin_player_core::timeshift::{self, SECOND, Timeline};
 #[cfg(feature = "js")]
 use marin_plugins::api::Place;
@@ -23,7 +23,7 @@ use nsh_core::prelude::*;
 use super::model::{
     Info, Job, Move, PendingTarget, Scene, SceneKind, bindings, expansion_covers_goal,
     index_for_ms, load_recording_session, load_recording_target_fast, recording_buffer_covers,
-    recording_ms, recording_span_ms, thumbnail,
+    recording_caption_lookback, recording_ms, recording_span_ms, thumbnail,
 };
 use super::scrub::ScrubSource;
 use super::timeline::{nle_timeline, timeshift_bar};
@@ -51,6 +51,10 @@ const REFILTER_SETTLE: Duration = Duration::from_millis(400);
 const SHUTTLE_SLIDE_MARGIN_MS: f64 = 350.0;
 /// Cap lazily decoded session thumbnails so long capture windows stay bounded in memory.
 const MAX_SESSION_THUMBS: usize = 64;
+/// The timeline span shown when a source first opens, and the first zoom back from `全体`.
+const INITIAL_VIEWPORT_SPAN_MS: f64 = 10_000.0;
+/// A scene step: the span of a decoded session, both sides of the selected frame.
+const SCENE_STEP: i64 = 2 * DEFAULT_CAPTURE_WINDOW_MS as i64 * SECOND / 1000;
 /// Process-global IDs so closed/reopened capture windows never collide in caption caches or notes.
 static NEXT_SOURCE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_WORK_ID: AtomicU64 = AtomicU64::new(0);
@@ -139,6 +143,44 @@ fn shuttle_page_turn_viewport(
     }
 }
 
+/// Whether `vp` shows (nearly) all of `domain`, as `全体` does.
+fn shows_whole(vp: TimelineViewport, domain: (f64, f64)) -> bool {
+    vp.span_ms() >= (domain.1 - domain.0).max(1.0) * 0.98
+}
+
+/// `span_ms` of timeline around `center_ms`, inside `domain`.
+fn viewport_around(center_ms: f64, span_ms: f64, domain: (f64, f64)) -> TimelineViewport {
+    TimelineViewport::new(center_ms - span_ms * 0.5, center_ms + span_ms * 0.5).clamp_to(domain)
+}
+
+/// The viewport a `Fresh` scene opens with. On the source already shown (`prev`: its viewport and
+/// domain), the zoom stays: the whole domain when it showed all of it, else the same span around
+/// `center_ms`. A new source opens at `INITIAL_VIEWPORT_SPAN_MS`.
+fn fresh_viewport(prev: Option<(TimelineViewport, (f64, f64))>, center_ms: f64, domain: (f64, f64)) -> TimelineViewport {
+    match prev {
+        Some((vp, prev_domain)) if shows_whole(vp, prev_domain) => TimelineViewport::new(domain.0, domain.1),
+        Some((vp, _)) => viewport_around(center_ms, vp.span_ms(), domain),
+        None => viewport_around(center_ms, INITIAL_VIEWPORT_SPAN_MS, domain),
+    }
+}
+
+/// The viewport after the live buffer's domain moves from `prev_domain` to `domain`: one that
+/// showed all of it follows the whole buffer, others stay where they are inside it.
+fn live_viewport(vp: TimelineViewport, prev_domain: (f64, f64), domain: (f64, f64)) -> TimelineViewport {
+    if shows_whole(vp, prev_domain) { TimelineViewport::new(domain.0, domain.1) } else { vp.clamp_to(domain) }
+}
+
+/// Whether `next` comes from the stream or recording `prev` shows.
+fn same_source(prev: &Scene, next: &Scene) -> bool {
+    match (&prev.recording, &next.recording) {
+        (None, None) => prev.buffer.same(&next.buffer),
+        (Some(a), Some(b)) => {
+            Arc::ptr_eq(&a.source, &b.source) && a.probe.total_bytes == b.probe.total_bytes && a.probe.start_pts == b.probe.start_pts
+        }
+        _ => false,
+    }
+}
+
 type DeferredWork = Box<dyn FnOnce(Job) -> String + Send>;
 
 /// The capture window's state on its engine thread.
@@ -165,6 +207,8 @@ pub(super) struct Cap {
     pub(super) loading: Signal<bool>,
     pub(super) timeline: Signal<Option<Timeline>>,
     pub(super) viewport: Signal<TimelineViewport>,
+    /// The zoomed span `全体` replaced, restored by the next zoom toggle.
+    pub(super) last_zoom_span_ms: Stored<f64>,
     pub(super) shuttle: Signal<f64>,
     pub(super) shuttle_clock: Stored<Option<(Instant, f64)>>,
     pub(super) slide_in_flight: Stored<Option<(SlideDir, u64, f64)>>,
@@ -196,6 +240,8 @@ pub(super) struct Cap {
     /// Whether the plugin panel drawer is open.
     #[cfg(feature = "js")]
     pub(super) drawer: Signal<bool>,
+    /// The `Capture` root, so menus opened from rebuilt views outlive the rebuild.
+    pub(super) owner: Owner,
 }
 
 pub(super) fn recording_span_ms_opt(buffer: &marin_buffer::RingBuffer, rec: &CaptureRecording) -> Option<(u64, u64)> {
@@ -327,11 +373,14 @@ impl Cap {
             .flatten()
     }
 
-    fn fail_deferred_work(self, msg: &str) {
-        if self.deferred_work.replace(None).is_some() {
+    /// Drops a save waiting for an expansion, noting `msg`. Returns whether there was one.
+    fn fail_deferred_work(self, msg: &str) -> bool {
+        let failed = self.deferred_work.replace(None).is_some();
+        if failed {
             self.busy.set(false);
             self.note.set(Some(msg.to_owned()));
         }
+        failed
     }
 
     #[cfg(feature = "js")]
@@ -371,6 +420,8 @@ impl Cap {
         }
         let kind = scene.kind;
         let first_open = self.scene.with(|s| s.is_none());
+        let same_source = self.with_scene(|prev| same_source(prev, &scene)).unwrap_or(false);
+        let prev_view = same_source.then(|| (self.viewport.get_untracked(), self.domain_ms()));
         let same_buffer = self
             .with_scene(|prev| prev.buffer.same(&scene.buffer))
             .unwrap_or(false);
@@ -390,6 +441,7 @@ impl Cap {
             SceneKind::Fresh | SceneKind::Jump => scene.session.selected,
         };
 
+        let mut save_aborted = false;
         let applied_queued_steps = if kind == SceneKind::Expansion {
             let queued = self.queued_steps.with(std::mem::take);
             if !queued.is_empty() {
@@ -405,7 +457,7 @@ impl Cap {
                 false
             }
         } else if matches!(kind, SceneKind::Fresh | SceneKind::Jump) {
-            self.fail_deferred_work("保存を中断しました");
+            save_aborted = self.fail_deferred_work("保存を中断しました");
             #[cfg(feature = "js")]
             self.reject_deferred_image_waiters("capture interrupted");
             let cleared = self.queued_steps.with(|q| {
@@ -425,24 +477,26 @@ impl Cap {
         let domain = scene.domain_ms(timeline);
 
         if kind == SceneKind::Fresh || first_open {
-            let next_id = NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed);
-            self.source_id.replace(next_id);
-            super::thumbs::clear();
+            if !same_source {
+                let next_id = NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed);
+                self.source_id.replace(next_id);
+                super::thumbs::clear();
+            }
             super::stop_scrub();
             self.scrub.set(None);
             self.scrub_ms.set(None);
-            let window_ms = f64::from(self.settings.with_untracked(|v| v.settings.clamped_capture_window_ms()));
             let center_ms = frame_ms.get(selected).copied().unwrap_or((domain.0 + domain.1) * 0.5);
-            let vp = TimelineViewport::new(center_ms - window_ms, center_ms + window_ms).clamp_to(domain);
-            self.viewport.set(vp);
+            self.set_viewport_if_changed(fresh_viewport(prev_view, center_ms, domain));
             self.shuttle.set(0.0);
             self.shuttle_clock.replace(None);
-            self.note.set(None);
+            if !save_aborted {
+                self.note.set(None);
+            }
         } else if kind == SceneKind::Jump || applied_queued_steps {
             let cti_ms = frame_ms.get(selected).copied().unwrap_or((domain.0 + domain.1) * 0.5);
             let next_vp = self.viewport.get_untracked().ensure_visible(cti_ms, 0.08, domain);
             self.set_viewport_if_changed(next_vp);
-            if kind == SceneKind::Jump {
+            if kind == SceneKind::Jump && !save_aborted {
                 self.note.set(None);
             }
         } else {
@@ -507,7 +561,7 @@ impl Cap {
     }
 
     fn clear_queued_steps(self) {
-        self.fail_deferred_work("保存を中断しました");
+        let _ = self.fail_deferred_work("保存を中断しました");
         #[cfg(feature = "js")]
         self.reject_deferred_image_waiters("capture interrupted");
         let cleared = self.queued_steps.with(|q| {
@@ -718,7 +772,9 @@ impl Cap {
 
     /// Opens the session around `elapsed` in the buffer, replacing this one when it is ready.
     pub(super) fn jump_to(self, elapsed: i64) {
-        let Some((buffer, meta, caption)) = self.with_scene(|s| (s.buffer.clone(), s.meta.clone(), s.caption_track)) else {
+        let Some((buffer, meta, caption, recording)) =
+            self.with_scene(|s| (s.buffer.clone(), s.meta.clone(), s.caption_track, s.recording.clone()))
+        else {
             return;
         };
         let Some(target) = timeshift::resolve_capture_target(&buffer, elapsed) else { return };
@@ -733,6 +789,7 @@ impl Cap {
             target,
             meta,
             caption_track: caption,
+            recording,
         }));
         println!("capture: jump elapsed={elapsed} pts={}", target.pts.ticks());
         let _ = self.open_at(target, SceneKind::Jump);
@@ -749,16 +806,15 @@ impl Cap {
         self.shuttle_stop();
         self.exhausted_slide_edge.replace(None);
         let target_ms = target_ms.min(rec.probe.duration_ms);
-        let (window_ms, buffer_dir) = self.settings.with_untracked(|v| {
-            (u64::from(v.settings.clamped_capture_window_ms()), v.settings.resolved_buffer_dir())
-        });
+        let window_ms = u64::from(DEFAULT_CAPTURE_WINDOW_MS);
+        let buffer_dir = self.settings.with_untracked(|v| v.settings.resolved_buffer_dir());
         if recording_buffer_covers(&buffer, &rec, target_ms, window_ms) {
             let elapsed = (target_ms as i64 - rec.base_elapsed_ms as i64) * SECOND / 1000;
             let Some(target) = timeshift::resolve_capture_target(&buffer, elapsed) else { return };
             println!("capture: jump elapsed={elapsed} ms={target_ms} pts={}", target.pts.ticks());
             self.start_recording_jump(
                 target_ms,
-                PendingTarget::Buffer { buffer, target, meta, caption_track: caption },
+                PendingTarget::Buffer { buffer, target, meta, caption_track: caption, recording: Some(rec) },
             );
             let _ = self.open_at(target, SceneKind::Jump);
         } else {
@@ -793,7 +849,7 @@ impl Cap {
         };
         let started_load = if let Some(rec) = rec {
             let target_ms = (target_ms.max(0.0).round() as u64).min(rec.probe.duration_ms);
-            let window_ms = u64::from(self.settings.with_untracked(|v| v.settings.clamped_capture_window_ms()));
+            let window_ms = u64::from(DEFAULT_CAPTURE_WINDOW_MS);
             if recording_buffer_covers(&buffer, &rec, target_ms, window_ms) {
                 let elapsed = (target_ms as i64 - rec.base_elapsed_ms as i64) * SECOND / 1000;
                 timeshift::resolve_capture_target(&buffer, elapsed)
@@ -821,12 +877,8 @@ impl Cap {
     /// Loads the session around `target_ms` from `rec`'s source, replacing this one when ready.
     fn open_recording(self, rec: CaptureRecording, target_ms: u64, kind: SceneKind) -> Option<u64> {
         let (meta, caption) = self.with_scene(|s| (s.meta.clone(), s.caption_track))?;
-        let (window, buffer_dir) = self.settings.with_untracked(|v| {
-            (
-                Duration::from_millis(u64::from(v.settings.clamped_capture_window_ms())),
-                v.settings.resolved_buffer_dir(),
-            )
-        });
+        let window = Duration::from_millis(u64::from(DEFAULT_CAPTURE_WINDOW_MS));
+        let buffer_dir = self.settings.with_untracked(|v| v.settings.resolved_buffer_dir());
         let (load, cancel) = supersede();
         std::thread::Builder::new()
             .name("marin-capture-rec".into())
@@ -924,12 +976,18 @@ impl Cap {
         Some(load)
     }
 
+    /// Whether no load is under way that a refilter would supersede: a jump, or the expansion of
+    /// a target-first scene.
+    fn can_refilter(self) -> bool {
+        !self.loading.get_untracked()
+            && self.pending.get_untracked().is_none()
+            && self.pending_ms.get_untracked().is_none()
+            && self.active_expanding_window_ms().is_none()
+    }
+
     /// The filters changed and have settled: decodes the session around the selected frame
     /// through them again, keeping the window as it is until it arrives.
     fn refilter_session(self) {
-        if self.loading.get_untracked() || self.pending.get_untracked().is_some() || self.pending_ms.get_untracked().is_some() {
-            return;
-        }
         let selected = self.selected.get_untracked();
         let Some(target) = self.with_scene(|s| s.target(selected)) else { return };
         println!("capture: filters changed, decoding pts={} again", target.pts.ticks());
@@ -940,7 +998,7 @@ impl Cap {
     fn open_at(self, target: Target, kind: SceneKind) -> Option<u64> {
         let (buffer, meta, caption, recording) =
             self.with_scene(|s| (s.buffer.clone(), s.meta.clone(), s.caption_track, s.recording.clone()))?;
-        let window = Duration::from_millis(u64::from(self.settings.with_untracked(|v| v.settings.clamped_capture_window_ms())));
+        let window = Duration::from_millis(u64::from(DEFAULT_CAPTURE_WINDOW_MS));
         let (load, cancel) = supersede();
         std::thread::Builder::new()
             .name("marin-capture-open".into())
@@ -950,6 +1008,15 @@ impl Cap {
                 let filters = core().filter_generation();
                 let filter = core().capture_filter();
                 let window_ms = window.as_secs_f64() * 1000.0;
+                // A slide during shuttle skips the source read so playback keeps up.
+                let lookback = recording
+                    .as_ref()
+                    .filter(|_| kind != SceneKind::Slide)
+                    .and_then(|rec| recording_caption_lookback(&buffer, rec, target, window_ms as u64, caption, &cancel));
+                let with_lookback = |session: marin_capture::Session| match &lookback {
+                    Some(timeline) => session.with_captions(timeline.clone()),
+                    None => session,
+                };
                 if kind == SceneKind::Jump {
                     if let Ok(session) =
                         marin_capture::open_target_preview_with_caption(&buffer, target, cancel.clone(), caption.0, caption.1, filter.as_ref())
@@ -961,7 +1028,7 @@ impl Cap {
                         expand_guard.armed = true;
                         let read_before = session.read_before();
                         deliver(Scene {
-                            session,
+                            session: with_lookback(session),
                             meta: meta.clone(),
                             buffer: buffer.clone(),
                             read_before,
@@ -1019,7 +1086,7 @@ impl Cap {
                         slide_guard.armed = false;
                         expand_guard.armed = false;
                         deliver(Scene {
-                            session,
+                            session: with_lookback(session),
                             meta,
                             buffer,
                             read_before,
@@ -1053,21 +1120,21 @@ impl Cap {
     pub(super) fn jump_step(self, seek: bool, sign: i64) {
         let selected = self.selected.get_untracked();
         if let Some((pos, duration)) = self.with_scene(|s| s.position_ms(selected)).flatten() {
-            let delta_ms = self.settings.with_untracked(|v| {
-                if seek {
-                    i64::from(v.settings.clamped_seek_step_secs()) * 1000
-                } else {
-                    scene_step(&v.settings) * 1000 / SECOND
-                }
-            });
+            let delta_ms = if seek {
+                i64::from(self.settings.with_untracked(|v| v.settings.clamped_seek_step_secs())) * 1000
+            } else {
+                SCENE_STEP * 1000 / SECOND
+            };
             let base = self.pending_ms.get_untracked().unwrap_or(pos);
             let target = (base as i64 + sign * delta_ms).clamp(0, duration as i64) as u64;
             self.jump_to_recording(target);
             return;
         }
-        let ticks = self.settings.with_untracked(|v| {
-            if seek { i64::from(v.settings.clamped_seek_step_secs()) * SECOND } else { scene_step(&v.settings) }
-        });
+        let ticks = if seek {
+            i64::from(self.settings.with_untracked(|v| v.settings.clamped_seek_step_secs())) * SECOND
+        } else {
+            SCENE_STEP
+        };
         self.jump_by(sign * ticks);
     }
 
@@ -1124,14 +1191,11 @@ impl Cap {
 
     pub(super) fn zoom_toggle(self) {
         let domain = self.domain_ms();
-        let domain_span = (domain.1 - domain.0).max(1.0);
         let vp = self.viewport.get_untracked();
-        if vp.span_ms() >= domain_span * 0.98 {
-            let window_ms = f64::from(self.settings.with_untracked(|v| v.settings.clamped_capture_window_ms()));
-            let center_ms = self.cti_ms();
-            self.viewport
-                .set(TimelineViewport::new(center_ms - window_ms, center_ms + window_ms).clamp_to(domain));
+        if shows_whole(vp, domain) {
+            self.viewport.set(viewport_around(self.cti_ms(), self.last_zoom_span_ms.get(), domain));
         } else {
+            self.last_zoom_span_ms.replace(vp.span_ms());
             self.viewport.set(TimelineViewport::new(domain.0, domain.1));
         }
     }
@@ -1361,6 +1425,15 @@ impl Cap {
             }
         } else {
             self.clear_queued_steps();
+            let reversing = |dir: SlideDir| (dir == SlideDir::Forward) != (rate > 0.0);
+            if let Some((dir, id, _)) = self.slide_in_flight.get()
+                && reversing(dir)
+            {
+                self.slide_in_flight.replace(None);
+                if LOADS.load(Ordering::Acquire) == id {
+                    supersede();
+                }
+            }
             let exhausted = self.exhausted_slide_edge.get();
             if (rate > 0.0 && exhausted == Some(SlideDir::Backward))
                 || (rate < 0.0 && exhausted == Some(SlideDir::Forward))
@@ -1422,7 +1495,7 @@ impl Cap {
 
         let retry_ready = self.slide_retry_after.get().is_none_or(|t| now >= t);
         let active_dir = self.slide_in_flight.get().map(|(d, _, _)| d);
-        let window_ms = f64::from(self.settings.with_untracked(|v| v.settings.clamped_capture_window_ms()));
+        let window_ms = f64::from(DEFAULT_CAPTURE_WINDOW_MS);
         let margin = shuttle_slide_margin_ms(window_ms);
         if rate > 0.0
             && s_end < domain.1 - 50.0
@@ -1499,6 +1572,7 @@ pub fn Capture() -> impl IntoElement {
         loading: signal(false),
         timeline: signal(None),
         viewport: signal(TimelineViewport::new(0.0, 2000.0)),
+        last_zoom_span_ms: stored(INITIAL_VIEWPORT_SPAN_MS),
         shuttle: signal(0.0),
         shuttle_clock: stored(None),
         slide_in_flight: stored(None),
@@ -1524,6 +1598,7 @@ pub fn Capture() -> impl IntoElement {
         plugins: signal(crate::plugins::drawer::listing()),
         #[cfg(feature = "js")]
         drawer: signal(false),
+        owner: Owner::current(),
     };
     cap.take_scene();
     on_host_event("scene", move |_| cap.take_scene());
@@ -1569,7 +1644,7 @@ pub fn Capture() -> impl IntoElement {
                     s.expanding_window_ms = None;
                 }
             });
-            cap.fail_deferred_work("保存失敗: シーン展開に失敗しました");
+            let _ = cap.fail_deferred_work("保存失敗: シーン展開に失敗しました");
             let queued_delta: f64 = cap.queued_steps.with(|q| {
                 let sum = q.iter().map(|m| m.approx_ms()).sum();
                 q.clear();
@@ -1619,7 +1694,12 @@ pub fn Capture() -> impl IntoElement {
         let selected = cap.selected.get_untracked();
         let t = cap.with_scene(|s| s.timeline(selected)).flatten();
         if t != cap.timeline.get_untracked() {
+            let prev_domain = cap.domain_ms();
             cap.timeline.set(t);
+            if cap.scrub.get_untracked().is_none() && cap.scrub_ms.get_untracked().is_none() {
+                let vp = live_viewport(cap.viewport.get_untracked(), prev_domain, cap.domain_ms());
+                cap.set_viewport_if_changed(vp);
+            }
         }
     });
     set_interval(Duration::from_millis(200), move || {
@@ -1627,7 +1707,7 @@ pub fn Capture() -> impl IntoElement {
             p.refresh();
         }
         let settled = cap.filters_changed.get().is_some_and(|t| t.elapsed() >= REFILTER_SETTLE);
-        if settled && cap.with_scene(|s| s.filters != core().filter_generation()) == Some(true) {
+        if settled && cap.can_refilter() && cap.with_scene(|s| s.filters != core().filter_generation()) == Some(true) {
             cap.filters_changed.replace(None);
             cap.refilter_session();
         }
@@ -1895,11 +1975,6 @@ fn controls(cap: Cap, caption_mode: Memo<CaptureCaptionMode>) -> View {
         .child(bottom_bar(cap, caption_mode))
 }
 
-/// A scene step: the span of a decoded session, both sides of the selected frame.
-fn scene_step(settings: &Settings) -> i64 {
-    i64::from(settings.clamped_capture_window_ms()) * (SECOND / 1000) * 2
-}
-
 fn shuttle_badge_label(rate: f64) -> String {
     let mag = rate.abs();
     let mult = if (mag - mag.round()).abs() < 0.05 {
@@ -1937,6 +2012,8 @@ fn bottom_bar(cap: Cap, caption_mode: Memo<CaptureCaptionMode>) -> View {
             .child(text(label).text_size(px(CAPTION)).font_weight(FontWeight::MEDIUM).text_color(c(TEXT_2)))
     };
     let caption_flags = computed(move || info.with(|i| (i.any_captions, i.caption_here)));
+    #[cfg(feature = "js")]
+    let capture_buttons = computed(move || cap.plugins.with(|l| l.buttons(Place::Capture)));
     let shuttle_active = computed(move || cap.shuttle.get() != 0.0);
     let pills = view()
         .flex_row()
@@ -2022,7 +2099,13 @@ fn bottom_bar(cap: Cap, caption_mode: Memo<CaptureCaptionMode>) -> View {
             .items_center()
             .gap(px(8.))
             .child(show_modes.then(|| caption_toggle(mode)))
-            .child(plugin_buttons(cap, busy, plugin_budget))
+            .child(plugin_buttons(
+                cap,
+                #[cfg(feature = "js")]
+                capture_buttons.get(),
+                busy,
+                plugin_budget,
+            ))
             .child(pinned)
     });
     view().flex_row().flex_wrap().items_center().gap(px(12.)).child(pills).child(actions)
@@ -2047,8 +2130,7 @@ fn capture_plugin_budget(inner_w: f32, pills_w: f32, toggle_w: f32, pinned_w: f3
 
 /// The enabled plugins' capture buttons, kept to one row with an overflow menu when needed.
 #[cfg(feature = "js")]
-fn plugin_buttons(cap: Cap, busy: bool, budget: f32) -> Option<View> {
-    let buttons = cap.plugins.with(|l| l.buttons(Place::Capture));
+fn plugin_buttons(cap: Cap, buttons: Vec<(String, marin_plugins::api::ButtonSpec)>, busy: bool, budget: f32) -> Option<View> {
     if buttons.is_empty() {
         return None;
     }
@@ -2090,7 +2172,8 @@ fn plugin_buttons(cap: Cap, busy: bool, budget: f32) -> Option<View> {
                         .on_select(move || cap.press(plugin.clone(), spec.clone())),
                 );
             }
-            popup_at_press(menu, e, CAPTURE_OVERFLOW_W);
+            // Under the window's root: `actions` rebuilds while the menu is open would dispose it.
+            cap.owner.run(|| popup_at_press(menu, e, CAPTURE_OVERFLOW_W));
         }));
     }
     Some(row)
@@ -2195,6 +2278,50 @@ mod tests {
             shuttle_hit_edge(-1.0, 9_500.0, 8_000.0, 9_500.0, domain, Some(SlideDir::Forward)),
             None
         );
+    }
+
+    #[test]
+    fn a_fresh_scene_on_the_same_source_keeps_the_zoom_around_the_new_frame() {
+        let domain = (0.0, 600_000.0);
+        // Zoomed to 30 s: the same 30 s around the frame now shown.
+        let zoomed = TimelineViewport::new(100_000.0, 130_000.0);
+        let next = fresh_viewport(Some((zoomed, domain)), 300_000.0, domain);
+        assert_eq!(next, TimelineViewport::new(285_000.0, 315_000.0));
+        // Near the end the span stays and the viewport moves inside the domain.
+        let at_end = fresh_viewport(Some((zoomed, domain)), 599_000.0, domain);
+        assert_eq!(at_end, TimelineViewport::new(570_000.0, 600_000.0));
+    }
+
+    #[test]
+    fn a_fresh_scene_after_the_whole_timeline_shows_the_whole_new_domain() {
+        let prev_domain = (0.0, 600_000.0);
+        let domain = (5_000.0, 640_000.0);
+        let whole = TimelineViewport::new(prev_domain.0, prev_domain.1);
+        assert_eq!(fresh_viewport(Some((whole, prev_domain)), 300_000.0, domain), TimelineViewport::new(domain.0, domain.1));
+        let nearly = TimelineViewport::new(1_000.0, 590_000.0);
+        assert_eq!(fresh_viewport(Some((nearly, prev_domain)), 300_000.0, domain), TimelineViewport::new(domain.0, domain.1));
+    }
+
+    #[test]
+    fn a_new_source_opens_at_the_initial_span_whatever_the_old_zoom() {
+        let domain = (0.0, 600_000.0);
+        let half = INITIAL_VIEWPORT_SPAN_MS * 0.5;
+        assert_eq!(fresh_viewport(None, 300_000.0, domain), TimelineViewport::new(300_000.0 - half, 300_000.0 + half));
+        let short = (0.0, 4_000.0);
+        assert_eq!(fresh_viewport(None, 2_000.0, short), TimelineViewport::new(0.0, 4_000.0));
+    }
+
+    #[test]
+    fn a_live_viewport_follows_the_whole_buffer_or_stays_inside_it() {
+        let prev_domain = (10_000.0, 70_000.0);
+        let domain = (11_000.0, 71_000.0);
+        let whole = TimelineViewport::new(prev_domain.0, prev_domain.1);
+        assert_eq!(live_viewport(whole, prev_domain, domain), TimelineViewport::new(domain.0, domain.1));
+        let zoomed = TimelineViewport::new(30_000.0, 40_000.0);
+        assert_eq!(live_viewport(zoomed, prev_domain, domain), zoomed);
+        // The oldest part was overwritten: the viewport moves into what the buffer still holds.
+        let oldest = TimelineViewport::new(10_000.0, 20_000.0);
+        assert_eq!(live_viewport(oldest, prev_domain, domain), TimelineViewport::new(11_000.0, 21_000.0));
     }
 
     #[test]

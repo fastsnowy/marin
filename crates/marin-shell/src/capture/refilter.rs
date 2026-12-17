@@ -19,40 +19,52 @@ struct Req {
     overlay: Option<Overlay>,
 }
 
+enum Job {
+    Show(Req),
+    /// Drops the decoded frame, and the buffer it came from.
+    Forget,
+}
+
 struct Refilter {
     token: Arc<AtomicU64>,
-    jobs: Sender<Req>,
+    jobs: Sender<Job>,
 }
 
 fn worker() -> &'static Refilter {
     static WORKER: OnceLock<Refilter> = OnceLock::new();
     WORKER.get_or_init(|| {
         let token = Arc::new(AtomicU64::new(0));
-        let (jobs, rx) = mpsc::channel::<Req>();
+        let (jobs, rx) = mpsc::channel::<Job>();
         let current = token.clone();
         std::thread::Builder::new()
             .name("marin-capture-refilter".into())
             .spawn(move || {
                 let filter = super::core().capture_filter();
-                let mut raw: Option<(Target, VideoFrame)> = None;
-                while let Ok(mut req) = rx.recv() {
+                let mut raw: Option<(RingBuffer, Target, VideoFrame)> = None;
+                while let Ok(mut job) = rx.recv() {
                     while let Ok(newer) = rx.try_recv() {
-                        req = newer;
+                        job = newer;
                     }
+                    let Job::Show(req) = job else {
+                        raw = None;
+                        continue;
+                    };
                     if current.load(Ordering::Acquire) != req.token {
                         continue;
                     }
-                    let same = |t: &Target| t.pts == req.target.pts && t.read_before == req.target.read_before;
-                    if !raw.as_ref().is_some_and(|(t, _)| same(t)) {
+                    let same = |b: &RingBuffer, t: &Target| {
+                        b.same(&req.buffer) && t.pts == req.target.pts && t.read_before == req.target.read_before
+                    };
+                    if !raw.as_ref().is_some_and(|(b, t, _)| same(b, t)) {
                         match marin_capture::decode_frame(&req.buffer, req.target) {
-                            Ok(frame) => raw = Some((req.target, frame)),
+                            Ok(frame) => raw = Some((req.buffer.clone(), req.target, frame)),
                             Err(e) => {
                                 eprintln!("marin: capture: refilter decode failed: {e}");
                                 continue;
                             }
                         }
                     }
-                    let Some((_, frame)) = &raw else { continue };
+                    let Some((_, _, frame)) = &raw else { continue };
                     let mut frame = frame.clone();
                     if let Some(filter) = &filter {
                         filter(&mut frame);
@@ -74,10 +86,12 @@ fn worker() -> &'static Refilter {
 pub fn request(buffer: RingBuffer, target: Target, overlay: Option<Overlay>) {
     let w = worker();
     let token = w.token.fetch_add(1, Ordering::AcqRel) + 1;
-    let _ = w.jobs.send(Req { token, buffer, target, overlay });
+    let _ = w.jobs.send(Job::Show(Req { token, buffer, target, overlay }));
 }
 
-/// Something else is shown now: nothing asked for so far shows.
+/// Something else is shown now: nothing asked for so far shows, and the decoded frame goes.
 pub fn cancel() {
-    worker().token.fetch_add(1, Ordering::AcqRel);
+    let w = worker();
+    w.token.fetch_add(1, Ordering::AcqRel);
+    let _ = w.jobs.send(Job::Forget);
 }

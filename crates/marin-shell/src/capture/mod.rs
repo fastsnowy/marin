@@ -355,6 +355,7 @@ impl Screen for CaptureScreen {
     fn closed(&self) {
         supersede();
         stop_scrub();
+        refilter::cancel();
         thumbs::clear();
         OPEN.lock().unwrap().take();
         INBOX.lock().unwrap().take();
