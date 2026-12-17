@@ -613,8 +613,14 @@ fn preview_meta(s: State) -> Meta {
 }
 
 pub fn file_name(s: State) -> AnyElement {
+    // Saves only what the user types here, not the text the field held when the page opened.
+    let seen = std::cell::RefCell::new(s.template.get_untracked());
     effect(move || {
         let raw = s.template.get();
+        if *seen.borrow() == raw {
+            return;
+        }
+        seen.replace(raw.clone());
         if NameTemplate::parse(&raw).is_ok() && s.view.with_untracked(|v| v.settings.file_name_template != raw) {
             edit(move |st| st.file_name_template = raw);
         }

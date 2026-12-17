@@ -162,6 +162,10 @@ pub struct State {
     font_picker: Signal<Option<FontTarget>>,
     font_search: Signal<String>,
     recording: Signal<Option<Key>>,
+    /// The window's root owner: a popup menu shown under it survives a refresh of the view that
+    /// opened it.
+    #[cfg(feature = "js")]
+    owner: Owner,
     #[cfg(feature = "js")]
     plugins: plugins::PageState,
 }
@@ -194,12 +198,42 @@ fn path_text(path: Option<&std::path::PathBuf>) -> String {
     path.map(|p| p.display().to_string()).unwrap_or_default()
 }
 
+/// What each text field shows for `view`, in the order of [`State::text_fields`].
+fn field_texts(view: &SettingsView) -> [String; 7] {
+    let s = &view.settings;
+    [
+        s.mirakurun.clone().or_else(|| view.playing.clone()).unwrap_or_default(),
+        s.effective_epgstation_url().unwrap_or_default().to_owned(),
+        s.effective_konomitv_url().unwrap_or_default().to_owned(),
+        path_text(s.buffer_dir.as_ref()),
+        path_text(s.record_dir.as_ref()),
+        path_text(s.capture_dir.as_ref()),
+        s.file_name_template.clone(),
+    ]
+}
+
+impl State {
+    fn text_fields(self) -> [Signal<String>; 7] {
+        [self.mirakurun, self.epgstation.0, self.konomitv.0, self.buffer_dir, self.record_dir, self.capture_dir, self.template]
+    }
+
+    /// Shows settings changed elsewhere (a plugin, another window) in the text fields, except in
+    /// one holding an edit not yet saved.
+    fn follow_fields(self, old: &SettingsView, new: &SettingsView) {
+        for ((field, old), new) in self.text_fields().into_iter().zip(field_texts(old)).zip(field_texts(new)) {
+            if old != new && field.with_untracked(|t| *t == old) {
+                field.set(new);
+            }
+        }
+    }
+}
+
 #[component]
 fn SettingsRoot() -> impl IntoElement {
     let core = core();
     let first = core.settings();
     let page = CONTEXT.lock().unwrap().as_ref().map_or(Category::Appearance, |c| c.page);
-    let s = &first.settings;
+    let [mirakurun, epgstation, konomitv, buffer_dir, record_dir, capture_dir, template] = field_texts(&first);
     #[cfg(feature = "js")]
     let found = crate::update::shown();
     #[cfg(not(feature = "js"))]
@@ -207,20 +241,22 @@ fn SettingsRoot() -> impl IntoElement {
     let state = State {
         view: signal(first.clone()),
         page: signal(page),
-        mirakurun: signal(s.mirakurun.clone().or_else(|| first.playing.clone()).unwrap_or_default()),
+        mirakurun: signal(mirakurun),
         connection: signal(Probe::Idle),
-        epgstation: (signal(s.effective_epgstation_url().unwrap_or_default().to_owned()), signal(Probe::Idle)),
-        konomitv: (signal(s.effective_konomitv_url().unwrap_or_default().to_owned()), signal(Probe::Idle)),
+        epgstation: (signal(epgstation), signal(Probe::Idle)),
+        konomitv: (signal(konomitv), signal(Probe::Idle)),
         update: signal(found.as_ref().map_or(Probe::Idle, |(_, line)| Probe::Done(Ok(line.clone())))),
         update_available: signal(found.as_ref().is_some_and(|(available, _)| *available)),
-        buffer_dir: signal(path_text(s.buffer_dir.as_ref())),
-        record_dir: signal(path_text(s.record_dir.as_ref())),
-        capture_dir: signal(path_text(s.capture_dir.as_ref())),
-        template: signal(s.file_name_template.clone()),
+        buffer_dir: signal(buffer_dir),
+        record_dir: signal(record_dir),
+        capture_dir: signal(capture_dir),
+        template: signal(template),
         fonts: signal(None),
         font_picker: signal(None),
         font_search: signal(String::new()),
         recording: signal(None),
+        #[cfg(feature = "js")]
+        owner: Owner::current(),
         #[cfg(feature = "js")]
         plugins: plugins::PageState::new(),
     };
@@ -228,7 +264,9 @@ fn SettingsRoot() -> impl IntoElement {
     on_host_event("plugins", move |_| state.plugins.refresh());
     on_host_event("core", move |_| {
         let next = core.settings();
-        if !state.view.with_untracked(|v| Arc::ptr_eq(v, &next)) {
+        let old = state.view.get_untracked();
+        if !Arc::ptr_eq(&old, &next) {
+            state.follow_fields(&old, &next);
             state.view.set(next);
         }
     });

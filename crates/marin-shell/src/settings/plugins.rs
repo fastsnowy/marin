@@ -3,12 +3,14 @@
 //! latest release (after showing what it may reach) or, in developer mode, from a built folder;
 //! updating to a newer release; and removing one.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use marin_player_core::keymap::{self, Os};
 use marin_plugins::settings::{SettingField, SettingType};
 use nsh_core::JsonValue;
+use nsh_core::element::Input;
 use nsh_core::prelude::*;
 use serde_json::Map;
 
@@ -64,6 +66,8 @@ fn listing() -> Arc<Listing> {
 pub fn page(s: State) -> AnyElement {
     let p = s.plugins;
     let dev_mode = computed(move || p.listing.with(|l| l.dev_mode));
+    // The cards are built again only when a plugin changes, not on every listing broadcast.
+    let plugins = computed(move || p.listing.with(|l| l.plugins.clone()));
     let add = move || {
         let input = p.repo.get_untracked();
         if input.trim().is_empty() {
@@ -112,11 +116,11 @@ pub fn page(s: State) -> AnyElement {
             }
         })))
         .child(dynamic(move || {
-            let listing = p.listing.get();
-            if listing.plugins.is_empty() {
+            let plugins = plugins.get();
+            if plugins.is_empty() {
                 return vec![view().py(px(12.)).child(note("インストールされているプラグインはありません")).into_element()];
             }
-            listing.plugins.iter().map(|item| card(s, item.clone())).collect()
+            plugins.iter().map(|item| card(s, item.clone())).collect()
         }))
         .child(plugin_order_section(p))
         .into_element()
@@ -436,13 +440,13 @@ fn card(s: State, item: Item) -> AnyElement {
         .child(item.error.clone().map(|e| {
             view().flex_row().items_start().gap(px(6.)).child(icon(Icon::Alert, 13., WARN)).child(text(e).flex_1().text_size(px(SMALL)).text_color(c(WARN)))
         }))
-        .child((!item.settings.is_empty()).then(|| form(id, item.settings.clone(), item.values.clone())))
+        .child((!item.settings.is_empty()).then(|| form(s.owner, id, item.settings.clone(), item.values.clone())))
         .into_element()
 }
 
 /// The form the manifest's settings schema declares, filled with the saved values. Each change is
 /// checked and saved by the host, which hands the values to the plugin.
-fn form(id: String, fields: Vec<SettingField>, values: Map<String, JsonValue>) -> View {
+fn form(owner: Owner, id: String, fields: Vec<SettingField>, values: Map<String, JsonValue>) -> View {
     let error: Signal<Option<String>> = signal(None);
     let rows = fields.into_iter().map(|field| {
         let value = values.get(&field.key).cloned().unwrap_or_else(|| field.default_value());
@@ -450,10 +454,10 @@ fn form(id: String, fields: Vec<SettingField>, values: Map<String, JsonValue>) -
             let (id, key) = (id.clone(), field.key.clone());
             Rc::new(move |v: JsonValue| {
                 let result = host().ok_or_else(|| vec!["no plugin host".to_owned()]).and_then(|h| h.set_setting(&id, &key, v));
-                error.set(result.err().map(|e| e.join(" / ")));
+                error.try_set(result.err().map(|e| e.join(" / ")));
             })
         };
-        let control = control(&field, value, save);
+        let control = control(owner, &field, value, save);
         view()
             .flex_row()
             .items_center()
@@ -485,7 +489,7 @@ fn form(id: String, fields: Vec<SettingField>, values: Map<String, JsonValue>) -
         .child(dynamic(move || error.get().map(|e| text(e).text_size(px(SMALL)).text_color(c(WARN)))))
 }
 
-fn control(field: &SettingField, value: JsonValue, save: Rc<dyn Fn(JsonValue)>) -> AnyElement {
+fn control(owner: Owner, field: &SettingField, value: JsonValue, save: Rc<dyn Fn(JsonValue)>) -> AnyElement {
     match field.kind {
         SettingType::Boolean => {
             let on = signal(value.as_bool().unwrap_or(false));
@@ -553,12 +557,12 @@ fn control(field: &SettingField, value: JsonValue, save: Rc<dyn Fn(JsonValue)>) 
                                     nsh_core::element::desktop::MenuItem::new(&o.label)
                                         .checked(now == o.value)
                                         .on_select(move || {
-                                            current.set(v.clone());
+                                            current.try_set(v.clone());
                                             save(JsonValue::String(v.clone()));
                                         })
                                 })
                                 .collect();
-                            popup_at_press(items, e, 30.);
+                            owner.run(|| popup_at_press(items, e, 30.));
                         })
                         .child(text(shown).flex_1().min_w_0().max_w(px(218.)).whitespace_nowrap().truncate().text_size(px(SMALL)).text_color(c(TEXT)))
                         .child(icon(Icon::ChevronDown, 13., TEXT_2))
@@ -567,22 +571,20 @@ fn control(field: &SettingField, value: JsonValue, save: Rc<dyn Fn(JsonValue)>) 
             }
         }
         SettingType::Number | SettingType::Integer => {
-            let text_value = signal(value.as_f64().map(|n| if n.fract() == 0.0 { format!("{}", n as i64) } else { n.to_string() }).unwrap_or_default());
+            let initial = value.as_f64().map(|n| if n.fract() == 0.0 { format!("{}", n as i64) } else { n.to_string() }).unwrap_or_default();
             let integer = field.kind == SettingType::Integer;
-            let submit = move || {
-                let raw = text_value.get_untracked();
+            let parse = move |raw: String| {
                 let parsed = raw.trim().parse::<f64>().ok().and_then(|n| if integer { (n.fract() == 0.0).then_some(JsonValue::from(n as i64)) } else { serde_json::Number::from_f64(n).map(JsonValue::Number) });
-                save(parsed.unwrap_or(JsonValue::String(raw)));
+                parsed.unwrap_or(JsonValue::String(raw))
             };
-            text_input(text_value, "", submit).into_element()
+            committed_input(initial, move |raw| save(parse(raw))).0.into_element()
         }
         SettingType::String | SettingType::Secret | SettingType::File => {
-            let text_value = signal(value.as_str().unwrap_or_default().to_owned());
-            let commit = {
+            let (input, text_value, committed) = {
                 let save = save.clone();
-                move || save(JsonValue::String(text_value.get_untracked()))
+                committed_input(value.as_str().unwrap_or_default().to_owned(), move |raw| save(JsonValue::String(raw)))
             };
-            let input = text_input(text_value, "", commit.clone()).masked(field.kind == SettingType::Secret).multiline(field.multiline);
+            let input = input.masked(field.kind == SettingType::Secret).multiline(field.multiline);
             if field.kind != SettingType::File {
                 return input.into_element();
             }
@@ -590,7 +592,7 @@ fn control(field: &SettingField, value: JsonValue, save: Rc<dyn Fn(JsonValue)>) 
             rows::field_row(
                 input,
                 vec![button("参照...", Some(Icon::FolderOpen), false, move || {
-                    let (extensions, save) = (extensions.clone(), save.clone());
+                    let (extensions, save, committed) = (extensions.clone(), save.clone(), committed.clone());
                     spawn(async move {
                         let mut dialog = nsh_core::file_dialog::OpenDialog::files();
                         if !extensions.is_empty() {
@@ -600,8 +602,10 @@ fn control(field: &SettingField, value: JsonValue, save: Rc<dyn Fn(JsonValue)>) 
                             && let Some(path) = paths.into_iter().next()
                         {
                             let path = path.display().to_string();
-                            text_value.set(path.clone());
-                            save(JsonValue::String(path));
+                            if text_value.try_set(path.clone()) {
+                                committed.replace(path.clone());
+                                save(JsonValue::String(path));
+                            }
                         }
                     });
                 })
@@ -610,6 +614,27 @@ fn control(field: &SettingField, value: JsonValue, save: Rc<dyn Fn(JsonValue)>) 
             .into_element()
         }
     }
+}
+
+/// A text field that hands its text to `commit` on Enter, and when it loses the focus with text
+/// other than what it last committed. Returns the field, its text and that last text.
+fn committed_input(initial: String, commit: impl Fn(String) + 'static) -> (Input, Signal<String>, Rc<RefCell<String>>) {
+    let text_value = signal(initial.clone());
+    let committed = Rc::new(RefCell::new(initial));
+    let submit = Rc::new({
+        let committed = committed.clone();
+        move |always: bool| {
+            // The field may lose the focus as its card is dropped.
+            let Some(raw) = text_value.try_get() else { return };
+            if always || *committed.borrow() != raw {
+                committed.replace(raw.clone());
+                commit(raw);
+            }
+        }
+    });
+    let on_enter = submit.clone();
+    let input = text_input(text_value, "", move || on_enter(true)).on_blur(move || submit(false));
+    (input, text_value, committed)
 }
 
 #[cfg(test)]
