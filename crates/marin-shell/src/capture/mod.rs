@@ -14,6 +14,9 @@ mod thumbs;
 mod timeline;
 mod view;
 
+#[cfg(test)]
+pub(crate) use thumbs::tests::captioned_sample_ts;
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};

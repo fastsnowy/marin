@@ -115,13 +115,17 @@ mod tests {
         }
     }
 
-    fn load_buffer(dir: &Path, fixture_name: &str) -> (Writer, RingBuffer, u64) {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures").join(fixture_name);
-        let ts = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    fn write_buffer(dir: &Path, ts: &[u8]) -> (Writer, RingBuffer, u64) {
         let packets = (ts.len() / PACKET_LEN + 1) as u64;
         let (mut w, buf) = marin_buffer::create(&dir.join("ring.buf"), NonZeroU64::new(packets).unwrap()).unwrap();
         ts.chunks(50_000).for_each(|c| w.append(c).unwrap());
         (w, buf, ts.len() as u64)
+    }
+
+    fn load_buffer(dir: &Path, fixture_name: &str) -> (Writer, RingBuffer, u64) {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures").join(fixture_name);
+        let ts = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        write_buffer(dir, &ts)
     }
 
     fn test_meta(source: &str) -> Meta {
@@ -167,13 +171,14 @@ mod tests {
     }
 
     #[test]
-    fn quick_capture_with_both_and_burned_caption_modes_on_tracks_ts() {
-        let scratch = ScratchDir::new("tracks");
-        let (_w, buf, len) = load_buffer(&scratch.0, "tracks.ts");
+    fn quick_capture_with_both_and_burned_caption_modes_on_captioned_sample_ts() {
+        let scratch = ScratchDir::new("captioned");
+        let ts = crate::capture::captioned_sample_ts();
+        let (_w, buf, len) = write_buffer(&scratch.0, &ts);
         let first_pts = buf.with_index(|i| i.frames().next().unwrap().pts);
         let pts = buf.with_index(|i| i.frames().find(|f| f.pts.since(first_pts) >= 90_000).unwrap().pts);
         let target = Target { pts, read_before: len };
-        let meta = test_meta("fixtures/tracks.ts");
+        let meta = test_meta("fixtures/sample.ts");
 
         let both_dir = scratch.0.join("both");
         let both_settings = Settings { copy_on_save: false, capture_caption_mode: CaptureCaptionMode::Both, ..Settings::default() };

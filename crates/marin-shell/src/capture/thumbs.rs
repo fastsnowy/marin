@@ -657,23 +657,132 @@ pub fn spans_relative_to_target(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::num::NonZeroU64;
     use std::path::PathBuf;
 
-    use marin_ts::PACKET_LEN;
+    use marin_core::Pts90k;
+    use marin_ts::fixture::{arib_pmt, first_pmt, insert_pes, private_pes, replace_pmt};
+    use marin_ts::{PACKET_LEN, TsEvent, TsParser};
 
     use super::*;
 
-    fn tracks_ts() -> Vec<u8> {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/tracks.ts");
-        std::fs::read(&path).unwrap_or_else(|e| {
-            panic!("{}: {e}. Run scripts/make-tracks-fixture.sh first.", path.display())
+    fn crc16_ccitt(data: &[u8]) -> u16 {
+        data.iter().fold(0u16, |crc, &b| {
+            (0..8).fold(crc ^ u16::from(b) << 8, |c, _| {
+                if c & 0x8000 != 0 { c << 1 ^ 0x1021 } else { c << 1 }
+            })
         })
     }
 
+    fn arib_data_group(id: u8, payload: &[u8]) -> Vec<u8> {
+        let mut group = vec![id << 2, 0x00, 0x00];
+        group.extend((payload.len() as u16).to_be_bytes());
+        group.extend_from_slice(payload);
+        group.extend(crc16_ccitt(&group).to_be_bytes());
+        [&[0x80, 0xFF, 0xF0][..], &group].concat()
+    }
+
+    fn arib_with_units(prefix: &[u8], units: &[u8]) -> Vec<u8> {
+        let mut data = vec![0x3F];
+        data.extend_from_slice(prefix);
+        data.extend_from_slice(&(units.len() as u32).to_be_bytes()[1..]);
+        data.extend_from_slice(units);
+        data
+    }
+
+    fn arib_data_unit(param: u8, body: &[u8]) -> Vec<u8> {
+        let mut unit = vec![0x1F, param];
+        unit.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        unit.extend_from_slice(body);
+        unit
+    }
+
+    fn arib_ascii_statement(ascii: &str) -> Vec<u8> {
+        const CS: u8 = 0x0C;
+        const LS1: u8 = 0x0E;
+        const APS: u8 = 0x1C;
+        const MSZ: u8 = 0x89;
+        const CSI: u8 = 0x9B;
+        if ascii.is_empty() {
+            return arib_data_group(1, &arib_with_units(&[], &arib_data_unit(0x20, &[CS])));
+        }
+        let mut body = vec![CS];
+        for (params, f) in [
+            ("7", b'S'),
+            ("960;540", b'V'),
+            ("0;0", b'_'),
+            ("36;36", b'W'),
+            ("4", b'X'),
+            ("24", b'Y'),
+        ] {
+            body.push(CSI);
+            body.extend(params.bytes());
+            body.extend([0x20, f]);
+        }
+        body.extend([APS, 0x47, 0x42, MSZ, LS1]);
+        for b in ascii.bytes() {
+            assert!(b == b' ' || (b'!'..=b'~').contains(&b));
+            body.push(b);
+        }
+        arib_data_group(1, &arib_with_units(&[], &arib_data_unit(0x20, &body)))
+    }
+
+    /// Builds a captioned MPEG-TS in memory from `fixtures/sample.ts` (available on Linux, macOS,
+    /// and Windows CI runners) by rewriting its PMT and injecting ARIB STD-B24 caption PES packets
+    /// on PID `0x130`.
+    pub(crate) fn captioned_sample_ts() -> Vec<u8> {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sample.ts");
+        let ts = std::fs::read(&path).unwrap_or_else(|e| {
+            panic!("{}: {e}. Run scripts/make-fixture.sh first.", path.display())
+        });
+        let mut events = Vec::new();
+        TsParser::new().feed(&ts, &mut events);
+        let video = events
+            .iter()
+            .find_map(|e| if let TsEvent::Pmt(pmt) = e { pmt.video_pid() } else { None })
+            .expect("video stream in sample.ts PMT");
+        let video_pts: Vec<Pts90k> = events
+            .iter()
+            .filter_map(|e| match e {
+                TsEvent::Pes(p) if p.pid == video => p.pts,
+                _ => None,
+            })
+            .collect();
+        let first = *video_pts.first().expect("video PTS in sample.ts");
+        let span = video_pts.iter().map(|p| p.since(first)).max().unwrap_or(0);
+        let at = |secs: f64| first.add_ticks((secs * Pts90k::HZ as f64) as i64);
+
+        let caption_pid = Pid::new(0x130);
+        let (pmt_pid, section) = first_pmt(&ts).expect("PMT in sample.ts");
+        let version = (section[5] >> 1) & 0x1F;
+        let pmt = arib_pmt(&section, caption_pid, &[], version).expect("ARIB PMT");
+        let mgmt = arib_data_group(
+            0x00,
+            &arib_with_units(&[0x01, 0x10, b'j', b'p', b'n', 0x80], &[]),
+        );
+        let labels = [
+            "Caption test ABC 123",
+            "Caption second line",
+            "Caption middle 456",
+            "",
+            "Caption tail 789",
+        ];
+        let mut pes = Vec::new();
+        for (slot, label) in labels.iter().enumerate() {
+            let pts = at(0.5 + slot as f64 * 2.0);
+            if pts.since(first) > span {
+                break;
+            }
+            pes.push((pts, private_pes(pts, &mgmt)));
+            pes.push((pts, private_pes(pts, &arib_ascii_statement(label))));
+        }
+        let with_pmt = replace_pmt(&ts, pmt_pid, &[(first, pmt)]).expect("replace_pmt");
+        insert_pes(&with_pmt, caption_pid, &pes).expect("insert_pes")
+    }
+
     /// Virtual >64 MiB TS source that inserts 66 MiB of MPEG-TS null packets (`0x1FFF`) between
-    /// the head and tail of `tracks.ts` without allocating 66 MiB on the heap.
+    /// the head and tail of a captioned TS without allocating 66 MiB on the heap.
     struct PaddedLargeTsSource {
         head: Vec<u8>,
         null_bytes: u64,
@@ -717,7 +826,7 @@ mod tests {
     #[test]
     fn negative_b_frame_view_start_is_covered_after_one_live_scan() {
         clear();
-        let ts = tracks_ts();
+        let ts = captioned_sample_ts();
         let path = std::env::temp_dir().join(format!("marin-thumbs-neg-{}", std::process::id()));
         let packets = NonZeroU64::new((ts.len() / PACKET_LEN + 1) as u64).unwrap();
         let (mut writer, buffer) = marin_buffer::create(&path, packets).unwrap();
@@ -754,7 +863,7 @@ mod tests {
         );
         let spans = scanned_captions(source_id, track);
         assert!(
-            spans.iter().any(|s| s.text.contains("字幕テスト")),
+            spans.iter().any(|s| s.text.contains("Caption test ABC 123")),
             "expected live buffer captions, got {spans:?}"
         );
         assert!(is_covered(
@@ -767,7 +876,7 @@ mod tests {
     #[test]
     fn recording_caption_scan_reads_past_64_mib_and_merges_zoom_out_intervals() {
         clear();
-        let ts = tracks_ts();
+        let ts = captioned_sample_ts();
         let total_packets = ts.len() / PACKET_LEN;
         let split_byte = (total_packets / 2) * PACKET_LEN;
         let null_packets = ((66 << 20) / PACKET_LEN) + 1;
@@ -791,11 +900,11 @@ mod tests {
                 .expect("recording scan succeeds");
         // Head caption (0.5 s) is near byte 0; tail caption (8.5 s) sits past offset 66 MiB.
         assert!(
-            spans.iter().any(|s| s.start_ms < 2_000.0),
+            spans.iter().any(|s| s.start_ms < 2_000.0 && s.text.contains("Caption test ABC 123")),
             "missing head caption in {spans:?}"
         );
         assert!(
-            spans.iter().any(|s| s.start_ms > 7_500.0),
+            spans.iter().any(|s| s.start_ms > 7_500.0 && s.text.contains("Caption tail 789")),
             "missing tail caption past 64 MiB in {spans:?}"
         );
 
