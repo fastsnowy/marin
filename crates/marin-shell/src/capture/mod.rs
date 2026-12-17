@@ -15,7 +15,7 @@ mod timeline;
 mod view;
 
 #[cfg(test)]
-pub(crate) use thumbs::tests::captioned_sample_ts;
+pub(crate) use thumbs::tests::{captioned_sample_ts, captioned_sample_ts_with};
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -139,6 +139,22 @@ pub fn set_out(out: Option<PathBuf>) {
     let _ = OUT.set(out);
 }
 
+/// Reports `"expand_failed"` on drop unless disarmed right before delivering
+/// `SceneKind::Expansion`, so a failed or cancelled background expansion never leaves
+/// `Scene::expanding_window_ms` set.
+pub(super) struct ExpandGuard {
+    pub load: u64,
+    pub armed: bool,
+}
+
+impl Drop for ExpandGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            send("expand_failed", JsonValue::from(self.load));
+        }
+    }
+}
+
 /// Shows `ready` in the capture window, opening it or bringing the open one forward.
 /// When `ready.expand` is set, delivers the target frame first and decodes the surrounding window
 /// on a background thread.
@@ -158,6 +174,7 @@ pub fn open(core: &CoreHandle, ready: CaptureReady) {
         std::thread::Builder::new()
             .name("marin-capture-expand".into())
             .spawn(move || {
+                let mut expand_guard = ExpandGuard { load, armed: true };
                 let filters = self::core().filter_generation();
                 let filter = self::core().capture_filter();
                 let result = if exp.wait_after {
@@ -184,29 +201,34 @@ pub fn open(core: &CoreHandle, ready: CaptureReady) {
                 if LOADS.load(Ordering::Acquire) != load {
                     return;
                 }
-                if let Ok(session) = result {
-                    let f = &session.frames;
-                    println!(
-                        "capture: session frames={} first={} last={} selected={} pts={}",
-                        f.len(),
-                        f[0].pts.ticks(),
-                        f[f.len() - 1].pts.ticks(),
-                        session.selected,
-                        f[session.selected].pts.ticks()
-                    );
-                    let read_before = session.read_before();
-                    deliver(Scene {
-                        session,
-                        meta,
-                        buffer,
-                        read_before,
-                        caption_track: caption,
-                        filters,
-                        recording,
-                        kind: SceneKind::Expansion,
-                        load_id: load,
-                        expanding_window_ms: None,
-                    });
+                match result {
+                    Ok(session) => {
+                        let f = &session.frames;
+                        println!(
+                            "capture: session frames={} first={} last={} selected={} pts={}",
+                            f.len(),
+                            f[0].pts.ticks(),
+                            f[f.len() - 1].pts.ticks(),
+                            session.selected,
+                            f[session.selected].pts.ticks()
+                        );
+                        let read_before = session.read_before();
+                        expand_guard.armed = false;
+                        deliver(Scene {
+                            session,
+                            meta,
+                            buffer,
+                            read_before,
+                            caption_track: caption,
+                            filters,
+                            recording,
+                            kind: SceneKind::Expansion,
+                            load_id: load,
+                            expanding_window_ms: None,
+                        });
+                    }
+                    Err(marin_capture::Error::Cancelled) => {}
+                    Err(e) => eprintln!("marin: capture expand: {e}"),
                 }
             })
             .expect("spawn capture expand thread");

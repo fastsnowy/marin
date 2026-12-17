@@ -42,17 +42,14 @@ pub fn timeshift_bar(cap: Cap) -> View {
             return Some((0., (shown as f64 / duration.max(1) as f64) as f32, position_label(shown, duration)));
         }
         let t = cap.timeline.get()?;
+        let cti_ticks = (cap.cti_ms_tracked() * 90.).round() as i64;
         let at = cap
             .scrub
             .get()
-            .or_else(|| cap.scrub_ms.get().map(|ms| t.fraction((ms * 90.) as i64)))
-            .or_else(|| cap.pending.get().map(|e| t.fraction(e)))
-            .unwrap_or_else(|| t.fraction(t.at));
-        let behind = match (cap.scrub.get(), cap.scrub_ms.get(), cap.pending.get()) {
-            (Some(f), _, _) => t.live - t.at_fraction(f),
-            (None, Some(ms), _) => (t.live - (ms * 90.) as i64).max(0),
-            (None, None, Some(e)) => (t.live - e).max(0),
-            (None, None, None) => t.behind(),
+            .unwrap_or_else(|| t.fraction(cti_ticks));
+        let behind = match cap.scrub.get() {
+            Some(f) => t.live - t.at_fraction(f),
+            None => (t.live - cti_ticks).max(0),
         };
         Some((t.fraction(t.oldest), at, if behind < 2 * SECOND { "LIVE付近".to_owned() } else { timeshift::behind_label(behind) }))
     });
@@ -420,54 +417,111 @@ fn v1_filmstrip(cap: Cap) -> View {
         let span = vp.span_ms().max(1.0);
         let session_span = cap.session_span_ms();
         let buffer_id = cap.buffer_id.get();
+        let slot_times: [f64; FILMSTRIP_COUNT] = std::array::from_fn(|slot| {
+            vp.start_ms + ((slot as f64 + 0.5) / FILMSTRIP_COUNT as f64) * span
+        });
+        let in_session: [bool; FILMSTRIP_COUNT] = std::array::from_fn(|slot| {
+            session_span.is_some_and(|(s_start, s_end)| {
+                slot_times[slot] >= s_start - 8.5 && slot_times[slot] <= s_end + 8.5
+            })
+        });
 
-        (0..FILMSTRIP_COUNT)
-            .map(|slot| {
-                let slot_ms = vp.start_ms + ((slot as f64 + 0.5) / FILMSTRIP_COUNT as f64) * span;
-                let src = if let Some((s_start, s_end)) = session_span
-                    && slot_ms >= s_start - 8.5
-                    && slot_ms <= s_end + 8.5
-                {
-                    cap.session_thumb_at_ms(slot_ms)
-                } else {
-                    cap.with_scene(|s| {
-                        if let Some(rec) = &s.recording {
-                            let target_ms = slot_ms.max(0.0).round() as u64;
-                            if target_ms > rec.probe.duration_ms {
-                                return None;
+        // Resolve all out-of-session tiles in a single `with_scene` and a single `with_index`
+        // lock acquisition using O(log N) keyframe binary search.
+        enum SlotPlan {
+            None,
+            Buffer { buffer: marin_buffer::RingBuffer, offset: u64 },
+            Recording {
+                source: std::sync::Arc<dyn marin_ts::seek::TsSource>,
+                probe: marin_ts::seek::TsProbe,
+                source_ptr: usize,
+                bucket_ms: u64,
+            },
+        }
+        let plans: [SlotPlan; FILMSTRIP_COUNT] = cap
+            .with_scene(|s| {
+                if let Some(rec) = &s.recording {
+                    let rec_span = recording_span_ms_opt(&s.buffer, rec);
+                    let source_ptr = std::sync::Arc::as_ptr(&rec.source) as *const () as usize;
+                    s.buffer.with_index(|index| {
+                        std::array::from_fn(|slot| {
+                            if in_session[slot] {
+                                return SlotPlan::None;
                             }
-                            if recording_span_ms_opt(&s.buffer, rec).is_some_and(|(a, b)| (a..=b).contains(&target_ms)) {
-                                let elapsed = (target_ms as i64 - rec.base_elapsed_ms as i64) * SECOND / 1000;
-                                let (offset, _, _) = timeshift::resolve_scrub_keyframe(&s.buffer, elapsed)?;
-                                let key = ThumbKey::Buffer { buffer_id, offset };
-                                return thumbs::lookup_or_request(key, || {
-                                    Some(ThumbReq::Buffer { key, buffer: s.buffer.clone(), offset })
-                                });
+                            let target_ms = slot_times[slot].max(0.0).round() as u64;
+                            if target_ms > rec.probe.duration_ms {
+                                return SlotPlan::None;
+                            }
+                            if rec_span.is_some_and(|(a, b)| (a..=b).contains(&target_ms)) {
+                                let elapsed =
+                                    (target_ms as i64 - rec.base_elapsed_ms as i64) * SECOND / 1000;
+                                if let Some(kf) = index.nearest_keyframe_elapsed(elapsed) {
+                                    return SlotPlan::Buffer {
+                                        buffer: s.buffer.clone(),
+                                        offset: kf.offset,
+                                    };
+                                }
                             }
                             let bucket_ms = thumbs::recording_bucket_ms(target_ms, span);
+                            SlotPlan::Recording {
+                                source: rec.source.clone(),
+                                probe: rec.probe.clone(),
+                                source_ptr,
+                                bucket_ms,
+                            }
+                        })
+                    })
+                } else {
+                    s.buffer.with_index(|index| {
+                        std::array::from_fn(|slot| {
+                            if in_session[slot] {
+                                return SlotPlan::None;
+                            }
+                            let elapsed = (slot_times[slot] * 90.0).round() as i64;
+                            match index.nearest_keyframe_elapsed(elapsed) {
+                                Some(kf) => SlotPlan::Buffer {
+                                    buffer: s.buffer.clone(),
+                                    offset: kf.offset,
+                                },
+                                None => SlotPlan::None,
+                            }
+                        })
+                    })
+                }
+            })
+            .unwrap_or_else(|| std::array::from_fn(|_| SlotPlan::None));
+
+        plans
+            .into_iter()
+            .enumerate()
+            .map(|(slot, plan)| {
+                let src = if in_session[slot] {
+                    cap.session_thumb_at_ms(slot_times[slot])
+                } else {
+                    match plan {
+                        SlotPlan::None => None,
+                        SlotPlan::Buffer { buffer, offset } => {
+                            let key = ThumbKey::Buffer { buffer_id, offset };
+                            thumbs::lookup_or_request(key, || {
+                                Some(ThumbReq::Buffer { key, buffer, offset })
+                            })
+                        }
+                        SlotPlan::Recording { source, probe, source_ptr, bucket_ms } => {
                             let key = ThumbKey::Recording {
-                                source_ptr: std::sync::Arc::as_ptr(&rec.source) as *const () as usize,
-                                total_bytes: rec.probe.total_bytes,
+                                source_ptr,
+                                total_bytes: probe.total_bytes,
                                 bucket_ms,
                             };
                             thumbs::lookup_or_request(key, || {
                                 Some(ThumbReq::Recording {
                                     key,
-                                    source: rec.source.clone(),
-                                    probe: rec.probe.clone(),
+                                    source,
+                                    probe,
                                     target_ms: bucket_ms,
                                 })
                             })
-                        } else {
-                            let elapsed = (slot_ms * 90.0).round() as i64;
-                            let (offset, _, _) = timeshift::resolve_scrub_keyframe(&s.buffer, elapsed)?;
-                            let key = ThumbKey::Buffer { buffer_id, offset };
-                            thumbs::lookup_or_request(key, || {
-                                Some(ThumbReq::Buffer { key, buffer: s.buffer.clone(), offset })
-                            })
                         }
-                    })
-                    .flatten()
+                    }
                 };
                 let tile = view().flex_1().h_full().overflow_hidden().bg(c(0x14161EFF)).child(
                     src.map(|img| image(img).w_full().h_full().object_fit(ResizeMode::Stretch)),
@@ -545,7 +599,12 @@ fn caption_track(cap: Cap) -> View {
                     .map(|sp| {
                         let s_ms = marin_ts::seek::elapsed_ms(&rec.probe, sp.start_pts) as f64;
                         let e_ms = s_ms + (sp.end_pts.since(sp.start_pts).max(0) as f64 / 90.0);
-                        ScannedCaption { start_ms: s_ms, end_ms: e_ms, text: sp.text.clone() }
+                        ScannedCaption {
+                            start_ms: s_ms,
+                            end_ms: e_ms,
+                            text: sp.text.clone(),
+                            resolved_end: sp.resolved_end,
+                        }
                     })
                     .collect()
             } else {
@@ -559,10 +618,14 @@ fn caption_track(cap: Cap) -> View {
 
             let mut combined = mapped_session;
             for wide in thumbs::scanned_captions(source_id, s.caption_track) {
-                let overlaps = combined
-                    .iter()
-                    .any(|c| (c.start_ms - wide.start_ms).abs() < 250.0);
-                if !overlaps {
+                if let Some(prev) = combined
+                    .iter_mut()
+                    .find(|c| (c.start_ms - wide.start_ms).abs() < 250.0)
+                {
+                    if wide.resolved_end && !prev.resolved_end {
+                        *prev = wide;
+                    }
+                } else {
                     combined.push(wide);
                 }
             }

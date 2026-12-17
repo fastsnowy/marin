@@ -406,8 +406,47 @@ fn load_recording_slice(
     Ok((scratch, CaptureRecording { base_elapsed_ms: seek.actual_ms, ..rec.clone() }))
 }
 
+const RECORDING_CAPTION_LOOKBACK_MS: u64 = 20_000;
+const RECORDING_CAPTION_LOOKAHEAD_MS: u64 = 1_500;
+
+/// Extracts ARIB captions directly from `rec.source` across `[from_ms, to_ms]` without copying
+/// video packets into a scratch ring buffer, so short video slices still find captions emitted up
+/// to 20 seconds earlier.
+fn extract_recording_caption_timeline(
+    rec: &CaptureRecording,
+    from_ms: u64,
+    to_ms: u64,
+    caption: (Option<Pid>, u8),
+    cancel: &Arc<AtomicBool>,
+) -> Option<marin_capture::CaptionTimeline> {
+    let duration = rec.probe.duration_ms.max(1);
+    let from_ms = from_ms.min(duration);
+    let to_ms = to_ms.max(from_ms).min(duration);
+    let seek = marin_ts::seek::seek_keyframe(&*rec.source, &rec.probe, from_ms).ok()?;
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    let end_byte = super::thumbs::recording_end_byte(rec, seek.byte_offset, seek.actual_ms, to_ms);
+    let max_bytes = end_byte.saturating_sub(seek.byte_offset);
+    let mut reader = super::scrub::RecordingReader::new(
+        rec.source.clone(),
+        seek.byte_offset,
+        seek.psi_packets,
+        max_bytes,
+        cancel.clone(),
+    );
+    let timeline = marin_capture::extract_caption_timeline_reader(
+        &mut reader,
+        caption.0,
+        caption.1,
+        cancel,
+    );
+    (!cancel.load(Ordering::Acquire) && !reader.had_error()).then_some(timeline)
+}
+
 /// Loads the single target frame around `target_ms` from one GOP (`target_ms - 1500 ms` to
-/// `target_ms + 300 ms`) for initial target display and unresolved jump saves.
+/// `target_ms + 300 ms`) for initial target display and unresolved jump saves, pairing it with a
+/// 20-second caption lookback read directly from `rec.source`.
 pub fn load_recording_target_fast(
     rec: &CaptureRecording,
     target_ms: u64,
@@ -426,8 +465,17 @@ pub fn load_recording_target_fast(
     )?;
     let target = resolve_capture_target(&scratch, ms_to_ticks(target_ms.saturating_sub(loaded_rec.base_elapsed_ms)))
         .ok_or("no frame in the loaded slice")?;
-    let session = marin_capture::open_target_preview_with_caption(&scratch, target, cancel.clone(), caption.0, caption.1, filter)
+    let mut session = marin_capture::open_target_preview_with_caption(&scratch, target, cancel.clone(), caption.0, caption.1, filter)
         .map_err(|e| e.to_string())?;
+    if let Some(tl) = extract_recording_caption_timeline(
+        rec,
+        target_ms.saturating_sub(RECORDING_CAPTION_LOOKBACK_MS),
+        target_ms.saturating_add(RECORDING_CAPTION_LOOKAHEAD_MS),
+        caption,
+        cancel,
+    ) {
+        session = session.with_captions(tl);
+    }
     Ok(LoadedRecording { session, buffer: scratch, recording: loaded_rec })
 }
 
@@ -454,8 +502,19 @@ pub fn load_recording_session(
     )?;
     let target = resolve_capture_target(&scratch, ms_to_ticks(target_ms.saturating_sub(loaded_rec.base_elapsed_ms)))
         .ok_or("no frame in the loaded slice")?;
-    let session = marin_capture::open_preview_session_immediate_with_caption(&scratch, target, window, cancel.clone(), caption.0, caption.1, filter)
+    let mut session = marin_capture::open_preview_session_immediate_with_caption(&scratch, target, window, cancel.clone(), caption.0, caption.1, filter)
         .map_err(|e| e.to_string())?;
+    if window_ms < RECORDING_CAPTION_LOOKBACK_MS
+        && let Some(tl) = extract_recording_caption_timeline(
+            rec,
+            target_ms.saturating_sub(RECORDING_CAPTION_LOOKBACK_MS),
+            target_ms.saturating_add(window_ms.saturating_add(RECORDING_CAPTION_LOOKAHEAD_MS)),
+            caption,
+            cancel,
+        )
+    {
+        session = session.with_captions(tl);
+    }
     Ok(LoadedRecording { session, buffer: scratch, recording: loaded_rec })
 }
 
@@ -607,7 +666,15 @@ impl Job {
                 let target = resolve_capture_target(&scratch, ms_to_ticks(target_ms.saturating_sub(loaded_rec.base_elapsed_ms)))
                     .ok_or("no frame in the loaded slice")?;
                 let full = marin_capture::decode_frame_with(&scratch, target, self.filter.as_ref()).map_err(|e| e.to_string())?;
-                let caption = marin_capture::extract_caption_at(&scratch, target, caption_track.0, caption_track.1);
+                let caption = extract_recording_caption_timeline(
+                    rec,
+                    target_ms.saturating_sub(RECORDING_CAPTION_LOOKBACK_MS),
+                    target_ms.saturating_add(RECORDING_CAPTION_LOOKAHEAD_MS),
+                    *caption_track,
+                    &cancel,
+                )
+                .and_then(|tl| tl.shared_at(full.pts).cloned())
+                .or_else(|| marin_capture::extract_caption_at(&scratch, target, caption_track.0, caption_track.1));
                 let mut meta = meta.clone();
                 meta.broadcast_time = scratch.with_index(|i| i.broadcast_time(full.pts)).or(meta.broadcast_time);
                 Ok((full, caption, meta))
@@ -1077,6 +1144,59 @@ mod tests {
         assert!(expansion_covers_goal(10_000.0, 2_000.0, 10_000.0 + Move::Second(-1).approx_ms(), domain));
         assert!(!expansion_covers_goal(10_000.0, 2_000.0, 10_000.0 + Move::Second(3).approx_ms(), domain));
         assert!(expansion_covers_goal(300.0, 2_000.0, 0.0, domain));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recording_target_fast_and_pending_job_find_caption_emitted_seconds_before_short_slice() {
+        let dir = scratch_dir("rec-caption-lookback");
+        // Emit a single caption at 0.5 s with no clear; jump to 6.5 s (6.0 s later, well outside
+        // the 1.5 s video scratch slice [5.0 s .. 6.8 s]).
+        let ts = crate::capture::captioned_sample_ts_with(&[(0.5, "Held caption 20s lookback")]);
+        let source: Arc<dyn marin_ts::seek::TsSource> =
+            Arc::new(marin_ts::seek::SliceTsSource(ts));
+        let probe = marin_ts::seek::probe_ts(&*source).unwrap();
+        let rec = CaptureRecording {
+            source,
+            probe,
+            chapters: Vec::new(),
+            base_elapsed_ms: 0,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let fast = load_recording_target_fast(&rec, 6_500, &dir, (None, 0), None, &cancel).unwrap();
+        assert_eq!(
+            fast.session.caption_at(0).map(|s| s.text()),
+            Some("Held caption 20s lookback".to_owned()),
+            "fast 1-GOP recording target must preserve caption from 20 s lookback"
+        );
+
+        let full_session =
+            load_recording_session(&rec, 6_500, Duration::from_secs(1), &dir, (None, 0), None, &cancel)
+                .unwrap();
+        assert_eq!(
+            full_session
+                .session
+                .caption_at(full_session.session.selected)
+                .map(|s| s.text()),
+            Some("Held caption 20s lookback".to_owned()),
+            "1 s window recording session must preserve caption from 20 s lookback"
+        );
+
+        let pending = PendingTarget::Recording {
+            rec,
+            target_ms: 6_500,
+            buffer_dir: dir.clone(),
+            meta: Meta::default(),
+            caption_track: (None, 0),
+        };
+        let job = Job::from_pending(&pending, &Settings::default(), Some(dir.clone()), None);
+        let (_, cap_screen, _) = job.resolve().unwrap();
+        assert_eq!(
+            cap_screen.as_deref().map(|s| s.text()),
+            Some("Held caption 20s lookback".to_owned()),
+            "PendingRecording save/copy job must include caption from 20 s lookback"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1318,9 +1318,12 @@ impl<F: Send + 'static> PlayerCore<F> {
                 return;
             }
         };
-        let PendingCapture { meta, buffer, caption_pid, caption_language, recording, expand, .. } = self.opening_capture.take().expect("checked above");
+        let PendingCapture { meta, buffer, caption_pid, caption_language, recording, mut expand, .. } = self.opening_capture.take().expect("checked above");
         match result {
             Ok(session) => {
+                if let Some(first) = session.frames.first() {
+                    expand.target.pts = first.pts;
+                }
                 self.events.push(CoreEvent::CaptureReady(Box::new(CaptureReady { session, meta, buffer, caption_pid, caption_language, recording, expand: Some(expand) })));
             }
             Err(marin_capture::Error::Cancelled) => {}

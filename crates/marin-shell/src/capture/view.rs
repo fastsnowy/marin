@@ -27,7 +27,7 @@ use super::model::{
 };
 use super::scrub::ScrubSource;
 use super::timeline::{nle_timeline, timeshift_bar};
-use super::{INBOX, KIND, LOADS, core, deliver, out, preview, send, supersede};
+use super::{ExpandGuard, INBOX, KIND, LOADS, core, deliver, out, preview, send, supersede};
 use crate::core::SettingsView;
 use crate::icons::{Icon, icon};
 use crate::kit::{button, icon_button};
@@ -75,6 +75,8 @@ impl Drop for SlideGuard {
     }
 }
 
+type DeferredWork = Box<dyn FnOnce(Job) -> String + Send>;
+
 /// The capture window's state on its engine thread.
 #[derive(Clone, Copy)]
 pub(super) struct Cap {
@@ -105,6 +107,7 @@ pub(super) struct Cap {
     pub(super) slide_retry_after: Stored<Option<Instant>>,
     pub(super) queued_steps: Stored<Vec<Move>>,
     pub(super) queued_step_gen: Signal<u64>,
+    pub(super) deferred_work: Stored<Option<DeferredWork>>,
     /// Where a timeshift jump is going, until its scene arrives.
     pub(super) pending: Signal<Option<i64>>,
     /// Where a recording jump is going, in ms of the whole recording, until its scene arrives.
@@ -242,6 +245,47 @@ impl Cap {
         Some(src)
     }
 
+    fn set_viewport_if_changed(self, next_vp: TimelineViewport) {
+        if next_vp != self.viewport.get_untracked() {
+            self.viewport.set(next_vp);
+        }
+    }
+
+    fn has_queued_steps(self) -> bool {
+        !self.queued_steps.with(|q| q.is_empty())
+    }
+
+    fn active_expanding_window_ms(self) -> Option<f64> {
+        let cur_load = LOADS.load(Ordering::Acquire);
+        self.with_scene(|s| (s.load_id == cur_load).then_some(s.expanding_window_ms).flatten())
+            .flatten()
+    }
+
+    fn fail_deferred_work(self, msg: &str) {
+        if self.deferred_work.replace(None).is_some() {
+            self.busy.set(false);
+            self.note.set(Some(msg.to_owned()));
+        }
+    }
+
+    fn flush_deferred_after_expansion(self) {
+        if let Some(work) = self.deferred_work.replace(None) {
+            let settings = self.settings.with_untracked(|v| v.settings.clone());
+            if let Some(job) = self.current_job(&settings) {
+                std::thread::spawn(move || {
+                    let note = work(job);
+                    send("note", JsonValue::Array(vec![note.into(), true.into()]));
+                });
+            } else {
+                self.busy.set(false);
+            }
+        }
+        #[cfg(feature = "js")]
+        if super::images_waiting() {
+            self.answer_image();
+        }
+    }
+
     /// Takes the scene waiting in the inbox.
     fn take_scene(self) {
         let Some(scene) = INBOX.lock().unwrap().take() else { return };
@@ -261,8 +305,6 @@ impl Cap {
             .with_scene(|s| s.session.frames.get(self.selected.get_untracked()).map(|f| f.pts))
             .flatten();
         let frame_ms = scene.all_frame_ms();
-        let timeline = scene.timeline(scene.session.selected);
-        let domain = scene.domain_ms(timeline);
 
         let mut selected = match kind {
             SceneKind::Expansion | SceneKind::Slide => viewing_pts
@@ -286,6 +328,7 @@ impl Cap {
                 false
             }
         } else if matches!(kind, SceneKind::Fresh | SceneKind::Jump) {
+            self.fail_deferred_work("保存を中断しました");
             let cleared = self.queued_steps.with(|q| {
                 let had = !q.is_empty();
                 q.clear();
@@ -298,6 +341,9 @@ impl Cap {
         } else {
             false
         };
+
+        let timeline = scene.timeline(selected);
+        let domain = scene.domain_ms(timeline);
 
         if kind == SceneKind::Fresh || first_open {
             let next_id = self.source_id.get() + 1;
@@ -316,13 +362,13 @@ impl Cap {
         } else if kind == SceneKind::Jump || applied_queued_steps {
             let cti_ms = frame_ms.get(selected).copied().unwrap_or((domain.0 + domain.1) * 0.5);
             let next_vp = self.viewport.get_untracked().ensure_visible(cti_ms, 0.08, domain);
-            self.viewport.set(next_vp);
+            self.set_viewport_if_changed(next_vp);
             if kind == SceneKind::Jump {
                 self.note.set(None);
             }
         } else {
             let next_vp = self.viewport.get_untracked().clamp_to(domain);
-            self.viewport.set(next_vp);
+            self.set_viewport_if_changed(next_vp);
         }
 
         self.scene.replace(Some(scene));
@@ -340,6 +386,10 @@ impl Cap {
             self.pending_target.replace(None);
         }
         self.generation.set(self.generation.get_untracked() + 1);
+
+        if kind == SceneKind::Expansion {
+            self.flush_deferred_after_expansion();
+        }
     }
 
     fn select_inner(self, index: usize, cancel_pending: bool) {
@@ -361,6 +411,7 @@ impl Cap {
     }
 
     fn clear_queued_steps(self) {
+        self.fail_deferred_work("保存を中断しました");
         let cleared = self.queued_steps.with(|q| {
             let had = !q.is_empty();
             q.clear();
@@ -384,7 +435,7 @@ impl Cap {
             || from + 1 >= len && matches!(by, Move::Second(n) if n > 0);
         if at_start_back || at_end_fwd {
             let domain = self.domain_ms();
-            if let Some(win_ms) = self.with_scene(|s| s.expanding_window_ms).flatten() {
+            if let Some(win_ms) = self.active_expanding_window_ms() {
                 let origin_ms = self.origin_ms().unwrap_or_else(|| self.frame_ms_at(from).unwrap_or(domain.0));
                 let queued_ms: f64 = self.queued_steps.with(|q| q.iter().map(|m| m.approx_ms()).sum());
                 let raw_goal = origin_ms + queued_ms + by.approx_ms();
@@ -393,13 +444,18 @@ impl Cap {
                     self.queued_steps.with(|q| q.push(by));
                     self.queued_step_gen.set(self.queued_step_gen.get_untracked() + 1);
                     let next_vp = self.viewport.get_untracked().ensure_visible(goal_ms, 0.08, domain);
-                    self.viewport.set(next_vp);
+                    self.set_viewport_if_changed(next_vp);
                     return;
                 }
                 self.clear_queued_steps();
                 self.seek_to_ms(goal_ms);
                 return;
             }
+            self.scene.with(|slot| {
+                if let Some(s) = slot.as_mut() {
+                    s.expanding_window_ms = None;
+                }
+            });
             let current_ms = self.cti_ms();
             let can_slide = if at_start_back {
                 current_ms > domain.0 + 30.0
@@ -408,6 +464,7 @@ impl Cap {
             };
             if can_slide {
                 let goal_ms = (current_ms + by.approx_ms()).max(domain.0).min(domain.1.max(domain.0));
+                self.clear_queued_steps();
                 self.seek_to_ms(goal_ms);
                 return;
             }
@@ -422,7 +479,7 @@ impl Cap {
             if let Some(ms) = self.frame_ms_at(to) {
                 let domain = self.domain_ms();
                 let next_vp = self.viewport.get_untracked().ensure_visible(ms, 0.08, domain);
-                self.viewport.set(next_vp);
+                self.set_viewport_if_changed(next_vp);
             }
         }
     }
@@ -443,6 +500,9 @@ impl Cap {
     }
 
     fn current_job(self, settings: &Settings) -> Option<Job> {
+        if self.has_queued_steps() {
+            return None;
+        }
         let filter = core().capture_filter();
         if let Some(pending) = self.pending_target.with(|p| p.clone()) {
             return Some(Job::from_pending(&pending, settings, out(), filter));
@@ -462,12 +522,20 @@ impl Cap {
     }
 
     /// Runs `work` on the selected (or pending) frame's job on its own thread, showing `doing`
-    /// until its status line comes back as the `note` event.
+    /// until its status line comes back as the `note` event. When frame steps are queued waiting
+    /// for an in-flight session expansion, defers `work` until the expanded session lands on the
+    /// stepped frame so the unstepped initial frame is never saved by mistake.
     fn run_with(self, doing: &str, work: impl FnOnce(Job) -> String + Send + 'static) {
         if self.busy.get_untracked() {
             return;
         }
         self.shuttle_stop();
+        if self.has_queued_steps() && self.active_expanding_window_ms().is_some() {
+            self.busy.set(true);
+            self.note.set(Some(doing.to_owned()));
+            self.deferred_work.replace(Some(Box::new(work)));
+            return;
+        }
         let settings = self.settings.with_untracked(|v| v.settings.clone());
         let Some(job) = self.current_job(&settings) else { return };
         self.busy.set(true);
@@ -498,6 +566,9 @@ impl Cap {
     /// Answers the plugins waiting for the selected frame (`Marin.captureImage` / `Marin.captureImages`).
     #[cfg(feature = "js")]
     fn answer_image(self) {
+        if self.has_queued_steps() && self.active_expanding_window_ms().is_some() {
+            return;
+        }
         let waiters = super::take_waiters();
         if waiters.is_empty() {
             return;
@@ -653,6 +724,7 @@ impl Cap {
             .name("marin-capture-rec".into())
             .spawn(move || {
                 let mut slide_guard = SlideGuard { load, armed: kind == SceneKind::Slide };
+                let mut expand_guard = ExpandGuard { load, armed: false };
                 let filters = core().filter_generation();
                 let filter = core().capture_filter();
                 let window_ms = window.as_secs_f64() * 1000.0;
@@ -661,6 +733,7 @@ impl Cap {
                         if LOADS.load(Ordering::Acquire) != load {
                             return;
                         }
+                        expand_guard.armed = true;
                         let read_before = loaded.session.read_before();
                         deliver(Scene {
                             session: loaded.session,
@@ -700,6 +773,7 @@ impl Cap {
                         let read_before = session.read_before();
                         let deliver_kind = if kind == SceneKind::Slide { SceneKind::Slide } else { SceneKind::Expansion };
                         slide_guard.armed = false;
+                        expand_guard.armed = false;
                         deliver(Scene {
                             session,
                             meta,
@@ -747,6 +821,7 @@ impl Cap {
             .name("marin-capture-open".into())
             .spawn(move || {
                 let mut slide_guard = SlideGuard { load, armed: kind == SceneKind::Slide };
+                let mut expand_guard = ExpandGuard { load, armed: false };
                 let filters = core().filter_generation();
                 let filter = core().capture_filter();
                 let window_ms = window.as_secs_f64() * 1000.0;
@@ -757,6 +832,7 @@ impl Cap {
                         if LOADS.load(Ordering::Acquire) != load {
                             return;
                         }
+                        expand_guard.armed = true;
                         let read_before = session.read_before();
                         deliver(Scene {
                             session,
@@ -803,6 +879,7 @@ impl Cap {
                         let read_before = session.read_before();
                         let deliver_kind = if kind == SceneKind::Slide { SceneKind::Slide } else { SceneKind::Expansion };
                         slide_guard.armed = false;
+                        expand_guard.armed = false;
                         deliver(Scene {
                             session,
                             meta,
@@ -1203,7 +1280,7 @@ impl Cap {
             self.select_inner(idx, false);
         }
         let next_vp = self.viewport.get_untracked().ensure_visible(clamped_ms, 0.08, domain);
-        self.viewport.set(next_vp);
+        self.set_viewport_if_changed(next_vp);
     }
 
     fn run_key(self, key: Key) {
@@ -1255,6 +1332,7 @@ pub fn Capture() -> impl IntoElement {
         slide_retry_after: stored(None),
         queued_steps: stored(Vec::new()),
         queued_step_gen: signal(0),
+        deferred_work: stored(None),
         pending: signal(None),
         pending_ms: signal(None),
         pending_target: stored(None),
@@ -1286,6 +1364,37 @@ pub fn Capture() -> impl IntoElement {
             cap.slide_in_flight.replace(None);
             cap.slide_retry_after
                 .replace(Some(Instant::now() + Duration::from_millis(250)));
+        }
+    });
+    on_host_event("expand_failed", move |e| {
+        let failed_load = e.as_u64();
+        let matches_scene = cap
+            .with_scene(|s| Some(s.load_id) == failed_load && s.expanding_window_ms.is_some())
+            .unwrap_or(false);
+        if matches_scene {
+            cap.scene.with(|slot| {
+                if let Some(s) = slot.as_mut() {
+                    s.expanding_window_ms = None;
+                }
+            });
+            cap.fail_deferred_work("保存失敗: シーン展開に失敗しました");
+            let queued_delta: f64 = cap.queued_steps.with(|q| {
+                let sum = q.iter().map(|m| m.approx_ms()).sum();
+                q.clear();
+                sum
+            });
+            if queued_delta != 0.0 {
+                cap.queued_step_gen.set(cap.queued_step_gen.get_untracked() + 1);
+                let sel = cap.selected.get_untracked();
+                let base = cap.frame_ms_at(sel).unwrap_or(0.0);
+                cap.seek_to_ms(base + queued_delta);
+            }
+            #[cfg(feature = "js")]
+            if super::images_waiting() {
+                for waiter in super::take_waiters() {
+                    (waiter.reply)(Err("capture session expansion failed".into()));
+                }
+            }
         }
     });
     on_host_event("note", move |e| {

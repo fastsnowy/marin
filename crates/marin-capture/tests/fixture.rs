@@ -587,4 +587,65 @@ fn open_target_preview_returns_single_filtered_frame_fast_without_sleeping() {
         None,
     );
     assert!(matches!(cancelled, Err(Error::Cancelled)));
+
+    // Truncated slice where `StreamIndex` lists a PES header 0.5 s past the last decodable picture
+    // (no picture payload, so FFmpeg decodes only up to `half_last.pts`, 45_000 ticks >
+    // MAX_FRAME_TICKS earlier): must fail with Error::FrameMissing rather than returning a frame
+    // 0.5 s away.
+    let raw = fixture();
+    let half_bytes = (raw.len() / 2 / 188) * 188;
+    let (mut trunc_w, trunc_buf) = marin_buffer::create(
+        &std::env::temp_dir().join(format!("marin-capture-trunc-{}", std::process::id())),
+        std::num::NonZeroU64::new((raw.len() / 188 + 4) as u64).unwrap(),
+    )
+    .unwrap();
+    trunc_w.append(&raw[..half_bytes]).unwrap();
+    let (video_pid, half_last) = trunc_buf.with_index(|idx| {
+        let last = *idx.frames().next_back().unwrap();
+        // Copy PID bytes from the indexed packet in `raw`.
+        let off = last.offset as usize;
+        let pid = ((u16::from(raw[off + 1]) & 0x1F) << 8) | u16::from(raw[off + 2]);
+        (pid, last)
+    });
+    let ghost_pts = half_last.pts.add_ticks(45_000);
+    let p = ghost_pts.ticks();
+    let mut ghost_pkt = [0u8; 188];
+    ghost_pkt[0] = 0x47;
+    ghost_pkt[1] = 0x40 | ((video_pid >> 8) as u8 & 0x1F);
+    ghost_pkt[2] = (video_pid & 0xFF) as u8;
+    ghost_pkt[3] = 0x10;
+    ghost_pkt[4..18].copy_from_slice(&[
+        0x00,
+        0x00,
+        0x01,
+        0xE0,
+        0x00,
+        0x00,
+        0x80,
+        0x80,
+        0x05,
+        0x21 | (((p >> 30) as u8 & 0x07) << 1),
+        ((p >> 22) & 0xFF) as u8,
+        0x01 | (((p >> 15) as u8 & 0x7F) << 1),
+        ((p >> 7) & 0xFF) as u8,
+        0x01 | ((p as u8 & 0x7F) << 1),
+    ]);
+    trunc_w.append(&ghost_pkt).unwrap();
+    let far_target = Target {
+        pts: ghost_pts,
+        read_before: trunc_buf.retained().end,
+    };
+    let far_res = open_target_preview_with_caption(
+        &trunc_buf,
+        far_target,
+        Arc::new(AtomicBool::new(false)),
+        None,
+        0,
+        None,
+    );
+    assert!(
+        matches!(far_res, Err(Error::FrameMissing(_))),
+        "expected FrameMissing when nearest decoded frame exceeds MAX_FRAME_TICKS, got {:?}",
+        far_res.map(|s| s.frames[0].pts)
+    );
 }

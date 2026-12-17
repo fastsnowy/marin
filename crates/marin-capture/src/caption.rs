@@ -38,6 +38,9 @@ pub struct CaptionSpan {
     pub start_pts: Pts90k,
     pub end_pts: Pts90k,
     pub text: String,
+    /// `true` when `end_pts` was determined by a following statement or clear packet; `false`
+    /// when it uses the default trailing display tail.
+    pub resolved_end: bool,
 }
 
 /// The screens one caption language showed over a stretch of stream, in stream order.
@@ -80,12 +83,15 @@ impl CaptionTimeline {
             if screen.runs.is_empty() {
                 continue;
             }
-            let end_pts = match self.entries.get(i + 1) {
-                Some((next_pts, _)) => pts.add_ticks(next_pts.since(*pts).clamp(0, MAX_HOLD_TICKS)),
-                None => pts.add_ticks(DEFAULT_TAIL_TICKS),
+            let (end_pts, resolved_end) = match self.entries.get(i + 1) {
+                Some((next_pts, _)) => (
+                    pts.add_ticks(next_pts.since(*pts).clamp(0, MAX_HOLD_TICKS)),
+                    true,
+                ),
+                None => (pts.add_ticks(DEFAULT_TAIL_TICKS), false),
             };
             let text = screen.text().split_whitespace().collect::<Vec<_>>().join(" ");
-            out.push(CaptionSpan { start_pts: *pts, end_pts, text });
+            out.push(CaptionSpan { start_pts: *pts, end_pts, text, resolved_end });
         }
         out
     }

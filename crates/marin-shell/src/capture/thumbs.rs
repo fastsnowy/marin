@@ -100,10 +100,10 @@ fn worker() -> &'static ThumbWorker {
                         }
                     };
                     let mut guard = w_state.lock().unwrap();
-                    guard.pending.remove(&key);
                     if guard.generation != req_gen {
                         continue;
                     }
+                    guard.pending.remove(&key);
                     if let Some((w, h, rgba)) = decoded {
                         guard.stamp += 1;
                         let stamp = guard.stamp;
@@ -198,6 +198,7 @@ pub struct ScannedCaption {
     pub start_ms: f64,
     pub end_ms: f64,
     pub text: String,
+    pub resolved_end: bool,
 }
 
 #[derive(Clone, Default)]
@@ -297,10 +298,14 @@ fn uncovered_subranges(covered: &[(f64, f64)], want_start: f64, want_end: f64) -
 
 fn merge_spans(existing: &mut Vec<ScannedCaption>, incoming: Vec<ScannedCaption>) {
     for span in incoming {
-        let dup = existing
-            .iter()
-            .any(|c| c.text == span.text && (c.start_ms - span.start_ms).abs() < 250.0);
-        if !dup {
+        if let Some(prev) = existing
+            .iter_mut()
+            .find(|c| c.text == span.text && (c.start_ms - span.start_ms).abs() < 250.0)
+        {
+            if span.resolved_end && !prev.resolved_end {
+                *prev = span;
+            }
+        } else {
             existing.push(span);
         }
     }
@@ -317,10 +322,11 @@ pub fn scanned_captions(source_id: u64, caption_track: (Option<Pid>, u8)) -> Vec
 }
 
 /// Plans `(query_start, query_end, want_start, want_end)` for `[view_start_ms, view_end_ms]`.
-/// Keeps signed negative timestamps intact for live buffers with leading B-frames so `want_start`
-/// never lies above `query_start`.
+/// Keeps signed negative timestamps intact for live buffers with leading B-frames, and clamps the
+/// live upper bound to `live_end_ms` so unbroadcast future time is never marked covered.
 fn plan_scan_bounds(
     recording: Option<&CaptureRecording>,
+    live_end_ms: Option<f64>,
     view_start_ms: f64,
     view_end_ms: f64,
 ) -> (f64, f64, f64, f64) {
@@ -333,10 +339,22 @@ fn plan_scan_bounds(
         let w_end = (q_end + pad).min(dur);
         (q_start, q_end, w_start, w_end)
     } else {
-        let q_start = view_start_ms;
-        let q_end = view_end_ms.max(q_start);
+        let q_start = match live_end_ms {
+            Some(live) => view_start_ms.min(live),
+            None => view_start_ms,
+        };
+        let raw_end = view_end_ms.max(q_start);
+        let q_end = match live_end_ms {
+            Some(live) => raw_end.min(live).max(q_start),
+            None => raw_end,
+        };
         let pad = ((q_end - q_start) * 0.25).clamp(2_000.0, 15_000.0);
-        (q_start, q_end, q_start - pad, q_end + pad)
+        let w_start = q_start - pad;
+        let w_end = match live_end_ms {
+            Some(live) => (q_end + pad).min(live).max(q_end),
+            None => q_end + pad,
+        };
+        (q_start, q_end, w_start, w_end)
     }
 }
 
@@ -353,8 +371,13 @@ pub fn request_caption_scan(
     if !view_start_ms.is_finite() || !view_end_ms.is_finite() {
         return;
     }
+    let live_end_ms = if recording.is_none() {
+        buffer.with_index(|i| i.elapsed_span().map(|(_, live)| live as f64 / 90.0))
+    } else {
+        None
+    };
     let (query_start, query_end, want_start, want_end) =
-        plan_scan_bounds(recording, view_start_ms, view_end_ms);
+        plan_scan_bounds(recording, live_end_ms, view_start_ms, view_end_ms);
 
     let (seq, cancel, subranges) = {
         let mut state = caption_state().lock().unwrap();
@@ -554,7 +577,7 @@ fn scan_buffer_captions(
     Some(spans_relative_to_target(&timeline.spans(), target.pts, target_elapsed_ms))
 }
 
-fn recording_end_byte(
+pub(super) fn recording_end_byte(
     rec: &CaptureRecording,
     start_byte: u64,
     actual_start_ms: u64,
@@ -635,7 +658,12 @@ fn scan_recording_captions(
             .map(|s| {
                 let s_ms = marin_ts::seek::elapsed_ms(&rec.probe, s.start_pts) as f64;
                 let e_ms = s_ms + (s.end_pts.since(s.start_pts).max(0) as f64 / 90.0);
-                ScannedCaption { start_ms: s_ms, end_ms: e_ms, text: s.text }
+                ScannedCaption {
+                    start_ms: s_ms,
+                    end_ms: e_ms,
+                    text: s.text,
+                    resolved_end: s.resolved_end,
+                }
             })
             .collect(),
     )
@@ -651,7 +679,12 @@ pub fn spans_relative_to_target(
         .map(|s| {
             let start_ms = anchor_ms + (s.start_pts.since(anchor_pts) as f64 / 90.0);
             let end_ms = anchor_ms + (s.end_pts.since(anchor_pts) as f64 / 90.0);
-            ScannedCaption { start_ms, end_ms: end_ms.max(start_ms), text: s.text.clone() }
+            ScannedCaption {
+                start_ms,
+                end_ms: end_ms.max(start_ms),
+                text: s.text.clone(),
+                resolved_end: s.resolved_end,
+            }
         })
         .collect()
 }
@@ -728,10 +761,7 @@ pub(crate) mod tests {
         arib_data_group(1, &arib_with_units(&[], &arib_data_unit(0x20, &body)))
     }
 
-    /// Builds a captioned MPEG-TS in memory from `fixtures/sample.ts` (available on Linux, macOS,
-    /// and Windows CI runners) by rewriting its PMT and injecting ARIB STD-B24 caption PES packets
-    /// on PID `0x130`.
-    pub(crate) fn captioned_sample_ts() -> Vec<u8> {
+    pub(crate) fn captioned_sample_ts_with(statements: &[(f64, &str)]) -> Vec<u8> {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sample.ts");
         let ts = std::fs::read(&path).unwrap_or_else(|e| {
             panic!("{}: {e}. Run scripts/make-fixture.sh first.", path.display())
@@ -761,16 +791,9 @@ pub(crate) mod tests {
             0x00,
             &arib_with_units(&[0x01, 0x10, b'j', b'p', b'n', 0x80], &[]),
         );
-        let labels = [
-            "Caption test ABC 123",
-            "Caption second line",
-            "Caption middle 456",
-            "",
-            "Caption tail 789",
-        ];
         let mut pes = Vec::new();
-        for (slot, label) in labels.iter().enumerate() {
-            let pts = at(0.5 + slot as f64 * 2.0);
+        for &(secs, label) in statements {
+            let pts = at(secs);
             if pts.since(first) > span {
                 break;
             }
@@ -779,6 +802,19 @@ pub(crate) mod tests {
         }
         let with_pmt = replace_pmt(&ts, pmt_pid, &[(first, pmt)]).expect("replace_pmt");
         insert_pes(&with_pmt, caption_pid, &pes).expect("insert_pes")
+    }
+
+    /// Builds a captioned MPEG-TS in memory from `fixtures/sample.ts` (available on Linux, macOS,
+    /// and Windows CI runners) by rewriting its PMT and injecting ARIB STD-B24 caption PES packets
+    /// on PID `0x130`.
+    pub(crate) fn captioned_sample_ts() -> Vec<u8> {
+        captioned_sample_ts_with(&[
+            (0.5, "Caption test ABC 123"),
+            (2.5, "Caption second line"),
+            (4.5, "Caption middle 456"),
+            (6.5, ""),
+            (8.5, "Caption tail 789"),
+        ])
     }
 
     /// Virtual >64 MiB TS source that inserts 66 MiB of MPEG-TS null packets (`0x1FFF`) between
@@ -834,8 +870,16 @@ pub(crate) mod tests {
 
         let source_id = 9001;
         let track = (None, 0);
-        let (q_start, q_end, w_start, w_end) = plan_scan_bounds(None, -66.73333333333333, 9_500.0);
+        let live_end = buffer
+            .with_index(|i| i.elapsed_span().map(|(_, live)| live as f64 / 90.0))
+            .unwrap();
+        let (q_start, q_end, w_start, w_end) =
+            plan_scan_bounds(None, Some(live_end), -66.73333333333333, 9_500.0);
         assert!(w_start < q_start, "w_start {w_start} must be below negative q_start {q_start}");
+        assert!(
+            w_end <= live_end + 1e-6,
+            "live scan w_end {w_end} must never mark future time past live_end {live_end} covered"
+        );
 
         let cancel = Arc::new(AtomicBool::new(false));
         {
@@ -916,5 +960,44 @@ pub(crate) mod tests {
         assert_eq!(missing, vec![(3_000.0, 10_000.0)]);
         merge_interval(&mut covered, 3_000.0, 10_000.0);
         assert!(is_covered(&covered, 0.0, 10_000.0));
+    }
+
+    #[test]
+    fn live_scan_does_not_cover_past_live_edge_and_merge_spans_upgrades_unresolved_tail() {
+        // 1. Live bounds clamp w_end to live_end_ms so captions arriving later in [live, live + pad]
+        // trigger an uncovered subrange scan once live_end_ms advances.
+        let (_, _, w_start, w_end) = plan_scan_bounds(None, Some(30_000.0), 10_000.0, 30_000.0);
+        assert_eq!(w_end, 30_000.0);
+        let mut covered = Vec::new();
+        merge_interval(&mut covered, w_start, w_end);
+        assert!(is_covered(&covered, 10_000.0, 30_000.0));
+        assert!(
+            !is_covered(&covered, 10_000.0, 35_000.0),
+            "future live range 30s..35s must remain uncovered until scanned after arrival"
+        );
+        assert_eq!(
+            uncovered_subranges(&covered, 10_000.0, 35_000.0),
+            vec![(30_000.0, 35_000.0)]
+        );
+
+        // 2. merge_spans replaces an unresolved 5 s fallback tail with the resolved clear end.
+        let mut spans = vec![ScannedCaption {
+            start_ms: 119_000.0,
+            end_ms: 124_000.0,
+            text: "Boundary line".into(),
+            resolved_end: false,
+        }];
+        merge_spans(
+            &mut spans,
+            vec![ScannedCaption {
+                start_ms: 119_002.0,
+                end_ms: 120_400.0,
+                text: "Boundary line".into(),
+                resolved_end: true,
+            }],
+        );
+        assert_eq!(spans.len(), 1);
+        assert!(spans[0].resolved_end);
+        assert!((spans[0].end_ms - 120_400.0).abs() < 1e-6);
     }
 }

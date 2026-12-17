@@ -77,6 +77,13 @@ impl Session {
         &self.captions
     }
 
+    /// Replaces the session's caption timeline (for example when captions were extracted from a
+    /// wider lookback slice of a recording than the decoded video buffer).
+    pub fn with_captions(mut self, captions: CaptionTimeline) -> Self {
+        self.captions = captions;
+        self
+    }
+
     /// Upper buffer offset bound covering every frame in this session, for [`decode_frame`].
     pub fn read_before(&self) -> u64 {
         self.read_before
@@ -288,7 +295,9 @@ pub fn open_target_preview_with_caption(
     if stop.load(Ordering::Acquire) {
         return Err(Error::Cancelled);
     }
-    let mut frame = best.ok_or(Error::FrameMissing(target.pts))?;
+    let mut frame = best
+        .filter(|f| target.pts.since(f.pts).abs() <= MAX_FRAME_TICKS)
+        .ok_or(Error::FrameMissing(target.pts))?;
     if let Some(filter) = filter {
         filter(&mut frame);
     }

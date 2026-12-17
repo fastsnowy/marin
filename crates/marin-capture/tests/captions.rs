@@ -155,21 +155,25 @@ fn standalone_extraction_matches_the_statements() {
                 start_pts: pts0.add_ticks(45_000),
                 end_pts: pts0.add_ticks(225_000),
                 text: "字幕テスト 漢字とカナ ABC 123".into(),
+                resolved_end: true,
             },
             CaptionSpan {
                 start_pts: pts0.add_ticks(225_000),
                 end_pts: pts0.add_ticks(405_000),
                 text: "一行目は白 二行目は黄色".into(),
+                resolved_end: true,
             },
             CaptionSpan {
                 start_pts: pts0.add_ticks(405_000),
                 end_pts: pts0.add_ticks(585_000),
                 text: "〓音楽ちいさなじ".into(),
+                resolved_end: true,
             },
             CaptionSpan {
                 start_pts: pts0.add_ticks(765_000),
                 end_pts: pts0.add_ticks(765_000 + 5 * 90_000),
                 text: "字幕テスト 漢字とカナ ABC 123".into(),
+                resolved_end: false,
             },
         ]
     );
