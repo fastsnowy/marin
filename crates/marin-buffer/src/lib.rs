@@ -254,6 +254,11 @@ impl RingBuffer {
         Arc::ptr_eq(&self.shared, &other.shared)
     }
 
+    /// Reports whether the writer has closed, so no more data will arrive.
+    pub fn is_closed(&self) -> bool {
+        self.shared.closed.load(SeqCst)
+    }
+
     /// Size of the file in bytes.
     pub fn capacity(&self) -> u64 {
         self.shared.capacity

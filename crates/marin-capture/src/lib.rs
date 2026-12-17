@@ -499,6 +499,7 @@ fn open_session_with(
     let cap = (window.as_secs_f64() * 2.0 * MAX_FIELDS_PER_SEC) as usize
         + 2 * MAX_FIELDS_PER_SEC as usize;
     let mut frames: Vec<VideoFrame> = Vec::new();
+    let mut span = Span::new(start.pts, target.pts, window_ticks);
     let decode_stop = stop.clone();
     if let Err(e) = marin_media::decode_video_cancelable(
         buffer.stream(start.offset, AtEnd::Stop)?,
@@ -507,20 +508,14 @@ fn open_session_with(
             if stop.load(Ordering::Acquire) {
                 return false;
             }
-            // Pictures before the keyframe (an open GOP's leading B pictures) cannot be decoded.
-            if frame.pts.since(start.pts) < 0 {
-                return true;
+            match span.take(frame.pts) {
+                Take::Skip => true,
+                Take::Stop => false,
+                Take::Keep => {
+                    frames.push(transform(frame));
+                    frames.len() < cap
+                }
             }
-            // One frame past the window, so a step of `window` from the target stays inside.
-            if frame.pts.since(target.pts) > window_ticks + MAX_FRAME_TICKS
-                || frames
-                    .last()
-                    .is_some_and(|last| frame.pts.since(last.pts).abs() > MAX_STEP_TICKS)
-            {
-                return false;
-            }
-            frames.push(transform(frame));
-            frames.len() < cap
         },
     ) {
         if stop.load(Ordering::Acquire) {
@@ -562,6 +557,49 @@ fn open_session_with(
         read_before,
         captions,
     })
+}
+
+/// What a session does with a decoded picture.
+#[derive(Debug, PartialEq, Eq)]
+enum Take {
+    Skip,
+    Keep,
+    Stop,
+}
+
+/// The pictures a session keeps, in display order: from one frame before `target - window` to one
+/// frame past `target + window`, ending at a timestamp jump. The keyframe may sit well before the
+/// window in a long GOP; its pictures are decoded but not kept, so they never fill the cap before
+/// the target arrives.
+struct Span {
+    start: Pts90k,
+    target: Pts90k,
+    window: i64,
+    prev: Option<Pts90k>,
+}
+
+impl Span {
+    fn new(start: Pts90k, target: Pts90k, window: i64) -> Self {
+        Span { start, target, window, prev: None }
+    }
+
+    fn take(&mut self, pts: Pts90k) -> Take {
+        // Pictures before the keyframe (an open GOP's leading B pictures) cannot be decoded.
+        if pts.since(self.start) < 0 {
+            return Take::Skip;
+        }
+        // One frame past the window, so a step of `window` from the target stays inside.
+        if pts.since(self.target) > self.window + MAX_FRAME_TICKS
+            || self.prev.is_some_and(|prev| pts.since(prev).abs() > MAX_STEP_TICKS)
+        {
+            return Take::Stop;
+        }
+        self.prev = Some(pts);
+        if self.target.since(pts) > self.window + MAX_FRAME_TICKS {
+            return Take::Skip;
+        }
+        Take::Keep
+    }
 }
 
 /// `then` after `filter`.
@@ -660,12 +698,13 @@ fn downsample_plane_even_rows(plane: &Plane, out_w: usize, out_h: usize) -> Plan
 }
 
 /// Live playback shows pictures soon after they arrive, so the window after the target may still be
-/// on its way. Waits until the buffer holds a picture past it, or `timeout` runs out, as it does
-/// when the buffer has stopped growing or jumped back after the target.
+/// on its way. Waits until the buffer holds a picture past it, the buffer closes (the end of a file
+/// or a dropped stream), or `timeout` runs out, as it does when the buffer has stopped growing or
+/// jumped back after the target.
 fn wait_for_window(buffer: &RingBuffer, target: Pts90k, window: i64, timeout: Duration, stop: &AtomicBool) {
     let deadline = Instant::now() + timeout;
     let held = || buffer.with_index(|index| index.frames().next_back().is_some_and(|f| f.pts.since(target) > window + MAX_FRAME_TICKS));
-    while !stop.load(Ordering::Acquire) && !held() && Instant::now() < deadline {
+    while !stop.load(Ordering::Acquire) && !held() && !buffer.is_closed() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -804,6 +843,45 @@ mod tests {
         let read_before = end_offset_in_index(&idx, 100, Pts90k::new(0), Pts90k::new(15015));
         assert_eq!(read_before, 801);
         assert_eq!(idx.locate(Pts90k::new(15015), read_before).unwrap().offset, 700);
+    }
+
+    #[test]
+    fn a_session_skips_long_gop_pictures_before_its_window_and_stops_after_it() {
+        let field = 1501;
+        let target = Pts90k::new(900_000);
+        let window = Pts90k::HZ as i64;
+        let mut span = Span::new(Pts90k::new(0), target, window);
+        // Five seconds of pictures from the keyframe to the window are decoded, not kept.
+        let pre_roll = (0..).map(|i| Pts90k::new(i * field)).take_while(|p| target.since(*p) > window + MAX_FRAME_TICKS);
+        assert!(pre_roll.map(|p| span.take(p)).all(|t| t == Take::Skip));
+        assert_eq!(span.take(target.add_ticks(-window)), Take::Keep);
+        assert_eq!(span.take(target), Take::Keep);
+        assert_eq!(span.take(target.add_ticks(window)), Take::Keep);
+        assert_eq!(span.take(target.add_ticks(window + MAX_FRAME_TICKS + 1)), Take::Stop);
+    }
+
+    #[test]
+    fn a_session_stops_at_a_timestamp_jump_even_among_skipped_pictures() {
+        let target = Pts90k::new(900_000);
+        let mut span = Span::new(Pts90k::new(0), target, Pts90k::HZ as i64);
+        assert_eq!(span.take(Pts90k::new(0)), Take::Skip);
+        assert_eq!(span.take(Pts90k::new(2 * Pts90k::HZ)), Take::Stop);
+    }
+
+    #[test]
+    fn waiting_for_the_window_ends_at_once_when_the_buffer_is_closed() {
+        let path = std::env::temp_dir().join(format!("marin-capture-wait-{}.buf", std::process::id()));
+        let (writer, buffer) = marin_buffer::create(&path, std::num::NonZeroU64::new(16).unwrap()).unwrap();
+        let stop = AtomicBool::new(false);
+        let open_wait = Instant::now();
+        wait_for_window(&buffer, Pts90k::new(0), 0, Duration::from_millis(100), &stop);
+        assert!(open_wait.elapsed() >= Duration::from_millis(100));
+
+        drop(writer);
+        let closed_wait = Instant::now();
+        wait_for_window(&buffer, Pts90k::new(0), 0, Duration::from_secs(10), &stop);
+        assert!(closed_wait.elapsed() < Duration::from_secs(1));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
