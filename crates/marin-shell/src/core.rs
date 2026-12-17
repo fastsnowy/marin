@@ -363,11 +363,13 @@ pub fn spawn(origin: Origin, settings: Settings, launched: Instant) -> CoreHandl
 /// Stops the active core thread and waits for `PlayerCore` to drop (finalizing any active
 /// recording and closing streams/decoders).
 pub fn shutdown() {
-    let Some(tx) = ACTIVE.lock().unwrap().take() else { return };
-    let (done_tx, done_rx) = mpsc::sync_channel(1);
-    if tx.send(Msg::Shutdown(done_tx)).is_ok() {
-        let _ = done_rx.recv_timeout(SHUTDOWN_TIMEOUT);
+    if let Some(tx) = ACTIVE.lock().unwrap().take() {
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        if tx.send(Msg::Shutdown(done_tx)).is_ok() {
+            let _ = done_rx.recv_timeout(SHUTDOWN_TIMEOUT);
+        }
     }
+    crate::player::quick::shutdown();
 }
 
 fn run(mut core: PlayerCore<YuvFrame>, rx: mpsc::Receiver<Msg>, this: &CoreHandle) -> Option<mpsc::SyncSender<()>> {
@@ -461,8 +463,7 @@ fn handle(core: &mut PlayerCore<YuvFrame>, msg: Msg, band: &mut Option<Band>, fe
             let caption_track = core.capture_caption_track();
             let settings = core.settings().clone();
             let out = crate::capture::out();
-            let filter = this.capture_filter();
-            crate::player::quick::spawn(this.clone(), meta, buffer, target, caption_track, settings, out, filter, copy_only);
+            crate::player::quick::spawn(this.clone(), meta, buffer, target, caption_track, settings, out, copy_only);
         }
         Msg::Presented { due, upload } => {
             core.presented(&due);

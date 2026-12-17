@@ -90,8 +90,8 @@ summary="channel-change: $verdict ended=$e2 streams=[$s2] video_s=$v2 first_pict
 echo "# $summary" >> "$log"; echo "$summary"
 [ "$verdict" = PASS ] || status=1
 
-# 3. Mouse. The player window opens at 1120x630 points; the record button is the fifth from the
-# right in the bottom bar (x=944, y=600), and the 録画中 pill sits at the right end of the 56 pt
+# 3. Mouse. The player window opens at 1120x630 points; the record button is the sixth from the
+# right in the bottom bar (x=908, y=600), and the 録画中 pill sits at the right end of the 56 pt
 # top bar (x=1055, y=28).
 # click_until <x> <y> <pattern>: wakes the hover chrome and clicks until one more log line matches.
 click_until() {
@@ -107,7 +107,7 @@ wait_for_count "$log" "startup: first_shown" 2 20
 sleep 2
 osascript -e "tell application \"System Events\" to set frontmost of (first process whose unix id is $app_pid) to true" > /dev/null
 sleep 0.3
-click_until 944 600 "record: start"
+click_until 908 600 "record: start"
 pointer move 560 600
 sleep 0.5
 shot "$out/shell-record-bar.png" || true

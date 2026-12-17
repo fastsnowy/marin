@@ -58,7 +58,7 @@ switch_log="$out/shell-live-switch.log"
 wait_for "$switch_log" "opened in" 15
 sleep 3
 pointer move 560 300; sleep 0.3; pointer move 560 590; sleep 0.5
-pointer click 764 600
+pointer click 728 600
 wait_for "$switch_log" "ui: panel Channels" 5
 sleep 1
 shot "$out/shell-live-switch-before.png"
