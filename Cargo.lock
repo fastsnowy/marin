@@ -1459,7 +1459,7 @@ dependencies = [
 
 [[package]]
 name = "fake-mirakurun"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "axum",
  "bytes",
@@ -2763,7 +2763,7 @@ checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 
 [[package]]
 name = "marin-buffer"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "marin-core",
  "marin-ts",
@@ -2771,7 +2771,7 @@ dependencies = [
 
 [[package]]
 name = "marin-caption"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "encoding_rs",
  "marin-core",
@@ -2780,7 +2780,7 @@ dependencies = [
 
 [[package]]
 name = "marin-capture"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "arboard",
  "fontdb",
@@ -2801,11 +2801,11 @@ dependencies = [
 
 [[package]]
 name = "marin-core"
-version = "0.1.1"
+version = "0.2.0"
 
 [[package]]
 name = "marin-guide"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "marin-source",
  "serde_json",
@@ -2813,7 +2813,7 @@ dependencies = [
 
 [[package]]
 name = "marin-image"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "fast_image_resize",
  "jpeg-encoder",
@@ -2824,7 +2824,7 @@ dependencies = [
 
 [[package]]
 name = "marin-media"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "cpal",
  "ffmpeg-next",
@@ -2835,7 +2835,7 @@ dependencies = [
 
 [[package]]
 name = "marin-player-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "futures-util",
  "image",
@@ -2853,7 +2853,7 @@ dependencies = [
 
 [[package]]
 name = "marin-plugins"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "dispatch2",
  "env_logger",
@@ -2878,7 +2878,7 @@ dependencies = [
 
 [[package]]
 name = "marin-shell"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "dispatch2",
@@ -2918,7 +2918,7 @@ dependencies = [
 
 [[package]]
 name = "marin-source"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "fake-mirakurun",
@@ -2935,7 +2935,7 @@ dependencies = [
 
 [[package]]
 name = "marin-ts"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "marin-core",
