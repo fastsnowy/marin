@@ -221,6 +221,9 @@ struct State {
     preview_note: Signal<Option<String>>,
     width: Signal<f32>,
     model: Stored<Model>,
+    /// The window root's owner. Row menus open under it: one opened under a row would close
+    /// when a scan rebuilds the list.
+    owner: Owner,
 }
 
 impl State {
@@ -398,6 +401,7 @@ fn LibraryRoot() -> impl IntoElement {
         preview_note: signal(None),
         width: signal(800.),
         model: stored(Model::new(sources)),
+        owner: Owner::current(),
     };
     st.update(Model::start);
     on_host_event("core", move |_| {

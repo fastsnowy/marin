@@ -6,12 +6,15 @@ use marin_player_core::playback::clock_label;
 use marin_player_core::player::Command;
 use marin_player_core::state::ToolbarItem;
 use marin_player_core::timeshift::Goal;
-use nsh_core::element::desktop::{MenuItem, popup_menu_at};
+use std::cell::Cell;
+use std::rc::Rc;
+
+use nsh_core::element::desktop::MenuItem;
 use nsh_core::prelude::*;
 
 use super::{Panel, Ui, core, open_file};
 use crate::icons::{Icon, icon};
-use crate::kit::{capped_button, estimate_item_width, fit_indices, icon_button, overflow_button, popup_at_press, slider};
+use crate::kit::{capped_button, estimate_item_width, estimate_text_width, fit_indices, icon_button, overflow_button, slider};
 use crate::theme::{ACCENT, ACCENT_SOFT, BAR, BODY, BORDER, CAPTION, FILL, FILL_ACTIVE, FILL_HOVER, LIVE, SMALL, TEXT, TEXT_2, TEXT_3, WARN, c};
 use crate::windows;
 
@@ -117,9 +120,10 @@ fn bottom_bar(ui: Ui) -> View {
     });
     let chapters = ui.read(|s| s.has_chapters);
     let has_time = ui.read(|s| s.position_ms.is_some());
-    let live = ui.read(|s| s.live_source);
+    // Digits read as `0` so the width estimate does not change every second while behind live.
+    let live = ui.read(|s| s.live_source.then(|| s.live_label.chars().map(|ch| if ch.is_ascii_digit() { '0' } else { ch }).collect::<String>()));
     let cm = ui.read(|s| s.has_commercials);
-    let left_spec = computed(move || compute_left_spec(inner_w.get(), chapters.get(), has_time.get(), live.get(), cm.get()));
+    let left_spec = computed(move || live.with(|l| compute_left_spec(inner_w.get(), chapters.get(), has_time.get(), l.as_deref(), cm.get())));
     view()
         .flex_none()
         .px(px(16.))
@@ -154,7 +158,14 @@ struct LeftSpec {
     estimated_w: f32,
 }
 
-fn compute_left_spec(inner_w: f32, has_chapters: bool, has_time: bool, has_live: bool, has_cm: bool) -> LeftSpec {
+/// Width of the live pill showing `label`, with the gap before it.
+fn live_pill_w(label: &str) -> f32 {
+    // Padding (20) + dot (7) + gap (6) + label + control gap (4), at least the "LIVE" slot.
+    (37. + estimate_text_width(label, CAPTION)).max(76.)
+}
+
+/// `live_label` is the live pill's label for a live source, `None` otherwise.
+fn compute_left_spec(inner_w: f32, has_chapters: bool, has_time: bool, live_label: Option<&str>, has_cm: bool) -> LeftSpec {
     // Base: Play (34) + Seek x2 (60) + Spacer (6) + Mute (30) + gaps (16) = ~150pt.
     let base_w = 150.0_f32;
     let budget = (inner_w - RIGHT_MIN_W - 8.).max(base_w);
@@ -166,9 +177,11 @@ fn compute_left_spec(inner_w: f32, has_chapters: bool, has_time: bool, has_live:
         used += 116.;
     }
     let mut show_live = false;
-    if has_live && used + 76. <= budget {
+    if let Some(w) = live_label.map(live_pill_w)
+        && used + w <= budget
+    {
         show_live = true;
-        used += 76.;
+        used += w;
     }
     let slider_w = if used + 80. <= budget {
         used += 80.;
@@ -202,6 +215,18 @@ fn seek_bar(ui: Ui) -> AnyElement {
         move || {
             let width = signal(1.0f32);
             let frac = move |e: &ResponderEvent| (e.location.x.0 / width.get_untracked().max(1.0)).clamp(0.0, 1.0);
+            let held = Rc::new(Cell::new(false));
+            let (grant, release, terminate) = (held.clone(), held.clone(), held.clone());
+            let cancel = move || {
+                ui.dragging.set(false);
+                ui.scrub.set(None);
+            };
+            // Unmounted mid-drag (the seek range went away): no release follows.
+            cleanup(move || {
+                if held.get() {
+                    cancel();
+                }
+            });
             view()
                 .h(px(18.))
                 .justify_center()
@@ -211,11 +236,17 @@ fn seek_bar(ui: Ui) -> AnyElement {
                 .claim_touches(TouchClaim::on_start())
                 .keep_touches(true)
                 .on_responder_grant(move |e: &ResponderEvent| {
+                    grant.set(true);
                     ui.dragging.set(true);
                     ui.scrub.set(Some(frac(e)));
                 })
                 .on_responder_move(move |e: &ResponderEvent| ui.scrub.set(Some(frac(e))))
+                .on_responder_terminate(move |_: &ResponderEvent| {
+                    terminate.set(false);
+                    cancel();
+                })
                 .on_responder_release(move |_: &ResponderEvent| {
+                    release.set(false);
                     ui.dragging.set(false);
                     if let Some(f) = ui.scrub.get_untracked() {
                         ui.scrub.set(None);
@@ -339,10 +370,19 @@ fn left_controls(ui: Ui, spec: Memo<LeftSpec>) -> View {
         ))
         .child(dynamic(move || {
             let w = spec.get().slider_w;
+            let held = Rc::new(Cell::new(false));
+            let (drag, done) = (held.clone(), held.clone());
+            // Unmounted mid-drag (the window narrowed): no release follows.
+            cleanup(move || {
+                if held.get() {
+                    ui.dragging.set(false);
+                }
+            });
             (w > 0.).then(|| {
                 slider(
                     move || level.get(),
                     move |f| {
+                        drag.set(true);
                         ui.dragging.set(true);
                         core().edit(false, move |s| {
                             s.volume = f;
@@ -350,6 +390,7 @@ fn left_controls(ui: Ui, spec: Memo<LeftSpec>) -> View {
                         });
                     },
                     move || {
+                        done.set(false);
                         ui.dragging.set(false);
                         println!("volume: set {:.2}", level.get_untracked());
                         core().send(crate::core::Msg::SaveSettings);
@@ -390,6 +431,7 @@ fn right_controls(ui: Ui, inner_w: Memo<f32>, left_spec: Memo<LeftSpec>) -> View
     let live_source = ui.read(|s| s.live_source);
     let recording = ui.read(|s| s.record_label.is_some());
     let on_top = ui.read(|s| s.prefs.always_on_top);
+    let plugins = computed(move || plugin_snapshot(ui));
     view()
         .flex_none()
         .flex_row()
@@ -405,8 +447,8 @@ fn right_controls(ui: Ui, inner_w: Memo<f32>, left_spec: Memo<LeftSpec>) -> View
                 ToolbarItem::Plugins => false,
                 _ => true,
             };
-            let (has_panels, plugin_btns) = plugin_snapshot(ui);
-            let show_plugins = items.contains(&ToolbarItem::Plugins) && (has_panels || !plugin_btns.is_empty());
+            let (has_panels, plugin_btns) = if items.contains(&ToolbarItem::Plugins) { plugins.get() } else { (false, Vec::new()) };
+            let show_plugins = has_panels || !plugin_btns.is_empty();
 
             // Count fixed-width built-in control slots (32pt icons + 50pt capture split button).
             let mut slot_items: Vec<ToolbarItem> = Vec::new();
@@ -463,7 +505,7 @@ fn right_controls(ui: Ui, inner_w: Memo<f32>, left_spec: Memo<LeftSpec>) -> View
                             out.push(plugin_drawer_button(ui));
                         }
                         if !plugin_btns.is_empty() {
-                            out.extend(render_plugin_buttons(&plugin_btns, &vis_plugins, plugin_needs_overflow_btn));
+                            out.extend(render_plugin_buttons(ui, &plugin_btns, &vis_plugins, plugin_needs_overflow_btn));
                         }
                     } else if item == ToolbarItem::Fullscreen || active_builtin(item) {
                         out.push(builtin_control(ui, item, recording, on_top));
@@ -507,12 +549,10 @@ fn right_controls(ui: Ui, inner_w: Memo<f32>, left_spec: Memo<LeftSpec>) -> View
                 .collect();
             let has_menu = !hidden_builtins.is_empty() || !plugin_btns.is_empty();
             if has_menu {
-                let rec = recording.get_untracked();
-                let top = on_top.get_untracked();
-                let panel_now = ui.panel.get_untracked();
                 let buttons_for_menu = plugin_btns.clone();
                 out.push(
                     overflow_button(TOOLBAR_ICON_W, false, move |e| {
+                        let (rec, top, panel_now) = (recording.get_untracked(), on_top.get_untracked(), ui.panel.get_untracked());
                         let mut menu = Vec::new();
                         for &item in &hidden_builtins {
                             menu.push(builtin_menu_item(ui, item, panel_now, rec, top));
@@ -521,7 +561,7 @@ fn right_controls(ui: Ui, inner_w: Memo<f32>, left_spec: Memo<LeftSpec>) -> View
                             menu.push(MenuItem::separator());
                         }
                         append_plugin_menu_items(&mut menu, &buttons_for_menu);
-                        popup_at_press(menu, e, TOOLBAR_ICON_W);
+                        ui.popup_at_press(menu, e, TOOLBAR_ICON_W);
                     })
                     .into_element(),
                 );
@@ -561,7 +601,7 @@ fn capture_split_button(ui: Ui) -> View {
         .overflow_hidden()
         .items_center()
         .on_context_menu(move |e: &ContextMenuEvent| {
-            drop(popup_menu_at(capture_menu_items(ui), e.page_position));
+            ui.popup_menu_at(capture_menu_items(ui), e.page_position);
         })
         .child(
             view()
@@ -587,7 +627,7 @@ fn capture_split_button(ui: Ui) -> View {
                 .hover(|s| s.bg(c(FILL_HOVER)))
                 .active(|s| s.bg(c(FILL_ACTIVE)))
                 .cursor(Cursor::Pointer)
-                .on_press(move |e: &PressEvent| popup_at_press(capture_menu_items(ui), e, TOOLBAR_ICON_W))
+                .on_press(move |e: &PressEvent| ui.popup_at_press(capture_menu_items(ui), e, TOOLBAR_ICON_W))
                 .child(icon(Icon::ChevronDown, 11., TEXT_2)),
         )
 }
@@ -694,7 +734,7 @@ fn press_plugin_button(plugin: String, id: String, label: String) {
 #[cfg(not(feature = "js"))]
 fn press_plugin_button(_: String, _: String, _: String) {}
 
-fn render_plugin_buttons(buttons: &[PluginButtonItem], visible: &[usize], has_overflow: bool) -> Vec<AnyElement> {
+fn render_plugin_buttons(ui: Ui, buttons: &[PluginButtonItem], visible: &[usize], has_overflow: bool) -> Vec<AnyElement> {
     let mut out: Vec<AnyElement> = visible
         .iter()
         .map(|&idx| {
@@ -714,7 +754,7 @@ fn render_plugin_buttons(buttons: &[PluginButtonItem], visible: &[usize], has_ov
             overflow_button(TOOLBAR_ICON_W, false, move |e| {
                 let mut menu = Vec::new();
                 append_plugin_menu_items(&mut menu, &overflow);
-                popup_at_press(menu, e, TOOLBAR_ICON_W);
+                ui.popup_at_press(menu, e, TOOLBAR_ICON_W);
             })
             .into_element(),
         );
@@ -742,7 +782,7 @@ mod tests {
 
     #[test]
     fn narrow_left_spec_shrinks_within_448pt_budget() {
-        let spec = compute_left_spec(448., true, true, true, true);
+        let spec = compute_left_spec(448., true, true, Some("LIVE"), true);
         assert!(spec.estimated_w + RIGHT_MIN_W + 8. <= 448. + 1.);
         assert!(!spec.show_chapters);
         assert!(!spec.show_cm);
@@ -751,12 +791,27 @@ mod tests {
 
     #[test]
     fn wide_left_spec_keeps_all_controls() {
-        let spec = compute_left_spec(1088., true, true, true, true);
+        let spec = compute_left_spec(1088., true, true, Some("LIVE"), true);
         assert!(spec.show_chapters);
         assert!(spec.show_time);
         assert!(spec.show_live);
         assert!(spec.show_cm);
         assert_eq!(spec.slider_w, 76.);
+    }
+
+    #[test]
+    fn behind_live_pill_never_pushes_volume_past_the_budget() {
+        let behind = "LIVE に戻る (-0:00)";
+        assert!(live_pill_w(behind) > live_pill_w("LIVE"));
+        for w in (448..=1088).step_by(8) {
+            let inner_w = w as f32;
+            let spec = compute_left_spec(inner_w, true, true, Some(behind), true);
+            assert!(spec.estimated_w <= (inner_w - RIGHT_MIN_W - 8.).max(150.), "{inner_w}: {spec:?}");
+        }
+        let at_live = compute_left_spec(560., false, true, Some("LIVE"), false);
+        let behind = compute_left_spec(560., false, true, Some(behind), false);
+        assert!(at_live.show_live && at_live.slider_w > 0.);
+        assert!(!behind.show_live || behind.slider_w < at_live.slider_w);
     }
 
     #[test]
