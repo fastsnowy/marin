@@ -323,8 +323,9 @@ mod platform {
     use nsh_platform_windows::windows::Win32::Graphics::Gdi::ClientToScreen;
     use nsh_platform_windows::windows::Win32::UI::HiDpi::GetDpiForWindow;
     use nsh_platform_windows::windows::Win32::UI::WindowsAndMessaging::{
-        DestroyWindow, GWL_EXSTYLE, GWLP_HWNDPARENT, GetClientRect, GetWindowLongPtrW, HWND_TOP, MoveWindow, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        DestroyWindow, GWL_EXSTYLE, GWLP_HWNDPARENT, GetClientRect, GetWindowLongPtrW, HWND_TOP, IsIconic, MoveWindow, SW_HIDE, SW_SHOWNOACTIVATE,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TRANSPARENT,
     };
 
     pub use nsh_platform_windows::{AppOptions, set_ui_sets};
@@ -378,16 +379,21 @@ mod platform {
         }
     }
 
+    /// Hidden while the player is minimized; its restore (`WM_SIZE`) places it again.
     pub fn place_overlay(mount: &Mount) {
         let Some(owner) = owner(mount) else { return };
+        let hwnd = mount.app.hwnd();
+        if unsafe { IsIconic(owner) }.as_bool() {
+            let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            return;
+        }
         let Some((rect, _)) = client(owner) else { return };
         let mut origin = POINT { x: 0, y: 0 };
         if !unsafe { ClientToScreen(owner, &mut origin) }.as_bool() {
             return;
         }
-        let hwnd = mount.app.hwnd();
         unsafe {
-            let _ = SetWindowPos(hwnd, None, origin.x, origin.y, rect.right - rect.left, rect.bottom - rect.top, SWP_NOACTIVATE);
+            let _ = SetWindowPos(hwnd, None, origin.x, origin.y, rect.right - rect.left, rect.bottom - rect.top, SWP_NOACTIVATE | SWP_NOZORDER);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
     }
