@@ -162,6 +162,7 @@ pub fn run() {
             DispatchMessageW(&msg);
         }
     }
+    close_all();
     let raw = MSG_WINDOW.swap(std::ptr::null_mut(), Ordering::AcqRel);
     if !raw.is_null() {
         let _ = unsafe { DestroyWindow(HWND(raw)) };
@@ -668,12 +669,32 @@ fn closing(window: HWND) {
         Some(w.remove(i))
     });
     let Some(entry) = entry else { return };
+    let keeps_app = entry.keeps_app;
+    teardown(entry);
+    let running = WINDOWS.with_borrow(|w| w.iter().any(|e| e.keeps_app));
+    if keeps_app && !running {
+        close_all();
+        unsafe { PostQuitMessage(0) };
+    }
+}
+
+fn teardown(entry: Entry) {
     crate::theme::unfollow_ui_font(entry.font);
     entry.view.stop();
     entry.screen.closed();
-    let running = WINDOWS.with_borrow(|w| w.iter().any(|e| e.keeps_app));
-    if entry.keeps_app && !running {
-        unsafe { PostQuitMessage(0) };
+}
+
+/// Closes every window still open while the UI thread runs, so that no view, engine thread or
+/// D2D resource outlives `run()`: dropping them in `ExitProcess`'s TLS destructors deadlocks
+/// under the loader lock.
+fn close_all() {
+    let open = WINDOWS.with_borrow(|w| w.iter().map(|e| e.window).collect::<Vec<_>>());
+    for window in open {
+        // `WM_DESTROY` arrives synchronously and removes the entry in `closing`.
+        let _ = unsafe { DestroyWindow(window) };
+    }
+    for entry in WINDOWS.take() {
+        teardown(entry);
     }
 }
 
