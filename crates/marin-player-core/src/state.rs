@@ -187,7 +187,7 @@ impl ToolbarItem {
             ToolbarItem::Info => "番組情報・チャプター一覧ドロワー",
             ToolbarItem::Plugins => "有効なプラグインのパネルとボタン",
             ToolbarItem::Record => "視聴中ストリームの録画開始・停止（ライブ視聴時に表示）",
-            ToolbarItem::Capture => "現在のフレームをキャプチャ（メニューから即保存・コピーも可）",
+            ToolbarItem::Capture => "現在のフレームをキャプチャ",
             ToolbarItem::Settings => "設定ウインドウを開く（ショートカットでも開けます）",
             ToolbarItem::AlwaysOnTop => "プレーヤーを常に最前面に表示",
             ToolbarItem::Fullscreen => "フルスクリーン表示を切り替え",
