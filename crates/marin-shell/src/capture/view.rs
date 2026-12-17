@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use marin_capture::{Format, Target};
@@ -49,6 +49,11 @@ const TRAFFIC_LIGHTS: f32 = if cfg!(target_os = "macos") { 78. } else { 16. };
 const REFILTER_SETTLE: Duration = Duration::from_millis(400);
 /// Pre-fetch adjacent session when shuttle playback comes within this many ms of an edge.
 const SHUTTLE_SLIDE_MARGIN_MS: f64 = 350.0;
+/// Cap lazily decoded session thumbnails so long capture windows stay bounded in memory.
+const MAX_SESSION_THUMBS: usize = 64;
+/// Process-global IDs so closed/reopened capture windows never collide in caption caches or notes.
+static NEXT_SOURCE_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_WORK_ID: AtomicU64 = AtomicU64::new(0);
 const CAPTION_MODES: [(CaptureCaptionMode, &str); 3] = [
     (CaptureCaptionMode::None, "字幕なし"),
     (CaptureCaptionMode::Burned, "字幕あり"),
@@ -69,9 +74,68 @@ struct SlideGuard {
 
 impl Drop for SlideGuard {
     fn drop(&mut self) {
-        if self.armed {
-            send("slide_failed", JsonValue::from(self.load));
+        if self.armed && LOADS.load(Ordering::Acquire) == self.load {
+            let load = self.load;
+            windows::on_main(move || {
+                if LOADS.load(Ordering::Acquire) == load {
+                    send("slide_failed", JsonValue::from(load));
+                }
+            });
         }
+    }
+}
+
+fn shuttle_slide_margin_ms(window_ms: f64) -> f64 {
+    SHUTTLE_SLIDE_MARGIN_MS.min(window_ms * 0.4)
+}
+
+fn shuttle_slide_target_ms(dir: SlideDir, edge_ms: f64, window_ms: f64, domain: (f64, f64)) -> f64 {
+    match dir {
+        SlideDir::Forward => (edge_ms + window_ms * 0.5).min(domain.1),
+        SlideDir::Backward => (edge_ms - window_ms * 0.5).max(domain.0),
+    }
+}
+
+fn shuttle_hit_edge(
+    rate: f64,
+    playhead_ms: f64,
+    s_start: f64,
+    s_end: f64,
+    domain: (f64, f64),
+    exhausted: Option<SlideDir>,
+) -> Option<f64> {
+    if rate > 0.0
+        && (playhead_ms >= domain.1
+            || (s_end >= domain.1 - 50.0 && playhead_ms >= s_end)
+            || (exhausted == Some(SlideDir::Forward) && playhead_ms >= s_end))
+    {
+        return Some(s_end.min(domain.1));
+    }
+    if rate < 0.0
+        && (playhead_ms <= domain.0
+            || (s_start <= domain.0 + 50.0 && playhead_ms <= s_start)
+            || (exhausted == Some(SlideDir::Backward) && playhead_ms <= s_start))
+    {
+        return Some(s_start.max(domain.0));
+    }
+    None
+}
+
+fn shuttle_page_turn_viewport(
+    vp: TimelineViewport,
+    clamped_ms: f64,
+    rate: f64,
+    domain: (f64, f64),
+) -> TimelineViewport {
+    let span = vp.span_ms();
+    if rate > 0.0 && (clamped_ms > vp.end_ms - 0.08 * span || clamped_ms < vp.start_ms) {
+        let start = clamped_ms - 0.15 * span;
+        TimelineViewport::new(start, start + span).clamp_to(domain)
+    } else if rate < 0.0 && (clamped_ms < vp.start_ms + 0.08 * span || clamped_ms > vp.end_ms) {
+        let start = clamped_ms - 0.85 * span;
+        TimelineViewport::new(start, start + span).clamp_to(domain)
+    } else {
+        vp
     }
 }
 
@@ -103,11 +167,15 @@ pub(super) struct Cap {
     pub(super) viewport: Signal<TimelineViewport>,
     pub(super) shuttle: Signal<f64>,
     pub(super) shuttle_clock: Stored<Option<(Instant, f64)>>,
-    pub(super) slide_in_flight: Stored<Option<(SlideDir, u64)>>,
+    pub(super) slide_in_flight: Stored<Option<(SlideDir, u64, f64)>>,
+    pub(super) exhausted_slide_edge: Stored<Option<SlideDir>>,
     pub(super) slide_retry_after: Stored<Option<Instant>>,
     pub(super) queued_steps: Stored<Vec<Move>>,
     pub(super) queued_step_gen: Signal<u64>,
     pub(super) deferred_work: Stored<Option<DeferredWork>>,
+    pub(super) work_id: Stored<u64>,
+    #[cfg(feature = "js")]
+    pub(super) deferred_image_waiters: Stored<bool>,
     /// Where a timeshift jump is going, until its scene arrives.
     pub(super) pending: Signal<Option<i64>>,
     /// Where a recording jump is going, in ms of the whole recording, until its scene arrives.
@@ -117,7 +185,7 @@ pub(super) struct Cap {
     pub(super) scrub: Signal<Option<f32>>,
     /// The timeline playhead position (ms) while dragging outside `Session::frames`.
     pub(super) scrub_ms: Signal<Option<f64>>,
-    pub(super) track_w: Stored<f32>,
+    pub(super) track_w: Signal<f32>,
     pub(super) bar_w: Stored<f32>,
     pub(super) controls_w: Signal<f32>,
     pub(super) wheel: Stored<f32>,
@@ -192,29 +260,24 @@ impl Cap {
     pub(super) fn cti_ms_tracked(self) -> f64 {
         self.generation.get();
         self.queued_step_gen.get();
-        let scrub_ms = self.scrub_ms.get();
-        let scrub = self.scrub.get();
-        let timeline = self.timeline.get();
-        let pending_ms = self.pending_ms.get();
-        let pending = self.pending.get();
-        let selected = self.selected.get();
-        if let Some(ms) = scrub_ms {
+        if let Some(ms) = self.scrub_ms.get() {
             return ms;
         }
-        if let Some(frac) = scrub {
+        if let Some(frac) = self.scrub.get() {
             if let Some(duration) = self.with_scene(|s| s.recording.as_ref().map(|r| r.probe.duration_ms)).flatten() {
                 return f64::from(frac.clamp(0.0, 1.0)) * duration as f64;
             }
-            if let Some(t) = timeline {
+            if let Some(t) = self.timeline.get() {
                 return t.at_fraction(frac) as f64 / 90.0;
             }
         }
-        if let Some(ms) = pending_ms {
+        if let Some(ms) = self.pending_ms.get() {
             return ms as f64;
         }
-        if let Some(elapsed) = pending {
+        if let Some(elapsed) = self.pending.get() {
             return elapsed as f64 / 90.0;
         }
+        let selected = self.selected.get();
         let base = self.frame_ms_at(selected).unwrap_or(0.0);
         let queued: f64 = self.queued_steps.with(|q| q.iter().map(|m| m.approx_ms()).sum());
         if queued != 0.0 {
@@ -240,6 +303,9 @@ impl Cap {
             Some(ImageSrc::rgba(w, h, rgba))
         })??;
         self.session_thumbs.with(|m| {
+            if m.len() >= MAX_SESSION_THUMBS {
+                m.clear();
+            }
             m.insert(idx, src.clone());
         });
         Some(src)
@@ -268,20 +334,31 @@ impl Cap {
         }
     }
 
+    #[cfg(feature = "js")]
+    fn reject_deferred_image_waiters(self, reason: &str) {
+        if self.deferred_image_waiters.replace(false) {
+            for waiter in super::take_waiters() {
+                (waiter.reply)(Err(reason.to_owned()));
+            }
+        }
+    }
+
     fn flush_deferred_after_expansion(self) {
         if let Some(work) = self.deferred_work.replace(None) {
             let settings = self.settings.with_untracked(|v| v.settings.clone());
             if let Some(job) = self.current_job(&settings) {
+                let work_id = NEXT_WORK_ID.fetch_add(1, Ordering::Relaxed) + 1;
+                self.work_id.replace(work_id);
                 std::thread::spawn(move || {
                     let note = work(job);
-                    send("note", JsonValue::Array(vec![note.into(), true.into()]));
+                    send("note", JsonValue::Array(vec![note.into(), true.into(), work_id.into()]));
                 });
             } else {
                 self.busy.set(false);
             }
         }
         #[cfg(feature = "js")]
-        if super::images_waiting() {
+        if self.deferred_image_waiters.get() || super::images_waiting() {
             self.answer_image();
         }
     }
@@ -329,6 +406,8 @@ impl Cap {
             }
         } else if matches!(kind, SceneKind::Fresh | SceneKind::Jump) {
             self.fail_deferred_work("保存を中断しました");
+            #[cfg(feature = "js")]
+            self.reject_deferred_image_waiters("capture interrupted");
             let cleared = self.queued_steps.with(|q| {
                 let had = !q.is_empty();
                 q.clear();
@@ -346,7 +425,7 @@ impl Cap {
         let domain = scene.domain_ms(timeline);
 
         if kind == SceneKind::Fresh || first_open {
-            let next_id = self.source_id.get() + 1;
+            let next_id = NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed);
             self.source_id.replace(next_id);
             super::thumbs::clear();
             super::stop_scrub();
@@ -369,6 +448,22 @@ impl Cap {
         } else {
             let next_vp = self.viewport.get_untracked().clamp_to(domain);
             self.set_viewport_if_changed(next_vp);
+        }
+
+        if kind == SceneKind::Slide {
+            if let Some((dir, flight_load, prev_edge)) = self.slide_in_flight.get()
+                && flight_load == scene.load_id
+            {
+                let gained = match dir {
+                    SlideDir::Forward => frame_ms.last().copied().map_or(0.0, |new_end| new_end - prev_edge),
+                    SlideDir::Backward => frame_ms.first().copied().map_or(0.0, |new_start| prev_edge - new_start),
+                };
+                if gained < 15.0 {
+                    self.exhausted_slide_edge.replace(Some(dir));
+                }
+            }
+        } else {
+            self.exhausted_slide_edge.replace(None);
         }
 
         self.scene.replace(Some(scene));
@@ -407,11 +502,14 @@ impl Cap {
     }
 
     fn select(self, index: usize) {
+        self.exhausted_slide_edge.replace(None);
         self.select_inner(index, true);
     }
 
     fn clear_queued_steps(self) {
         self.fail_deferred_work("保存を中断しました");
+        #[cfg(feature = "js")]
+        self.reject_deferred_image_waiters("capture interrupted");
         let cleared = self.queued_steps.with(|q| {
             let had = !q.is_empty();
             q.clear();
@@ -538,11 +636,13 @@ impl Cap {
         }
         let settings = self.settings.with_untracked(|v| v.settings.clone());
         let Some(job) = self.current_job(&settings) else { return };
+        let work_id = NEXT_WORK_ID.fetch_add(1, Ordering::Relaxed) + 1;
+        self.work_id.replace(work_id);
         self.busy.set(true);
         self.note.set(Some(doing.to_owned()));
         std::thread::spawn(move || {
             let note = work(job);
-            send("note", JsonValue::Array(vec![note.into(), true.into()]));
+            send("note", JsonValue::Array(vec![note.into(), true.into(), work_id.into()]));
         });
     }
 
@@ -567,8 +667,12 @@ impl Cap {
     #[cfg(feature = "js")]
     fn answer_image(self) {
         if self.has_queued_steps() && self.active_expanding_window_ms().is_some() {
+            if super::images_waiting() {
+                self.deferred_image_waiters.replace(true);
+            }
             return;
         }
+        self.deferred_image_waiters.replace(false);
         let waiters = super::take_waiters();
         if waiters.is_empty() {
             return;
@@ -619,6 +723,7 @@ impl Cap {
         };
         let Some(target) = timeshift::resolve_capture_target(&buffer, elapsed) else { return };
         self.shuttle_stop();
+        self.exhausted_slide_edge.replace(None);
         self.clear_queued_steps();
         self.loading.set(true);
         self.pending.set(Some(elapsed));
@@ -642,6 +747,7 @@ impl Cap {
             return;
         };
         self.shuttle_stop();
+        self.exhausted_slide_edge.replace(None);
         let target_ms = target_ms.min(rec.probe.duration_ms);
         let (window_ms, buffer_dir) = self.settings.with_untracked(|v| {
             (u64::from(v.settings.clamped_capture_window_ms()), v.settings.resolved_buffer_dir())
@@ -680,7 +786,7 @@ impl Cap {
     }
 
     /// Background adjacent-window load during shuttle playback.
-    fn slide_to_ms(self, target_ms: f64, dir: SlideDir) {
+    fn slide_to_ms(self, target_ms: f64, dir: SlideDir, edge_ms: f64) {
         let Some((buffer, rec)) = self.with_scene(|s| (s.buffer.clone(), s.recording.clone())) else {
             self.slide_in_flight.replace(None);
             return;
@@ -702,10 +808,12 @@ impl Cap {
         };
         match started_load {
             Some(load) => {
-                self.slide_in_flight.replace(Some((dir, load)));
+                self.slide_in_flight.replace(Some((dir, load, edge_ms)));
             }
             None => {
                 self.slide_in_flight.replace(None);
+                self.slide_retry_after
+                    .replace(Some(Instant::now() + Duration::from_millis(250)));
             }
         }
     }
@@ -724,13 +832,14 @@ impl Cap {
             .name("marin-capture-rec".into())
             .spawn(move || {
                 let mut slide_guard = SlideGuard { load, armed: kind == SceneKind::Slide };
-                let mut expand_guard = ExpandGuard { load, armed: false };
+                let mut expand_guard = ExpandGuard { load, armed: false, error: None };
                 let filters = core().filter_generation();
                 let filter = core().capture_filter();
                 let window_ms = window.as_secs_f64() * 1000.0;
                 if kind == SceneKind::Jump {
                     if let Ok(loaded) = load_recording_target_fast(&rec, target_ms, &buffer_dir, caption, filter.as_ref(), &cancel) {
                         if LOADS.load(Ordering::Acquire) != load {
+                            slide_guard.armed = false;
                             return;
                         }
                         expand_guard.armed = true;
@@ -749,11 +858,17 @@ impl Cap {
                         });
                     }
                     if LOADS.load(Ordering::Acquire) != load || cancel.load(Ordering::Acquire) {
+                        if LOADS.load(Ordering::Acquire) != load {
+                            slide_guard.armed = false;
+                            expand_guard.armed = false;
+                        }
                         return;
                     }
                 }
                 let result = load_recording_session(&rec, target_ms, window, &buffer_dir, caption, filter.as_ref(), &cancel);
                 if LOADS.load(Ordering::Acquire) != load {
+                    slide_guard.armed = false;
+                    expand_guard.armed = false;
                     return;
                 }
                 match result {
@@ -771,7 +886,13 @@ impl Cap {
                             );
                         }
                         let read_before = session.read_before();
-                        let deliver_kind = if kind == SceneKind::Slide { SceneKind::Slide } else { SceneKind::Expansion };
+                        let deliver_kind = if kind == SceneKind::Slide {
+                            SceneKind::Slide
+                        } else if expand_guard.armed {
+                            SceneKind::Expansion
+                        } else {
+                            kind
+                        };
                         slide_guard.armed = false;
                         expand_guard.armed = false;
                         deliver(Scene {
@@ -790,7 +911,11 @@ impl Cap {
                     Err(e) => {
                         if kind != SceneKind::Slide && e != "cancelled" {
                             eprintln!("marin: capture jump: {e}");
-                            send("note", JsonValue::Array(vec![format!("シーン移動失敗: {e}").into(), false.into()]));
+                            if expand_guard.armed {
+                                expand_guard.error = Some(format!("シーン移動失敗: {e}"));
+                            } else {
+                                send("note", JsonValue::Array(vec![format!("シーン移動失敗: {e}").into(), false.into(), load.into()]));
+                            }
                         }
                     }
                 }
@@ -821,7 +946,7 @@ impl Cap {
             .name("marin-capture-open".into())
             .spawn(move || {
                 let mut slide_guard = SlideGuard { load, armed: kind == SceneKind::Slide };
-                let mut expand_guard = ExpandGuard { load, armed: false };
+                let mut expand_guard = ExpandGuard { load, armed: false, error: None };
                 let filters = core().filter_generation();
                 let filter = core().capture_filter();
                 let window_ms = window.as_secs_f64() * 1000.0;
@@ -830,6 +955,7 @@ impl Cap {
                         marin_capture::open_target_preview_with_caption(&buffer, target, cancel.clone(), caption.0, caption.1, filter.as_ref())
                     {
                         if LOADS.load(Ordering::Acquire) != load {
+                            slide_guard.armed = false;
                             return;
                         }
                         expand_guard.armed = true;
@@ -848,6 +974,10 @@ impl Cap {
                         });
                     }
                     if LOADS.load(Ordering::Acquire) != load || cancel.load(Ordering::Acquire) {
+                        if LOADS.load(Ordering::Acquire) != load {
+                            slide_guard.armed = false;
+                            expand_guard.armed = false;
+                        }
                         return;
                     }
                 }
@@ -861,6 +991,8 @@ impl Cap {
                     filter.as_ref(),
                 );
                 if LOADS.load(Ordering::Acquire) != load {
+                    slide_guard.armed = false;
+                    expand_guard.armed = false;
                     return;
                 }
                 match result {
@@ -877,7 +1009,13 @@ impl Cap {
                             );
                         }
                         let read_before = session.read_before();
-                        let deliver_kind = if kind == SceneKind::Slide { SceneKind::Slide } else { SceneKind::Expansion };
+                        let deliver_kind = if kind == SceneKind::Slide {
+                            SceneKind::Slide
+                        } else if expand_guard.armed {
+                            SceneKind::Expansion
+                        } else {
+                            kind
+                        };
                         slide_guard.armed = false;
                         expand_guard.armed = false;
                         deliver(Scene {
@@ -896,7 +1034,11 @@ impl Cap {
                     Err(e) => {
                         if kind != SceneKind::Slide && !matches!(e, marin_capture::Error::Cancelled) {
                             eprintln!("marin: capture timeshift: {e}");
-                            send("note", JsonValue::Array(vec![format!("シーン移動失敗: {e}").into(), false.into()]));
+                            if expand_guard.armed {
+                                expand_guard.error = Some(format!("シーン移動失敗: {e}"));
+                            } else {
+                                send("note", JsonValue::Array(vec![format!("シーン移動失敗: {e}").into(), false.into(), load.into()]));
+                            }
                         }
                     }
                 }
@@ -954,7 +1096,7 @@ impl Cap {
         if e.modifiers.alt || e.modifiers.cmd || e.modifiers.ctrl {
             let raw_factor = 2.0_f64.powf(f64::from(d.y.0) / 120.0);
             let factor = if raw_factor.is_finite() { raw_factor.clamp(0.5, 2.0) } else { 1.0 };
-            let frac = x_to_fraction(e.position.x.0, 0.0, self.track_w.get().max(1.0));
+            let frac = x_to_fraction(e.position.x.0, 0.0, self.track_w.get_untracked().max(1.0));
             let vp = self.viewport.get_untracked();
             let anchor_ms = vp.fraction_to_ms(frac);
             let domain = self.domain_ms();
@@ -963,7 +1105,7 @@ impl Cap {
         }
         if d.x.0.abs() > d.y.0.abs() || e.modifiers.shift {
             let pan_px = if e.modifiers.shift && d.x.0.abs() <= d.y.0.abs() { d.y.0 } else { d.x.0 };
-            let w = self.track_w.get().max(1.0);
+            let w = self.track_w.get_untracked().max(1.0);
             let vp = self.viewport.get_untracked();
             let delta_ms = f64::from(pan_px / w) * vp.span_ms();
             let domain = self.domain_ms();
@@ -1035,6 +1177,7 @@ impl Cap {
     /// preview is decoded from the recording's source at its keyframe.
     pub(super) fn scrub_to(self, frac: f32) {
         self.shuttle_stop();
+        self.exhausted_slide_edge.replace(None);
         self.scrub.set(Some(frac));
         let Some((buffer, rec)) = self.with_scene(|s| (s.buffer.clone(), s.recording.clone())) else { return };
         let Some(rec) = rec else {
@@ -1074,7 +1217,8 @@ impl Cap {
     /// when inside `Session::frames`, or requests keyframe previews outside it.
     pub(super) fn scrub_nle(self, x: f32) {
         self.shuttle_stop();
-        let frac = x_to_fraction(x, 0.0, self.track_w.get().max(1.0));
+        self.exhausted_slide_edge.replace(None);
+        let frac = x_to_fraction(x, 0.0, self.track_w.get_untracked().max(1.0));
         let domain = self.domain_ms();
         let target_ms = self
             .viewport
@@ -1087,10 +1231,18 @@ impl Cap {
             && target_ms >= s_start - 8.5
             && target_ms <= s_end + 8.5
         {
+            let was_scrubbing = self.scrub_ms.get_untracked().is_some();
             super::stop_scrub();
             self.scrub_ms.set(None);
+            if self.has_queued_steps() {
+                self.clear_queued_steps();
+            }
             if let Some(idx) = self.frame_ms.with(|v| (!v.is_empty()).then(|| index_for_ms(v, target_ms))) {
+                let same = idx == self.selected.get_untracked();
                 self.select(idx);
+                if same && was_scrubbing {
+                    self.generation.set(self.generation.get_untracked() + 1);
+                }
             }
             return;
         }
@@ -1120,12 +1272,17 @@ impl Cap {
         let Some(target_ms) = self.scrub_ms.get_untracked() else { return };
         super::stop_scrub();
         self.scrub_ms.set(None);
+        let prev_selected = self.selected.get_untracked();
         self.seek_to_ms(target_ms);
+        if self.selected.get_untracked() == prev_selected && !self.loading.get_untracked() {
+            self.generation.set(self.generation.get_untracked() + 1);
+        }
     }
 
     /// Selects frame in `Session` if `target_ms` lies inside it, else jumps there.
     pub(super) fn seek_to_ms(self, target_ms: f64) {
         self.shuttle_stop();
+        self.exhausted_slide_edge.replace(None);
         let domain = self.domain_ms();
         let target_ms = if target_ms.is_finite() {
             target_ms.max(domain.0).min(domain.1.max(domain.0))
@@ -1137,9 +1294,12 @@ impl Cap {
             && target_ms <= s_end + 8.5
             && let Some(idx) = self.frame_ms.with(|v| (!v.is_empty()).then(|| index_for_ms(v, target_ms)))
         {
+            if self.has_queued_steps() {
+                self.clear_queued_steps();
+            }
             self.select(idx);
             let next_vp = self.viewport.get_untracked().ensure_visible(target_ms, 0.08, domain);
-            self.viewport.set(next_vp);
+            self.set_viewport_if_changed(next_vp);
             return;
         }
         if self.with_scene(|s| s.recording.is_some()) == Some(true) {
@@ -1194,12 +1354,19 @@ impl Cap {
         if rate == 0.0 {
             self.shuttle_clock.replace(None);
             self.slide_retry_after.replace(None);
-            if let Some((_, id)) = self.slide_in_flight.replace(None)
+            if let Some((_, id, _)) = self.slide_in_flight.replace(None)
                 && LOADS.load(Ordering::Acquire) == id
             {
                 supersede();
             }
         } else {
+            self.clear_queued_steps();
+            let exhausted = self.exhausted_slide_edge.get();
+            if (rate > 0.0 && exhausted == Some(SlideDir::Backward))
+                || (rate < 0.0 && exhausted == Some(SlideDir::Forward))
+            {
+                self.exhausted_slide_edge.replace(None);
+            }
             let ms = self.cti_ms();
             self.shuttle_clock.replace(Some((Instant::now(), ms)));
         }
@@ -1211,7 +1378,11 @@ impl Cap {
             self.shuttle_clock.replace(None);
             return;
         }
-        if self.loading.get_untracked() || self.scrub.get_untracked().is_some() || self.scrub_ms.get_untracked().is_some() {
+        if self.loading.get_untracked()
+            || self.scrub.get_untracked().is_some()
+            || self.scrub_ms.get_untracked().is_some()
+            || self.active_expanding_window_ms().is_some()
+        {
             let ms = self.cti_ms();
             self.shuttle_clock.replace(Some((Instant::now(), ms)));
             return;
@@ -1219,7 +1390,7 @@ impl Cap {
         let Some((s_start, s_end)) = self.session_span_ms() else { return };
         let domain = self.domain_ms();
         let now = Instant::now();
-        if let Some((_, flight_id)) = self.slide_in_flight.get()
+        if let Some((_, flight_id, _)) = self.slide_in_flight.get()
             && LOADS.load(Ordering::Acquire) != flight_id
         {
             self.slide_in_flight.replace(None);
@@ -1238,37 +1409,39 @@ impl Cap {
             }
         });
 
-        if rate < 0.0 && playhead_ms <= domain.0 {
-            if let Some(idx) = self.frame_ms.with(|v| (!v.is_empty()).then(|| index_for_ms(v, domain.0))) {
+        let exhausted = self.exhausted_slide_edge.get();
+        if let Some(edge_ms) = shuttle_hit_edge(rate, playhead_ms, s_start, s_end, domain, exhausted) {
+            if let Some(idx) = self.frame_ms.with(|v| (!v.is_empty()).then(|| index_for_ms(v, edge_ms))) {
                 self.select_inner(idx, false);
             }
-            let next_vp = self.viewport.get_untracked().ensure_visible(domain.0, 0.08, domain);
-            self.viewport.set(next_vp);
-            self.shuttle_stop();
-            return;
-        }
-        if rate > 0.0 && playhead_ms >= domain.1 {
-            if let Some(idx) = self.frame_ms.with(|v| (!v.is_empty()).then(|| index_for_ms(v, domain.1))) {
-                self.select_inner(idx, false);
-            }
-            let next_vp = self.viewport.get_untracked().ensure_visible(domain.1, 0.08, domain);
-            self.viewport.set(next_vp);
+            let next_vp = self.viewport.get_untracked().ensure_visible(edge_ms, 0.08, domain);
+            self.set_viewport_if_changed(next_vp);
             self.shuttle_stop();
             return;
         }
 
         let retry_ready = self.slide_retry_after.get().is_none_or(|t| now >= t);
-        let active_dir = self.slide_in_flight.get().map(|(d, _)| d);
+        let active_dir = self.slide_in_flight.get().map(|(d, _, _)| d);
         let window_ms = f64::from(self.settings.with_untracked(|v| v.settings.clamped_capture_window_ms()));
-        if rate > 0.0 && s_end < domain.1 - 50.0 && (s_end - playhead_ms) <= SHUTTLE_SLIDE_MARGIN_MS {
+        let margin = shuttle_slide_margin_ms(window_ms);
+        if rate > 0.0
+            && s_end < domain.1 - 50.0
+            && exhausted != Some(SlideDir::Forward)
+            && (s_end - playhead_ms) <= margin
+        {
             if retry_ready && active_dir != Some(SlideDir::Forward) {
-                self.slide_to_ms((s_end + window_ms * 0.75).min(domain.1), SlideDir::Forward);
+                let target = shuttle_slide_target_ms(SlideDir::Forward, s_end, window_ms, domain);
+                self.slide_to_ms(target, SlideDir::Forward, s_end);
             }
-        } else if rate < 0.0 && s_start > domain.0 + 50.0 && (playhead_ms - s_start) <= SHUTTLE_SLIDE_MARGIN_MS
+        } else if rate < 0.0
+            && s_start > domain.0 + 50.0
+            && exhausted != Some(SlideDir::Backward)
+            && (playhead_ms - s_start) <= margin
             && retry_ready
             && active_dir != Some(SlideDir::Backward)
         {
-            self.slide_to_ms((s_start - window_ms * 0.75).max(domain.0), SlideDir::Backward);
+            let target = shuttle_slide_target_ms(SlideDir::Backward, s_start, window_ms, domain);
+            self.slide_to_ms(target, SlideDir::Backward, s_start);
         }
 
         let clamped_ms = playhead_ms.max(s_start).min(s_end.max(s_start));
@@ -1279,7 +1452,7 @@ impl Cap {
         if let Some(idx) = self.frame_ms.with(|v| (!v.is_empty()).then(|| index_for_ms(v, clamped_ms))) {
             self.select_inner(idx, false);
         }
-        let next_vp = self.viewport.get_untracked().ensure_visible(clamped_ms, 0.08, domain);
+        let next_vp = shuttle_page_turn_viewport(self.viewport.get_untracked(), clamped_ms, rate, domain);
         self.set_viewport_if_changed(next_vp);
     }
 
@@ -1329,16 +1502,20 @@ pub fn Capture() -> impl IntoElement {
         shuttle: signal(0.0),
         shuttle_clock: stored(None),
         slide_in_flight: stored(None),
+        exhausted_slide_edge: stored(None),
         slide_retry_after: stored(None),
         queued_steps: stored(Vec::new()),
         queued_step_gen: signal(0),
         deferred_work: stored(None),
+        work_id: stored(0),
+        #[cfg(feature = "js")]
+        deferred_image_waiters: stored(false),
         pending: signal(None),
         pending_ms: signal(None),
         pending_target: stored(None),
         scrub: signal(None),
         scrub_ms: signal(None),
-        track_w: stored(1.),
+        track_w: signal(1.),
         bar_w: stored(1.),
         controls_w: signal(1140.),
         wheel: stored(0.),
@@ -1360,18 +1537,33 @@ pub fn Capture() -> impl IntoElement {
     });
     on_host_event("slide_failed", move |e| {
         let failed_load = e.as_u64();
-        if cap.slide_in_flight.get().is_some_and(|(_, id)| Some(id) == failed_load) {
+        if cap.slide_in_flight.get().is_some_and(|(_, id, _)| Some(id) == failed_load) {
             cap.slide_in_flight.replace(None);
             cap.slide_retry_after
                 .replace(Some(Instant::now() + Duration::from_millis(250)));
         }
     });
     on_host_event("expand_failed", move |e| {
-        let failed_load = e.as_u64();
-        let matches_scene = cap
-            .with_scene(|s| Some(s.load_id) == failed_load && s.expanding_window_ms.is_some())
-            .unwrap_or(false);
-        if matches_scene {
+        let (failed_load, err_msg) = match &e {
+            JsonValue::Array(arr) => (
+                arr.first().and_then(JsonValue::as_u64),
+                arr.get(1).and_then(JsonValue::as_str).map(str::to_owned),
+            ),
+            _ => (e.as_u64(), None),
+        };
+        let Some(failed_load) = failed_load else { return };
+        if LOADS.load(Ordering::Acquire) != failed_load {
+            return;
+        }
+        let scene_state = cap.with_scene(|s| (s.load_id == failed_load, s.expanding_window_ms.is_some()));
+        let Some((matches_load, was_expanding)) = scene_state else { return };
+        if !matches_load {
+            return;
+        }
+        if let Some(msg) = err_msg {
+            cap.note.set(Some(msg));
+        }
+        if was_expanding {
             cap.scene.with(|slot| {
                 if let Some(s) = slot.as_mut() {
                     s.expanding_window_ms = None;
@@ -1390,18 +1582,25 @@ pub fn Capture() -> impl IntoElement {
                 cap.seek_to_ms(base + queued_delta);
             }
             #[cfg(feature = "js")]
-            if super::images_waiting() {
-                for waiter in super::take_waiters() {
-                    (waiter.reply)(Err("capture session expansion failed".into()));
-                }
-            }
+            cap.reject_deferred_image_waiters("capture session expansion failed");
         }
     });
     on_host_event("note", move |e| {
-        cap.note.set(e[0].as_str().map(str::to_owned));
         if e[1].as_bool() == Some(true) {
+            if let Some(id) = e[2].as_u64()
+                && id != cap.work_id.get()
+            {
+                return;
+            }
+            cap.note.set(e[0].as_str().map(str::to_owned));
             cap.busy.set(false);
         } else {
+            if let Some(load) = e[2].as_u64()
+                && load != LOADS.load(Ordering::Acquire)
+            {
+                return;
+            }
+            cap.note.set(e[0].as_str().map(str::to_owned));
             cap.loading.set(false);
             cap.pending.set(None);
             cap.pending_ms.set(None);
@@ -1737,43 +1936,72 @@ fn bottom_bar(cap: Cap, caption_mode: Memo<CaptureCaptionMode>) -> View {
             .on_press(move || cap.step(Move::Frame(delta)))
             .child(text(label).text_size(px(CAPTION)).font_weight(FontWeight::MEDIUM).text_color(c(TEXT_2)))
     };
-    let pills = dynamic(move || {
-        let i = info.get();
-        let shuttle = cap.shuttle.get();
-        let smpte = format_smpte_timecode(cap.cti_ms_tracked());
-        let rel_color = if i.rel == 0 { TEXT_2 } else { ACCENT };
-        view()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.))
-            .child(icon_button(
-                26.,
-                move || if cap.shuttle.get() != 0.0 { Icon::Pause } else { Icon::Play },
-                move || cap.shuttle.get() != 0.0,
-                move || cap.toggle_play(),
-            ))
-            .child(step_btn("-1F", -1))
-            .child(step_btn("+1F", 1))
-            .child((shuttle != 0.0).then(|| pill(shuttle_badge_label(shuttle), ACCENT, ACCENT_SOFT, true)))
-            .child(pill(smpte, TEXT, FILL, true))
-            .child(pill(format!("{} / {}", i.index + 1, i.total), TEXT, FILL, false))
-            .child(pill(format_rel_time(i.rel), rel_color, FILL, true))
-            .child(pill(format!("PTS {}", i.pts), TEXT_2, FILL, false))
-            .child(pill(format.get(), TEXT_2, FILL, false))
-            .child(i.caption_here.then(|| pill("字幕あり", ACCENT, ACCENT_SOFT, true)))
-    });
+    let caption_flags = computed(move || info.with(|i| (i.any_captions, i.caption_here)));
+    let shuttle_active = computed(move || cap.shuttle.get() != 0.0);
+    let pills = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.))
+        .child(icon_button(
+            26.,
+            move || if shuttle_active.get() { Icon::Pause } else { Icon::Play },
+            move || shuttle_active.get(),
+            move || cap.toggle_play(),
+        ))
+        .child(step_btn("-1F", -1))
+        .child(step_btn("+1F", 1))
+        .child(when(move || shuttle_active.get(), move || {
+            view().flex_none().px(px(8.)).py(px(3.)).rounded_full().bg(c(ACCENT_SOFT)).child(
+                text(move || shuttle_badge_label(cap.shuttle.get()))
+                    .text_size(px(CAPTION))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c(ACCENT)),
+            )
+        }))
+        .child(view().flex_none().px(px(8.)).py(px(3.)).rounded_full().bg(c(FILL)).child(
+            text(move || format_smpte_timecode(cap.cti_ms_tracked()))
+                .tabular_nums()
+                .text_size(px(CAPTION))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(c(TEXT)),
+        ))
+        .child(view().flex_none().px(px(8.)).py(px(3.)).rounded_full().bg(c(FILL)).child(
+            text(move || info.with(|i| format!("{} / {}", i.index + 1, i.total)))
+                .tabular_nums()
+                .text_size(px(CAPTION))
+                .text_color(c(TEXT)),
+        ))
+        .child(view().flex_none().px(px(8.)).py(px(3.)).rounded_full().bg(c(FILL)).child(
+            text(move || info.with(|i| format_rel_time(i.rel)))
+                .tabular_nums()
+                .text_size(px(CAPTION))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || c(if info.with(|i| i.rel == 0) { TEXT_2 } else { ACCENT })),
+        ))
+        .child(view().flex_none().px(px(8.)).py(px(3.)).rounded_full().bg(c(FILL)).child(
+            text(move || info.with(|i| format!("PTS {}", i.pts)))
+                .tabular_nums()
+                .text_size(px(CAPTION))
+                .text_color(c(TEXT_2)),
+        ))
+        .child(view().flex_none().px(px(8.)).py(px(3.)).rounded_full().bg(c(FILL)).child(
+            text(move || format.get())
+                .text_size(px(CAPTION))
+                .text_color(c(TEXT_2)),
+        ))
+        .child(when(move || caption_flags.get().1, || pill("字幕あり", ACCENT, ACCENT_SOFT, true)));
     let actions = dynamic(move || {
         let busy = cap.busy.get();
         let mode = caption_mode.get();
-        let shuttle = cap.shuttle.get();
-        let (any_captions, caption_here) = info.with(|i| (i.any_captions, i.caption_here));
+        let shuttle_on = shuttle_active.get();
+        let (any_captions, caption_here) = caption_flags.get();
         let show_modes = any_captions || mode != CaptureCaptionMode::None;
         let copy_save = copy_on_save.get();
         let save_label = if copy_save { "保存してコピー" } else { "保存" };
         let inner_w = (cap.controls_w.get() - 32.).max(0.);
         let mut pills_w = if caption_here { 495. } else { 425. };
-        if shuttle != 0.0 {
+        if shuttle_on {
             pills_w += 62.;
         }
         let toggle_w = if show_modes { 172. } else { 0. };
@@ -1923,5 +2151,68 @@ mod tests {
         assert_eq!(shuttle_badge_label(-1.0), "◀ -1x");
         assert_eq!(shuttle_badge_label(-2.0), "◀◀ -2x");
         assert_eq!(shuttle_badge_label(-4.0), "◀◀◀ -4x");
+    }
+
+    #[test]
+    fn shuttle_slide_margin_and_target_preserve_overlap_for_small_windows() {
+        let domain = (0.0, 60_000.0);
+        for window_ms in [250.0, 500.0, 2_000.0, 5_000.0] {
+            let margin = shuttle_slide_margin_ms(window_ms);
+            let fwd_target = shuttle_slide_target_ms(SlideDir::Forward, 10_000.0, window_ms, domain);
+            let fwd_new_start = fwd_target - window_ms;
+            let fwd_overlap = 10_000.0 - fwd_new_start;
+            assert!(
+                fwd_overlap > margin,
+                "window={window_ms}: forward overlap {fwd_overlap} must exceed margin {margin}"
+            );
+
+            let back_target = shuttle_slide_target_ms(SlideDir::Backward, 10_000.0, window_ms, domain);
+            let back_new_end = back_target + window_ms;
+            let back_overlap = back_new_end - 10_000.0;
+            assert!(
+                back_overlap > margin,
+                "window={window_ms}: backward overlap {back_overlap} must exceed margin {margin}"
+            );
+        }
+    }
+
+    #[test]
+    fn shuttle_hit_edge_stops_at_dead_zone_and_exhausted_slide_edges() {
+        let domain = (0.0, 10_000.0);
+        // Within 50ms of EOF: reaching s_end must stop without waiting for domain.1.
+        assert_eq!(shuttle_hit_edge(1.0, 9_970.0, 8_000.0, 9_965.0, domain, None), Some(9_965.0));
+        // Within 50ms of BOF: reaching s_start must stop without waiting for domain.0.
+        assert_eq!(shuttle_hit_edge(-1.0, 30.0, 35.0, 2_000.0, domain, None), Some(35.0));
+        // Far from domain.1 without exhausted flag: keep sliding.
+        assert_eq!(shuttle_hit_edge(1.0, 9_500.0, 8_000.0, 9_500.0, domain, None), None);
+        // Same position with Forward exhausted: stop cleanly at s_end.
+        assert_eq!(
+            shuttle_hit_edge(1.0, 9_500.0, 8_000.0, 9_500.0, domain, Some(SlideDir::Forward)),
+            Some(9_500.0)
+        );
+        // Reversing from Forward exhausted does not falsely stop.
+        assert_eq!(
+            shuttle_hit_edge(-1.0, 9_500.0, 8_000.0, 9_500.0, domain, Some(SlideDir::Forward)),
+            None
+        );
+    }
+
+    #[test]
+    fn shuttle_page_turn_viewport_holds_steady_mid_window_and_pages_near_edges() {
+        let domain = (0.0, 60_000.0);
+        let vp = TimelineViewport::new(10_000.0, 20_000.0);
+        // Mid-viewport: unchanged on both forward and reverse playback.
+        assert_eq!(shuttle_page_turn_viewport(vp, 15_000.0, 1.0, domain), vp);
+        assert_eq!(shuttle_page_turn_viewport(vp, 15_000.0, -1.0, domain), vp);
+
+        // Near right edge going forward: jumps so playhead sits at 15% from start.
+        let turned_fwd = shuttle_page_turn_viewport(vp, 19_500.0, 1.0, domain);
+        assert!((turned_fwd.start_ms - 18_000.0).abs() < 1e-6, "{turned_fwd:?}");
+        assert!((turned_fwd.end_ms - 28_000.0).abs() < 1e-6, "{turned_fwd:?}");
+
+        // Near left edge going backward: jumps so playhead sits at 85% from start.
+        let turned_back = shuttle_page_turn_viewport(vp, 10_500.0, -1.0, domain);
+        assert!((turned_back.start_ms - 2_000.0).abs() < 1e-6, "{turned_back:?}");
+        assert!((turned_back.end_ms - 12_000.0).abs() < 1e-6, "{turned_back:?}");
     }
 }

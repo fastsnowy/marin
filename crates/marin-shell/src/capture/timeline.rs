@@ -291,8 +291,9 @@ pub fn nle_timeline(cap: Cap) -> View {
         .flex_1()
         .min_w(px(40.))
         .on_layout(move |b: &Bounds<Points>| {
-            if b.size.width.0 > 1. {
-                cap.track_w.replace(b.size.width.0);
+            let w = b.size.width.0;
+            if w > 1. && (w - cap.track_w.get_untracked()).abs() > 0.5 {
+                cap.track_w.set(w);
             }
         })
         .on_wheel(move |e: &WheelEvent| cap.timeline_wheel(e))
@@ -569,13 +570,11 @@ fn v1_filmstrip(cap: Cap) -> View {
 }
 
 fn caption_track(cap: Cap) -> View {
-    let clips = computed(move || {
+    effect(move || {
         cap.generation.get();
-        cap.caption_gen.get();
         let vp = cap.viewport.get();
         let source_id = cap.source_id.get();
         let session_span = cap.session_span_ms();
-
         cap.with_scene(|s| {
             // Trigger asynchronous wider caption scan when viewport spans >20s or extends beyond
             // the session's built-in caption lookback/lookahead window.
@@ -591,7 +590,16 @@ fn caption_track(cap: Cap) -> View {
                     vp.end_ms,
                 );
             }
+        });
+    });
 
+    let clips = computed(move || {
+        cap.generation.get();
+        cap.caption_gen.get();
+        let vp = cap.viewport.get();
+        let source_id = cap.source_id.get();
+
+        cap.with_scene(|s| {
             let session_spans = s.session.captions().spans();
             let mapped_session: Vec<ScannedCaption> = if let Some(rec) = &s.recording {
                 session_spans
@@ -638,7 +646,8 @@ fn caption_track(cap: Cap) -> View {
                     let ce = sp.end_ms.min(vp.end_ms);
                     let l = vp.ms_to_fraction(cs);
                     let w = (vp.ms_to_fraction(ce) - l).max(0.008);
-                    (sp.start_ms, l, w, sp.text)
+                    let seek_ms = (sp.start_ms + 17.0).min(sp.end_ms);
+                    (seek_ms, l, w, sp.text)
                 })
                 .collect::<Vec<_>>()
         })
@@ -730,7 +739,7 @@ fn chapter_track(cap: Cap) -> View {
                             .overflow_hidden()
                             .cursor(Cursor::Pointer)
                             .style_with(move |s| s.left(relative(l)).w(relative(w)))
-                            .on_press(move || cap.jump_to_recording(target_ms))
+                            .on_press(move || cap.seek_to_ms(target_ms as f64))
                             .child(text(title.clone()).min_w_0().whitespace_nowrap().truncate().text_size(px(9.5)).text_color(c(fg)))
                     })
                     .collect::<Vec<_>>()

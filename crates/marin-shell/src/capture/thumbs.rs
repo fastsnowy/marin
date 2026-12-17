@@ -42,13 +42,26 @@ impl ThumbReq {
     }
 }
 
-#[derive(Default)]
 struct CacheInner {
     entries: HashMap<ThumbKey, (u64, ImageSrc)>,
     pending: HashSet<ThumbKey>,
     queue: VecDeque<ThumbReq>,
     stamp: u64,
     generation: u64,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Default for CacheInner {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            pending: HashSet::new(),
+            queue: VecDeque::new(),
+            stamp: 0,
+            generation: 0,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
 }
 
 struct ThumbWorker {
@@ -56,8 +69,9 @@ struct ThumbWorker {
     wake: Arc<Condvar>,
 }
 
+static WORKER: OnceLock<ThumbWorker> = OnceLock::new();
+
 fn worker() -> &'static ThumbWorker {
-    static WORKER: OnceLock<ThumbWorker> = OnceLock::new();
     WORKER.get_or_init(|| {
         let state = Arc::new(Mutex::new(CacheInner::default()));
         let wake = Arc::new(Condvar::new());
@@ -67,16 +81,15 @@ fn worker() -> &'static ThumbWorker {
             .name("marin-capture-thumbs".into())
             .spawn(move || {
                 loop {
-                    let (req, req_gen) = {
+                    let (req, req_gen, stop) = {
                         let mut guard = w_state.lock().unwrap();
                         while guard.queue.is_empty() {
                             guard = w_wake.wait(guard).unwrap();
                         }
                         let req = guard.queue.pop_back().expect("non-empty queue");
-                        (req, guard.generation)
+                        (req, guard.generation, guard.cancel.clone())
                     };
                     let key = req.key();
-                    let stop = Arc::new(AtomicBool::new(false));
                     let decoded = match req {
                         ThumbReq::Buffer { buffer, offset, .. } => {
                             marin_capture::decode_keyframe_preview(&buffer, offset, stop)
@@ -180,12 +193,15 @@ pub fn recording_bucket_ms(target_ms: u64, view_span_ms: f64) -> u64 {
 
 /// Clears all queued thumbnail requests, cached tiles, and active caption scans.
 pub fn clear() {
-    let w = worker();
-    let mut guard = w.state.lock().unwrap();
-    guard.generation += 1;
-    guard.queue.clear();
-    guard.pending.clear();
-    guard.entries.clear();
+    if let Some(w) = WORKER.get() {
+        let mut guard = w.state.lock().unwrap();
+        guard.generation += 1;
+        guard.queue.clear();
+        guard.pending.clear();
+        guard.entries.clear();
+        let old_cancel = std::mem::replace(&mut guard.cancel, Arc::new(AtomicBool::new(false)));
+        old_cancel.store(true, Ordering::Release);
+    }
     cancel_caption_scan();
 }
 
@@ -218,19 +234,72 @@ struct ActiveScanRange {
     end_ms: f64,
 }
 
+struct CaptionScanJob {
+    seq: u64,
+    source_id: u64,
+    buffer: RingBuffer,
+    recording: Option<CaptureRecording>,
+    caption_track: (Option<Pid>, u8),
+    subranges: Vec<(f64, f64)>,
+    cancel: Arc<AtomicBool>,
+}
+
 #[derive(Default)]
 struct CaptionScanState {
     seq: u64,
     active_range: Option<ActiveScanRange>,
     cancel: Option<Arc<AtomicBool>>,
     cached: Option<CaptionScanCache>,
+    pending_job: Option<CaptionScanJob>,
 }
 
-static CAPTION_SCAN: OnceLock<Mutex<CaptionScanState>> = OnceLock::new();
+struct CaptionWorker {
+    state: Mutex<CaptionScanState>,
+    wake: Condvar,
+}
+
+static CAPTION_SCAN: OnceLock<CaptionWorker> = OnceLock::new();
+static CAPTION_WORKER_STARTED: std::sync::Once = std::sync::Once::new();
 static CAPTION_SEQ: AtomicU64 = AtomicU64::new(0);
 
+fn caption_worker() -> &'static CaptionWorker {
+    CAPTION_SCAN.get_or_init(|| CaptionWorker {
+        state: Mutex::new(CaptionScanState::default()),
+        wake: Condvar::new(),
+    })
+}
+
 fn caption_state() -> &'static Mutex<CaptionScanState> {
-    CAPTION_SCAN.get_or_init(|| Mutex::new(CaptionScanState::default()))
+    &caption_worker().state
+}
+
+fn ensure_caption_worker() {
+    CAPTION_WORKER_STARTED.call_once(|| {
+        let w = caption_worker();
+        std::thread::Builder::new()
+            .name("marin-capture-captions-scan".into())
+            .spawn(move || {
+                loop {
+                    let job = {
+                        let mut guard = w.state.lock().unwrap();
+                        while guard.pending_job.is_none() {
+                            guard = w.wake.wait(guard).unwrap();
+                        }
+                        guard.pending_job.take().expect("non-empty pending_job")
+                    };
+                    run_caption_scan_job(
+                        job.seq,
+                        job.source_id,
+                        &job.buffer,
+                        job.recording.as_ref(),
+                        job.caption_track,
+                        &job.subranges,
+                        &job.cancel,
+                    );
+                }
+            })
+            .expect("spawn capture caption scan thread");
+    });
 }
 
 fn cancel_caption_scan() {
@@ -238,6 +307,7 @@ fn cancel_caption_scan() {
     state.seq += 1;
     CAPTION_SEQ.store(state.seq, Ordering::Release);
     state.active_range = None;
+    state.pending_job = None;
     if let Some(cancel) = state.cancel.take() {
         cancel.store(true, Ordering::Release);
     }
@@ -264,6 +334,7 @@ fn merge_interval(covered: &mut Vec<(f64, f64)>, start: f64, end: f64) {
     *covered = merged;
 }
 
+#[cfg(test)]
 fn is_covered(covered: &[(f64, f64)], start: f64, end: f64) -> bool {
     let e = end.max(start);
     covered
@@ -358,6 +429,27 @@ fn plan_scan_bounds(
     }
 }
 
+fn is_query_covered_or_active(
+    covered: &[(f64, f64)],
+    active: Option<ActiveScanRange>,
+    source_id: u64,
+    caption_track: (Option<Pid>, u8),
+    query_start: f64,
+    query_end: f64,
+) -> bool {
+    let query_missing = uncovered_subranges(covered, query_start, query_end);
+    if query_missing.is_empty() {
+        return true;
+    }
+    active.is_some_and(|r| {
+        r.source_id == source_id
+            && r.caption_track == caption_track
+            && query_missing
+                .iter()
+                .all(|&(a, b)| r.start_ms <= a + 1.0 && r.end_ms >= b - 1.0)
+    })
+}
+
 /// Requests an asynchronous ARIB caption scan covering `[view_start_ms, view_end_ms]` when not
 /// already covered by the cached or active scan.
 pub fn request_caption_scan(
@@ -379,8 +471,9 @@ pub fn request_caption_scan(
     let (query_start, query_end, want_start, want_end) =
         plan_scan_bounds(recording, live_end_ms, view_start_ms, view_end_ms);
 
-    let (seq, cancel, subranges) = {
-        let mut state = caption_state().lock().unwrap();
+    let w = caption_worker();
+    let enqueued = {
+        let mut state = w.state.lock().unwrap();
         let same_cache = state
             .cached
             .as_ref()
@@ -393,20 +486,17 @@ pub fn request_caption_scan(
                 spans: Vec::new(),
             });
         }
-        let covered_cached = state
-            .cached
-            .as_ref()
-            .is_some_and(|c| is_covered(&c.covered, query_start, query_end));
-        if covered_cached {
-            return;
-        }
-        let covered_active = state.active_range.is_some_and(|r| {
-            r.source_id == source_id
-                && r.caption_track == caption_track
-                && r.start_ms <= query_start + 1.0
-                && r.end_ms >= query_end - 1.0
+        let covered_or_active = state.cached.as_ref().is_some_and(|c| {
+            is_query_covered_or_active(
+                &c.covered,
+                state.active_range,
+                source_id,
+                caption_track,
+                query_start,
+                query_end,
+            )
         });
-        if covered_active {
+        if covered_or_active {
             return;
         }
         let subranges = state
@@ -431,25 +521,21 @@ pub fn request_caption_scan(
             start_ms: want_start,
             end_ms: want_end,
         });
-        (seq, cancel, subranges)
+        state.pending_job = Some(CaptionScanJob {
+            seq,
+            source_id,
+            buffer: buffer.clone(),
+            recording: recording.cloned(),
+            caption_track,
+            subranges,
+            cancel,
+        });
+        w.wake.notify_one();
+        true
     };
-
-    let buffer = buffer.clone();
-    let rec = recording.cloned();
-    std::thread::Builder::new()
-        .name("marin-capture-captions-scan".into())
-        .spawn(move || {
-            run_caption_scan_job(
-                seq,
-                source_id,
-                &buffer,
-                rec.as_ref(),
-                caption_track,
-                &subranges,
-                &cancel,
-            );
-        })
-        .expect("spawn capture caption scan thread");
+    if enqueued {
+        ensure_caption_worker();
+    }
 }
 
 fn run_caption_scan_job(
@@ -480,7 +566,7 @@ fn run_caption_scan_job(
                     clear_active_if_seq(seq);
                     return;
                 }
-                let notify = commit_scanned_window(source_id, caption_track, cursor, step_end, spans);
+                let notify = commit_scanned_window(seq, cancel, source_id, caption_track, cursor, step_end, spans);
                 if notify {
                     super::send("captions", JsonValue::Null);
                 }
@@ -507,7 +593,7 @@ fn run_caption_scan_job(
                 clear_active_if_seq(seq);
                 return;
             }
-            let notify = commit_scanned_window(source_id, caption_track, sub_start, sub_end, spans);
+            let notify = commit_scanned_window(seq, cancel, source_id, caption_track, sub_start, sub_end, spans);
             if notify {
                 super::send("captions", JsonValue::Null);
             }
@@ -524,6 +610,8 @@ fn clear_active_if_seq(seq: u64) {
 }
 
 fn commit_scanned_window(
+    seq: u64,
+    cancel: &AtomicBool,
     source_id: u64,
     caption_track: (Option<Pid>, u8),
     start_ms: f64,
@@ -531,6 +619,9 @@ fn commit_scanned_window(
     spans: Vec<ScannedCaption>,
 ) -> bool {
     let mut state = caption_state().lock().unwrap();
+    if state.seq != seq || cancel.load(Ordering::Acquire) {
+        return false;
+    }
     let Some(cache) = state.cached.as_mut() else {
         return false;
     };
@@ -999,5 +1090,89 @@ pub(crate) mod tests {
         assert_eq!(spans.len(), 1);
         assert!(spans[0].resolved_end);
         assert!((spans[0].end_ms - 120_400.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn commit_scanned_window_rejects_stale_seq_and_cancelled_scans() {
+        clear();
+        let source_id = 77_001;
+        let track = (None, 0);
+        let seq = {
+            let mut st = caption_state().lock().unwrap();
+            st.seq += 1;
+            let s = st.seq;
+            CAPTION_SEQ.store(s, Ordering::Release);
+            st.cached = Some(CaptionScanCache {
+                source_id,
+                caption_track: track,
+                covered: Vec::new(),
+                spans: Vec::new(),
+            });
+            s
+        };
+        let active_cancel = Arc::new(AtomicBool::new(false));
+        let stale_span = || {
+            vec![ScannedCaption {
+                start_ms: 1_000.0,
+                end_ms: 2_000.0,
+                text: "stale".into(),
+                resolved_end: true,
+            }]
+        };
+        // Wrong seq is rejected even if source_id and track match.
+        assert!(!commit_scanned_window(
+            seq - 1,
+            &active_cancel,
+            source_id,
+            track,
+            0.0,
+            5_000.0,
+            stale_span(),
+        ));
+        // Cancelled flag is rejected even if seq matches.
+        let cancelled = Arc::new(AtomicBool::new(true));
+        assert!(!commit_scanned_window(
+            seq,
+            &cancelled,
+            source_id,
+            track,
+            0.0,
+            5_000.0,
+            stale_span(),
+        ));
+        assert!(scanned_captions(source_id, track).is_empty());
+
+        // Matching seq and uncancelled commits cleanly.
+        assert!(commit_scanned_window(
+            seq,
+            &active_cancel,
+            source_id,
+            track,
+            0.0,
+            5_000.0,
+            stale_span(),
+        ));
+        assert_eq!(scanned_captions(source_id, track).len(), 1);
+    }
+
+    #[test]
+    fn union_coverage_deduplicates_queries_split_across_covered_and_active_ranges() {
+        let source_id = 42;
+        let track = (None, 0);
+        let covered = vec![(0.0, 10_000.0)];
+        let active = Some(ActiveScanRange {
+            source_id,
+            caption_track: track,
+            start_ms: 10_000.0,
+            end_ms: 25_000.0,
+        });
+        // Spans both covered [0..10s] and active [10s..25s]: already handled, must not restart.
+        assert!(is_query_covered_or_active(&covered, active, source_id, track, 5_000.0, 20_000.0));
+        // Extends past active [25s..30s]: must trigger a new scan.
+        assert!(!is_query_covered_or_active(&covered, active, source_id, track, 5_000.0, 30_000.0));
+        // Different source_id: active scan does not cover it.
+        assert!(!is_query_covered_or_active(&covered, active, source_id + 1, track, 5_000.0, 20_000.0));
+        // Fully covered by cache alone without active scan.
+        assert!(is_query_covered_or_active(&covered, None, source_id, track, 1_000.0, 9_000.0));
     }
 }

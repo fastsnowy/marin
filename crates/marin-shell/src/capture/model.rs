@@ -475,6 +475,8 @@ pub fn load_recording_target_fast(
         cancel,
     ) {
         session = session.with_captions(tl);
+    } else if cancel.load(Ordering::Acquire) {
+        return Err("cancelled".to_owned());
     }
     Ok(LoadedRecording { session, buffer: scratch, recording: loaded_rec })
 }
@@ -504,16 +506,18 @@ pub fn load_recording_session(
         .ok_or("no frame in the loaded slice")?;
     let mut session = marin_capture::open_preview_session_immediate_with_caption(&scratch, target, window, cancel.clone(), caption.0, caption.1, filter)
         .map_err(|e| e.to_string())?;
-    if window_ms < RECORDING_CAPTION_LOOKBACK_MS
-        && let Some(tl) = extract_recording_caption_timeline(
+    if window_ms < RECORDING_CAPTION_LOOKBACK_MS {
+        if let Some(tl) = extract_recording_caption_timeline(
             rec,
             target_ms.saturating_sub(RECORDING_CAPTION_LOOKBACK_MS),
             target_ms.saturating_add(window_ms.saturating_add(RECORDING_CAPTION_LOOKAHEAD_MS)),
             caption,
             cancel,
-        )
-    {
-        session = session.with_captions(tl);
+        ) {
+            session = session.with_captions(tl);
+        } else if cancel.load(Ordering::Acquire) {
+            return Err("cancelled".to_owned());
+        }
     }
     Ok(LoadedRecording { session, buffer: scratch, recording: loaded_rec })
 }
@@ -699,14 +703,20 @@ impl Job {
                 plugins.capture_saved(&file.path, mime, (file.image.width, file.image.height), std::fs::read(&file.path).ok());
             }
         }
+        let mut copy_error: Option<String> = None;
         if s.copy_on_save
             && let Some(last) = saved.last()
         {
-            marin_capture::copy_to_clipboard(&last.image).map_err(|e| e.to_string())?;
-            println!("capture: copied to clipboard");
+            match marin_capture::copy_to_clipboard(&last.image) {
+                Ok(()) => println!("capture: copied to clipboard"),
+                Err(e) => {
+                    eprintln!("marin: capture: clipboard copy failed after save: {e}");
+                    copy_error = Some(e.to_string());
+                }
+            }
         }
         let names: Vec<String> = saved.iter().map(|f| f.path.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
-        Ok(save_note(&names, s.copy_on_save, burns_caption(burn.mode, caption)))
+        Ok(format_save_result_note(&names, s.copy_on_save, burns_caption(burn.mode, caption), copy_error.as_deref()))
     }
 
     /// Copies the image a save would write, without saving it.
@@ -719,6 +729,14 @@ impl Job {
         marin_capture::copy_to_clipboard(&image).map_err(|e| e.to_string())?;
         println!("capture: copied to clipboard");
         Ok(copy_note(caption.is_some()))
+    }
+}
+
+fn format_save_result_note(names: &[String], copy_on_save: bool, captioned: bool, copy_error: Option<&str>) -> String {
+    let base = save_note(names, copy_on_save && copy_error.is_none(), captioned);
+    match copy_error {
+        Some(err) => format!("{base} (コピー失敗: {err})"),
+        None => base,
     }
 }
 
@@ -1198,5 +1216,17 @@ mod tests {
             "PendingRecording save/copy job must include caption from 20 s lookback"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_result_note_preserves_saved_filenames_when_clipboard_copy_fails() {
+        let names = vec!["frame_001.png".to_owned()];
+        let ok = format_save_result_note(&names, true, false, None);
+        assert!(ok.contains("frame_001.png") && !ok.contains("失敗"), "{ok}");
+
+        let partial = format_save_result_note(&names, true, true, Some("clipboard busy"));
+        assert!(partial.contains("frame_001.png"), "{partial}");
+        assert!(partial.contains("コピー失敗: clipboard busy"), "{partial}");
+        assert!(!partial.contains("保存＆コピー完了"), "{partial}");
     }
 }
