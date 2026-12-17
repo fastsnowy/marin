@@ -6,13 +6,13 @@ use marin_player_core::playback::clock_label;
 use marin_player_core::player::Command;
 use marin_player_core::state::ToolbarItem;
 use marin_player_core::timeshift::Goal;
-use nsh_core::element::desktop::MenuItem;
+use nsh_core::element::desktop::{MenuItem, popup_menu_at};
 use nsh_core::prelude::*;
 
 use super::{Panel, Ui, core, open_file};
-use crate::icons::Icon;
+use crate::icons::{Icon, icon};
 use crate::kit::{capped_button, estimate_item_width, fit_indices, icon_button, overflow_button, popup_at_press, slider};
-use crate::theme::{ACCENT, ACCENT_SOFT, BAR, BODY, CAPTION, FILL, LIVE, SMALL, TEXT, TEXT_2, TEXT_3, WARN, c};
+use crate::theme::{ACCENT, ACCENT_SOFT, BAR, BODY, BORDER, CAPTION, FILL, FILL_ACTIVE, FILL_HOVER, LIVE, SMALL, TEXT, TEXT_2, TEXT_3, WARN, c};
 use crate::windows;
 
 /// Left padding that clears the traffic lights on macOS.
@@ -21,6 +21,7 @@ const CM_SPAN: u32 = (WARN & 0xFFFFFF00) | 0x59;
 const MAX_PLUGIN_BTN_W: f32 = 128.;
 const RIGHT_MIN_W: f32 = 148.;
 const TOOLBAR_ICON_W: f32 = 32.;
+const CAPTURE_SPLIT_W: f32 = 50.;
 const CONTROL_GAP: f32 = 4.;
 
 pub fn bars(ui: Ui) -> AnyElement {
@@ -407,7 +408,7 @@ fn right_controls(ui: Ui, inner_w: Memo<f32>, left_spec: Memo<LeftSpec>) -> View
             let (has_panels, plugin_btns) = plugin_snapshot(ui);
             let show_plugins = items.contains(&ToolbarItem::Plugins) && (has_panels || !plugin_btns.is_empty());
 
-            // Count fixed 32pt icon slots (built-in active items + plugin drawer icon if panels exist).
+            // Count fixed-width built-in control slots (32pt icons + 50pt capture split button).
             let mut slot_items: Vec<ToolbarItem> = Vec::new();
             let mut has_fullscreen = false;
             for &item in &items {
@@ -430,7 +431,13 @@ fn right_controls(ui: Ui, inner_w: Memo<f32>, left_spec: Memo<LeftSpec>) -> View
             let icons_w = if icon_slots == 0 {
                 0.
             } else {
-                icon_slots as f32 * TOOLBAR_ICON_W + (icon_slots - 1) as f32 * CONTROL_GAP
+                let builtin_w: f32 = slot_items
+                    .iter()
+                    .filter(|&&it| it != ToolbarItem::Plugins || has_panels)
+                    .map(|&it| toolbar_item_width(it))
+                    .sum::<f32>()
+                    + if has_fullscreen { TOOLBAR_ICON_W } else { 0. };
+                builtin_w + (icon_slots - 1) as f32 * CONTROL_GAP
             };
             let plugin_budget = if !plugin_btns.is_empty() {
                 let extra_gap = if icon_slots > 0 { CONTROL_GAP } else { 0. };
@@ -472,7 +479,7 @@ fn right_controls(ui: Ui, inner_w: Memo<f32>, left_spec: Memo<LeftSpec>) -> View
             let slot_widths: Vec<f32> = slot_items
                 .iter()
                 .filter(|&&it| it != ToolbarItem::Plugins || has_panels)
-                .map(|_| TOOLBAR_ICON_W)
+                .map(|&it| toolbar_item_width(it))
                 .collect();
             let icon_slots_list: Vec<ToolbarItem> = slot_items
                 .iter()
@@ -526,6 +533,65 @@ fn right_controls(ui: Ui, inner_w: Memo<f32>, left_spec: Memo<LeftSpec>) -> View
         }))
 }
 
+fn toolbar_item_width(item: ToolbarItem) -> f32 {
+    match item {
+        ToolbarItem::Capture => CAPTURE_SPLIT_W,
+        _ => TOOLBAR_ICON_W,
+    }
+}
+
+fn capture_menu_items(ui: Ui) -> Vec<MenuItem> {
+    vec![
+        MenuItem::new("キャプチャ（タイムライン）").on_select(move || ui.run(Key::Capture)),
+        MenuItem::new("今すぐキャプチャ").on_select(move || ui.run(Key::QuickCapture)),
+        MenuItem::new("今すぐコピー").on_select(move || ui.run(Key::QuickCopy)),
+    ]
+}
+
+fn capture_split_button(ui: Ui) -> View {
+    view()
+        .flex_none()
+        .flex_row()
+        .w(px(CAPTURE_SPLIT_W))
+        .h(px(TOOLBAR_ICON_W))
+        .rounded_full()
+        .bg(c(FILL))
+        .border_1()
+        .border_color(c(BORDER))
+        .overflow_hidden()
+        .items_center()
+        .on_context_menu(move |e: &ContextMenuEvent| {
+            drop(popup_menu_at(capture_menu_items(ui), e.page_position));
+        })
+        .child(
+            view()
+                .w(px(29.))
+                .h_full()
+                .pl(px(2.))
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(c(FILL_HOVER)))
+                .active(|s| s.bg(c(FILL_ACTIVE)))
+                .cursor(Cursor::Pointer)
+                .on_press(move || ui.run(Key::Capture))
+                .child(icon(Icon::Camera, 16., TEXT)),
+        )
+        .child(view().w(px(1.)).h(px(16.)).bg(c(BORDER)))
+        .child(
+            view()
+                .w(px(18.))
+                .h_full()
+                .pr(px(2.))
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(c(FILL_HOVER)))
+                .active(|s| s.bg(c(FILL_ACTIVE)))
+                .cursor(Cursor::Pointer)
+                .on_press(move |e: &PressEvent| popup_at_press(capture_menu_items(ui), e, TOOLBAR_ICON_W))
+                .child(icon(Icon::ChevronDown, 11., TEXT_2)),
+        )
+}
+
 fn builtin_control(ui: Ui, item: ToolbarItem, recording: Memo<bool>, on_top: Memo<bool>) -> AnyElement {
     let panel = ui.panel;
     match item {
@@ -543,8 +609,7 @@ fn builtin_control(ui: Ui, item: ToolbarItem, recording: Memo<bool>, on_top: Mem
             move || ui.run(Key::ToggleRecording),
         )
         .into_element(),
-        ToolbarItem::Capture => icon_button(32., || Icon::Camera, || false, move || ui.run(Key::Capture)).into_element(),
-        ToolbarItem::QuickCapture => icon_button(32., || Icon::Aperture, || false, move || ui.run(Key::QuickCapture)).into_element(),
+        ToolbarItem::Capture => capture_split_button(ui).into_element(),
         ToolbarItem::Settings => icon_button(32., || Icon::Settings, || false, move || ui.run(Key::OpenSettings)).into_element(),
         ToolbarItem::AlwaysOnTop => icon_button(32., || Icon::Pin, move || on_top.get(), move || ui.run(Key::ToggleAlwaysOnTop)).into_element(),
         ToolbarItem::Fullscreen => icon_button(32., || Icon::Maximize, || false, || windows::toggle_fullscreen(super::KIND)).into_element(),
@@ -552,6 +617,9 @@ fn builtin_control(ui: Ui, item: ToolbarItem, recording: Memo<bool>, on_top: Mem
 }
 
 fn builtin_menu_item(ui: Ui, item: ToolbarItem, panel: Panel, recording: bool, on_top: bool) -> MenuItem {
+    if item == ToolbarItem::Capture {
+        return MenuItem::submenu(item.label(), capture_menu_items(ui));
+    }
     let base = match item {
         ToolbarItem::Plugins => MenuItem::new("プラグインパネル").checked(panel == Panel::Plugins),
         ToolbarItem::Tracks => MenuItem::new(item.label()).checked(panel == Panel::Tracks),
@@ -571,7 +639,6 @@ fn builtin_menu_item(ui: Ui, item: ToolbarItem, panel: Panel, recording: bool, o
         ToolbarItem::Plugins => ui.toggle(Panel::Plugins),
         ToolbarItem::Record => ui.run(Key::ToggleRecording),
         ToolbarItem::Capture => ui.run(Key::Capture),
-        ToolbarItem::QuickCapture => ui.run(Key::QuickCapture),
         ToolbarItem::Settings => ui.run(Key::OpenSettings),
         ToolbarItem::AlwaysOnTop => ui.run(Key::ToggleAlwaysOnTop),
         ToolbarItem::Fullscreen => windows::toggle_fullscreen(super::KIND),
@@ -690,5 +757,11 @@ mod tests {
         assert!(spec.show_live);
         assert!(spec.show_cm);
         assert_eq!(spec.slider_w, 76.);
+    }
+
+    #[test]
+    fn capture_split_button_uses_wider_toolbar_slot() {
+        assert_eq!(toolbar_item_width(ToolbarItem::Capture), CAPTURE_SPLIT_W);
+        assert_eq!(toolbar_item_width(ToolbarItem::Settings), TOOLBAR_ICON_W);
     }
 }

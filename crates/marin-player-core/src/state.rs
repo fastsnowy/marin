@@ -134,14 +134,13 @@ pub enum ToolbarItem {
     Plugins,
     Record,
     Capture,
-    QuickCapture,
     Settings,
     AlwaysOnTop,
     Fullscreen,
 }
 
 impl ToolbarItem {
-    pub const ALL: [ToolbarItem; 13] = [
+    pub const ALL: [ToolbarItem; 12] = [
         ToolbarItem::Tracks,
         ToolbarItem::Channels,
         ToolbarItem::Guide,
@@ -151,7 +150,6 @@ impl ToolbarItem {
         ToolbarItem::Plugins,
         ToolbarItem::Record,
         ToolbarItem::Capture,
-        ToolbarItem::QuickCapture,
         ToolbarItem::Settings,
         ToolbarItem::AlwaysOnTop,
         ToolbarItem::Fullscreen,
@@ -168,7 +166,6 @@ impl ToolbarItem {
             ToolbarItem::Plugins => "プラグイン",
             ToolbarItem::Record => "録画",
             ToolbarItem::Capture => "キャプチャ",
-            ToolbarItem::QuickCapture => "今すぐキャプチャ",
             ToolbarItem::Settings => "設定",
             ToolbarItem::AlwaysOnTop => "最前面に固定",
             ToolbarItem::Fullscreen => "フルスクリーン",
@@ -190,8 +187,7 @@ impl ToolbarItem {
             ToolbarItem::Info => "番組情報・チャプター一覧ドロワー",
             ToolbarItem::Plugins => "有効なプラグインのパネルとボタン",
             ToolbarItem::Record => "視聴中ストリームの録画開始・停止（ライブ視聴時に表示）",
-            ToolbarItem::Capture => "現在のフレームをキャプチャ",
-            ToolbarItem::QuickCapture => "ウインドウを開かずに現在のフレームを即座に保存",
+            ToolbarItem::Capture => "現在のフレームをキャプチャ（メニューから即保存・コピーも可）",
             ToolbarItem::Settings => "設定ウインドウを開く（ショートカットでも開けます）",
             ToolbarItem::AlwaysOnTop => "プレーヤーを常に最前面に表示",
             ToolbarItem::Fullscreen => "フルスクリーン表示を切り替え",

@@ -85,7 +85,7 @@ step "$log" "plugins: overlay dev.marin.hello title over the video"
 sleep 1; capture 1120 "$out/player-overlay.png"
 front
 pointer 630 move 560 400; sleep 0.3; pointer 630 move 900 600; sleep 0.8
-pointer 630 click 822 600
+pointer 630 click 840 600
 step "$log" "plugins: opened dev.marin.hello panel main"
 sleep 1.5; capture 1120 "$out/player-drawer.png"
 front; keys 4 "command down, shift down"
