@@ -1,0 +1,62 @@
+name: Release Please
+
+# Every push to main opens or updates the release PR (version bump in Cargo.toml/Cargo.lock and
+# CHANGELOG.md). Only merging that PR tags the release: release-please then creates the tag and a
+# draft Release, and the `release` job builds the assets and publishes that draft.
+#
+# The tag and the draft are created with GITHUB_TOKEN, which does not start `push: tags` workflows,
+# so release.yml is called here with workflow_call instead and runs exactly once.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  release-please:
+    name: Release PR and tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - name: Run release-please
+        id: release
+        uses: googleapis/release-please-action@v5.0.3
+
+      # release.yml builds the commit this run checked out. If the push that merged the release PR
+      # also carried later commits, the tag points at an older commit than github.sha.
+      - name: Check the tag points at this commit
+        if: steps.release.outputs.release_created == 'true'
+        env:
+          TAG: ${{ steps.release.outputs.tag_name }}
+          TAG_SHA: ${{ steps.release.outputs.sha }}
+        run: |
+          if [[ "$TAG_SHA" != "$GITHUB_SHA" ]]; then
+            echo "::error::${TAG} points at ${TAG_SHA}, not ${GITHUB_SHA}. Run the Release workflow from ${TAG} with tag=${TAG} to publish the draft."
+            exit 1
+          fi
+
+  release:
+    name: Release
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.release-please.outputs.tag }}
+    secrets: inherit

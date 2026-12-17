@@ -15,6 +15,13 @@ on:
         required: false
         type: boolean
         default: true
+  # release-please.yml calls this after merging the release PR; its tag does not start `push: tags`.
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Release tag created by release-please'
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -61,8 +68,10 @@ jobs:
           [[ "$TAG" == v* ]] || TAG="v${TAG}"
           VERSION="${TAG#v}"
           BASE_VERSION="${VERSION%%-*}"
-          if [[ "$BASE_VERSION" != "$CARGO_VERSION" ]]; then
-            echo "::error::Release tag ${TAG} (base version ${BASE_VERSION}) does not match [workspace.package] version (${CARGO_VERSION}) in Cargo.toml"
+          # Cargo.toml carries either the full version (release-please, e.g. 0.2.0-beta.1) or only
+          # the base version (tags pushed by hand, e.g. v0.1.0-beta.9 on 0.1.0).
+          if [[ "$VERSION" != "$CARGO_VERSION" && "$BASE_VERSION" != "$CARGO_VERSION" ]]; then
+            echo "::error::Release tag ${TAG} matches neither [workspace.package] version (${CARGO_VERSION}) in Cargo.toml nor its base version (${BASE_VERSION})"
             exit 1
           fi
 

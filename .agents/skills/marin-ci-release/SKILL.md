@@ -11,7 +11,8 @@ description: >-
 ## Workflow Map
 
 - `.github/workflows/ci.yml`: Path-gated CI (`changes` job classifies diffs, verifies `actions.lock`, checks prebuilt Windows FFmpeg, and gates `rust-linux`, `sdk`, `rust-macos`, `ffmpeg-windows`, and `rust-windows`).
-- `.github/workflows/release.yml`: Tag (`v*`) / manual release build for macOS arm64 (`.dmg`) and Windows x86_64 (`.zip`) with LGPL FFmpeg, `THIRD-PARTY-NOTICES.txt`, SHA-256 checksums, and provenance attestation.
+- `.github/workflows/release-please.yml`: On push to `main`, opens or updates the release PR (`chore(release): release x.y.z`) that bumps `[workspace.package] version` in `Cargo.toml`, the workspace crates in `Cargo.lock`, `CHANGELOG.md` and `.release-please-manifest.json` (config: `release-please-config.json`). Only `feat`/`fix`/`perf`/`revert` and breaking changes open it; on 0.x, `feat` and breaking changes bump the minor version, `fix` the patch (`bump-minor-pre-major`). Merging the release PR creates the `v*` tag and a draft Release, then calls `release.yml` via `workflow_call`, which uploads the assets and publishes the draft. GITHUB_TOKEN-created tags do not start `push: tags` workflows, so this call is the only run. For a pre-release, merge a commit with a `Release-As: 0.2.0-beta.1` footer.
+- `.github/workflows/release.yml`: Tag (`v*`) / manual / `workflow_call` release build for macOS arm64 (`.dmg`) and Windows x86_64 (`.zip`) with LGPL FFmpeg, `THIRD-PARTY-NOTICES.txt`, SHA-256 checksums, and provenance attestation.
 - `.github/workflows/publish-sdk.yml`: Tag (`sdk-v*`) / manual `--dry-run` build of `marin-plugin` CLI (`darwin-arm64`, `linux-x64` musl, `win32-x64`) and npm publish of `marin-plugin-sdk`.
 - `.github/workflows/ffmpeg.yml` & `ffmpeg-windows.yml`: Builds minimal LGPL-2.1-or-later FFmpeg 9.1 tarballs (`scripts/build-ffmpeg.sh`) keyed by the first 12 hex chars of `scripts/build-ffmpeg.sh`'s SHA-256 (`scripts/fetch-ffmpeg.sh`).
 
