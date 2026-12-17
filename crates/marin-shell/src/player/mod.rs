@@ -4,6 +4,7 @@
 mod chrome;
 mod menu;
 mod panels;
+pub(crate) mod quick;
 
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -140,6 +141,8 @@ impl Ui {
             Key::PrevChannel => core.command(Command::StepChannel(-1)),
             Key::NextChannel => core.command(Command::StepChannel(1)),
             Key::Capture => core.command(Command::Capture),
+            Key::QuickCapture => core.send(crate::core::Msg::QuickCapture { copy_only: false }),
+            Key::QuickCopy => core.send(crate::core::Msg::QuickCapture { copy_only: true }),
             Key::ToggleRecording => core.command(Command::ToggleRecording { series_hint: crate::plugins::recording_series() }),
             Key::ToggleAlwaysOnTop => core.edit(true, |s| s.always_on_top = !s.always_on_top),
             Key::OpenFile => open_file(),

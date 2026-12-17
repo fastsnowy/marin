@@ -25,11 +25,16 @@ pub struct RecordingReader {
     remaining: u64,
     prefix: std::io::Cursor<Vec<u8>>,
     stop: Arc<AtomicBool>,
+    had_error: bool,
 }
 
 impl RecordingReader {
     pub fn new(source: Arc<dyn TsSource>, byte_offset: u64, prefix: Vec<u8>, max_bytes: u64, stop: Arc<AtomicBool>) -> Self {
-        RecordingReader { source, pos: byte_offset, remaining: max_bytes, prefix: std::io::Cursor::new(prefix), stop }
+        RecordingReader { source, pos: byte_offset, remaining: max_bytes, prefix: std::io::Cursor::new(prefix), stop, had_error: false }
+    }
+
+    pub fn had_error(&self) -> bool {
+        self.had_error
     }
 }
 
@@ -51,7 +56,10 @@ impl std::io::Read for RecordingReader {
                     return Ok(n);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted && !self.stop.load(Ordering::Acquire) => {}
-                Err(e) => return Err(e),
+                Err(e) => {
+                    self.had_error = true;
+                    return Err(e);
+                }
             }
         }
     }

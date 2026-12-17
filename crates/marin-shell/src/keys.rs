@@ -94,6 +94,15 @@ mod tests {
         assert_eq!(translate("secondary-,").as_deref(), Some(settings_key));
         assert_eq!(translate("[").as_deref(), Some("["));
         assert_eq!(translate("shift-escape").as_deref(), Some("shift+escape"));
+        assert_eq!(translate("=").as_deref(), Some("="));
+        assert_eq!(translate("-").as_deref(), Some("-"));
+        let sec_eq = if cfg!(target_os = "macos") { "cmd+=" } else { "ctrl+=" };
+        let sec_dash = if cfg!(target_os = "macos") { "cmd+-" } else { "ctrl+-" };
+        let sec_shift_c = if cfg!(target_os = "macos") { "shift+cmd+c" } else { "ctrl+shift+c" };
+        assert_eq!(translate("secondary-=").as_deref(), Some(sec_eq));
+        assert_eq!(translate("secondary--").as_deref(), Some(sec_dash));
+        assert_eq!(translate("shift-c").as_deref(), Some("shift+c"));
+        assert_eq!(translate("secondary-shift-c").as_deref(), Some(sec_shift_c));
         let quit = if cfg!(target_os = "macos") { "cmd-q" } else { "alt-f4" };
         assert_eq!(translate(quit), None);
         assert_eq!(translate("shift-mouseback").as_deref(), Some("shift+mouseback"));

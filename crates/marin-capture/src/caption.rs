@@ -28,6 +28,21 @@ const MIN_LOOKBACK: Duration = Duration::from_secs(20);
 /// video PTS, so a caption timed inside the window arrives after the window's last picture.
 const LOOKAHEAD: Duration = Duration::from_secs(1);
 
+/// Default display tail when a caption statement is the last entry in a timeline with no
+/// following clear yet.
+const DEFAULT_TAIL_TICKS: i64 = 5 * Pts90k::HZ as i64;
+
+/// A single continuous caption display interval in a [`CaptionTimeline`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptionSpan {
+    pub start_pts: Pts90k,
+    pub end_pts: Pts90k,
+    pub text: String,
+    /// `true` when `end_pts` was determined by a following statement or clear packet; `false`
+    /// when it uses the default trailing display tail.
+    pub resolved_end: bool,
+}
+
 /// The screens one caption language showed over a stretch of stream, in stream order.
 #[derive(Clone, Debug, Default)]
 pub struct CaptionTimeline {
@@ -60,6 +75,29 @@ impl CaptionTimeline {
     pub fn has_any_captions(&self) -> bool {
         self.entries.iter().any(|(_, s)| !s.runs.is_empty())
     }
+
+    /// Non-empty caption display spans with whitespace-collapsed single-line text.
+    pub fn spans(&self) -> Vec<CaptionSpan> {
+        let mut out = Vec::new();
+        for (i, (pts, screen)) in self.entries.iter().enumerate() {
+            if screen.runs.is_empty() {
+                continue;
+            }
+            let text = screen.text().split_whitespace().collect::<Vec<_>>().join(" ");
+            if text.is_empty() {
+                continue;
+            }
+            let (end_pts, resolved_end) = match self.entries.get(i + 1) {
+                Some((next_pts, _)) => (
+                    pts.add_ticks(next_pts.since(*pts).clamp(0, MAX_HOLD_TICKS)),
+                    true,
+                ),
+                None => (pts.add_ticks(DEFAULT_TAIL_TICKS), false),
+            };
+            out.push(CaptionSpan { start_pts: *pts, end_pts, text, resolved_end });
+        }
+        out
+    }
 }
 
 /// Reads the caption statements from `max(window, 20 s)` before `target.pts` to `window + 1 s`
@@ -85,6 +123,30 @@ pub fn extract_caption_timeline(
         language,
         &AtomicBool::new(false),
     )
+}
+
+/// Like [`extract_caption_timeline`], aborting early when `stop` is set.
+pub fn extract_caption_timeline_cancelable(
+    buffer: &RingBuffer,
+    target: Target,
+    window: Duration,
+    pid: Option<Pid>,
+    language: u8,
+    stop: &AtomicBool,
+) -> CaptionTimeline {
+    extract(buffer, target, window, pid, language, stop)
+}
+
+/// Reads all ARIB caption statements from a TS `reader` (such as a recording slice prefixed with
+/// PAT/PMT packets) without requiring a `RingBuffer` index.
+pub fn extract_caption_timeline_reader<R: Read>(
+    reader: R,
+    pid: Option<Pid>,
+    language: u8,
+    stop: &AtomicBool,
+) -> CaptionTimeline {
+    let scan = Scan::new(pid, Vec::new(), None);
+    read_captions(reader, None, None, scan, language, stop)
 }
 
 /// The caption shown at `target.pts`, from [`extract_caption_timeline`] with no window.
@@ -113,15 +175,26 @@ pub(crate) fn extract(
         return CaptionTimeline::default();
     };
     let start = span.start.max(buffer.retained().start);
-    let Ok(mut stream) = buffer.stream(start, AtEnd::Stop) else {
+    let Ok(stream) = buffer.stream(start, AtEnd::Stop) else {
         return CaptionTimeline::default();
     };
     let position = stream.position();
-    let mut scan = Scan::new(pid, span.frames, target.pts, back, ahead);
+    let scan = Scan::new(pid, span.frames, Some((target.pts, back, ahead)));
+    read_captions(stream, Some(position.as_ref()), span.end, scan, language, stop)
+}
+
+fn read_captions<R: Read>(
+    mut reader: R,
+    position: Option<&std::sync::atomic::AtomicU64>,
+    span_end: Option<u64>,
+    mut scan: Scan,
+    language: u8,
+    stop: &AtomicBool,
+) -> CaptionTimeline {
     let mut chunk = vec![0u8; PACKET_LEN * 512];
     let mut pending: Vec<u8> = Vec::new();
     'read: while !stop.load(Ordering::Acquire) {
-        let n = match stream.read(&mut chunk) {
+        let n = match reader.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -130,15 +203,15 @@ pub(crate) fn extract(
         pending.extend_from_slice(&chunk[..n]);
         // Prefix bytes (the PAT and PMT a stream opened mid-buffer starts with) do not move the
         // position, so they come out before `start`, which no bound looks at.
-        let read_to = position.load(Ordering::Acquire);
+        let read_to = position.map(|p| p.load(Ordering::Acquire));
         let mut i = 0;
         while pending.len() - i >= PACKET_LEN {
             if pending[i] != SYNC_BYTE {
                 i += 1;
                 continue;
             }
-            let offset = read_to.saturating_sub((pending.len() - i) as u64);
-            if span.end.is_some_and(|end| offset >= end) {
+            let offset = read_to.map_or(0, |pos| pos.saturating_sub((pending.len() - i) as u64));
+            if span_end.is_some_and(|end| offset >= end) {
                 break 'read;
             }
             let packet: &[u8; PACKET_LEN] = pending[i..i + PACKET_LEN].try_into().unwrap();
@@ -146,6 +219,9 @@ pub(crate) fn extract(
             i += PACKET_LEN;
         }
         pending.drain(..i);
+    }
+    if stop.load(Ordering::Acquire) {
+        return CaptionTimeline::default();
     }
     scan.finish(language)
 }
@@ -204,6 +280,8 @@ struct PesAssembler {
     bytes: Vec<u8>,
     /// Byte offset of the packet that started it.
     offset: u64,
+    /// Video PTS active when this PES started, used when a reader-mode caption PES has no PTS.
+    video_pts: Option<Pts90k>,
 }
 
 impl PesAssembler {
@@ -213,6 +291,20 @@ impl PesAssembler {
         let len = u16::from_be_bytes([*self.bytes.get(4)?, *self.bytes.get(5)?]);
         (len != 0).then(|| 6 + usize::from(len))
     }
+}
+
+/// PTS from a PES header start, when the packet carries one.
+fn pes_pts(b: &[u8]) -> Option<Pts90k> {
+    if b.len() < 14 || b[..3] != [0, 0, 1] || b[6] & 0xC0 != 0x80 || b[7] & 0x80 == 0 || b[8] < 5 {
+        return None;
+    }
+    Some(Pts90k::new(
+        u64::from(b[9] >> 1 & 0x07) << 30
+            | u64::from(b[10]) << 22
+            | u64::from(b[11] >> 1) << 15
+            | u64::from(b[12]) << 7
+            | u64::from(b[13] >> 1),
+    ))
 }
 
 /// A complete PES: its PTS and its payload from `data_identifier` on.
@@ -228,16 +320,7 @@ fn split_pes(b: &[u8]) -> Option<(Option<Pts90k>, &[u8])> {
     }
     let start = 9 + usize::from(b[8]);
     let payload = b.get(start..)?;
-    let pts = (b[7] & 0x80 != 0 && b[8] >= 5).then(|| {
-        Pts90k::new(
-            u64::from(b[9] >> 1 & 0x07) << 30
-                | u64::from(b[10]) << 22
-                | u64::from(b[11] >> 1) << 15
-                | u64::from(b[12]) << 7
-                | u64::from(b[13] >> 1),
-        )
-    });
-    Some((pts, payload))
+    Some((pes_pts(b), payload))
 }
 
 /// Caption data identifiers: 0x80 closed captions, 0x81 superimposed text (ARIB STD-B24).
@@ -249,6 +332,8 @@ struct Scan {
     psi: TsParser,
     events: Vec<TsEvent>,
     pmt_pid: Option<Pid>,
+    video_pid: Option<Pid>,
+    last_video_pts: Option<Pts90k>,
     /// The caller's PID, which wins over the PMT.
     requested: Option<Pid>,
     /// Streams that may carry captions. Settled once it is a single PID known to be captions.
@@ -257,9 +342,7 @@ struct Scan {
     decoder: Decoder,
     frames: Vec<(u64, Pts90k)>,
     frame_cursor: usize,
-    target: Pts90k,
-    back: i64,
-    ahead: i64,
+    range: Option<(Pts90k, i64, i64)>,
     by_language: [Vec<(Pts90k, Arc<Screen>)>; 8],
 }
 
@@ -267,14 +350,14 @@ impl Scan {
     fn new(
         requested: Option<Pid>,
         frames: Vec<(u64, Pts90k)>,
-        target: Pts90k,
-        back: i64,
-        ahead: i64,
+        range: Option<(Pts90k, i64, i64)>,
     ) -> Self {
         Self {
             psi: TsParser::new(),
             events: Vec::new(),
             pmt_pid: None,
+            video_pid: None,
+            last_video_pts: None,
             requested,
             candidates: requested
                 .map(|p| (p, PesAssembler::default()))
@@ -284,9 +367,7 @@ impl Scan {
             decoder: Decoder::new(),
             frames,
             frame_cursor: 0,
-            target,
-            back,
-            ahead,
+            range,
             by_language: Default::default(),
         }
     }
@@ -297,14 +378,23 @@ impl Scan {
             self.psi(raw);
             return;
         }
+        if self.frames.is_empty() && Some(pid) == self.video_pid
+            && let Some(p) = Packet::parse(raw)
+            && p.payload_unit_start
+            && let Some(pts) = pes_pts(p.payload)
+        {
+            self.last_video_pts = Some(pts);
+        }
         let Some(i) = self.candidates.iter().position(|(p, _)| *p == pid) else {
             return;
         };
         let Some(p) = Packet::parse(raw) else { return };
+        let last_video_pts = self.last_video_pts;
         let asm = &mut self.candidates[i].1;
         if p.payload_unit_start {
             let previous = std::mem::take(asm);
             asm.offset = offset;
+            asm.video_pts = last_video_pts;
             asm.bytes.extend_from_slice(p.payload);
             if !previous.bytes.is_empty() {
                 self.complete(pid, previous);
@@ -344,6 +434,7 @@ impl Scan {
     }
 
     fn on_pmt(&mut self, pmt: &Pmt) {
+        self.video_pid = pmt.video_pid();
         if self.requested.is_some() {
             return;
         }
@@ -391,12 +482,18 @@ impl Scan {
         if captions.is_empty() {
             return;
         }
-        let Some(pts) = pts.or_else(|| self.video_pts_at(pes.offset)) else {
+        let Some(pts) = pts
+            .or_else(|| self.video_pts_at(pes.offset))
+            .or(pes.video_pts)
+            .or(self.last_video_pts)
+        else {
             return;
         };
-        let d = pts.since(self.target);
-        if d < -(self.back + MAX_HOLD_TICKS) || d > self.ahead + MAX_HOLD_TICKS {
-            return;
+        if let Some((target, back, ahead)) = self.range {
+            let d = pts.since(target);
+            if d < -(back + MAX_HOLD_TICKS) || d > ahead + MAX_HOLD_TICKS {
+                return;
+            }
         }
         for caption in captions {
             if let Some(lane) = self.by_language.get_mut(usize::from(caption.language)) {
@@ -872,6 +969,299 @@ mod tests {
         assert_eq!(t.at(Pts90k::new(20_000 + 90_000)).unwrap().text(), "c");
         assert!(t.at(Pts90k::new(20_001 + MAX_HOLD_TICKS as u64)).is_none());
         assert!(t.has_any_captions());
+    }
+
+    #[test]
+    fn spans_skip_whitespace_only_runs_clamp_max_hold_and_handle_pts_wraparound() {
+        use marin_caption::{Run, Size};
+        let size = Size { width: 36, height: 36 };
+        let white = Rgba { r: 255, g: 255, b: 255, a: 255 };
+        let screen = |text: &str| {
+            Arc::new(Screen {
+                plane: Size { width: 960, height: 540 },
+                runs: vec![Run {
+                    x: 0,
+                    y: 0,
+                    cell: size,
+                    glyph: size,
+                    fg: white,
+                    bg: white,
+                    glyphs: text.chars().map(Glyph::Char).collect(),
+                }],
+            })
+        };
+
+        // Whitespace-only run is skipped from spans(), yet resolves the preceding span's end.
+        let t = CaptionTimeline {
+            entries: vec![
+                (Pts90k::new(10_000), screen("  hello \u{3000} world  ")),
+                (Pts90k::new(55_000), screen("  \u{3000}\n\t ")),
+                (Pts90k::new(100_000), screen("long hold")),
+                (Pts90k::new(100_000 + 120 * 90_000), Arc::new(Screen::default())),
+            ],
+        };
+        let spans = t.spans();
+        assert_eq!(
+            spans,
+            vec![
+                CaptionSpan {
+                    start_pts: Pts90k::new(10_000),
+                    end_pts: Pts90k::new(55_000),
+                    text: "hello world".into(),
+                    resolved_end: true,
+                },
+                CaptionSpan {
+                    start_pts: Pts90k::new(100_000),
+                    end_pts: Pts90k::new(100_000 + MAX_HOLD_TICKS as u64),
+                    text: "long hold".into(),
+                    resolved_end: true,
+                },
+            ]
+        );
+
+        // 33-bit PTS wraparound (2^33 = 8_589_934_592 ticks).
+        let wrap_start = Pts90k::new((1u64 << 33) - 90_000);
+        let wrap_next = Pts90k::new(90_000);
+        let wrap_tail = Pts90k::new((1u64 << 33) - 45_000);
+        let wrapped = CaptionTimeline {
+            entries: vec![
+                (wrap_start, screen("across wrap")),
+                (wrap_next, Arc::new(Screen::default())),
+                (wrap_tail, screen("tail wrap")),
+            ],
+        };
+        let wrapped_spans = wrapped.spans();
+        assert_eq!(
+            wrapped_spans,
+            vec![
+                CaptionSpan {
+                    start_pts: wrap_start,
+                    end_pts: wrap_next,
+                    text: "across wrap".into(),
+                    resolved_end: true,
+                },
+                CaptionSpan {
+                    start_pts: wrap_tail,
+                    end_pts: wrap_tail.add_ticks(DEFAULT_TAIL_TICKS),
+                    text: "tail wrap".into(),
+                    resolved_end: false,
+                },
+            ]
+        );
+        assert_eq!(wrapped_spans[0].end_pts.since(wrapped_spans[0].start_pts), 180_000);
+        assert_eq!(wrapped_spans[1].end_pts.since(wrapped_spans[1].start_pts), DEFAULT_TAIL_TICKS);
+    }
+
+    fn crc16_ccitt(data: &[u8]) -> u16 {
+        data.iter().fold(0u16, |crc, &b| {
+            (0..8).fold(crc ^ u16::from(b) << 8, |c, _| {
+                if c & 0x8000 != 0 { c << 1 ^ 0x1021 } else { c << 1 }
+            })
+        })
+    }
+
+    fn arib_data_group(id: u8, payload: &[u8]) -> Vec<u8> {
+        let mut group = vec![id << 2, 0x00, 0x00];
+        group.extend((payload.len() as u16).to_be_bytes());
+        group.extend_from_slice(payload);
+        group.extend(crc16_ccitt(&group).to_be_bytes());
+        [&[0x80, 0xFF, 0xF0][..], &group].concat()
+    }
+
+    fn arib_with_units(prefix: &[u8], units: &[u8]) -> Vec<u8> {
+        let mut data = vec![0x3F];
+        data.extend_from_slice(prefix);
+        data.extend_from_slice(&(units.len() as u32).to_be_bytes()[1..]);
+        data.extend_from_slice(units);
+        data
+    }
+
+    fn arib_data_unit(param: u8, body: &[u8]) -> Vec<u8> {
+        let mut unit = vec![0x1F, param];
+        unit.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        unit.extend_from_slice(body);
+        unit
+    }
+
+    fn arib_ascii_statement(ascii: &str) -> Vec<u8> {
+        let mut body = vec![0x0C, 0x1C, 0x47, 0x42, 0x89, 0x0E];
+        body.extend_from_slice(ascii.as_bytes());
+        arib_data_group(1, &arib_with_units(&[], &arib_data_unit(0x20, &body)))
+    }
+
+    fn ts_packet(pid: u16, pusi: bool, cc: u8, payload: &[u8]) -> [u8; PACKET_LEN] {
+        let mut pkt = [0xFFu8; PACKET_LEN];
+        let stuffing = PACKET_LEN - 4 - payload.len();
+        let control = if stuffing > 0 { 0x30 } else { 0x10 };
+        pkt[0] = SYNC_BYTE;
+        pkt[1] = (if pusi { 0x40 } else { 0 }) | ((pid >> 8) as u8 & 0x1F);
+        pkt[2] = (pid & 0xFF) as u8;
+        pkt[3] = control | (cc & 0x0F);
+        if stuffing > 0 {
+            pkt[4] = (stuffing - 1) as u8;
+            if stuffing > 1 {
+                pkt[5] = 0x00;
+            }
+        }
+        pkt[4 + stuffing..].copy_from_slice(payload);
+        pkt
+    }
+
+    fn video_pts_packet(pid: u16, pts: Pts90k, cc: u8) -> [u8; PACKET_LEN] {
+        let t = pts.ticks();
+        let pes = [
+            0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x80, 0x05,
+            0x21 | (((t >> 29) & 0x0E) as u8),
+            (t >> 22) as u8,
+            0x01 | (((t >> 14) & 0xFE) as u8),
+            (t >> 7) as u8,
+            0x01 | (((t << 1) & 0xFE) as u8),
+        ];
+        ts_packet(pid, true, cc, &pes)
+    }
+
+    fn synthetic_pat_pmt(video_pid: u16, caption_pid: u16) -> Vec<u8> {
+        fn crc32(data: &[u8]) -> u32 {
+            data.iter().fold(0xFFFF_FFFFu32, |crc, &b| {
+                (0..8).fold(crc ^ u32::from(b) << 24, |c, _| {
+                    if c & 0x8000_0000 != 0 { c << 1 ^ 0x04C1_1DB7 } else { c << 1 }
+                })
+            })
+        }
+        let mut out = Vec::new();
+        // PAT: program 1 -> PMT PID 0x100
+        let mut pat = vec![0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xE1, 0x00];
+        pat.extend_from_slice(&crc32(&pat).to_be_bytes());
+        let mut pat_pkt = [0xFFu8; PACKET_LEN];
+        pat_pkt[..5].copy_from_slice(&[0x47, 0x40, 0x00, 0x10, 0x00]);
+        pat_pkt[5..5 + pat.len()].copy_from_slice(&pat);
+        // TsParser requires 3 consecutive sync packets to lock onto the stream.
+        for cc in 0..3u8 {
+            pat_pkt[3] = 0x10 | cc;
+            out.extend_from_slice(&pat_pkt);
+        }
+
+        // PMT: video + ARIB caption (stream_type 0x06 + tag 0x30 + data_component 0x0008)
+        let cap_desc = [0x52, 0x01, 0x30, 0xFD, 0x03, 0x00, 0x08, 0x3D];
+        let mut pmt = vec![
+            0x02, 0x00, 0x00, 0x00, 0x01, 0xC1, 0x00, 0x00,
+            0xE0 | ((video_pid >> 8) as u8 & 0x1F), (video_pid & 0xFF) as u8,
+            0xF0, 0x00,
+            0x02, 0xE0 | ((video_pid >> 8) as u8 & 0x1F), (video_pid & 0xFF) as u8, 0xF0, 0x00,
+            0x06, 0xE0 | ((caption_pid >> 8) as u8 & 0x1F), (caption_pid & 0xFF) as u8,
+            0xF0, cap_desc.len() as u8,
+        ];
+        pmt.extend_from_slice(&cap_desc);
+        let section_len = (pmt.len() + 4 - 3) as u16;
+        pmt[1] = 0xB0 | ((section_len >> 8) as u8);
+        pmt[2] = (section_len & 0xFF) as u8;
+        pmt.extend_from_slice(&crc32(&pmt).to_be_bytes());
+        let mut pmt_pkt = [0xFFu8; PACKET_LEN];
+        pmt_pkt[..5].copy_from_slice(&[0x47, 0x41, 0x00, 0x10, 0x00]);
+        pmt_pkt[5..5 + pmt.len()].copy_from_slice(&pmt);
+        out.extend_from_slice(&pmt_pkt);
+        out
+    }
+
+    #[test]
+    fn reader_stamps_unbounded_pts_less_caption_pes_at_pes_start_not_eof() {
+        let (video_pid, caption_pid) = (0x101u16, 0x130u16);
+        let mut ts = synthetic_pat_pmt(video_pid, caption_pid);
+
+        // Management group with explicit PTS so language 0 (jpn) is registered.
+        let mgmt = arib_data_group(0x00, &arib_with_units(&[0x01, 0x10, b'j', b'p', b'n', 0x80], &[]));
+        let mgmt_pes = marin_ts::fixture::private_pes(Pts90k::new(90_000), &mgmt);
+        ts.extend_from_slice(&video_pts_packet(video_pid, Pts90k::new(90_000), 0));
+        ts.extend_from_slice(&ts_packet(caption_pid, true, 0, &mgmt_pes));
+
+        // Unbounded (PES_packet_length == 0) and PTS-less (flags == 0) caption PES split across
+        // two TS packets, starting while video PTS is 180_000 (2 s).
+        ts.extend_from_slice(&video_pts_packet(video_pid, Pts90k::new(180_000), 1));
+        let stmt = arib_ascii_statement("PTS-less unbounded");
+        let mut unbounded_pes = vec![0x00, 0x00, 0x01, 0xBD, 0x00, 0x00, 0x84, 0x00, 0x00];
+        unbounded_pes.extend_from_slice(&stmt);
+        let split = unbounded_pes.len() / 2;
+        ts.extend_from_slice(&ts_packet(caption_pid, true, 1, &unbounded_pes[..split]));
+        // Later video PTS arrives before the continuation packet and before EOF.
+        ts.extend_from_slice(&video_pts_packet(video_pid, Pts90k::new(900_000), 2));
+        ts.extend_from_slice(&ts_packet(caption_pid, false, 2, &unbounded_pes[split..]));
+        ts.extend_from_slice(&video_pts_packet(video_pid, Pts90k::new(1_800_000), 3));
+
+        let timeline = extract_caption_timeline_reader(
+            std::io::Cursor::new(ts),
+            None,
+            0,
+            &AtomicBool::new(false),
+        );
+        let spans = timeline.spans();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].text, "PTS-less unbounded");
+        assert_eq!(
+            spans[0].start_pts,
+            Pts90k::new(180_000),
+            "must stamp unbounded PTS-less PES at PES-start video PTS, not EOF video PTS"
+        );
+    }
+
+    #[test]
+    fn mid_scan_cancellation_discards_partial_captions() {
+        struct CancelAfterChunk {
+            chunks: Vec<Vec<u8>>,
+            idx: usize,
+            stop: Arc<AtomicBool>,
+        }
+        impl Read for CancelAfterChunk {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let Some(chunk) = self.chunks.get(self.idx) else {
+                    return Ok(0);
+                };
+                let n = chunk.len().min(buf.len());
+                buf[..n].copy_from_slice(&chunk[..n]);
+                self.idx += 1;
+                if self.idx == 1 {
+                    self.stop.store(true, Ordering::Release);
+                }
+                Ok(n)
+            }
+        }
+
+        let (video_pid, caption_pid) = (0x101u16, 0x130u16);
+        let mut first_chunk = synthetic_pat_pmt(video_pid, caption_pid);
+        let mgmt = arib_data_group(0x00, &arib_with_units(&[0x01, 0x10, b'j', b'p', b'n', 0x80], &[]));
+        let stmt = arib_ascii_statement("partial caption");
+        first_chunk.extend_from_slice(&ts_packet(caption_pid, true, 0, &marin_ts::fixture::private_pes(Pts90k::new(90_000), &mgmt)));
+        first_chunk.extend_from_slice(&ts_packet(caption_pid, true, 1, &marin_ts::fixture::private_pes(Pts90k::new(90_000), &stmt)));
+        let second_chunk = ts_packet(video_pid, true, 0, &[]).to_vec();
+
+        // Sanity check: without cancellation, the first chunk alone yields the caption.
+        let uncancelled = extract_caption_timeline_reader(
+            std::io::Cursor::new(first_chunk.clone()),
+            None,
+            0,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(uncancelled.spans().len(), 1);
+        assert_eq!(uncancelled.spans()[0].text, "partial caption");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader = CancelAfterChunk {
+            chunks: vec![first_chunk.clone(), second_chunk],
+            idx: 0,
+            stop: stop.clone(),
+        };
+        let pos = std::sync::atomic::AtomicU64::new(first_chunk.len() as u64);
+        let cancelled = read_captions(
+            reader,
+            Some(&pos),
+            None,
+            Scan::new(None, Vec::new(), None),
+            0,
+            &stop,
+        );
+        assert!(
+            cancelled.entries().is_empty(),
+            "mid-scan cancellation must discard partial captions collected before stop"
+        );
     }
 
     #[test]

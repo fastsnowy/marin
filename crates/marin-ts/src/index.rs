@@ -143,6 +143,49 @@ impl StreamIndex {
             .or(first)
     }
 
+    /// The retained keyframe whose `elapsed` is closest to `target_elapsed`, found by binary
+    /// search across `frames` (accounting for [`MAX_REORDER`] B-frame reordering).
+    pub fn nearest_keyframe_elapsed(&self, target_elapsed: i64) -> Option<IndexEntry> {
+        if self.frames.is_empty() {
+            return None;
+        }
+        let mid = self
+            .frames
+            .partition_point(|f| f.elapsed < target_elapsed);
+        let back_end = (mid + MAX_REORDER + 1).min(self.frames.len());
+        let fwd_start = mid.saturating_sub(MAX_REORDER + 1);
+
+        let mut best: Option<IndexEntry> = None;
+        let mut consider = |entry: IndexEntry| {
+            let better = best.is_none_or(|b| {
+                entry.elapsed.abs_diff(target_elapsed) < b.elapsed.abs_diff(target_elapsed)
+            });
+            if better {
+                best = Some(entry);
+            }
+        };
+
+        // Nearest keyframe at or before `target_elapsed` (plus reorder slack around `mid`).
+        for f in self.frames.range(..back_end).rev() {
+            if f.keyframe {
+                consider(*f);
+                if f.elapsed <= target_elapsed {
+                    break;
+                }
+            }
+        }
+        // Nearest keyframe at or after `target_elapsed` (minus reorder slack around `mid`).
+        for f in self.frames.range(fwd_start..) {
+            if f.keyframe {
+                consider(*f);
+                if f.elapsed >= target_elapsed {
+                    break;
+                }
+            }
+        }
+        best
+    }
+
     /// Broadcast time of `pts`: the nearest anchor at or before it (else the first anchor) plus the
     /// PTS distance. Correct across the 33-bit wrap for distances under about 13 hours.
     pub fn broadcast_time(&self, pts: Pts90k) -> Option<Timestamp> {
@@ -325,5 +368,34 @@ mod tests {
             vec![300]
         );
         assert!(index.broadcast_time(Pts90k::new(93_003)).is_some());
+    }
+
+    #[test]
+    fn nearest_keyframe_elapsed_matches_exact_minimum_across_gops_and_reorders() {
+        let p0 = Pts90k::new(90_000);
+        // GOPs with B-frame reorder (P before B in stream order).
+        let events = [
+            frame(0, p0, true),
+            frame(188, p0.add_ticks(9009), false),
+            frame(376, p0.add_ticks(3003), false),
+            frame(564, p0.add_ticks(6006), false),
+            frame(752, p0.add_ticks(45_045), true),
+            frame(940, p0.add_ticks(54_054), false),
+            frame(1128, p0.add_ticks(48_048), false),
+            frame(1316, p0.add_ticks(90_090), true),
+        ];
+        let index = index_with(&events);
+        for query in [-10_000, 0, 10_000, 22_000, 23_000, 45_045, 67_000, 68_000, 120_000] {
+            let expected = index
+                .frames()
+                .filter(|f| f.keyframe)
+                .min_by_key(|f| f.elapsed.abs_diff(query))
+                .map(|f| f.offset);
+            assert_eq!(
+                index.nearest_keyframe_elapsed(query).map(|f| f.offset),
+                expected,
+                "mismatch at query={query}"
+            );
+        }
     }
 }

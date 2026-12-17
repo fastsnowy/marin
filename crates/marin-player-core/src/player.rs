@@ -195,6 +195,14 @@ pub struct CaptureRecording {
     pub base_elapsed_ms: u64,
 }
 
+/// Parameters for Phase 2 background expansion of a target-first capture session.
+#[derive(Clone, Copy, Debug)]
+pub struct CaptureExpand {
+    pub target: Target,
+    pub window: Duration,
+    pub wait_after: bool,
+}
+
 /// A capture session decoded around the frame that was on screen.
 pub struct CaptureReady {
     pub session: Session,
@@ -203,6 +211,7 @@ pub struct CaptureReady {
     pub caption_pid: Option<Pid>,
     pub caption_language: u8,
     pub recording: Option<CaptureRecording>,
+    pub expand: Option<CaptureExpand>,
 }
 
 /// What happened since the last [`PlayerCore::tick`].
@@ -288,6 +297,7 @@ struct PendingCapture {
     caption_pid: Option<Pid>,
     caption_language: u8,
     recording: Option<CaptureRecording>,
+    expand: CaptureExpand,
     rx: mpsc::Receiver<Result<Session, marin_capture::Error>>,
     _cancel: CancelOnDrop,
 }
@@ -1287,20 +1297,15 @@ impl<F: Send + 'static> PlayerCore<F> {
         let filter = self.capture_filter.clone();
         let (tx, rx) = mpsc::channel();
         let (cancel, bg_cancel) = CancelOnDrop::new();
+        let expand = CaptureExpand { target, window: capture_window, wait_after: !immediate };
         std::thread::Builder::new()
             .name("marin-capture".into())
             .spawn(move || {
-                let session = if immediate {
-                    marin_capture::open_preview_session_immediate_with_caption(&bg_buffer, target, capture_window, bg_cancel, caption_pid, caption_language, filter.as_ref())
-                } else if bg_cancel.load(Ordering::Acquire) {
-                    Err(marin_capture::Error::Cancelled)
-                } else {
-                    marin_capture::open_preview_session_with_caption(&bg_buffer, target, capture_window, caption_pid, caption_language, filter.as_ref())
-                };
+                let session = marin_capture::open_target_preview_with_caption(&bg_buffer, target, bg_cancel, caption_pid, caption_language, filter.as_ref());
                 let _ = tx.send(session);
             })
             .expect("spawn capture thread");
-        self.opening_capture = Some(PendingCapture { meta, buffer, caption_pid, caption_language, recording, rx, _cancel: cancel });
+        self.opening_capture = Some(PendingCapture { meta, buffer, caption_pid, caption_language, recording, expand, rx, _cancel: cancel });
     }
 
     fn poll_capture(&mut self) {
@@ -1313,19 +1318,14 @@ impl<F: Send + 'static> PlayerCore<F> {
                 return;
             }
         };
-        let PendingCapture { meta, buffer, caption_pid, caption_language, recording, .. } = self.opening_capture.take().expect("checked above");
+        let PendingCapture { meta, buffer, caption_pid, caption_language, recording, mut expand, .. } = self.opening_capture.take().expect("checked above");
         match result {
             Ok(session) => {
-                let f = &session.frames;
-                println!(
-                    "capture: session frames={} first={} last={} selected={} pts={}",
-                    f.len(),
-                    f[0].pts.ticks(),
-                    f[f.len() - 1].pts.ticks(),
-                    session.selected,
-                    f[session.selected].pts.ticks()
-                );
-                self.events.push(CoreEvent::CaptureReady(Box::new(CaptureReady { session, meta, buffer, caption_pid, caption_language, recording })));
+                if let Some(first) = session.frames.first() {
+                    expand.target.pts = first.pts;
+                    expand.target.read_before = session.read_before();
+                }
+                self.events.push(CoreEvent::CaptureReady(Box::new(CaptureReady { session, meta, buffer, caption_pid, caption_language, recording, expand: Some(expand) })));
             }
             Err(marin_capture::Error::Cancelled) => {}
             Err(e) => {
@@ -1655,5 +1655,57 @@ mod tests {
         let view = core.view();
         assert!(view.playing && !view.failed && !view.busy_tuning);
         assert_eq!(view.status, None);
+    }
+
+    #[test]
+    fn poll_capture_updates_expand_target_pts_and_read_before_from_session() {
+        let scratch = Scratch::new("poll-capture-expand");
+        let ts = std::fs::read(fixture_path()).unwrap();
+        let packets = (ts.len() / marin_ts::PACKET_LEN + 1) as u64;
+        let (mut writer, buf) = marin_buffer::create(&scratch.0.join("ring.buf"), std::num::NonZeroU64::new(packets).unwrap()).unwrap();
+        ts.chunks(50_000).for_each(|c| writer.append(c).unwrap());
+
+        let first_pts = buf.with_index(|i| i.frames().next().unwrap().pts);
+        let original_target = Target { pts: first_pts.add_ticks(1502), read_before: ts.len() as u64 };
+        let session = marin_capture::open_target_preview_with_caption(
+            &buf,
+            original_target,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            0,
+            None,
+        )
+        .unwrap();
+        let expected_pts = session.frames[0].pts;
+        let expected_read_before = session.read_before();
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(session)).unwrap();
+        let (cancel, _bg_cancel) = CancelOnDrop::new();
+        let mut core = player(&scratch);
+        core.opening_capture = Some(PendingCapture {
+            meta: Meta::default(),
+            buffer: buf,
+            caption_pid: None,
+            caption_language: 0,
+            recording: None,
+            expand: CaptureExpand {
+                target: Target { pts: first_pts, read_before: 1 },
+                window: Duration::from_secs(1),
+                wait_after: false,
+            },
+            rx,
+            _cancel: cancel,
+        });
+
+        core.poll_capture();
+        assert!(core.opening_capture.is_none());
+        let ready = core.events.iter().find_map(|e| match e {
+            CoreEvent::CaptureReady(ready) => Some(ready),
+            _ => None,
+        }).expect("CaptureReady event");
+        let expand = ready.expand.expect("expand present");
+        assert_eq!(expand.target.pts, expected_pts);
+        assert_eq!(expand.target.read_before, expected_read_before);
     }
 }

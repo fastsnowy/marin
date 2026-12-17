@@ -249,6 +249,11 @@ pub struct RingBuffer {
 }
 
 impl RingBuffer {
+    /// Reports whether `self` and `other` share the same underlying buffer allocation.
+    pub fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
     /// Size of the file in bytes.
     pub fn capacity(&self) -> u64 {
         self.shared.capacity

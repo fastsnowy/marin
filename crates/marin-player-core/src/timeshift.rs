@@ -109,14 +109,11 @@ pub fn resolve_capture_target(buffer: &RingBuffer, target_elapsed: i64) -> Optio
     })
 }
 
-/// Resolves an `elapsed` tick inside `buffer` to the nearest retained keyframe's `(offset, pts, elapsed)`
-/// for instant single-frame scrubbing previews.
+/// Resolves an `elapsed` tick inside `buffer` to the nearest retained keyframe's
+/// `(offset, pts, elapsed)` for single-frame scrubbing and filmstrip previews.
 pub fn resolve_scrub_keyframe(buffer: &RingBuffer, target_elapsed: i64) -> Option<(u64, Pts90k, i64)> {
     buffer.with_index(|index| {
-        let best = index
-            .frames()
-            .filter(|f| f.keyframe)
-            .min_by_key(|f| f.elapsed.abs_diff(target_elapsed))?;
+        let best = index.nearest_keyframe_elapsed(target_elapsed)?;
         Some((best.offset, best.pts, best.elapsed))
     })
 }

@@ -10,7 +10,7 @@ use marin_buffer::{RingBuffer, Writer};
 use marin_capture::{
     Error, Format, Meta, NameTemplate, SaveOptions, Session, Target, decode_frame,
     decode_keyframe_preview, decode_keyframe_preview_reader, encode_with_caption, file_name, open_preview_session, open_preview_session_immediate,
-    open_session, save, save_with,
+    open_session, open_target_preview_with_caption, save, save_with,
 };
 use marin_core::{Pts90k, VideoFrame};
 use marin_ts::PACKET_LEN;
@@ -529,4 +529,145 @@ fn decode_keyframe_preview_reader_decodes_a_stream_from_a_reader() {
 
     let cancelled = decode_keyframe_preview_reader(Cursor::new(fixture()), Arc::new(AtomicBool::new(true)));
     assert!(matches!(cancelled, Err(Error::Cancelled)));
+}
+
+#[test]
+fn open_target_preview_returns_single_filtered_frame_fast_without_sleeping() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    let (_w, buf, len) = buffer("target-preview", 1);
+    let pts0 = first_pts(&buf);
+    let target = Target {
+        pts: field_pts(pts0, 301),
+        read_before: len,
+    };
+    let full = open_preview_session(&buf, target, WINDOW).unwrap();
+    let expected = &full.frames[full.selected];
+
+    let one = open_target_preview_with_caption(
+        &buf,
+        target,
+        Arc::new(AtomicBool::new(false)),
+        None,
+        0,
+        None,
+    )
+    .unwrap();
+    assert_eq!(one.frames.len(), 1);
+    assert_eq!(one.selected, 0);
+    assert_eq!(one.frames[0].pts, expected.pts);
+    assert!(one.frames[0] == *expected, "single target preview matches preview session frame byte-for-byte");
+
+    // Verify FrameFilter is invoked before downsampling.
+    let filter_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_ref = filter_calls.clone();
+    let filter: marin_capture::FrameFilter = Arc::new(move |frame: &mut VideoFrame| {
+        calls_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        frame.planes[0].data.fill(200);
+    });
+    let filtered_one = open_target_preview_with_caption(
+        &buf,
+        target,
+        Arc::new(AtomicBool::new(false)),
+        None,
+        0,
+        Some(&filter),
+    )
+    .unwrap();
+    assert_eq!(filter_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert!(
+        filtered_one.frames[0].planes[0].data.iter().all(|&y| y == 200),
+        "FrameFilter output must propagate into the downsampled target preview"
+    );
+
+    // Near live edge: never sleeps in wait_for_window.
+    let last_frame = buf.with_index(|idx| *idx.frames().next_back().unwrap());
+    let live_target = Target {
+        pts: last_frame.pts,
+        read_before: len,
+    };
+    let live_one = open_target_preview_with_caption(
+        &buf,
+        live_target,
+        Arc::new(AtomicBool::new(false)),
+        None,
+        0,
+        None,
+    )
+    .unwrap();
+    assert_eq!(live_one.frames.len(), 1);
+    assert!((live_one.frames[0].pts.since(live_target.pts)).abs() <= 9000);
+
+    // Pre-cancelled token aborts immediately.
+    let cancelled = open_target_preview_with_caption(
+        &buf,
+        target,
+        Arc::new(AtomicBool::new(true)),
+        None,
+        0,
+        None,
+    );
+    assert!(matches!(cancelled, Err(Error::Cancelled)));
+
+    // Truncated slice where `StreamIndex` lists a PES header 0.5 s past the last decodable picture
+    // (no picture payload, so FFmpeg decodes only up to `half_last.pts`, 45_000 ticks >
+    // MAX_FRAME_TICKS earlier): must fail with Error::FrameMissing rather than returning a frame
+    // 0.5 s away.
+    let raw = fixture();
+    let half_bytes = (raw.len() / 2 / 188) * 188;
+    let (mut trunc_w, trunc_buf) = marin_buffer::create(
+        &std::env::temp_dir().join(format!("marin-capture-trunc-{}", std::process::id())),
+        std::num::NonZeroU64::new((raw.len() / 188 + 4) as u64).unwrap(),
+    )
+    .unwrap();
+    trunc_w.append(&raw[..half_bytes]).unwrap();
+    let (video_pid, half_last) = trunc_buf.with_index(|idx| {
+        let last = *idx.frames().next_back().unwrap();
+        // Copy PID bytes from the indexed packet in `raw`.
+        let off = last.offset as usize;
+        let pid = ((u16::from(raw[off + 1]) & 0x1F) << 8) | u16::from(raw[off + 2]);
+        (pid, last)
+    });
+    let ghost_pts = half_last.pts.add_ticks(45_000);
+    let p = ghost_pts.ticks();
+    let mut ghost_pkt = [0u8; 188];
+    ghost_pkt[0] = 0x47;
+    ghost_pkt[1] = 0x40 | ((video_pid >> 8) as u8 & 0x1F);
+    ghost_pkt[2] = (video_pid & 0xFF) as u8;
+    ghost_pkt[3] = 0x10;
+    ghost_pkt[4..18].copy_from_slice(&[
+        0x00,
+        0x00,
+        0x01,
+        0xE0,
+        0x00,
+        0x00,
+        0x80,
+        0x80,
+        0x05,
+        0x21 | (((p >> 30) as u8 & 0x07) << 1),
+        ((p >> 22) & 0xFF) as u8,
+        0x01 | (((p >> 15) as u8 & 0x7F) << 1),
+        ((p >> 7) & 0xFF) as u8,
+        0x01 | ((p as u8 & 0x7F) << 1),
+    ]);
+    trunc_w.append(&ghost_pkt).unwrap();
+    let far_target = Target {
+        pts: ghost_pts,
+        read_before: trunc_buf.retained().end,
+    };
+    let far_res = open_target_preview_with_caption(
+        &trunc_buf,
+        far_target,
+        Arc::new(AtomicBool::new(false)),
+        None,
+        0,
+        None,
+    );
+    assert!(
+        matches!(far_res, Err(Error::FrameMissing(_))),
+        "expected FrameMissing when nearest decoded frame exceeds MAX_FRAME_TICKS, got {:?}",
+        far_res.map(|s| s.frames[0].pts)
+    );
 }

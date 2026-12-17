@@ -52,6 +52,8 @@ fn entries(s: &Snapshot) -> Vec<Entry> {
     }
     out.push(Entry::Separator);
     out.push(item("キャプチャ", Act::Key(Key::Capture)));
+    out.push(item("今すぐキャプチャ", Act::Key(Key::QuickCapture)));
+    out.push(item("今すぐコピー", Act::Key(Key::QuickCopy)));
     if s.live_source {
         out.push(item(if s.record_label.is_some() { "録画を停止" } else { "録画を開始" }, Act::Key(Key::ToggleRecording)));
     }
@@ -169,7 +171,7 @@ mod tests {
         let file = Snapshot { paused: true, ..Snapshot::default() };
         let items = labels(&file);
         assert_eq!(items[0], "再生");
-        assert!(items.contains(&"キャプチャ") && items.contains(&"設定..."));
+        assert!(items.contains(&"キャプチャ") && items.contains(&"今すぐキャプチャ") && items.contains(&"今すぐコピー") && items.contains(&"設定..."));
         assert!(!items.contains(&"録画を開始") && !items.contains(&"番組表") && !items.contains(&"ライブに戻る"));
 
         let behind = Snapshot { live_source: true, at_live: false, has_mirakurun: true, ..Snapshot::default() };

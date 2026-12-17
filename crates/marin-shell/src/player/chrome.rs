@@ -544,6 +544,7 @@ fn builtin_control(ui: Ui, item: ToolbarItem, recording: Memo<bool>, on_top: Mem
         )
         .into_element(),
         ToolbarItem::Capture => icon_button(32., || Icon::Camera, || false, move || ui.run(Key::Capture)).into_element(),
+        ToolbarItem::QuickCapture => icon_button(32., || Icon::Aperture, || false, move || ui.run(Key::QuickCapture)).into_element(),
         ToolbarItem::Settings => icon_button(32., || Icon::Settings, || false, move || ui.run(Key::OpenSettings)).into_element(),
         ToolbarItem::AlwaysOnTop => icon_button(32., || Icon::Pin, move || on_top.get(), move || ui.run(Key::ToggleAlwaysOnTop)).into_element(),
         ToolbarItem::Fullscreen => icon_button(32., || Icon::Maximize, || false, || windows::toggle_fullscreen(super::KIND)).into_element(),
@@ -570,6 +571,7 @@ fn builtin_menu_item(ui: Ui, item: ToolbarItem, panel: Panel, recording: bool, o
         ToolbarItem::Plugins => ui.toggle(Panel::Plugins),
         ToolbarItem::Record => ui.run(Key::ToggleRecording),
         ToolbarItem::Capture => ui.run(Key::Capture),
+        ToolbarItem::QuickCapture => ui.run(Key::QuickCapture),
         ToolbarItem::Settings => ui.run(Key::OpenSettings),
         ToolbarItem::AlwaysOnTop => ui.run(Key::ToggleAlwaysOnTop),
         ToolbarItem::Fullscreen => windows::toggle_fullscreen(super::KIND),

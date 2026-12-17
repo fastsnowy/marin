@@ -10,7 +10,12 @@ mod preview;
 mod preview;
 mod refilter;
 mod scrub;
+mod thumbs;
+mod timeline;
 mod view;
+
+#[cfg(test)]
+pub(crate) use thumbs::tests::{captioned_sample_ts, captioned_sample_ts_with};
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -22,7 +27,7 @@ use nsh_engine::{HostChannel, Root};
 
 use crate::core::CoreHandle;
 use crate::windows::{self, AppView, Screen, WindowSpec};
-use model::Scene;
+use model::{Scene, SceneKind};
 use preview::Preview;
 
 pub const KIND: &str = "capture";
@@ -134,11 +139,121 @@ pub fn set_out(out: Option<PathBuf>) {
     let _ = OUT.set(out);
 }
 
+/// Reports `"expand_failed"` on drop unless disarmed right before delivering
+/// `SceneKind::Expansion`, so a failed or cancelled background expansion never leaves
+/// `Scene::expanding_window_ms` set.
+pub(super) struct ExpandGuard {
+    pub load: u64,
+    pub armed: bool,
+    pub error: Option<String>,
+}
+
+impl Drop for ExpandGuard {
+    fn drop(&mut self) {
+        if !self.armed || LOADS.load(Ordering::Acquire) != self.load {
+            return;
+        }
+        let load = self.load;
+        let error = self.error.take();
+        {
+            let mut inbox = INBOX.lock().unwrap();
+            if let Some(s) = inbox.as_mut()
+                && s.load_id == load
+            {
+                s.expanding_window_ms = None;
+            }
+        }
+        let payload = JsonValue::Array(vec![
+            JsonValue::from(load),
+            error.map(JsonValue::from).unwrap_or(JsonValue::Null),
+        ]);
+        windows::on_main(move || {
+            if LOADS.load(Ordering::Acquire) == load {
+                send("expand_failed", payload);
+            }
+        });
+    }
+}
+
 /// Shows `ready` in the capture window, opening it or bringing the open one forward.
+/// When `ready.expand` is set, delivers the target frame first and decodes the surrounding window
+/// on a background thread.
 pub fn open(core: &CoreHandle, ready: CaptureReady) {
     let _ = CORE.set(core.clone());
-    supersede();
-    deliver(Scene::from_ready(ready, core.filter_generation()));
+    let (load, cancel) = supersede();
+    let expand = ready.expand;
+    let scene = Scene::from_ready(ready, core.filter_generation(), SceneKind::Fresh, load);
+    let (buffer, meta, caption, recording) = (
+        scene.buffer.clone(),
+        scene.meta.clone(),
+        scene.caption_track,
+        scene.recording.clone(),
+    );
+    deliver(scene);
+    if let Some(exp) = expand {
+        std::thread::Builder::new()
+            .name("marin-capture-expand".into())
+            .spawn(move || {
+                let mut expand_guard = ExpandGuard { load, armed: true, error: None };
+                let filters = self::core().filter_generation();
+                let filter = self::core().capture_filter();
+                let result = if exp.wait_after {
+                    marin_capture::open_preview_session_cancelable_with_caption(
+                        &buffer,
+                        exp.target,
+                        exp.window,
+                        cancel,
+                        caption.0,
+                        caption.1,
+                        filter.as_ref(),
+                    )
+                } else {
+                    marin_capture::open_preview_session_immediate_with_caption(
+                        &buffer,
+                        exp.target,
+                        exp.window,
+                        cancel,
+                        caption.0,
+                        caption.1,
+                        filter.as_ref(),
+                    )
+                };
+                if LOADS.load(Ordering::Acquire) != load {
+                    expand_guard.armed = false;
+                    return;
+                }
+                match result {
+                    Ok(session) => {
+                        let f = &session.frames;
+                        println!(
+                            "capture: session frames={} first={} last={} selected={} pts={}",
+                            f.len(),
+                            f[0].pts.ticks(),
+                            f[f.len() - 1].pts.ticks(),
+                            session.selected,
+                            f[session.selected].pts.ticks()
+                        );
+                        let read_before = session.read_before();
+                        expand_guard.armed = false;
+                        deliver(Scene {
+                            session,
+                            meta,
+                            buffer,
+                            read_before,
+                            caption_track: caption,
+                            filters,
+                            recording,
+                            kind: SceneKind::Expansion,
+                            load_id: load,
+                            expanding_window_ms: None,
+                        });
+                    }
+                    Err(marin_capture::Error::Cancelled) => {}
+                    Err(e) => eprintln!("marin: capture expand: {e}"),
+                }
+            })
+            .expect("spawn capture expand thread");
+    }
 }
 
 /// Answers `reply` with the selected frame rendered per `caption` (or the window's current
@@ -192,8 +307,23 @@ pub fn filters_changed() {
 }
 
 /// Puts `scene` in the window: the open one takes it, or a new one opens on it.
-fn deliver(scene: Scene) {
-    *INBOX.lock().unwrap() = Some(scene);
+fn deliver(mut scene: Scene) {
+    if scene.load_id != LOADS.load(Ordering::Acquire) {
+        return;
+    }
+    let mut inbox = INBOX.lock().unwrap();
+    if scene.load_id != LOADS.load(Ordering::Acquire) {
+        return;
+    }
+    if scene.kind == SceneKind::Expansion
+        && let Some(prev) = inbox.as_ref()
+        && prev.load_id == scene.load_id
+        && matches!(prev.kind, SceneKind::Fresh | SceneKind::Jump)
+    {
+        scene.kind = prev.kind;
+    }
+    *inbox = Some(scene);
+    drop(inbox);
     windows::on_main(|| {
         if windows::raise(KIND) {
             send("scene", JsonValue::Null);
@@ -225,6 +355,7 @@ impl Screen for CaptureScreen {
     fn closed(&self) {
         supersede();
         stop_scrub();
+        thumbs::clear();
         OPEN.lock().unwrap().take();
         INBOX.lock().unwrap().take();
         #[cfg(feature = "js")]
@@ -234,5 +365,75 @@ impl Screen for CaptureScreen {
             crate::plugins::close_panel(marin_plugins::api::Place::Capture);
         }
         println!("capture: closed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use marin_player_core::playback::ms_to_ticks;
+    use marin_player_core::timeshift::resolve_capture_target;
+
+    use super::*;
+
+    #[test]
+    fn expand_guard_clears_inbox_expanding_window_for_active_load_only() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sample.ts");
+        let ts = std::fs::read(&path).expect("sample.ts fixture");
+        let buf_path = std::env::temp_dir().join(format!("marin-expand-guard-{}.buf", std::process::id()));
+        let packets = NonZeroU64::new((ts.len() / 188 + 1) as u64).unwrap();
+        let (mut writer, buffer) = marin_buffer::create(&buf_path, packets).unwrap();
+        writer.append(&ts).unwrap();
+        let target = resolve_capture_target(&buffer, ms_to_ticks(2_000)).unwrap();
+        let session = marin_capture::open_preview_session_immediate(
+            &buffer,
+            target,
+            Duration::from_millis(250),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let read_before = session.read_before();
+
+        // 1. Active load: dropping an armed ExpandGuard clears expanding_window_ms in INBOX.
+        let (load, _stop) = supersede();
+        *INBOX.lock().unwrap() = Some(Scene {
+            session,
+            meta: marin_capture::Meta::default(),
+            buffer: buffer.clone(),
+            read_before,
+            caption_track: (None, 0),
+            filters: 0,
+            recording: None,
+            kind: SceneKind::Fresh,
+            load_id: load,
+            expanding_window_ms: Some(2000.0),
+        });
+        drop(ExpandGuard { load, armed: true, error: Some("test failure".into()) });
+        let first_scene = INBOX.lock().unwrap().take().expect("scene still in INBOX");
+        assert_eq!(first_scene.expanding_window_ms, None);
+
+        // 2. Superseded load: dropping an older ExpandGuard must not clear a newer load's INBOX.
+        let (newer_load, _stop2) = supersede();
+        *INBOX.lock().unwrap() = Some(Scene {
+            session: first_scene.session,
+            meta: marin_capture::Meta::default(),
+            buffer,
+            read_before,
+            caption_track: (None, 0),
+            filters: 0,
+            recording: None,
+            kind: SceneKind::Jump,
+            load_id: newer_load,
+            expanding_window_ms: Some(1500.0),
+        });
+        drop(ExpandGuard { load, armed: true, error: Some("stale failure".into()) });
+        let newer_expanding = INBOX.lock().unwrap().as_ref().and_then(|s| s.expanding_window_ms);
+        assert_eq!(newer_expanding, Some(1500.0));
+
+        INBOX.lock().unwrap().take();
+        let _ = std::fs::remove_file(&buf_path);
     }
 }

@@ -151,9 +151,9 @@ pub struct State {
     pub always_on_top: bool,
 }
 
-/// The capture window's selected frame.
+/// The capture window's selected frame and visible timeline viewport.
 #[derive(Debug, Clone, Default, PartialEq, JsObject, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct CaptureSelection {
     /// Its place among the session's frames, from 0.
     pub index: u32,
@@ -164,6 +164,18 @@ pub struct CaptureSelection {
     pub position_ms: Option<f64>,
     /// When it went on air, Unix ms from the stream's TOT.
     pub broadcast_time_ms: Option<f64>,
+    /// The preview playback / shuttle rate (`0`: paused, `1`: 1x forward, negative: reverse).
+    pub shuttle_rate: f64,
+    /// Start of the visible timeline viewport, ms (recording time, or `Timeshift` ms while live).
+    pub view_start_ms: f64,
+    /// End of the visible timeline viewport, ms (recording time, or `Timeshift` ms while live).
+    pub view_end_ms: f64,
+    /// Earliest available time on the capture timeline, ms.
+    pub domain_start_ms: f64,
+    /// Latest available time on the capture timeline, ms.
+    pub domain_end_ms: f64,
+    /// Width of the visible timeline viewport (`viewEndMs - viewStartMs`), ms.
+    pub zoom_span_ms: Option<f64>,
 }
 
 /// Where the library's recordings come from.
@@ -272,6 +284,8 @@ pub const BUILTIN_COMMANDS: &[&str] = &[
     "prev-channel",
     "next-channel",
     "capture",
+    "quick-capture",
+    "quick-copy",
     "toggle-recording",
     "toggle-always-on-top",
     "open-guide",
@@ -305,6 +319,12 @@ pub const BUILTIN_COMMANDS: &[&str] = &[
     "scene-forward",
     "timeshift-back",
     "timeshift-forward",
+    "capture-toggle-play",
+    "capture-shuttle-back",
+    "capture-shuttle-stop",
+    "capture-shuttle-forward",
+    "capture-zoom-in",
+    "capture-zoom-out",
 ];
 
 /// What a plugin asks the player to do (`Marin.run`).
@@ -373,6 +393,27 @@ pub enum Action {
     /// Opens the capture window's session around `position_ms` (a file or recording's time, or
     /// `Timeshift` ms while live).
     SeekCapture { position_ms: f64 },
+    /// Saves (or with `copy_only`, copies to the clipboard) the frame on screen without opening the
+    /// capture window.
+    QuickCapture {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        copy_only: bool,
+    },
+    /// Sets the open capture window's visible timeline viewport: `span_ms` sets the visible span
+    /// (centered on the playhead unless `start_ms` places the left edge), `start_ms` alone moves
+    /// the current span, and omitting both fits the full available timeline range.
+    SetCaptureZoom {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        span_ms: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_ms: Option<f64>,
+    },
+    /// Pans the open capture window's visible timeline viewport by `delta_ms` (positive: later,
+    /// negative: earlier), clamped to the available timeline range.
+    PanCapture { delta_ms: f64 },
+    /// Sets the open capture window's preview playback / shuttle rate (`0` pauses, `1` plays 1x,
+    /// negative plays in reverse).
+    SetCaptureShuttle { rate: f64 },
 }
 
 mod double_option {
@@ -432,7 +473,15 @@ impl JsValue for Action {
                  \x20 /** Selects frame `index` of the open capture window's session (`state.capture`). */\n\
                  \x20 | {{ type: \"selectCaptureFrame\"; index: number }}\n\
                  \x20 /** Opens the capture window's session around `positionMs` (a file or recording's time, or `Timeshift` ms while live). */\n\
-                 \x20 | {{ type: \"seekCapture\"; positionMs: number }};\n\
+                 \x20 | {{ type: \"seekCapture\"; positionMs: number }}\n\
+                 \x20 /** Saves (or with `copyOnly`, copies to the clipboard) the frame on screen without opening the capture window. */\n\
+                 \x20 | {{ type: \"quickCapture\"; copyOnly?: boolean }}\n\
+                 \x20 /** Sets the open capture window's visible timeline viewport: `spanMs` sets the visible span (centered on the playhead unless `startMs` places the left edge), `startMs` alone moves the current span, and omitting both fits the full available range. */\n\
+                 \x20 | {{ type: \"setCaptureZoom\"; spanMs?: number | null; startMs?: number | null }}\n\
+                 \x20 /** Pans the open capture window's visible timeline viewport by `deltaMs` (positive: later, negative: earlier), clamped to the available timeline range. */\n\
+                 \x20 | {{ type: \"panCapture\"; deltaMs: number }}\n\
+                 \x20 /** Sets the open capture window's preview playback / shuttle rate (`0` pauses, `1` plays 1x, negative plays in reverse). */\n\
+                 \x20 | {{ type: \"setCaptureShuttle\"; rate: number }};\n\
                  /** A page of marin's settings window. */\n\
                  export type SettingsPage = {pages};"
             )
