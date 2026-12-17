@@ -13,7 +13,7 @@ pub mod titles;
 mod views;
 mod window;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -181,8 +181,121 @@ struct Inner {
     /// Newer releases of installed plugins, by id.
     updates: BTreeMap<String, Preview>,
     preview: Option<Preview>,
-    busy: bool,
+    /// Background actions running.
+    busy: usize,
+    /// Plugin ids being installed or updated, so the same one is not installed twice at once.
+    installing: HashSet<String>,
+    /// Counts the enrichments asked for, so only the latest one's answer is kept.
+    enrich_gen: u64,
     notice: Option<(u64, Result<String, String>)>,
+}
+
+impl Inner {
+    fn new(config: Config) -> Inner {
+        Inner {
+            config,
+            entries: Vec::new(),
+            observed: Observed::default(),
+            enrichment: None,
+            updates: BTreeMap::new(),
+            preview: None,
+            busy: 0,
+            installing: HashSet::new(),
+            enrich_gen: 0,
+            notice: None,
+        }
+    }
+
+    /// What the enrichers said of the programme playing, if they were asked about that one.
+    fn current_enrichment(&self) -> Option<&Enrichment> {
+        self.enrichment.as_ref().filter(|(p, _)| Some(p) == self.observed.program.as_ref()).map(|(_, e)| e)
+    }
+
+    /// Notes the programme playing; a new one drops what the enrichers said of the last. Returns
+    /// whether it changed.
+    fn set_program(&mut self, program: Option<Program>) -> bool {
+        if self.observed.program == program {
+            return false;
+        }
+        self.observed.program = program;
+        self.enrichment = None;
+        true
+    }
+
+    /// Turns plugin `id` on (last in the order) or off, and puts the entries in the new order.
+    /// Returns the engine of one turned off, to be dropped outside the lock, and whether it
+    /// provided enrichment.
+    fn set_enabled(&mut self, id: &str, on: bool) -> (Option<Headless>, bool) {
+        if on {
+            if !self.config.is_enabled(id) {
+                self.config.enabled.push(id.to_owned());
+            }
+        } else {
+            self.config.enabled.retain(|p| p != id);
+        }
+        let order = self.config.enabled.clone();
+        sort_entries(&mut self.entries, &order);
+        if on {
+            return (None, false);
+        }
+        let Some(entry) = self.entries.iter_mut().find(|e| e.manifest.id == id) else { return (None, false) };
+        let enricher = entry.provided.0;
+        entry.filters.clear();
+        entry.filter_errors.clear();
+        entry.provided = (false, false);
+        entry.runtime_error = None;
+        (entry.headless.take(), enricher)
+    }
+
+    /// Puts the enabled plugins in `order` (the ones it leaves out after it). Returns whether the
+    /// order changed.
+    fn set_plugin_order(&mut self, order: Vec<String>) -> bool {
+        let order: Vec<String> = store::merged_plugin_order(order, &self.config.enabled).into_iter().filter(|id| self.config.is_enabled(id)).collect();
+        if order == self.config.enabled {
+            return false;
+        }
+        self.config.enabled = order;
+        let order = self.config.enabled.clone();
+        sort_entries(&mut self.entries, &order);
+        true
+    }
+
+    /// Takes the entries of plugin `id` out, putting `entry` in their place.
+    fn swap_in(&mut self, entry: Entry) -> Vec<Entry> {
+        let id = entry.manifest.id.clone();
+        let (old, mut keep): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut self.entries).into_iter().partition(|e| e.manifest.id == id);
+        keep.push(entry);
+        let order = self.config.enabled.clone();
+        sort_entries(&mut keep, &order);
+        self.entries = keep;
+        old
+    }
+
+    /// Ends one background action; its message, if any, becomes the notice.
+    fn finish_background(&mut self, result: Result<Option<String>, String>) {
+        self.busy = self.busy.saturating_sub(1);
+        if let Some(result) = result.transpose() {
+            self.push_notice(result);
+        }
+    }
+
+    fn push_notice(&mut self, result: Result<String, String>) {
+        println!("plugins: {result:?}");
+        let n = self.notice.as_ref().map_or(0, |(n, _)| n + 1);
+        self.notice = Some((n, result));
+    }
+
+    fn listing(&self) -> Listing {
+        Listing {
+            plugins: self.entries.iter().map(|e| item(e, self)).collect(),
+            dev_mode: self.config.dev_mode,
+            plugin_order: self.config.enabled.clone(),
+            enrichment: self.current_enrichment().cloned(),
+            preview: self.preview.clone(),
+            busy: self.busy > 0,
+            notice: self.notice.clone(),
+        }
+    }
 }
 
 pub struct Host {
@@ -247,16 +360,7 @@ pub fn init(core: CoreHandle, install: Option<&Path>) {
     core.set_plugin_order(config.enabled.clone());
     let host = Host {
         layout,
-        inner: Mutex::new(Inner {
-            config,
-            entries: Vec::new(),
-            observed: Observed::default(),
-            enrichment: None,
-            updates: BTreeMap::new(),
-            preview: None,
-            busy: false,
-            notice: None,
-        }),
+        inner: Mutex::new(Inner::new(config)),
         listing: Mutex::default(),
         listeners: Mutex::default(),
         data: control::Data::new(core.clone()),
@@ -299,20 +403,46 @@ impl Host {
     }
 
     fn reload_all(&self) {
-        let mut inner = self.inner.lock().unwrap();
-        inner.entries.clear();
-        for found in store::scan(&self.layout, inner.config.dev_mode) {
-            let entry = self.open(found);
-            inner.entries.push(entry);
+        let dev_mode = self.inner.lock().unwrap().config.dev_mode;
+        let opened: Vec<Entry> = store::scan(&self.layout, dev_mode).into_iter().map(|found| self.open(found)).collect();
+        let (old, ids, program) = {
+            let mut inner = self.inner.lock().unwrap();
+            let old = std::mem::replace(&mut inner.entries, opened);
+            let order = inner.config.enabled.clone();
+            sort_entries(&mut inner.entries, &order);
+            let ids: Vec<String> = inner.entries.iter().map(|e| e.manifest.id.clone()).collect();
+            (old, ids, inner.observed.program.clone())
+        };
+        let enricher = self.retire(old);
+        for id in &ids {
+            self.start_if_enabled(id);
         }
-        let order = inner.config.enabled.clone();
-        sort_entries(&mut inner.entries, &order);
-        let ids: Vec<String> = inner.entries.iter().map(|e| e.manifest.id.clone()).collect();
-        for id in ids {
-            self.start_if_enabled(&mut inner, &id);
+        if enricher {
+            self.enrich(program);
         }
-        drop(inner);
         self.publish();
+    }
+
+    /// Stops the entries taken out of the host and clears their native filters, before a new
+    /// engine of the same plugin can set its own. Returns whether one provided enrichment.
+    fn retire(&self, old: Vec<Entry>) -> bool {
+        let enricher = old.iter().any(|e| e.provided.0);
+        let ids: Vec<String> = old.iter().map(|e| e.manifest.id.clone()).collect();
+        drop(old);
+        for id in ids {
+            let _ = self.core.set_filters(&id, Vec::new());
+        }
+        enricher
+    }
+
+    /// Saves the host state and hands the plugin order to the core, as they are when it runs:
+    /// saves made at once are written one after another, the last one holding the latest state.
+    fn persist(&self) -> Result<(), String> {
+        static SAVING: Mutex<()> = Mutex::new(());
+        let _saving = SAVING.lock().unwrap();
+        let config = self.inner.lock().unwrap().config.clone();
+        self.core.set_plugin_order(config.enabled.clone());
+        config.save(&self.layout).inspect_err(|e| println!("plugins: saving the host state: {e}"))
     }
 
     /// Reads one installed plugin; one that does not load stays in the list with its error.
@@ -344,57 +474,63 @@ impl Host {
         Entry { manifest, plugin, dev, stamp, source, headless: None, error, runtime_error: None, provided: (false, false), filters: Vec::new(), filter_errors: Vec::new() }
     }
 
-    fn start_if_enabled(&self, inner: &mut Inner, id: &str) {
-        let enabled = inner.config.is_enabled(id);
-        let state = inner.observed.state.clone();
-        let Some(entry) = inner.entries.iter_mut().find(|e| e.manifest.id == id) else { return };
-        let Some(plugin) = entry.plugin.clone().filter(|_| enabled && entry.headless.is_none()) else { return };
+    /// Starts plugin `id`'s engine when it is enabled and not running. The engine starts outside
+    /// the lock and is kept only if the same plugin is still loaded, enabled and not running.
+    fn start_if_enabled(&self, id: &str) {
+        let (plugin, state) = {
+            let inner = self.inner.lock().unwrap();
+            if !inner.config.is_enabled(id) {
+                return;
+            }
+            let Some(entry) = inner.entries.iter().find(|e| e.manifest.id == id) else { return };
+            let Some(plugin) = entry.plugin.clone().filter(|_| entry.headless.is_none()) else { return };
+            (plugin, inner.observed.state.clone())
+        };
         plugin.set_host_data(self.data.clone());
         plugin.set_state(state);
         if plugin.manifest.main.is_none() {
             println!("plugins: enabled {id} (no main)");
             return;
         }
-        match plugin.start_headless() {
-            Ok(headless) => {
+        let started = plugin.start_headless();
+        let mut inner = self.inner.lock().unwrap();
+        let enabled = inner.config.is_enabled(id);
+        let entry = inner.entries.iter_mut().find(|e| e.plugin.as_ref().is_some_and(|p| Arc::ptr_eq(p, &plugin)));
+        let unused = match (started, entry) {
+            (Ok(headless), Some(entry)) if enabled && entry.headless.is_none() => {
                 println!("plugins: started {id}");
                 entry.headless = Some(headless);
+                None
             }
-            Err(e) => {
+            (Ok(headless), _) => Some(headless),
+            (Err(e), Some(entry)) => {
                 println!("plugins: {id} does not start: {e}");
                 entry.error = Some(e);
+                None
             }
-        }
+            (Err(_), None) => None,
+        };
+        drop(inner);
+        drop(unused);
     }
 
     /// Turns plugin `id` on or off, now and on later starts.
     pub fn set_enabled(&self, id: &str, on: bool) {
-        let mut inner = self.inner.lock().unwrap();
+        let (stopped, enricher, program) = {
+            let mut inner = self.inner.lock().unwrap();
+            let (stopped, enricher) = inner.set_enabled(id, on);
+            (stopped, enricher, inner.observed.program.clone())
+        };
+        let _ = self.persist();
         if on {
-            if !inner.config.is_enabled(id) {
-                inner.config.enabled.push(id.to_owned());
-            }
+            self.start_if_enabled(id);
         } else {
-            inner.config.enabled.retain(|p| p != id);
-        }
-        if let Err(e) = inner.config.save(&self.layout) {
-            println!("plugins: saving the host state: {e}");
-        }
-        let order = inner.config.enabled.clone();
-        self.core.set_plugin_order(order);
-        let mut clear_filters = false;
-        if on {
-            self.start_if_enabled(&mut inner, id);
-        } else if let Some(entry) = inner.entries.iter_mut().find(|e| e.manifest.id == id) {
-            entry.headless = None;
-            entry.filters.clear();
-            entry.filter_errors.clear();
+            drop(stopped);
             println!("plugins: disabled {id}");
-            clear_filters = true;
-        }
-        drop(inner);
-        if clear_filters {
             let _ = self.core.set_filters(id, Vec::new());
+            if enricher {
+                self.enrich(program);
+            }
         }
         self.publish();
     }
@@ -404,31 +540,22 @@ impl Host {
     /// ids named run first; the enabled plugins left out follow, so an order that names only some
     /// of them still holds every one. Here and on later starts (`host.json`).
     pub fn set_plugin_order(&self, order: Vec<String>) {
-        let mut inner = self.inner.lock().unwrap();
-        let order: Vec<String> =
-            store::merged_plugin_order(order, &inner.config.enabled).into_iter().filter(|id| inner.config.is_enabled(id)).collect();
-        if order == inner.config.enabled {
-            return;
-        }
-        inner.config.enabled = order.clone();
-        if let Err(e) = inner.config.save(&self.layout) {
-            println!("plugins: saving the host state: {e}");
-        }
-        drop(inner);
+        let order = {
+            let mut inner = self.inner.lock().unwrap();
+            if !inner.set_plugin_order(order) {
+                return;
+            }
+            inner.config.enabled.clone()
+        };
         println!("plugins: plugin order {order:?}");
-        self.core.set_plugin_order(order);
+        let _ = self.persist();
         self.publish();
     }
 
     /// Turns developer mode on or off: built folders load only while it is on.
     pub fn set_dev_mode(&self, on: bool) {
-        {
-            let mut inner = self.inner.lock().unwrap();
-            inner.config.dev_mode = on;
-            if let Err(e) = inner.config.save(&self.layout) {
-                println!("plugins: saving the host state: {e}");
-            }
-        }
+        self.inner.lock().unwrap().config.dev_mode = on;
+        let _ = self.persist();
         println!("plugins: dev mode {}", if on { "on" } else { "off" });
         self.reload_all();
     }
@@ -456,9 +583,21 @@ impl Host {
 
     /// Installs the release the user confirmed.
     pub fn confirm_preview(&'static self) {
-        let Some(preview) = self.inner.lock().unwrap().preview.take() else { return };
+        let preview = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(preview) = inner.preview.take() else { return };
+            if !inner.installing.insert(preview.manifest.id.clone()) {
+                inner.push_notice(Err(format!("{} はインストール中です", preview.manifest.id)));
+                drop(inner);
+                self.publish();
+                return;
+            }
+            preview
+        };
         self.background(move |h| {
-            let id = h.install(&preview)?;
+            let installed = h.install(&preview);
+            h.inner.lock().unwrap().installing.remove(&preview.manifest.id);
+            let id = installed?;
             Ok(Some(if preview.installed.is_some() {
                 format!("{id} を {} に更新しました", preview.manifest.version)
             } else {
@@ -512,9 +651,16 @@ impl Host {
 
     /// Updates plugin `id` to the newer release found, asking first when it wants more access.
     pub fn update(&'static self, id: &str) {
-        let Some(preview) = self.inner.lock().unwrap().updates.get(id).cloned() else { return };
-        let ask = !preview.added.is_empty();
-        self.inner.lock().unwrap().preview = Some(preview);
+        let ask = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.installing.contains(id) {
+                return;
+            }
+            let Some(preview) = inner.updates.get(id).cloned() else { return };
+            let ask = !preview.added.is_empty();
+            inner.preview = Some(preview);
+            ask
+        };
         if ask { self.publish() } else { self.confirm_preview() }
     }
 
@@ -541,7 +687,7 @@ impl Host {
     }
 
     fn install(&self, preview: &Preview) -> Result<String, String> {
-        let staged = self.layout.staging(&preview.manifest.id);
+        let staged = self.layout.download(&preview.manifest.id);
         let source = Source { repo: preview.repo.clone(), tag: preview.release.tag.clone() };
         let result = remote::download(&preview.release, &preview.manifest, &preview.manifest_bytes, &staged)
             .and_then(|()| store::install_release(&self.layout, &staged, &source));
@@ -556,34 +702,28 @@ impl Host {
     /// Runs `work` off the UI thread, marking the host busy meanwhile; its message, if any,
     /// becomes the notice.
     fn background(&'static self, work: impl FnOnce(&'static Host) -> Result<Option<String>, String> + Send + 'static) {
-        self.inner.lock().unwrap().busy = true;
+        self.inner.lock().unwrap().busy += 1;
         self.publish();
         std::thread::spawn(move || {
             let result = work(self);
-            {
-                let mut inner = self.inner.lock().unwrap();
-                inner.busy = false;
-                if let Some(result) = result.transpose() {
-                    println!("plugins: {result:?}");
-                    let n = inner.notice.as_ref().map_or(0, |(n, _)| n + 1);
-                    inner.notice = Some((n, result));
-                }
-            }
+            self.inner.lock().unwrap().finish_background(result);
             self.publish();
         });
     }
 
     /// Loads plugin `found` again in place of the one with its id (an update keeps it enabled).
     fn replace(&self, found: Found) {
-        let mut inner = self.inner.lock().unwrap();
         let entry = self.open(found);
         let id = entry.manifest.id.clone();
-        inner.entries.retain(|e| e.manifest.id != id);
-        inner.entries.push(entry);
-        let order = inner.config.enabled.clone();
-        sort_entries(&mut inner.entries, &order);
-        self.start_if_enabled(&mut inner, &id);
-        drop(inner);
+        let (old, program) = {
+            let mut inner = self.inner.lock().unwrap();
+            (inner.swap_in(entry), inner.observed.program.clone())
+        };
+        let enricher = self.retire(old);
+        self.start_if_enabled(&id);
+        if enricher {
+            self.enrich(program);
+        }
         self.publish();
     }
 
@@ -618,19 +758,27 @@ impl Host {
         if store::is_bundled(id) {
             return Err(format!("{id} は marin に同梱されているため削除できません。オフにしてください"));
         }
-        let mut inner = self.inner.lock().unwrap();
-        inner.entries.retain(|e| e.manifest.id != id);
-        inner.config.enabled.retain(|p| p != id);
-        inner.updates.remove(id);
-        inner.config.save(&self.layout)?;
-        let order = inner.config.enabled.clone();
-        self.core.set_plugin_order(order);
+        let (old, program) = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.installing.contains(id) {
+                return Err(format!("{id} はインストール中です"));
+            }
+            let (old, keep) = std::mem::take(&mut inner.entries).into_iter().partition(|e| e.manifest.id == id);
+            inner.entries = keep;
+            inner.config.enabled.retain(|p| p != id);
+            inner.updates.remove(id);
+            (old, inner.observed.program.clone())
+        };
+        let enricher = self.retire(old);
+        if enricher {
+            self.enrich(program);
+        }
+        let saved = self.persist();
         let removed = store::uninstall(&self.layout, id);
-        drop(inner);
-        let _ = self.core.set_filters(id, Vec::new());
+        self.publish();
+        saved?;
         removed?;
         println!("plugins: uninstalled {id}");
-        self.publish();
         Ok(())
     }
 
@@ -667,7 +815,7 @@ impl Host {
     /// The programme playing and what the enrichers know of it.
     pub fn now_playing(&self) -> (Option<Program>, Option<Enrichment>) {
         let inner = self.inner.lock().unwrap();
-        (inner.observed.program.clone(), inner.enrichment.clone().map(|(_, e)| e))
+        (inner.observed.program.clone(), inner.current_enrichment().cloned())
     }
 
     /// Runs button `button` of plugin `plugin` (with the selected frame, for a capture button) and
@@ -681,7 +829,7 @@ impl Host {
 
     /// The capture metadata `meta` with what the enrichers know of the programme playing.
     pub fn fill_meta(&self, meta: &mut Meta) {
-        if let Some((_, enrichment)) = &self.inner.lock().unwrap().enrichment {
+        if let Some(enrichment) = self.inner.lock().unwrap().current_enrichment() {
             convert::fill_meta(meta, enrichment);
         }
     }
@@ -718,7 +866,7 @@ impl Host {
         let program = self.inner.lock().unwrap().observed.program.clone();
         let path_text = path.display().to_string();
         self.emit(Event::CaptureSaved(Box::new(api::CaptureSaved { path: path_text.clone(), mime: mime.into(), width: size.0, height: size.1, program: program.clone() })));
-        let enrichment = self.inner.lock().unwrap().enrichment.clone().map(|(_, e)| e);
+        let enrichment = self.inner.lock().unwrap().current_enrichment().cloned();
         self.sink(SinkFile {
             kind: SinkKind::Capture,
             path: path_text,
@@ -751,14 +899,7 @@ impl Host {
         };
         if check_program {
             let program = convert::program(core);
-            let changed = {
-                let mut inner = self.inner.lock().unwrap();
-                let changed = inner.observed.program != program;
-                if changed {
-                    inner.observed.program = program.clone();
-                }
-                changed
-            };
+            let changed = self.inner.lock().unwrap().set_program(program.clone());
             if changed {
                 println!("plugins: program {:?}", program.as_ref().map(|p| p.name.as_str()));
                 self.enrich(program);
@@ -776,9 +917,7 @@ impl Host {
             let due = !events.is_empty() || inner.observed.state_checked.is_none_or(|t| now.duration_since(t) >= STATE_EVERY);
             let state = due.then(|| {
                 inner.observed.state_checked = Some(now);
-                let program = inner.observed.program.clone();
-                let enrichment = inner.enrichment.as_ref().filter(|(p, _)| Some(p) == program.as_ref()).map(|(_, e)| e.clone());
-                convert::state(core, program, enrichment)
+                convert::state(core, inner.observed.program.clone(), inner.current_enrichment().cloned())
             });
             let o = &mut inner.observed;
             let state = state.filter(|state| convert::worth_emitting(&o.state, state)).inspect(|state| o.state = state.clone());
@@ -841,7 +980,7 @@ impl Host {
                     self.emit(Event::RecordingStopped(api::RecordingFile { path: path.clone(), duration_ms: duration }));
                     let (program, enrichment) = {
                         let inner = self.inner.lock().unwrap();
-                        (inner.observed.program.clone(), inner.enrichment.clone().map(|(_, e)| e))
+                        (inner.observed.program.clone(), inner.current_enrichment().cloned())
                     };
                     self.sink(SinkFile { kind: SinkKind::Recording, path, mime: "video/mp2t".into(), data: None, width: None, height: None, duration_ms: duration, program, enrichment });
                 }
@@ -854,16 +993,19 @@ impl Host {
     /// answer while `program` plays. A work or episode no enricher names comes from the title
     /// normalizers, so the recording folder and captures match the library's grouping.
     fn enrich(&self, program: Option<Program>) {
-        let Some(program) = program.filter(|p| !p.name.is_empty()) else {
-            self.inner.lock().unwrap().enrichment = None;
-            self.publish();
-            return;
-        };
         let running = self.running();
         let enrichers: Vec<_> = running.iter().filter(|p| p.provides().enricher).cloned().collect();
-        if enrichers.is_empty() && !running.iter().any(|p| p.provides().titles) {
-            return;
-        }
+        let program = program.filter(|p| !p.name.is_empty() && (!enrichers.is_empty() || running.iter().any(|p| p.provides().titles)));
+        let generation = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.enrich_gen += 1;
+            if program.is_none() {
+                inner.enrichment = None;
+            }
+            inner.enrich_gen
+        };
+        self.publish();
+        let Some(program) = program else { return };
         std::thread::spawn(move || {
             let Some(host) = host() else { return };
             let mut all = Enrichment::default();
@@ -883,7 +1025,7 @@ impl Host {
             println!("plugins: enrich {:?} work={:?} episode={:?} tags={:?}", program.name, all.work, all.episode, all.tags);
             {
                 let mut inner = host.inner.lock().unwrap();
-                if inner.observed.program.as_ref() != Some(&program) {
+                if inner.enrich_gen != generation || inner.observed.program.as_ref() != Some(&program) {
                     return;
                 }
                 inner.enrichment = Some((program, all));
@@ -970,8 +1112,8 @@ impl Host {
                         Outgoing::Filters { plugin: id } => {
                             let filters = plugin.filters();
                             let plugin_settings = plugin.settings();
-                            pending_filters.retain(|(p, _, _, _)| p != &id);
-                            pending_filters.push((id, filters, entry.manifest.clone(), plugin_settings));
+                            pending_filters.retain(|(p, _, _, _, _)| p != &id);
+                            pending_filters.push((id, filters, entry.manifest.clone(), plugin_settings, plugin.clone()));
                         }
                         Outgoing::SetSettings { plugin, values } => settings.push((plugin, values)),
                     }
@@ -995,7 +1137,15 @@ impl Host {
             *self.regions.lock().unwrap() = regions;
             inner.observed.state.mode
         };
-        for (plugin, filters, manifest, plugin_settings) in pending_filters {
+        for (plugin, filters, manifest, plugin_settings, engine) in pending_filters {
+            // Filters of an engine turned off or loaded again since they were taken are dropped.
+            let current = {
+                let inner = self.inner.lock().unwrap();
+                inner.config.is_enabled(&plugin) && inner.entries.iter().any(|e| e.plugin.as_ref().is_some_and(|p| Arc::ptr_eq(p, &engine)))
+            };
+            if !current {
+                continue;
+            }
             println!("plugins: filters of {plugin}: {:?}", filters.iter().map(|f| f.name.as_str()).collect::<Vec<_>>());
             let (allowed, mut errors) = authorize_filters(&plugin, filters, &manifest, &plugin_settings, &self.layout.data(&plugin));
             if let Err(e) = self.core.set_filters(&plugin, allowed.clone()) {
@@ -1004,7 +1154,7 @@ impl Host {
             let still_enabled = {
                 let mut inner = self.inner.lock().unwrap();
                 let enabled = inner.config.is_enabled(&plugin);
-                if enabled && let Some(entry) = inner.entries.iter_mut().find(|e| e.manifest.id == plugin) {
+                if enabled && let Some(entry) = inner.entries.iter_mut().find(|e| e.plugin.as_ref().is_some_and(|p| Arc::ptr_eq(p, &engine))) {
                     entry.filters = allowed;
                     entry.filter_errors = errors;
                 }
@@ -1051,15 +1201,7 @@ impl Host {
         let listing = {
             let inner = self.inner.lock().unwrap();
             self.active.store(any_enabled(&inner), Ordering::Relaxed);
-            Listing {
-                plugins: inner.entries.iter().map(|e| item(e, &inner)).collect(),
-                dev_mode: inner.config.dev_mode,
-                plugin_order: inner.config.enabled.clone(),
-                enrichment: inner.enrichment.as_ref().map(|(_, e)| e.clone()),
-                preview: inner.preview.clone(),
-                busy: inner.busy,
-                notice: inner.notice.clone(),
-            }
+            inner.listing()
         };
         {
             let mut current = self.listing.lock().unwrap();
@@ -1287,11 +1429,110 @@ pub fn player_bindings(listing: &Listing, settings: &Settings) -> Vec<(String, S
 
 #[cfg(test)]
 mod tests {
-    use super::{authorize_filters, newer, placeholder, valid_external_url};
-    use marin_plugins::api::FilterSpec;
+    use super::{Entry, Inner, authorize_filters, newer, placeholder, valid_external_url};
+    use crate::plugins::store::Config;
+    use marin_plugins::api::{Enrichment, FilterSpec, Program};
     use marin_plugins::manifest::Files;
     use marin_plugins::settings::{SettingField, SettingType};
     use serde_json::{Map, json};
+
+    fn entry(id: &str) -> Entry {
+        Entry {
+            manifest: placeholder(id),
+            plugin: None,
+            dev: false,
+            stamp: None,
+            source: None,
+            headless: None,
+            error: None,
+            runtime_error: None,
+            provided: (false, false),
+            filters: Vec::new(),
+            filter_errors: Vec::new(),
+        }
+    }
+
+    fn host_state(ids: &[&str]) -> Inner {
+        let mut inner = Inner::new(Config { enabled: ids.iter().map(|id| (*id).to_owned()).collect(), dev_mode: false });
+        inner.entries = ids.iter().map(|id| entry(id)).collect();
+        inner
+    }
+
+    fn order(inner: &Inner) -> Vec<&str> {
+        inner.entries.iter().map(|e| e.manifest.id.as_str()).collect()
+    }
+
+    fn program(name: &str) -> Program {
+        Program { name: name.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn a_new_programme_drops_the_enrichment_of_the_last_one() {
+        let mut inner = host_state(&["a"]);
+        assert!(inner.set_program(Some(program("ニュース"))));
+        inner.enrichment = Some((program("ニュース"), Enrichment { work: Some("ニュース".into()), ..Default::default() }));
+        assert_eq!(inner.listing().enrichment.and_then(|e| e.work).as_deref(), Some("ニュース"));
+        assert!(!inner.set_program(Some(program("ニュース"))), "the same programme keeps it");
+        assert!(inner.current_enrichment().is_some());
+
+        assert!(inner.set_program(Some(program("天気予報"))));
+        assert!(inner.current_enrichment().is_none());
+        assert_eq!(inner.listing().enrichment, None);
+
+        inner.enrichment = Some((program("ニュース"), Enrichment::default()));
+        assert!(inner.current_enrichment().is_none(), "an answer about another programme is not shown");
+    }
+
+    #[test]
+    fn turning_a_plugin_off_forgets_what_it_provided_and_its_error() {
+        let mut inner = host_state(&["a", "b"]);
+        inner.entries[0].provided = (true, true);
+        inner.entries[0].runtime_error = Some("boom".into());
+        let (stopped, enricher) = inner.set_enabled("a", false);
+        assert!(stopped.is_none());
+        assert!(enricher, "the caller enriches again without it");
+        let a = inner.entries.iter().find(|e| e.manifest.id == "a").unwrap();
+        assert_eq!(a.provided, (false, false));
+        assert_eq!(a.runtime_error, None);
+        assert_eq!(inner.listing().plugins.iter().find(|p| p.id == "a").unwrap().error, None);
+    }
+
+    #[test]
+    fn turning_plugins_on_and_reordering_them_reorders_what_runs() {
+        let mut inner = host_state(&["a", "b", "c"]);
+        inner.set_enabled("a", false);
+        assert_eq!(order(&inner), ["b", "c", "a"]);
+        inner.set_enabled("a", true);
+        assert_eq!(inner.config.enabled, ["b", "c", "a"]);
+        assert_eq!(order(&inner), ["b", "c", "a"]);
+
+        assert!(inner.set_plugin_order(vec!["a".into()]));
+        assert_eq!(inner.config.enabled, ["a", "b", "c"]);
+        assert_eq!(order(&inner), ["a", "b", "c"]);
+        assert!(!inner.set_plugin_order(vec!["a".into(), "b".into()]), "the same order changes nothing");
+    }
+
+    #[test]
+    fn a_reloaded_plugin_replaces_its_entry_in_its_place() {
+        let mut inner = host_state(&["a", "b"]);
+        let old = inner.swap_in(entry("a"));
+        assert_eq!(old.len(), 1);
+        assert_eq!(order(&inner), ["a", "b"]);
+    }
+
+    #[test]
+    fn the_host_is_busy_until_every_background_action_ends() {
+        let mut inner = host_state(&[]);
+        assert!(!inner.listing().busy);
+        inner.busy += 2;
+        inner.finish_background(Ok(Some("a をインストールしました".into())));
+        assert!(inner.listing().busy, "one action still runs");
+        assert_eq!(inner.listing().notice, Some((0, Ok("a をインストールしました".into()))));
+        inner.finish_background(Err("b: not found".into()));
+        let listing = inner.listing();
+        assert!(!listing.busy);
+        assert_eq!(listing.notice, Some((1, Err("b: not found".into()))));
+    }
 
     #[test]
     fn only_a_higher_version_is_an_update() {
