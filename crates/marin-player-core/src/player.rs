@@ -24,7 +24,7 @@ use crate::meter::Meter;
 use crate::model::Playback;
 use crate::playback::{self, PlaybackOrigin};
 use crate::record::{self, Recording};
-use crate::state::{self, Settings};
+use crate::state::{self, DEFAULT_CAPTURE_WINDOW_MS, Settings};
 use crate::timeshift::{self, Goal, Timeline};
 use crate::tune::{Playhead, Source, Tuned};
 
@@ -339,6 +339,9 @@ pub struct PlayerCore<F> {
     /// A tune of a service, or the opening of a recording, in progress on a background thread.
     tuning: Pending<(PlaybackOrigin, Tuned<F>)>,
     last_request: Option<OpenRequest>,
+    /// The file or recording `tuning` opens while something else plays; it becomes
+    /// `last_request` only once it opens, so a failure leaves Retry on what plays.
+    opening_request: Option<OpenRequest>,
     /// A timeshift seek opening a new playhead on the existing buffer.
     seeking: Pending<Playhead<F>>,
     /// A seek in a recording outside the buffer: a new buffer filled from the keyframe found.
@@ -376,6 +379,7 @@ impl<F: Send + 'static> PlayerCore<F> {
             reconnecting: None,
             tuning: None,
             last_request: None,
+            opening_request: None,
             seeking: None,
             relocating: None,
             last_auto_skipped_cm_ms: None,
@@ -848,6 +852,7 @@ impl<F: Send + 'static> PlayerCore<F> {
             self.set_tuned(None);
         }
         self.tuning = None;
+        self.opening_request = None;
         self.seeking = None;
         self.relocating = None;
         self.last_auto_skipped_cm_ms = None;
@@ -897,7 +902,10 @@ impl<F: Send + 'static> PlayerCore<F> {
     /// Opens a recording on a background thread: `open` probes it, then a buffer starts filling
     /// from its start. What plays now goes on until it is ready.
     fn open_seekable(&mut self, request: OpenRequest, open: impl FnOnce() -> Result<PlaybackOrigin, String> + Send + 'static) {
-        self.last_request = Some(request);
+        if self.tuned.is_none() {
+            self.last_request = Some(request.clone());
+        }
+        self.opening_request = Some(request);
         self.relocating = None;
         self.seeking = None;
         let (buffer_bytes, buffer_dir) = self.buffer_config();
@@ -1002,6 +1010,9 @@ impl<F: Send + 'static> PlayerCore<F> {
         let Some(rx) = &self.tuning else { return };
         match rx.try_recv() {
             Ok(Ok((origin, tuned))) => {
+                if let Some(request) = self.opening_request.take() {
+                    self.last_request = Some(request);
+                }
                 let live = origin.is_live();
                 if !live {
                     // A recording opened while something else played: the old picture and tracks
@@ -1017,11 +1028,20 @@ impl<F: Send + 'static> PlayerCore<F> {
             }
             Ok(Err(e)) => {
                 eprintln!("marin: {e}");
-                self.set_status(Some(e.clone()));
+                let request = self.opening_request.take();
+                if self.tuned.is_some() {
+                    self.set_status(None);
+                    self.notify(e.clone(), NotifyLevel::Error);
+                } else {
+                    if request.is_some() {
+                        self.last_request = request;
+                    }
+                    self.set_status(Some(e.clone()));
+                }
                 self.events.push(CoreEvent::TuneFailed(e));
             }
             Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => {}
+            Err(mpsc::TryRecvError::Disconnected) => self.opening_request = None,
         }
         self.tuning = None;
     }
@@ -1291,7 +1311,7 @@ impl<F: Send + 'static> PlayerCore<F> {
         let Some((meta, buffer, target)) = self.current_capture_snapshot() else { return };
         let recording = self.capture_recording();
         println!("capture: shown pts={} read_before={}", target.pts.ticks(), target.read_before);
-        let capture_window = Duration::from_millis(u64::from(self.settings.clamped_capture_window_ms()));
+        let capture_window = Duration::from_millis(u64::from(DEFAULT_CAPTURE_WINDOW_MS));
         let (caption_pid, caption_language) = self.capture_caption_track();
         let bg_buffer = buffer.clone();
         let filter = self.capture_filter.clone();
@@ -1655,6 +1675,38 @@ mod tests {
         let view = core.view();
         assert!(view.playing && !view.failed && !view.busy_tuning);
         assert_eq!(view.status, None);
+    }
+
+    #[test]
+    fn a_failed_open_over_playback_keeps_playing_and_retry_stays_on_it() {
+        let scratch = Scratch::new("open-over-playback");
+        let mut core = player(&scratch);
+        let source = Source::Seekable {
+            source: Arc::new(marin_ts::seek::SliceTsSource(std::fs::read(fixture_path()).unwrap())),
+            describe: "test://playing".into(),
+            start_offset: 0,
+            start_psi: Vec::new(),
+            start_ms: 0,
+        };
+        let tuned = match Tuned::start(source, 4 << 20, scratch.0.clone(), Selection::default(), |_| ()) {
+            Ok(tuned) => tuned,
+            Err(e) if e.contains("audio output:") => return eprintln!("skipping player test (no audio device: {e})"),
+            Err(e) => panic!("{e}"),
+        };
+        core.last_request = Some(OpenRequest::File(fixture_path()));
+        core.set_tuned(Some(tuned));
+        run_until(&mut core, |_, e| matches!(e, CoreEvent::FirstFrame));
+
+        core.command(Command::OpenFile(scratch.0.join("missing.ts")));
+        assert_eq!(core.view().status.as_deref(), Some("読み込み中..."));
+        let events = run_until(&mut core, |_, e| matches!(e, CoreEvent::TuneFailed(_)));
+        let Some(CoreEvent::TuneFailed(error)) = events.last() else { unreachable!() };
+        let view = core.view();
+        assert!(view.playing && !view.failed);
+        assert_eq!(view.status, None);
+        let notice = view.notice.as_ref().expect("the failure is a notice");
+        assert_eq!((notice.text.as_str(), notice.level), (error.as_str(), NotifyLevel::Error));
+        assert!(matches!(&core.last_request, Some(OpenRequest::File(p)) if *p == fixture_path()));
     }
 
     #[test]

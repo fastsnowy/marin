@@ -37,7 +37,7 @@ use nsh_platform_windows::windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
     SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
     WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST,
-    WM_NCLBUTTONDOWN, WM_PAINT, WM_SIZE, WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WindowFromPoint,
+    WM_NCLBUTTONDOWN, WM_PAINT, WM_SIZE, WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW, WindowFromPoint,
 };
 use nsh_platform_windows::windows::core::{HSTRING, PCWSTR, w};
 use nsh_platform_windows::{AppOptions, AppView};
@@ -162,6 +162,7 @@ pub fn run() {
             DispatchMessageW(&msg);
         }
     }
+    close_all();
     let raw = MSG_WINDOW.swap(std::ptr::null_mut(), Ordering::AcqRel);
     if !raw.is_null() {
         let _ = unsafe { DestroyWindow(HWND(raw)) };
@@ -287,10 +288,11 @@ pub fn set_title(kind: &'static str, title: String) {
 
 pub fn set_on_top(kind: &'static str, on_top: bool) {
     on_main(move || {
+        // Full screen leaves the topmost band; leaving it applies `always_on_top`.
         let Some(window) = WINDOWS.with_borrow_mut(|w| {
             let e = w.iter_mut().find(|e| e.kind == kind)?;
             e.always_on_top = on_top;
-            Some(e.window)
+            e.restore.is_none().then_some(e.window)
         }) else {
             return;
         };
@@ -343,9 +345,11 @@ pub fn toggle_fullscreen(kind: &'static str) {
                             e.restore = Some((style, frame));
                         }
                     });
-                    SetWindowLongPtrW(window, GWL_STYLE, style & !(WS_OVERLAPPEDWINDOW.0 as isize));
+                    // Without `WS_MAXIMIZE` a maximized window covers the monitor with no border inset.
+                    SetWindowLongPtrW(window, GWL_STYLE, style & !((WS_OVERLAPPEDWINDOW.0 | WS_MAXIMIZE.0) as isize));
                     let m = monitor.rcMonitor;
-                    let _ = SetWindowPos(window, Some(HWND_TOP), m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_FRAMECHANGED);
+                    let after = if always_on_top { HWND_NOTOPMOST } else { HWND_TOP };
+                    let _ = SetWindowPos(window, Some(after), m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_FRAMECHANGED);
                 }
             }
         }
@@ -521,13 +525,15 @@ fn update(window: HWND, f: impl FnOnce(&mut Entry) -> bool) {
 }
 
 /// `WM_NCCALCSIZE`: the client area reaches the window's top, so the caption strip is drawn by
-/// the app. A maximized window hangs off its monitor by its border, which the top keeps out.
+/// the app. A maximized window hangs off its monitor by its border, which the top keeps out;
+/// a full-screen window has none.
 fn calc_size(window: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let full = WINDOWS.with_borrow(|w| w.iter().any(|e| e.window == window && e.restore.is_some()));
     unsafe {
         let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
         let top = params.rgrc[0].top;
         DefWindowProcW(window, WM_NCCALCSIZE, wparam, lparam);
-        params.rgrc[0].top = top + if IsZoomed(window).as_bool() { border(window) } else { 0 };
+        params.rgrc[0].top = top + if !full && IsZoomed(window).as_bool() { border(window) } else { 0 };
     }
     LRESULT(0)
 }
@@ -668,12 +674,32 @@ fn closing(window: HWND) {
         Some(w.remove(i))
     });
     let Some(entry) = entry else { return };
+    let keeps_app = entry.keeps_app;
+    teardown(entry);
+    let running = WINDOWS.with_borrow(|w| w.iter().any(|e| e.keeps_app));
+    if keeps_app && !running {
+        close_all();
+        unsafe { PostQuitMessage(0) };
+    }
+}
+
+fn teardown(entry: Entry) {
     crate::theme::unfollow_ui_font(entry.font);
     entry.view.stop();
     entry.screen.closed();
-    let running = WINDOWS.with_borrow(|w| w.iter().any(|e| e.keeps_app));
-    if entry.keeps_app && !running {
-        unsafe { PostQuitMessage(0) };
+}
+
+/// Closes every window still open while the UI thread runs, so that no view, engine thread or
+/// D2D resource outlives `run()`: dropping them in `ExitProcess`'s TLS destructors deadlocks
+/// under the loader lock.
+fn close_all() {
+    let open = WINDOWS.with_borrow(|w| w.iter().map(|e| e.window).collect::<Vec<_>>());
+    for window in open {
+        // `WM_DESTROY` arrives synchronously and removes the entry in `closing`.
+        let _ = unsafe { DestroyWindow(window) };
+    }
+    for entry in WINDOWS.take() {
+        teardown(entry);
     }
 }
 

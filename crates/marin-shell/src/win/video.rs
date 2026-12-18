@@ -201,24 +201,36 @@ impl Drop for Pacer {
     }
 }
 
-/// A caption screen to draw: the screen, its size in pixels and the font.
-type CaptionJob = (Arc<CaptionScreen>, (u32, u32), Option<String>);
+/// What a caption image shows: the screen (by identity, held so its address cannot be reused),
+/// its size in pixels and the font.
+#[derive(Clone)]
+struct CaptionKey {
+    screen: Arc<CaptionScreen>,
+    size: (u32, u32),
+    font: Option<String>,
+}
 
-/// A drawn caption: the screen it shows (by address), its size and its picture.
-type Drawn = (usize, (u32, u32), Option<Arc<Picture>>);
+impl PartialEq for CaptionKey {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.screen, &other.screen) && self.size == other.size && self.font == other.font
+    }
+}
+
+/// A drawn caption: what it shows and its picture.
+type Drawn = (CaptionKey, Option<Arc<Picture>>);
 
 /// The captions over the picture: screens go to a worker thread that rasterizes them at the
 /// picture's pixel size.
 struct Captions {
-    shown: Option<(usize, (u32, u32))>,
-    jobs: mpsc::Sender<CaptionJob>,
+    shown: Option<CaptionKey>,
+    jobs: mpsc::Sender<CaptionKey>,
     done: Arc<Mutex<Option<Drawn>>>,
     pending: bool,
 }
 
 impl Captions {
     fn new() -> Self {
-        let (jobs, rx) = mpsc::channel::<CaptionJob>();
+        let (jobs, rx) = mpsc::channel::<CaptionKey>();
         let done = Arc::new(Mutex::new(None));
         let out = done.clone();
         std::thread::Builder::new()
@@ -228,13 +240,13 @@ impl Captions {
                     while let Ok(newer) = rx.try_recv() {
                         job = newer;
                     }
-                    let (screen, (w, h), font) = job;
-                    let pixels = marin_capture::render_caption(&screen, w, h, font.as_deref());
+                    let (screen, (w, h)) = (&job.screen, job.size);
+                    let pixels = marin_capture::render_caption(screen, w, h, job.font.as_deref());
                     if pixels.is_some() {
                         println!("caption: drawn {w}x{h} \"{}\"", screen.text().replace('\n', " / "));
                     }
                     let picture = pixels.map(|p| Arc::new(caption_picture(p, w, h)));
-                    *out.lock().unwrap() = Some((Arc::as_ptr(&screen) as usize, (w, h), picture));
+                    *out.lock().unwrap() = Some((job, picture));
                 }
             })
             .expect("spawn caption thread");
@@ -250,25 +262,24 @@ impl Captions {
     /// Follows `wanted` at `size`. Returns the caption to show when it changed.
     fn update(&mut self, wanted: Option<(Arc<CaptionScreen>, Option<String>)>, size: Option<(u32, u32)>) -> Option<Option<Arc<Picture>>> {
         let target = match (wanted, size) {
-            (Some((screen, font)), Some(size)) if size.0 > 0 && size.1 > 0 => Some((screen, size, font)),
+            (Some((screen, font)), Some(size)) if size.0 > 0 && size.1 > 0 => Some(CaptionKey { screen, size, font }),
             _ => None,
         };
-        let Some((screen, size, font)) = target else {
+        let Some(key) = target else {
             let had = self.shown.take().is_some() || self.pending;
             self.pending = false;
             return had.then_some(None);
         };
-        let key = (Arc::as_ptr(&screen) as usize, size);
-        if self.shown != Some(key) {
-            self.shown = Some(key);
+        if self.shown.as_ref() != Some(&key) {
+            self.shown = Some(key.clone());
             self.pending = true;
-            let _ = self.jobs.send((screen, size, font));
+            let _ = self.jobs.send(key);
         }
         if !self.pending {
             return None;
         }
-        let (ptr, size, picture) = self.done.lock().unwrap().take()?;
-        if Some((ptr, size)) != self.shown {
+        let (drawn, picture) = self.done.lock().unwrap().take()?;
+        if self.shown.as_ref() != Some(&drawn) {
             return None;
         }
         self.pending = false;
@@ -702,6 +713,28 @@ mod tests {
             }
         }
         rgba
+    }
+
+    /// Polls `update` until the caption worker answers.
+    fn drawn(captions: &mut Captions, screen: &Arc<CaptionScreen>, font: Option<&str>) -> Option<Option<Arc<Picture>>> {
+        let start = Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(5) {
+            if let Some(caption) = captions.update(Some((screen.clone(), font.map(str::to_owned))), Some((960, 540))) {
+                return Some(caption);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        None
+    }
+
+    #[test]
+    fn caption_redraws_when_the_font_changes() {
+        let mut captions = Captions::new();
+        let screen = Arc::new(CaptionScreen::default());
+        assert!(drawn(&mut captions, &screen, None).is_some());
+        assert!(captions.update(Some((screen.clone(), None)), Some((960, 540))).is_none(), "an unchanged caption is not redrawn");
+        assert!(drawn(&mut captions, &screen, Some("Yu Gothic UI")).is_some());
+        assert!(drawn(&mut captions, &Arc::new(CaptionScreen::default()), Some("Yu Gothic UI")).is_some());
     }
 
     #[test]

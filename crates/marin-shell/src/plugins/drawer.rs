@@ -35,6 +35,9 @@ pub struct Drawer {
     tabs: Memo<Vec<(String, String, String)>>,
     picked: Signal<Option<(String, String)>>,
     shown: Memo<Option<(String, String)>>,
+    /// The window component's owner. The tab overflow menu opens under it: one opened under the
+    /// tab row would close when the row rebuilds.
+    owner: Owner,
 }
 
 impl Drawer {
@@ -62,12 +65,12 @@ impl Drawer {
                 set_open(false);
             }
         });
-        Drawer { place, tabs, picked, shown }
+        Drawer { place, tabs, picked, shown, owner: Owner::current() }
     }
 
     /// The header: a tab per panel, an overflow menu when tabs do not fit, reload and close.
     pub fn header(self, on_close: impl Fn() + 'static) -> View {
-        let Drawer { place, tabs, picked, shown } = self;
+        let Drawer { place, tabs, picked, shown, owner } = self;
         let area_w = signal(DRAWER_TAB_AREA_W);
         view()
             .flex_none()
@@ -111,7 +114,7 @@ impl Drawer {
                             children.push(
                                 overflow_button(OVERFLOW_BTN_W, false, move |e| {
                                     let items = overflow_menu_items(&menu_tabs, menu_on.as_ref(), picked);
-                                    popup_at_press(items, e, OVERFLOW_BTN_W);
+                                    owner.run(|| popup_at_press(items, e, OVERFLOW_BTN_W));
                                 })
                                 .into_element(),
                             );
@@ -159,8 +162,10 @@ pub fn drawer(ui: Ui) -> AnyElement {
     when(
         move || open.get(),
         move || {
-            let hover = ui.hover(|h| &mut h.program_info);
-            let leave = hover.clone();
+            let hover = ui.hover(|h| &mut h.plugin_panel);
+            let (leave, unmounted) = (hover.clone(), hover.clone());
+            // Closing it under the pointer (× or Esc) sends no mouse-leave.
+            cleanup(move || unmounted(false));
             panel()
                 .absolute()
                 .top(px(64.))
@@ -227,8 +232,13 @@ fn tab(title: String, selected: bool, on_press: impl Fn() + 'static) -> View {
 /// Binds the enabled plugins' command shortcuts in the player window while the current owner
 /// lives, as the player's own shortcuts are bound.
 pub fn bind(ui: Ui) -> AnyElement {
+    // Shortcut edits reach the window as `core` events without changing the snapshot.
+    let overrides = move || crate::player::core().settings().settings.plugin_command_keys.clone();
+    let keys = signal(overrides());
+    on_host_event("core", move |_| keys.set(overrides()));
     dynamic(move || {
         let listing = ui.plugins.get();
+        keys.with(|_| ());
         let settings = crate::player::core().settings().settings.clone();
         let options = KeyOptions { when: When::NotEditing, over_focused: OverFocused::Pointer, ..KeyOptions::default() };
         for (keystroke, plugin, command) in super::player_bindings(&listing, &settings) {

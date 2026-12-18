@@ -5,14 +5,14 @@ use std::rc::Rc;
 use base64::Engine;
 use marin_player_core::library::{CaptureEntry, RecordingEntry, RecordingSource, chapter_badge_label, duration_label};
 use marin_player_core::{jst, record};
-use nsh_core::element::desktop::{MenuItem, popup_menu, popup_menu_at};
+use nsh_core::element::desktop::{MenuItem, popup_menu_at};
 use nsh_core::element::{ImageSrc, scroll};
 use nsh_core::prelude::*;
 
 use super::thumbs::{Thumb, thumb_key};
 use super::{CONTENT_PAD, Listing, SERIES_PANE_W, State, WINDOW_BG, empty, play, play_in_new_window, thumbnail};
 use crate::icons::{Icon, icon};
-use crate::kit::{badge, button, icon_button, panel, section_label};
+use crate::kit::{badge, button, icon_button, panel, popup_at_press, section_label};
 use crate::theme::{ACCENT, ACCENT_SOFT, BODY, BORDER, CAPTION, FILL, FILL_ACTIVE, FILL_HOVER, R_MD, SMALL, TEXT, TEXT_2, TEXT_3, c};
 
 const REC_ROW_H: f32 = 72. + 2. * 10.;
@@ -159,14 +159,7 @@ fn play_split_button(st: State, entry: Rc<RecordingEntry>) -> View {
                 .on_press(move |e: &PressEvent| {
                     println!("library: play menu");
                     let menu = play_menu(st, entry.clone());
-                    if e.clicks == 0 {
-                        // A keyboard or assistive press has no position: at the pointer.
-                        drop(popup_menu(menu));
-                    } else {
-                        // Under the ▾, its left edge: the press's page position less its own.
-                        let at = point(px(e.page_position.x.0 - e.position.x.0), px(e.page_position.y.0 - e.position.y.0 + 30.));
-                        drop(popup_menu_at(menu, at));
-                    }
+                    st.owner.run(|| popup_at_press(menu, e, 30.));
                 })
                 .child(icon(Icon::ChevronDown, 14., FG)),
         )
@@ -222,7 +215,7 @@ fn recording_row(st: State, entry: RecordingEntry) -> View {
         })
         .on_context_menu(move |e: &ContextMenuEvent| {
             if menu.playable {
-                drop(popup_menu_at(play_menu(st, menu.clone()), e.page_position));
+                st.owner.run(|| drop(popup_menu_at(play_menu(st, menu.clone()), e.page_position)));
             }
         })
         .child(recording_thumb(st, &entry))

@@ -551,11 +551,6 @@ pub fn capture(s: State) -> AnyElement {
                 .child(dynamic(move || sink.get().map(|label| caption_line(format!("現在: {label}"))))),
         ))
         .child(item("保存時にクリップボードへコピー", None, toggle(s, |st| st.copy_on_save, |st| st.copy_on_save = !st.copy_on_save)))
-        .child(item(
-            "前後デコード範囲",
-            Some("キャプチャ画面で前後に選べるフレームの範囲"),
-            seg(s, model::CAPTURE_WINDOW_PRESETS, |st| st.clamped_capture_window_ms(), |st, v| st.capture_window_ms = v),
-        ))
         .child(block(
             "キャプチャ保存先",
             None,
@@ -618,8 +613,14 @@ fn preview_meta(s: State) -> Meta {
 }
 
 pub fn file_name(s: State) -> AnyElement {
+    // Saves only what the user types here, not the text the field held when the page opened.
+    let seen = std::cell::RefCell::new(s.template.get_untracked());
     effect(move || {
         let raw = s.template.get();
+        if *seen.borrow() == raw {
+            return;
+        }
+        seen.replace(raw.clone());
         if NameTemplate::parse(&raw).is_ok() && s.view.with_untracked(|v| v.settings.file_name_template != raw) {
             edit(move |st| st.file_name_template = raw);
         }

@@ -40,6 +40,7 @@ pub fn init() {
 
 pub fn run() {
     NSApplication::sharedApplication(MainThreadMarker::new().expect("main thread")).run();
+    close_all();
 }
 
 /// Opens `screen` in a new window and brings it forward. Main thread only.
@@ -172,11 +173,11 @@ fn closing(window: &NSWindow) {
         Some(w.remove(i))
     });
     let Some(entry) = entry else { return };
-    crate::theme::unfollow_ui_font(entry.font);
-    entry.view.stop();
-    entry.screen.closed();
+    let keeps_app = entry.keeps_app;
+    teardown(entry);
     let running = WINDOWS.with_borrow(|w| w.iter().any(|e| e.keeps_app));
-    if entry.keeps_app && !running {
+    if keeps_app && !running {
+        close_all();
         let mtm = MainThreadMarker::from(window);
         let app = NSApplication::sharedApplication(mtm);
         app.stop(None);
@@ -195,6 +196,24 @@ fn closing(window: &NSWindow) {
         ) {
             app.postEvent_atStart(&event, true);
         }
+    }
+}
+
+fn teardown(entry: Entry) {
+    crate::theme::unfollow_ui_font(entry.font);
+    entry.view.stop();
+    entry.screen.closed();
+}
+
+/// Closes every window still open, so that each screen stops before `run()` returns.
+fn close_all() {
+    let open = WINDOWS.with_borrow(|w| w.iter().map(|e| e.window.clone()).collect::<Vec<_>>());
+    for window in open {
+        // `windowWillClose:` arrives synchronously and removes the entry in `closing`.
+        window.close();
+    }
+    for entry in WINDOWS.take() {
+        teardown(entry);
     }
 }
 

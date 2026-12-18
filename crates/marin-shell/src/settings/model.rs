@@ -67,7 +67,6 @@ impl Category {
 pub const TIMESHIFT_PRESETS: &[(u32, &str)] = &[(512, "512 MB (約4分)"), (1024, "1 GB (約8分)"), (2048, "2 GB (約16分)"), (4096, "4 GB (約32分)")];
 pub const SEEK_STEP_PRESETS: &[(u32, &str)] = &[(5, "5秒"), (10, "10秒"), (15, "15秒"), (30, "30秒"), (60, "60秒")];
 pub const CONTROLS_HIDE_PRESETS: &[(u32, &str)] = &[(1500, "1.5秒"), (2500, "2.5秒"), (5000, "5秒"), (10000, "10秒")];
-pub const CAPTURE_WINDOW_PRESETS: &[(u32, &str)] = &[(500, "±0.5秒"), (1000, "±1.0秒"), (2000, "±2.0秒"), (3000, "±3.0秒")];
 pub const JPEG_QUALITY_PRESETS: &[u8] = &[70, 80, 90, 95, 100];
 pub const CAPTURE_SIZE_CHOICES: &[(CaptureSize, &str)] =
     &[(CaptureSize::Fhd, "1920×1080"), (CaptureSize::Hd, "1280×720"), (CaptureSize::Uhd, "3840×2160"), (CaptureSize::Source, "ソース解像度")];

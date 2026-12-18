@@ -4,6 +4,7 @@
 use marin_player_core::keymap::{Command as Key, Keystroke, Os};
 use marin_player_core::player::Command;
 use marin_player_core::timeshift::Goal;
+use nsh_core::element::scroll;
 use nsh_core::prelude::*;
 
 use super::{Panel, Ui, core};
@@ -71,6 +72,11 @@ fn height(entries: &[Entry]) -> f32 {
     2. * PAD + entries.iter().map(|e| if *e == Entry::Separator { SEPARATOR_H } else { ROW_H }).sum::<f32>()
 }
 
+/// The menu's height in a window `window_h` tall: its rows, capped to the room inside the margins.
+fn capped_height(entries: &[Entry], window_h: f32) -> f32 {
+    height(entries).min((window_h - 2. * MARGIN).max(ROW_H + 2. * PAD))
+}
+
 /// Where the menu's top-left corner goes for a click at `at` in a window of `window` size: at the
 /// pointer, moved left or above it where it would run past the window's edges.
 fn place(at: (f32, f32), size: (f32, f32), window: (f32, f32)) -> (f32, f32) {
@@ -104,7 +110,9 @@ pub fn context_menu(ui: Ui) -> AnyElement {
         move || {
             let (at, s) = (ui.menu.get_untracked().unwrap_or_default(), ui.snap.get_untracked());
             let list = entries(&s);
-            let (x, y) = place(at, (W, height(&list)), ui.size.get());
+            let window = ui.size.get();
+            let h = capped_height(&list, window.1);
+            let (x, y) = place(at, (W, h), window);
             println!("menu: open at {:.0},{:.0}", at.0, at.1);
             let rows = list.into_iter().map(|e| match e {
                 Entry::Separator => view().h(px(SEPARATOR_H)).justify_center().child(view().h(px(1.)).mx(px(4.)).bg(c(BORDER))).into_element(),
@@ -143,9 +151,9 @@ pub fn context_menu(ui: Ui) -> AnyElement {
                         .left(px(x))
                         .top(px(y))
                         .w(px(W))
-                        .p(px(PAD))
+                        .h(px(h))
                         .on_press_down(|_: &PressEvent| {})
-                        .child(rows.collect::<Vec<_>>()),
+                        .child(scroll().flex_1().child(view().p(px(PAD)).child(rows.collect::<Vec<_>>()))),
                 )
         },
     )
@@ -190,5 +198,17 @@ mod tests {
         assert_eq!(place((780., 560.), (232., 300.), window), (548., 260.));
         // Taller than the room above and below: pinned to the margin.
         assert_eq!(place((400., 300.), (232., 700.), window), (400., 8.));
+    }
+
+    #[test]
+    fn the_menu_fits_a_minimum_size_window() {
+        let s = Snapshot { live_source: true, at_live: false, has_mirakurun: true, tracks: Vec::new(), ..Snapshot::default() };
+        let list = entries(&s);
+        assert!(height(&list) > 270.);
+        let h = capped_height(&list, 270.);
+        assert_eq!(h, 270. - 2. * MARGIN);
+        let (_, y) = place((240., 135.), (W, h), (480., 270.));
+        assert!(y >= MARGIN && y + h <= 270. - MARGIN);
+        assert_eq!(capped_height(&list, 2000.), height(&list));
     }
 }

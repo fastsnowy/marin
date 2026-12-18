@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use marin_guide::Band;
 use marin_player_core::player::Command;
+use nsh_core::element::scroll;
 use nsh_core::prelude::*;
 
 use super::{Panel, Ui, core};
@@ -94,18 +95,20 @@ pub fn track_menu(ui: Ui) -> AnyElement {
         move || open.get(),
         move || {
             let hover = ui.hover(|h| &mut h.tracks);
-            let leave = hover.clone();
+            let (leave, unmounted) = (hover.clone(), hover.clone());
+            // Closing it under the pointer (Esc, the toolbar) sends no mouse-leave.
+            cleanup(move || unmounted(false));
+            // Above the bottom bar, below the top bar, in a window down to its minimum height.
+            let max_h = computed(move || (ui.size.get().1 - 88. - 64.).max(80.));
             panel()
                 .absolute()
                 .right(px(16.))
                 .bottom(px(88.))
                 .w(px(272.))
-                .p(px(12.))
-                .gap(px(12.))
                 .on_mouse_enter(move |_: &MouseEvent| hover(true))
                 .on_mouse_leave(move |_: &MouseEvent| leave(false))
                 .on_press(|| {})
-                .child(dynamic(move || {
+                .child(scroll().style_with(move |s| s.max_h(px(max_h.get()))).child(view().p(px(12.)).gap(px(12.)).child(dynamic(move || {
                     sections.with(|sections| {
                         sections
                             .iter()
@@ -144,7 +147,7 @@ pub fn track_menu(ui: Ui) -> AnyElement {
                             })
                             .collect::<Vec<_>>()
                     })
-                }))
+                }))))
         },
     )
     .into_element()

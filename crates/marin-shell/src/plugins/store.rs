@@ -6,6 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use marin_plugins::Manifest;
@@ -37,9 +38,17 @@ impl Layout {
         self.data(id).join("bundle")
     }
 
-    /// Where a release of `id` is downloaded before it replaces the bundle.
+    /// Where a bundled plugin `id` is written before it replaces the bundle.
     pub fn staging(&self, id: &str) -> PathBuf {
         self.root.join(format!(".{id}.download"))
+    }
+
+    /// A new folder name for one download of a release of `id`, so downloads running at once
+    /// never share one.
+    pub fn download(&self, id: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.root.join(format!(".{id}.{}-{n}.download", std::process::id()))
     }
 
     pub fn dev_dir(&self, id: &str) -> PathBuf {
@@ -446,6 +455,21 @@ mod tests {
 
         uninstall(&layout, "dev.example.hi").unwrap();
         assert_eq!(scan(&layout, false), vec![]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn downloads_running_at_once_get_their_own_folders_that_are_not_plugins() {
+        let dir = temp("downloads");
+        let layout = Layout::new(&dir);
+        let (first, second) = (layout.download("dev.example.hi"), layout.download("dev.example.hi"));
+        assert_ne!(first, second);
+        built(&first, "// v1");
+        built(&second, "// v2");
+        assert_eq!(scan(&layout, false), vec![]);
+        let source = Source { repo: "o/hi".into(), tag: "v1".into() };
+        install_release(&layout, &first, &source).unwrap();
+        assert!(second.join("plugin.json").is_file(), "one install leaves the other download alone");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

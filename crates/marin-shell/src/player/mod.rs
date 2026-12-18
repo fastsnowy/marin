@@ -13,6 +13,8 @@ use marin_player_core::keymap::Command as Key;
 use marin_player_core::model::{Chrome, HoverZones};
 use marin_player_core::player::Command;
 use marin_player_core::state::ToolbarItem;
+use nsh_core::element::Answer;
+use nsh_core::element::desktop::{MenuItem, popup_menu_at};
 use nsh_core::prelude::*;
 use nsh_engine::{HostChannel, Root};
 
@@ -87,6 +89,11 @@ pub struct Ui {
     pub size: Signal<(f32, f32)>,
     #[cfg(feature = "js")]
     pub plugins: Signal<Arc<crate::plugins::Listing>>,
+    /// The window root's owner. Native menus open under it: one opened under the bars would
+    /// close when the bars fade out or rebuild.
+    owner: Owner,
+    /// Native menus open now; the chrome stays up while any is.
+    popups: Signal<u32>,
     chrome: Stored<Chrome>,
     hover: Stored<HoverZones>,
     unhovered_since: Stored<Option<Instant>>,
@@ -106,6 +113,27 @@ impl Ui {
         move |on| self.hover.with(|h| *zone(h) = on)
     }
 
+    /// Opens a native menu below the pressed control.
+    pub fn popup_at_press(self, items: Vec<MenuItem>, e: &PressEvent, height: f32) {
+        self.popup(|| crate::kit::popup_below_press(items, e, height));
+    }
+
+    /// Opens a native menu with its top-left corner at `at`.
+    pub fn popup_menu_at(self, items: Vec<MenuItem>, at: Point<Points>) {
+        self.popup(|| popup_menu_at(items, at));
+    }
+
+    fn popup(self, open: impl FnOnce() -> Answer<()>) {
+        self.owner.run(|| {
+            let closed = open();
+            self.popups.update(|n| *n += 1);
+            drop(spawn(async move {
+                closed.await;
+                self.popups.update(|n| *n = n.saturating_sub(1));
+            }));
+        });
+    }
+
     fn pointer_moved(self) {
         self.unhovered_since.replace(None);
         self.chrome.with(|c| c.pointer_moved(Instant::now()));
@@ -115,7 +143,11 @@ impl Ui {
     fn tick(self) {
         let now = Instant::now();
         let paused = self.snap.with_untracked(|s| s.paused);
-        let modal = self.dragging.get_untracked() || self.panel.get_untracked() != Panel::None || self.menu.with_untracked(Option::is_some) || paused;
+        let modal = self.dragging.get_untracked()
+            || self.panel.get_untracked() != Panel::None
+            || self.menu.with_untracked(Option::is_some)
+            || self.popups.get_untracked() > 0
+            || paused;
         let held = self.hover.with(|h| h.any()) || modal;
         let unhovered = self.unhovered_since.get();
         let hid = self.chrome.with(|c| !c.tick_leave(now, unhovered, modal) && c.tick(now, held));
@@ -177,6 +209,8 @@ pub fn Player() -> impl IntoElement {
         size: signal((0., 0.)),
         #[cfg(feature = "js")]
         plugins: signal(crate::plugins::drawer::listing()),
+        owner: Owner::current(),
+        popups: signal(0),
         chrome: stored(Chrome::hidden_with(Instant::now(), Duration::from_millis(2500))),
         hover: stored(HoverZones::default()),
         unhovered_since: stored(None),
@@ -220,6 +254,12 @@ pub fn Player() -> impl IntoElement {
             ui.panel.set(Panel::None);
         }
     });
+    let no_tracks = ui.read(|s| s.tracks.is_empty());
+    effect(move || {
+        if no_tracks.get() && ui.panel.get() == Panel::Tracks {
+            ui.panel.set(Panel::None);
+        }
+    });
     let keys = ui.read(|s| s.prefs.keys.clone());
 
     crate::theme::with_ui_font(view())
@@ -256,11 +296,11 @@ pub fn Player() -> impl IntoElement {
         )
         .child(panels::status(ui))
         .child(chrome::bars(ui))
-        .child(panels::corner(ui))
         .child(panels::track_menu(ui))
         .child(panels::channel_drawer(ui))
         .child(panels::program_info(ui))
         .child(plugin_drawer(ui))
+        .child(panels::corner(ui))
         .child(menu::context_menu(ui))
 }
 

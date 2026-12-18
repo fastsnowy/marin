@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use nsh_core::element::desktop::{MenuItem, popup_menu as desktop_popup_menu, popup_menu_at};
-use nsh_core::element::{Input, input, scroll};
+use nsh_core::element::{Answer, Input, input, scroll};
 use nsh_core::prelude::*;
 
 use crate::icons::{Icon, icon};
@@ -80,6 +80,8 @@ pub fn slider(value: impl Fn() -> f32 + 'static, on_change: impl Fn(f32) + 'stat
     let width = signal(1.0f32);
     let on_change = Rc::new(on_change);
     let (grant, drag) = (on_change.clone(), on_change);
+    let done = Rc::new(done);
+    let terminated = done.clone();
     let at = move |x: f32| (x / width.get_untracked().max(1.0)).clamp(0.0, 1.0);
     let value = Rc::new(value);
     let fill = value.clone();
@@ -94,6 +96,7 @@ pub fn slider(value: impl Fn() -> f32 + 'static, on_change: impl Fn(f32) + 'stat
         .on_responder_grant(move |e: &ResponderEvent| grant(at(e.location.x.0)))
         .on_responder_move(move |e: &ResponderEvent| drag(at(e.location.x.0)))
         .on_responder_release(move |_: &ResponderEvent| done())
+        .on_responder_terminate(move |_: &ResponderEvent| terminated())
         .child(
             view()
                 .h(px(4.))
@@ -130,6 +133,9 @@ pub fn drawer(
 ) -> AnyElement {
     when(open, move || {
         let (enter, leave, close) = (hover.clone(), hover.clone(), close.clone());
+        let unmounted = hover.clone();
+        // Closing it under the pointer (× or Esc) sends no mouse-leave.
+        cleanup(move || unmounted(false));
         panel()
             .absolute()
             .top(px(64.))
@@ -384,11 +390,17 @@ pub fn overflow_button(size: f32, bordered: bool, on_press: impl Fn(&PressEvent)
 
 /// Opens an OS popup menu anchored below the pressed control (or at the pointer for keyboard activation).
 pub fn popup_at_press(items: Vec<MenuItem>, e: &PressEvent, height: f32) {
+    drop(popup_below_press(items, e, height));
+}
+
+/// As [`popup_at_press`], answering once the menu closes. The menu also closes when the current
+/// owner is disposed, so open it under one that outlives the control that was pressed.
+pub fn popup_below_press(items: Vec<MenuItem>, e: &PressEvent, height: f32) -> Answer<()> {
     if e.clicks == 0 {
-        drop(desktop_popup_menu(items));
+        desktop_popup_menu(items)
     } else {
         let at = point(px(e.page_position.x.0 - e.position.x.0), px(e.page_position.y.0 - e.position.y.0 + height));
-        drop(popup_menu_at(items, at));
+        popup_menu_at(items, at)
     }
 }
 

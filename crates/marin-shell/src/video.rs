@@ -248,24 +248,36 @@ fn start<S: VideoFeed>(source: S, screen: Arc<Screen>) -> DisplayLink {
     DisplayLink(link)
 }
 
-/// A caption screen to draw: the screen, its size in pixels and the font.
-type CaptionJob = (Arc<CaptionScreen>, (u32, u32), Option<String>);
+/// What a caption image shows: the screen (by identity, held so its address cannot be reused),
+/// its size in pixels and the font.
+#[derive(Clone)]
+struct CaptionKey {
+    screen: Arc<CaptionScreen>,
+    size: (u32, u32),
+    font: Option<String>,
+}
 
-/// A drawn caption: the screen it shows (by address), its size and its pixels.
-type Drawn = (usize, (u32, u32), Option<Vec<u8>>);
+impl PartialEq for CaptionKey {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.screen, &other.screen) && self.size == other.size && self.font == other.font
+    }
+}
+
+/// A drawn caption: what it shows and its pixels.
+type Drawn = (CaptionKey, Option<Vec<u8>>);
 
 /// The captions over the picture: screens go to a worker thread that rasterizes them at the
 /// picture's pixel size, and finished images go into the renderer.
 struct Captions {
-    shown: Option<(usize, (u32, u32))>,
-    jobs: mpsc::Sender<CaptionJob>,
+    shown: Option<CaptionKey>,
+    jobs: mpsc::Sender<CaptionKey>,
     done: Arc<Mutex<Option<Drawn>>>,
     pending: bool,
 }
 
 impl Captions {
     fn new() -> Self {
-        let (jobs, rx) = mpsc::channel::<CaptionJob>();
+        let (jobs, rx) = mpsc::channel::<CaptionKey>();
         let done = Arc::new(Mutex::new(None));
         let out = done.clone();
         std::thread::Builder::new()
@@ -275,12 +287,12 @@ impl Captions {
                     while let Ok(newer) = rx.try_recv() {
                         job = newer;
                     }
-                    let (screen, (w, h), font) = job;
-                    let pixels = marin_capture::render_caption(&screen, w, h, font.as_deref());
+                    let (screen, (w, h)) = (&job.screen, job.size);
+                    let pixels = marin_capture::render_caption(screen, w, h, job.font.as_deref());
                     if pixels.is_some() {
                         println!("caption: drawn {w}x{h} \"{}\"", screen.text().replace('\n', " / "));
                     }
-                    *out.lock().unwrap() = Some((Arc::as_ptr(&screen) as usize, (w, h), pixels));
+                    *out.lock().unwrap() = Some((job, pixels));
                 }
             })
             .expect("spawn caption thread");
@@ -295,10 +307,10 @@ impl Captions {
     /// Follows `wanted` at `size`. Returns whether the renderer's overlay changed.
     fn update(&mut self, wanted: Option<(Arc<CaptionScreen>, Option<String>)>, size: Option<(u32, u32)>, renderer: &mut Renderer) -> bool {
         let target = match (wanted, size) {
-            (Some((screen, font)), Some(size)) if size.0 > 0 && size.1 > 0 => Some((screen, size, font)),
+            (Some((screen, font)), Some(size)) if size.0 > 0 && size.1 > 0 => Some(CaptionKey { screen, size, font }),
             _ => None,
         };
-        let Some((screen, size, font)) = target else {
+        let Some(key) = target else {
             let had = self.shown.take().is_some() || self.pending;
             self.pending = false;
             if had {
@@ -306,21 +318,20 @@ impl Captions {
             }
             return had;
         };
-        let key = (Arc::as_ptr(&screen) as usize, size);
-        if self.shown != Some(key) {
-            self.shown = Some(key);
+        if self.shown.as_ref() != Some(&key) {
+            self.shown = Some(key.clone());
             self.pending = true;
-            let _ = self.jobs.send((screen, size, font));
+            let _ = self.jobs.send(key);
         }
         if !self.pending {
             return false;
         }
-        let Some((ptr, size, pixels)) = self.done.lock().unwrap().take() else { return false };
-        if Some((ptr, size)) != self.shown {
+        let Some((drawn, pixels)) = self.done.lock().unwrap().take() else { return false };
+        if self.shown.as_ref() != Some(&drawn) {
             return false;
         }
         self.pending = false;
-        renderer.set_overlay(pixels.as_deref().map(|p| (size.0, size.1, p)));
+        renderer.set_overlay(pixels.as_deref().map(|p| (drawn.size.0, drawn.size.1, p)));
         true
     }
 }
@@ -361,4 +372,23 @@ impl NativeComponent for VideoComponent {
     }
 
     fn set_prop(&mut self, _: &str, _: Option<&nsh_core::JsonValue>) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(screen: &Arc<CaptionScreen>, font: Option<&str>) -> CaptionKey {
+        CaptionKey { screen: screen.clone(), size: (960, 540), font: font.map(str::to_owned) }
+    }
+
+    #[test]
+    fn caption_redraws_for_a_new_font_or_screen() {
+        let screen = Arc::new(CaptionScreen::default());
+        assert!(key(&screen, None) == key(&screen, None));
+        assert!(key(&screen, None) != key(&screen, Some("Hiragino Sans")));
+        assert!(key(&screen, Some("Hiragino Sans")) != key(&screen, Some("Osaka")));
+        let equal_content = Arc::new(CaptionScreen::default());
+        assert!(key(&screen, None) != key(&equal_content, None));
+    }
 }
