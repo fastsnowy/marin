@@ -91,7 +91,7 @@ Without a package manager, download a package from [Releases](https://github.com
 > The Windows build is also unsigned. If SmartScreen warns about an unrecognized app, choose **More info** → **Run anyway**.
 
 > [!TIP]
-> Downloaded archives can be verified against `SHA256SUMS.txt` attached to each release.
+> Downloaded archives can be verified against `SHA256SUMS.txt` attached to each release. See [Code signing policy](CODE_SIGNING.md) for the Windows code signing policy.
 
 ### 2. Connect to Mirakurun
 

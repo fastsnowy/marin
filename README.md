@@ -91,7 +91,7 @@ scoop install marin
 > Windows 版も未署名です。SmartScreen の警告が表示された場合は、「詳細情報」→「実行」を選択してください。
 
 > [!TIP]
-> ダウンロードしたファイルはリリースに添付された `SHA256SUMS.txt` で検証できます。
+> ダウンロードしたファイルはリリースに添付された `SHA256SUMS.txt` で検証できます。Windows 版の署名方針については [Code signing policy](CODE_SIGNING.md) を参照してください。
 
 ### 2. Mirakurun に接続
 
