@@ -439,16 +439,19 @@ pub fn run(core: &CoreHandle, data: &Data, mode: PlaybackMode, plugin: &str, act
             });
         }
         Action::SeekGuide { at_ms, network_id, service_id, event_id } => {
-            if let Some(ms) = at_ms
-                && !ms.is_finite()
+            marin_plugins::api::validate_seek_guide(at_ms, network_id, service_id, event_id)?;
+            if let (Some(n), Some(s)) = (network_id, service_id)
+                && data.find(n, s).is_none()
             {
-                return Err(format!("guide time {ms}"));
+                return Err(format!("no service {n}/{s}"));
             }
-            if network_id.is_some() != service_id.is_some() {
-                return Err("seekGuide requires both networkId and serviceId".into());
-            }
-            if at_ms.is_none() && !(network_id.is_some() && service_id.is_some() && event_id.is_some()) {
-                return Err("seekGuide requires atMs or networkId, serviceId and eventId".into());
+            if let (Some(n), Some(s), Some(e)) = (network_id, service_id, event_id)
+                && let Some(guide) = data.guide()
+            {
+                let id = ProgramId::new(NetworkId(n as u16), ServiceId(s as u16), EventId(e as u16));
+                if guide.find(id).is_none() {
+                    return Err(format!("no programme {n}/{s}/{e}"));
+                }
             }
             let plugin = plugin.to_owned();
             let payload = serde_json::json!({

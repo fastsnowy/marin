@@ -296,41 +296,43 @@ pub fn program_at<'g>(guide: &'g Guide, columns: &[&Service], view: View, point:
 /// Switches to the programme's band and scrolls it into view: its column when it is outside the
 /// body, and its start half an hour below the top.
 pub fn reveal(guide: &Guide, filter: &mut Filter, view: View, p: &Program, body: (f32, f32), now: Millis) -> View {
-    let Some(service) = guide.service(p.service_item_id()) else { return view };
-    filter.band = Band::of(service);
-    let columns = guide.columns(filter, now);
-    let c = columns.iter().position(|s| s.id == service.id).unwrap_or(0) as f32;
-    let mut left = view.left;
-    if c * COL_W < left || (c + 1.) * COL_W > left + body.0 {
-        left = c * COL_W - (body.0 - COL_W) / 2.;
-    }
-    View { top: floor_to(p.start_at - 30 * MINUTE, 30 * MINUTE), left }.clamped(guide, columns.len(), body, now)
+    reveal_at(
+        guide,
+        filter,
+        view,
+        Some(p.service_item_id()),
+        floor_to(p.start_at - 30 * MINUTE, 30 * MINUTE),
+        body,
+        now,
+    )
 }
 
-/// Switches to `service_id`'s band (when known in `guide`) and scrolls to `start_at`, half an
-/// hour below the top.
-pub fn reveal_service_time(
+/// Switches to `service_id`'s band (when known in `guide`), centers its column when outside the
+/// body, and places `top_at` at the top edge (clamped to `guide`).
+pub fn reveal_at(
     guide: &Guide,
     filter: &mut Filter,
     view: View,
     service_id: Option<ServiceItemId>,
-    start_at: Millis,
+    top_at: Millis,
     body: (f32, f32),
     now: Millis,
 ) -> View {
     let mut left = view.left;
-    if let Some(service) = service_id.and_then(|id| guide.service(id)) {
-        filter.band = Band::of(service);
-        let columns = guide.columns(filter, now);
-        let c = columns.iter().position(|s| s.id == service.id).unwrap_or(0) as f32;
+    let service = service_id.and_then(|id| guide.service(id));
+    if let Some(s) = service {
+        filter.band = Band::of(s);
+    }
+    let columns = guide.columns(filter, now);
+    if let Some(s) = service {
+        let c = columns.iter().position(|col| col.id == s.id).unwrap_or(0) as f32;
         if c * COL_W < left || (c + 1.) * COL_W > left + body.0 {
             left = c * COL_W - (body.0 - COL_W) / 2.;
         }
-        return View { top: floor_to(start_at - 30 * MINUTE, 30 * MINUTE), left }.clamped(guide, columns.len(), body, now);
     }
-    let columns = guide.columns(filter, now);
-    View { top: floor_to(start_at - 30 * MINUTE, 30 * MINUTE), left }.clamped(guide, columns.len(), body, now)
+    View { top: top_at, left }.clamped(guide, columns.len(), body, now)
 }
+
 #[cfg(test)]
 mod tests {
     use marin_source::{EventId, NetworkId, ServiceId};

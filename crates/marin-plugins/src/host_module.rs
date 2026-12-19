@@ -275,17 +275,7 @@ impl Marin {
             }
             Action::SetVolume { volume } if !(0.0..=1.0).contains(volume) => return Err(format!("volume {volume} is not 0 to 1")),
             Action::SeekGuide { at_ms, network_id, service_id, event_id } => {
-                if let Some(ms) = at_ms
-                    && !ms.is_finite()
-                {
-                    return Err(format!("guide time {ms}"));
-                }
-                if network_id.is_some() != service_id.is_some() {
-                    return Err("seekGuide requires both networkId and serviceId".into());
-                }
-                if at_ms.is_none() && !(network_id.is_some() && service_id.is_some() && event_id.is_some()) {
-                    return Err("seekGuide requires atMs or networkId, serviceId and eventId".into());
-                }
+                crate::api::validate_seek_guide(*at_ms, *network_id, *service_id, *event_id)?;
             }
             _ => {}
         }

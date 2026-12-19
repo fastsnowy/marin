@@ -30,7 +30,7 @@ pub(crate) async fn probe(client: &RecorderClient) -> Result<RecorderInfo, Recor
 }
 
 const RESERVES_PAGE_LIMIT: usize = 300;
-const RESERVES_MAX_PAGES: usize = 20;
+const RESERVES_MAX_PAGES: usize = 50;
 
 pub(crate) async fn reserves(client: &RecorderClient) -> Result<Vec<Reservation>, RecorderError> {
     let channels = channel_names(client).await;
@@ -55,7 +55,7 @@ pub(crate) async fn reserves(client: &RecorderClient) -> Result<Vec<Reservation>
         let total = int(&body, "total")
             .and_then(|t| usize::try_from(t).ok())
             .unwrap_or(offset);
-        if offset >= total || items.len() < RESERVES_PAGE_LIMIT {
+        if offset >= total {
             break;
         }
     }

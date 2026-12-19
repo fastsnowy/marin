@@ -980,6 +980,8 @@ Marin.run({ type: "seekGuide", atMs: 1797768000000, networkId: 32736, serviceId:
 Marin.run({ type: "seekGuide", networkId: 32736, serviceId: 1024, eventId: 11718 });
 attempt(() => Marin.run({ type: "seekGuide" } as any));
 attempt(() => Marin.run({ type: "seekGuide", atMs: 1, networkId: 32736 } as any));
+attempt(() => Marin.run({ type: "seekGuide", atMs: 1, eventId: 7 } as any));
+attempt(() => Marin.run({ type: "seekGuide", networkId: 70000, serviceId: 1024, eventId: 7 }));
 attempt(() => Marin.run({ type: "seekGuide", atMs: Number.NaN }));
 Marin.notify(JSON.stringify(bad));
 "#;
@@ -992,7 +994,7 @@ Marin.notify(JSON.stringify(bad));
     let _engine = plugin.start_headless().unwrap();
     let out = wait_outgoing(&plugin, 9);
     let bad: Vec<String> = serde_json::from_str(&notices(out.clone())[0]).unwrap();
-    assert_eq!(bad.len(), 3, "{bad:?}");
+    assert_eq!(bad.len(), 5, "{bad:?}");
     let runs: Vec<_> = out
         .into_iter()
         .filter_map(|o| if let Outgoing::Run { action, .. } = o { Some(serde_json::to_value(action).unwrap()) } else { None })

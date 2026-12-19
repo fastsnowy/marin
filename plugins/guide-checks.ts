@@ -18,3 +18,15 @@ Marin.run({ type: "seekGuide", networkId: 32736, serviceId: 1024, eventId: 11718
 Marin.run({ type: "seekGuide", atMs: "2026-12-22" });
 // @ts-expect-error seekGuide rejects unknown fields
 Marin.run({ type: "seekGuide", atMs: 0, unknownField: true });
+
+const guide = Marin.state().guide;
+if (guide) {
+  guide.band satisfies string;
+  guide.topMs satisfies number;
+  guide.reservedOnly satisfies boolean;
+  guide.reservationsOpen satisfies boolean;
+  guide.dateJumpOpen satisfies boolean;
+  guide.selectedNetworkId satisfies number | null | undefined;
+  guide.selectedServiceId satisfies number | null | undefined;
+  guide.selectedEventId satisfies number | null | undefined;
+}

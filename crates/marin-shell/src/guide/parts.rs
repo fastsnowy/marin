@@ -637,6 +637,7 @@ pub fn reservations_pane(g: G) -> View {
                 })
             }))
             .child(kit::icon_button(26., || Icon::Close, || false, move || {
+                g.confirm_cancel.set(None);
                 g.reserves_open.set(false);
                 println!("guide: reserves close");
             }))
@@ -649,7 +650,16 @@ pub fn reservations_pane(g: G) -> View {
         }
         let chips: Vec<View> = ReserveFilter::ALL
             .into_iter()
-            .map(|kind| chip(kind.label(), move || g.reserve_kind.get() == kind, move || g.reserve_kind.set(kind)))
+            .map(|kind| {
+                chip(
+                    kind.label(),
+                    move || g.reserve_kind.get() == kind,
+                    move || {
+                        g.confirm_cancel.set(None);
+                        g.reserve_kind.set(kind);
+                    },
+                )
+            })
             .collect();
         view()
             .flex_none()
@@ -726,9 +736,13 @@ pub fn reservations_pane(g: G) -> View {
             return view().p(px(16.)).child(text(msg).text_size(px(SMALL)).text_color(c(TEXT_2))).into_element();
         }
 
+        let confirming = g.confirm_cancel.get();
         let rows: Vec<View> = items
             .into_iter()
-            .map(|r| reservation_row(g, r, now, any_busy, busy_reserve.as_deref()))
+            .map(|r| {
+                let is_confirming = confirming.as_deref() == Some(r.id.as_str());
+                reservation_row(g, r, now, any_busy, busy_reserve.as_deref(), is_confirming)
+            })
             .collect();
         view().p(px(10.)).gap(px(8.)).child(rows).into_element()
     });
@@ -746,7 +760,14 @@ pub fn reservations_pane(g: G) -> View {
         .child(nsh_core::element::scroll().flex_1().child(body))
 }
 
-fn reservation_row(g: G, r: Reservation, now: i64, any_busy: bool, busy_reserve: Option<&str>) -> View {
+fn reservation_row(
+    g: G,
+    r: Reservation,
+    now: i64,
+    any_busy: bool,
+    busy_reserve: Option<&str>,
+    confirming: bool,
+) -> View {
     let mark = ReservationMark::of(&r);
     let recording_now = r.start_at > 0 && r.start_at <= now && now < r.end_at;
     let (fallback_channel, fallback_title) = g
@@ -848,29 +869,81 @@ fn reservation_row(g: G, r: Reservation, now: i64, any_busy: bool, busy_reserve:
                         .child(text(title).text_size(px(SMALL)).font_weight(FontWeight::MEDIUM).text_color(c(TEXT))),
                 )
                 .child(
-                    // Sibling action row so pressing 取消 never triggers `select_reservation`.
-                    view().flex_row().justify_end().child(
-                        view()
-                            .h(px(24.))
-                            .px(px(9.))
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(R_MD - 4.))
-                            .border_1()
-                            .border_color(c(BORDER))
-                            .bg(c(SURFACE))
-                            .hover(|s| s.bg(c(FILL_HOVER)))
-                            .cursor(Cursor::Pointer)
-                            .opacity(if any_busy { 0.5 } else { 1. })
-                            .on_press(move || {
-                                if any_busy {
-                                    return;
-                                }
-                                g.recorder.with(|rec| rec.delete(cancel_program, cancel_id.clone()));
-                                g.rec.update(|v| *v += 1);
-                            })
-                            .child(text(if this_busy { "送信中..." } else { "予約取消" }).text_size(px(CAPTION)).text_color(c(TEXT_2))),
-                    ),
+                    // Sibling action row so pressing 予約取消 never triggers `select_reservation`.
+                    // Cancelling requires a second confirmation press (`取り消す`) to avoid misclicks.
+                    view().flex_row().justify_end().gap(px(6.)).child(if this_busy {
+                        vec![
+                            view()
+                                .h(px(24.))
+                                .px(px(9.))
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(R_MD - 4.))
+                                .border_1()
+                                .border_color(c(BORDER))
+                                .bg(c(SURFACE))
+                                .opacity(0.5)
+                                .child(text("送信中...").text_size(px(CAPTION)).text_color(c(TEXT_2))),
+                        ]
+                    } else if confirming {
+                        let exec_id = cancel_id.clone();
+                        vec![
+                            view()
+                                .h(px(24.))
+                                .px(px(9.))
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(R_MD - 4.))
+                                .border_1()
+                                .border_color(c(BORDER))
+                                .bg(c(SURFACE))
+                                .hover(|s| s.bg(c(FILL_HOVER)))
+                                .cursor(Cursor::Pointer)
+                                .on_press(move || g.confirm_cancel.set(None))
+                                .child(text("戻る").text_size(px(CAPTION)).text_color(c(TEXT_2))),
+                            view()
+                                .h(px(24.))
+                                .px(px(9.))
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(R_MD - 4.))
+                                .bg(c(LIVE))
+                                .hover(|s| s.opacity(0.88))
+                                .cursor(Cursor::Pointer)
+                                .opacity(if any_busy { 0.5 } else { 1. })
+                                .on_press(move || {
+                                    if any_busy {
+                                        return;
+                                    }
+                                    g.confirm_cancel.set(None);
+                                    g.recorder.with(|rec| rec.delete(cancel_program, exec_id.clone()));
+                                    g.rec.update(|v| *v += 1);
+                                })
+                                .child(text("取り消す").text_size(px(CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(c(0xFFFFFFFF))),
+                        ]
+                    } else {
+                        let ask_id = cancel_id.clone();
+                        vec![
+                            view()
+                                .h(px(24.))
+                                .px(px(9.))
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(R_MD - 4.))
+                                .border_1()
+                                .border_color(c(BORDER))
+                                .bg(c(SURFACE))
+                                .hover(|s| s.bg(c(FILL_HOVER)))
+                                .cursor(Cursor::Pointer)
+                                .opacity(if any_busy { 0.5 } else { 1. })
+                                .on_press(move || {
+                                    if !any_busy {
+                                        g.confirm_cancel.set(Some(ask_id.clone()));
+                                    }
+                                })
+                                .child(text("予約取消").text_size(px(CAPTION)).text_color(c(TEXT_2))),
+                        ]
+                    }),
                 ),
         )
 }

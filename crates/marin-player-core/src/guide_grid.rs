@@ -125,15 +125,10 @@ impl ReserveIndex {
         }
         let candidates = self.by_start.get(&p.start_at)?;
         let folded_name = p.name.as_deref().map(fold);
-        candidates.iter().map(|&i| &self.list[i]).find(|r| match r.service_id {
-            Some(sid) if sid == p.service_item_id() => {
-                r.title.is_empty()
-                    || r.end_at == p.end_at()
-                    || folded_name.as_deref().is_some_and(|n| fold(&r.title) == n)
-            }
-            Some(_) => false,
-            None => folded_name.as_deref().is_some_and(|n| fold(&r.title) == n),
-        })
+        candidates
+            .iter()
+            .map(|&i| &self.list[i])
+            .find(|r| slot_matches(r, p, folded_name.as_deref()))
     }
 
     pub fn list(&self) -> &[Reservation] {
@@ -160,33 +155,24 @@ impl ReserveIndex {
         {
             return Some(p);
         }
+        let matches_program = |p: &'g Program| {
+            let folded_name = p.name.as_deref().map(fold);
+            slot_matches(r, p, folded_name.as_deref())
+        };
         if let Some(sid) = r.service_id {
-            let folded = (!r.title.is_empty()).then(|| fold(&r.title));
             return guide
                 .window(sid, r.start_at, r.start_at + 1)
                 .iter()
-                .find(|p| {
-                    p.start_at == r.start_at
-                        && (r.title.is_empty()
-                            || r.end_at == p.end_at()
-                            || p.name
-                                .as_deref()
-                                .zip(folded.as_deref())
-                                .is_some_and(|(n, f)| fold(n) == f))
-                });
+                .find(|p| matches_program(p));
         }
         if r.title.is_empty() {
             return None;
         }
-        let want = fold(&r.title);
         guide.services().iter().find_map(|s| {
             guide
                 .window(s.id, r.start_at, r.start_at + 1)
                 .iter()
-                .find(|p| {
-                    p.start_at == r.start_at
-                        && p.name.as_deref().is_some_and(|n| fold(n) == want)
-                })
+                .find(|p| matches_program(p))
         })
     }
 
@@ -222,6 +208,21 @@ impl ReserveIndex {
         let mut list = std::mem::take(&mut self.list);
         list.retain(|r| r.id != id);
         *self = Self::new(list);
+    }
+}
+
+fn slot_matches(r: &Reservation, p: &Program, folded_program_name: Option<&str>) -> bool {
+    if r.start_at != p.start_at {
+        return false;
+    }
+    match r.service_id {
+        Some(sid) if sid == p.service_item_id() => {
+            r.title.is_empty()
+                || r.end_at == p.end_at()
+                || folded_program_name.is_some_and(|n| fold(&r.title) == n)
+        }
+        Some(_) => false,
+        None => !r.title.is_empty() && folded_program_name.is_some_and(|n| fold(&r.title) == n),
     }
 }
 

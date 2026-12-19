@@ -143,6 +143,8 @@ pub struct State {
     pub capturing: bool,
     /// The frame selected in the capture window while it is open.
     pub capture: Option<CaptureSelection>,
+    /// The programme guide window's view and filters while it is open.
+    pub guide: Option<GuideView>,
     /// The URL or path of what plays.
     pub source: Option<String>,
     /// The volume, 0 to 1.
@@ -176,6 +178,26 @@ pub struct CaptureSelection {
     pub domain_end_ms: f64,
     /// Width of the visible timeline viewport (`viewEndMs - viewStartMs`), ms.
     pub zoom_span_ms: Option<f64>,
+}
+
+/// The programme guide window's view and filters while it is open (`state.guide`).
+#[derive(Debug, Clone, Default, PartialEq, JsObject, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GuideView {
+    /// Active broadcast band: `"GR"`, `"BS"` or `"CS"`.
+    pub band: String,
+    /// Time at the top edge of the visible grid, Unix ms.
+    pub top_ms: f64,
+    /// Whether the 予約済み filter is active.
+    pub reserved_only: bool,
+    /// Whether the 録画予約一覧 pane is open.
+    pub reservations_open: bool,
+    /// Whether the 日時へ移動 popover is open.
+    pub date_jump_open: bool,
+    /// Selected programme in the details pane, when one is open.
+    pub selected_network_id: Option<u32>,
+    pub selected_service_id: Option<u32>,
+    pub selected_event_id: Option<u32>,
 }
 
 /// Where the library's recordings come from.
@@ -419,9 +441,10 @@ pub enum Action {
     /// Sets the open capture window's preview playback / shuttle rate (`0` pauses, `1` plays 1x,
     /// negative plays in reverse).
     SetCaptureShuttle { rate: f64 },
-    /// Scrolls the open programme guide window to `at_ms` (Unix ms; with `network_id` and
-    /// `service_id`, also switches to that service's band and column), or with `network_id`,
-    /// `service_id` and `event_id` reveals and selects that programme in the guide.
+    /// Scrolls the open programme guide window so `at_ms` (Unix ms) sits at its top edge (with
+    /// `network_id` and `service_id`, also switches to that service's band and column), or with
+    /// `network_id`, `service_id` and `event_id` reveals (30 min below the top) and selects that
+    /// programme in the guide.
     SeekGuide {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         at_ms: Option<f64>,
@@ -432,6 +455,37 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         event_id: Option<u32>,
     },
+}
+
+/// Validates the arguments of [`Action::SeekGuide`].
+pub fn validate_seek_guide(
+    at_ms: Option<f64>,
+    network_id: Option<u32>,
+    service_id: Option<u32>,
+    event_id: Option<u32>,
+) -> Result<(), String> {
+    if let Some(ms) = at_ms
+        && !ms.is_finite()
+    {
+        return Err(format!("guide time {ms}"));
+    }
+    if network_id.is_some() != service_id.is_some() {
+        return Err("seekGuide requires both networkId and serviceId".into());
+    }
+    if event_id.is_some() && network_id.is_none() {
+        return Err("seekGuide eventId requires networkId and serviceId".into());
+    }
+    for (name, value) in [("networkId", network_id), ("serviceId", service_id), ("eventId", event_id)] {
+        if let Some(v) = value
+            && u16::try_from(v).is_err()
+        {
+            return Err(format!("seekGuide {name} {v} exceeds 65535"));
+        }
+    }
+    if at_ms.is_none() && event_id.is_none() {
+        return Err("seekGuide requires atMs or networkId, serviceId and eventId".into());
+    }
+    Ok(())
 }
 
 mod double_option {

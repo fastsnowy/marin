@@ -11,6 +11,8 @@ mod parts;
 mod perf;
 mod recorder;
 
+#[cfg(feature = "js")]
+use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -40,6 +42,18 @@ const TICK: Duration = Duration::from_millis(500);
 const GUTTER_BG: u32 = 0x121318FF;
 
 static CORE: OnceLock<CoreHandle> = OnceLock::new();
+#[cfg(feature = "js")]
+static VIEW_STATE: Mutex<Option<marin_plugins::api::GuideView>> = Mutex::new(None);
+
+#[cfg(feature = "js")]
+pub(crate) fn view_state() -> Option<marin_plugins::api::GuideView> {
+    VIEW_STATE.lock().unwrap().clone()
+}
+
+#[cfg(feature = "js")]
+fn set_view_state(state: Option<marin_plugins::api::GuideView>) {
+    *VIEW_STATE.lock().unwrap() = state;
+}
 
 fn core() -> &'static CoreHandle {
     CORE.get().expect("guide::open sets the core")
@@ -69,6 +83,8 @@ impl Screen for GuideScreen {
     }
 
     fn closed(&self) {
+        #[cfg(feature = "js")]
+        set_view_state(None);
         perf::remove();
         core().guide().watch(false);
         println!("guide: closed");
@@ -127,6 +143,7 @@ pub(crate) struct G {
     selected: Signal<Option<ProgramId>>,
     reserves_open: Signal<bool>,
     reserve_kind: Signal<ReserveFilter>,
+    confirm_cancel: Signal<Option<String>>,
     date_jump_open: Signal<bool>,
     jump_input: Signal<String>,
     jump_error: Signal<bool>,
@@ -270,6 +287,7 @@ impl G {
     }
 
     pub(crate) fn toggle_reservations(self) {
+        self.confirm_cancel.set(None);
         if self.reserves_open.get_untracked() {
             if self.selected.get_untracked().is_some() {
                 self.selected.set(None);
@@ -290,6 +308,7 @@ impl G {
     }
 
     pub(crate) fn select_reservation(self, r: &Reservation) {
+        self.confirm_cancel.set(None);
         let now = now_ms();
         let body = guide_grid::body_size(self.viewport.get_untracked(), true, self.genre_bar.get_untracked());
         let view = self.view.get_untracked();
@@ -303,7 +322,8 @@ impl G {
                     Some((Some(p.id), to))
                 }
                 None if r.start_at > 0 => {
-                    let to = grid::reveal_service_time(guide, &mut filter, view, r.service_id, r.start_at, body, now);
+                    let top_at = floor_to(r.start_at - 30 * MINUTE, 30 * MINUTE);
+                    let to = grid::reveal_at(guide, &mut filter, view, r.service_id, top_at, body, now);
                     Some((None, to))
                 }
                 None => None,
@@ -345,6 +365,7 @@ impl G {
             }
         }
         if let Some(at_ms) = payload.get("atMs").and_then(serde_json::Value::as_f64).filter(|v| v.is_finite()) {
+            let top_at = floor_to(at_ms as i64, MINUTE);
             let sid = match (triple.0, triple.1) {
                 (Some(n), Some(s)) => Some(ServiceItemId::new(NetworkId(n), ServiceId(s))),
                 _ => None,
@@ -355,14 +376,15 @@ impl G {
                 let mut filter = self.filter.get_untracked();
                 if let Some(to) = self.data.with_untracked(|d| {
                     let guide = d.guide.as_deref()?;
-                    Some(grid::reveal_service_time(guide, &mut filter, view, sid, at_ms as i64, body, now))
+                    Some(grid::reveal_at(guide, &mut filter, view, sid, top_at, body, now))
                 }) {
                     self.filter.set(filter);
                     self.view.set(to);
+                    println!("guide: jump top={}", to.top);
                     return;
                 }
             }
-            self.jump_to(at_ms as i64, "jump");
+            self.jump_to(top_at, "jump");
         }
     }
 
@@ -450,6 +472,7 @@ impl G {
             self.selected.set(None);
             println!("guide: details close");
         } else if self.reserves_open.get_untracked() {
+            self.confirm_cancel.set(None);
             self.reserves_open.set(false);
             println!("guide: reserves close");
         } else if self.search_open.get_untracked() {
@@ -574,6 +597,7 @@ pub fn Guide() -> impl IntoElement {
         selected: signal(None),
         reserves_open: signal(false),
         reserve_kind: signal(ReserveFilter::All),
+        confirm_cancel: signal(None),
         date_jump_open: signal(false),
         jump_input: signal(String::new()),
         jump_error: signal(false),
@@ -631,6 +655,33 @@ pub fn Guide() -> impl IntoElement {
                 }
             });
         }
+    });
+
+    // Publishes the open guide window's current state to plugins (`State.guide`).
+    #[cfg(feature = "js")]
+    effect(move || {
+        let (band, reserved_only) = g.filter.with(|f| {
+            let band = match f.band {
+                marin_guide::Band::GR => "GR",
+                marin_guide::Band::BS => "BS",
+                marin_guide::Band::CS => "CS",
+            };
+            (band.to_owned(), f.reserved_only)
+        });
+        let top_ms = g.view.get().top as f64;
+        let reservations_open = g.reserves_open.get();
+        let date_jump_open = g.date_jump_open.get();
+        let parts = g.selected.get().map(ProgramId::parts);
+        set_view_state(Some(marin_plugins::api::GuideView {
+            band,
+            top_ms,
+            reserved_only,
+            reservations_open,
+            date_jump_open,
+            selected_network_id: parts.map(|(n, _, _)| u32::from(n.0)),
+            selected_service_id: parts.map(|(_, s, _)| u32::from(s.0)),
+            selected_event_id: parts.map(|(_, _, e)| u32::from(e.0)),
+        }));
     });
 
     let columns = computed(move || g.with_columns(|_, cols| cols.len()).unwrap_or(0));
