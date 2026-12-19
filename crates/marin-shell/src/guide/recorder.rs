@@ -13,7 +13,7 @@ use marin_source::{ProgramId, RecorderClient, Reservation};
 enum Msg {
     Reserves { generation: u64, result: Result<Vec<Reservation>, String> },
     Added { generation: u64, program: ProgramId, result: Result<Reservation, String> },
-    Deleted { generation: u64, program: ProgramId, reserve: String, result: Result<(), String> },
+    Deleted { generation: u64, program: Option<ProgramId>, reserve: String, result: Result<(), String> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,10 +23,17 @@ pub enum ListState {
     Failed(String),
 }
 
-/// The result of the last add or cancel, shown under the button of that programme.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Busy {
+    Add(ProgramId),
+    Delete { program: Option<ProgramId>, reserve: String },
+}
+
+/// The result of the last add or cancel, shown in the details or reservation list pane.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Note {
-    pub program: ProgramId,
+    pub program: Option<ProgramId>,
+    pub reserve: Option<String>,
     pub text: String,
     pub error: bool,
 }
@@ -39,8 +46,8 @@ pub struct Recorder {
     pub reserves: ReserveIndex,
     pub state: ListState,
     generation: u64,
-    /// The programme an add or cancel is in flight for. One request at a time.
-    pub busy: Option<ProgramId>,
+    /// The add or cancel currently in flight. One request at a time.
+    pub busy: Option<Busy>,
     pub note: Option<Note>,
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
@@ -56,6 +63,24 @@ impl Default for Recorder {
 impl Recorder {
     pub fn configured(&self) -> bool {
         self.client.is_some()
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.busy.is_some()
+    }
+
+    pub fn busy_for_program(&self, id: ProgramId) -> bool {
+        matches!(
+            &self.busy,
+            Some(Busy::Add(p)) | Some(Busy::Delete { program: Some(p), .. }) if *p == id
+        )
+    }
+
+    pub fn busy_reserve_id(&self) -> Option<&str> {
+        match &self.busy {
+            Some(Busy::Delete { reserve, .. }) => Some(reserve.as_str()),
+            _ => None,
+        }
     }
 
     /// Follows the settings: a new server clears what the old one reported and fetches its
@@ -104,7 +129,7 @@ impl Recorder {
         if self.busy.is_some() {
             return;
         }
-        self.busy = Some(program);
+        self.busy = Some(Busy::Add(program));
         self.note = None;
         let generation = self.generation;
         if !self.request(move |c| async move { Msg::Added { generation, program, result: c.add_reserve(program).await.map_err(|e| e.to_string()) } }) {
@@ -112,11 +137,11 @@ impl Recorder {
         }
     }
 
-    pub fn delete(&mut self, program: ProgramId, reserve: String) {
+    pub fn delete(&mut self, program: Option<ProgramId>, reserve: String) {
         if self.busy.is_some() {
             return;
         }
-        self.busy = Some(program);
+        self.busy = Some(Busy::Delete { program, reserve: reserve.clone() });
         self.note = None;
         let generation = self.generation;
         let sent = self.request(move |c| async move {
@@ -151,19 +176,20 @@ impl Recorder {
                 }
                 Msg::Added { generation, program, result } if generation == self.generation => {
                     self.busy = None;
-                    let (text, error) = match result {
+                    let (reserve, text, error) = match result {
                         Ok(r) => {
-                            println!("guide: reserved program {program} as {}", r.id);
+                            let id = r.id.clone();
+                            println!("guide: reserved program {program} as {id}");
                             self.reserves.insert(r);
                             refetch = true;
-                            ("録画予約しました".to_owned(), false)
+                            (Some(id), "録画予約しました".to_owned(), false)
                         }
                         Err(e) => {
                             eprintln!("marin: reserve {program}: {e}");
-                            (format!("予約できませんでした: {e}"), true)
+                            (None, format!("予約できませんでした: {e}"), true)
                         }
                     };
-                    self.note = Some(Note { program, text, error });
+                    self.note = Some(Note { program: Some(program), reserve, text, error });
                     changed = true;
                 }
                 Msg::Deleted { generation, program, reserve, result } if generation == self.generation => {
@@ -180,7 +206,7 @@ impl Recorder {
                             (format!("取り消せませんでした: {e}"), true)
                         }
                     };
-                    self.note = Some(Note { program, text, error });
+                    self.note = Some(Note { program, reserve: Some(reserve), text, error });
                     changed = true;
                 }
                 _ => {}

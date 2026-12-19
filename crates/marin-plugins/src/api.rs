@@ -307,6 +307,11 @@ pub const BUILTIN_COMMANDS: &[&str] = &[
     "next-band",
     "toggle-anime",
     "open-search",
+    "guide-prev-day",
+    "guide-next-day",
+    "open-guide-date-jump",
+    "toggle-guide-reserved",
+    "toggle-guide-reservations",
     "prev-frame",
     "next-frame",
     "back-second",
@@ -414,6 +419,19 @@ pub enum Action {
     /// Sets the open capture window's preview playback / shuttle rate (`0` pauses, `1` plays 1x,
     /// negative plays in reverse).
     SetCaptureShuttle { rate: f64 },
+    /// Scrolls the open programme guide window to `at_ms` (Unix ms; with `network_id` and
+    /// `service_id`, also switches to that service's band and column), or with `network_id`,
+    /// `service_id` and `event_id` reveals and selects that programme in the guide.
+    SeekGuide {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at_ms: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        network_id: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service_id: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        event_id: Option<u32>,
+    },
 }
 
 mod double_option {
@@ -481,7 +499,9 @@ impl JsValue for Action {
                  \x20 /** Pans the open capture window's visible timeline viewport by `deltaMs` (positive: later, negative: earlier), clamped to the available timeline range. */\n\
                  \x20 | {{ type: \"panCapture\"; deltaMs: number }}\n\
                  \x20 /** Sets the open capture window's preview playback / shuttle rate (`0` pauses, `1` plays 1x, negative plays in reverse). */\n\
-                 \x20 | {{ type: \"setCaptureShuttle\"; rate: number }};\n\
+                 \x20 | {{ type: \"setCaptureShuttle\"; rate: number }}\n\
+                 \x20 /** Scrolls the open guide window to `atMs` (Unix ms; with `networkId` and `serviceId`, also switches to that service's band and column), or with `networkId`, `serviceId` and `eventId` reveals and selects that programme. */\n\
+                 \x20 | {{ type: \"seekGuide\"; atMs?: number; networkId?: number; serviceId?: number; eventId?: number }};\n\
                  /** A page of marin's settings window. */\n\
                  export type SettingsPage = {pages};"
             )

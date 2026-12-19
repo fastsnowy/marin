@@ -141,7 +141,7 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 
 | `type` | Fields | Does |
 | --- | --- | --- |
-| `command` | `command: BuiltinCommand` | Any keymap command (`toggle-pause`, `capture`, `quick-capture`, `open-guide`, `save-frame`, ... all 45), in the window its context belongs to. `commands()` lists them with labels and current keys. |
+| `command` | `command: BuiltinCommand` | Any keymap command (`toggle-pause`, `capture`, `quick-capture`, `open-guide`, `save-frame`, ... all 50), in the window its context belongs to. `commands()` lists them with labels and current keys. |
 | `command` | `plugin`, `command` | A plugin's command, as `commands()` lists it. |
 | `setPaused` | `paused` | Pause or resume. |
 | `setVolume` | `volume` (0–1) | Set the volume. |
@@ -162,6 +162,7 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 | `setCaptureZoom` | `spanMs?`, `startMs?` | Set the open capture window's visible timeline viewport: `spanMs` sets the visible span in ms (centered on the playhead unless `startMs` places the left edge), `startMs` alone moves the current span, and omitting both fits the full available range. |
 | `panCapture` | `deltaMs` | Pan the open capture window's visible timeline viewport by `deltaMs` (positive: later, negative: earlier), clamped to the available timeline range. |
 | `setCaptureShuttle` | `rate` | Set the open capture window's preview playback / shuttle rate (`0` pauses, `1` plays 1×, negative plays in reverse). |
+| `seekGuide` | `atMs?`, `networkId?`, `serviceId?`, `eventId?` | Scroll the open programme guide window to `atMs` (Unix ms; with `networkId` and `serviceId`, also switch to that service's band and column), or with `networkId`, `serviceId` and `eventId` reveal and select that programme in the guide. |
 | `setAppSetting` | `key`, `value` | Change one of marin's settings (`appSettings()` keys); a value that does not fit is refused. |
 | `openSettings` | `page?` (`appearance`, `connection`, `playback`, `capture`, `fileName`, `keyboard`, `plugins`, `about`) | Open the settings window at a page. |
 | `setPluginOrder` | `order` | Puts the enabled plugins in this order: they load in it and their filters run in it. |

@@ -315,6 +315,11 @@ pub const COMMANDS: &[Spec] = &[
     Spec { command: Command::NextBand, context: "Guide && !Search", group: "番組表", label: "放送波を切替", defaults: &["tab"] },
     Spec { command: Command::ToggleAnime, context: "Guide && !Search", group: "番組表", label: "アニメのみ切替", defaults: &["a"] },
     Spec { command: Command::OpenSearch, context: "Guide && !Search", group: "番組表", label: "番組を検索", defaults: &["/"] },
+    Spec { command: Command::GuidePrevDay, context: "Guide && !Search", group: "番組表", label: "前日へ移動", defaults: &["shift-left"] },
+    Spec { command: Command::GuideNextDay, context: "Guide && !Search", group: "番組表", label: "翌日へ移動", defaults: &["shift-right"] },
+    Spec { command: Command::OpenGuideDateJump, context: "Guide && !Search", group: "番組表", label: "日時移動を開く", defaults: &["d"] },
+    Spec { command: Command::ToggleGuideReserved, context: "Guide && !Search", group: "番組表", label: "予約済みのみ切替", defaults: &["r"] },
+    Spec { command: Command::ToggleGuideReservations, context: "Guide && !Search", group: "番組表", label: "予約一覧を表示", defaults: &["l"] },
     // キャプチャ
     Spec { command: Command::PrevFrame, context: "Capture && !Search", group: "キャプチャ", label: "前のフレーム", defaults: &["left"] },
     Spec { command: Command::NextFrame, context: "Capture && !Search", group: "キャプチャ", label: "次のフレーム", defaults: &["right"] },

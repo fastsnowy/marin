@@ -962,3 +962,52 @@ Marin.notify("done");
         ]
     );
 }
+
+#[test]
+fn guide_navigation_and_reservation_actions_and_commands_reach_host() {
+    let main_ts = r#"import { Marin } from "@marin/host";
+const bad: string[] = [];
+const attempt = (f: () => void) => {
+  try { f(); } catch (e: any) { bad.push(String(e.message ?? e)); }
+};
+Marin.run({ type: "command", command: "guide-prev-day" });
+Marin.run({ type: "command", command: "guide-next-day" });
+Marin.run({ type: "command", command: "open-guide-date-jump" });
+Marin.run({ type: "command", command: "toggle-guide-reserved" });
+Marin.run({ type: "command", command: "toggle-guide-reservations" });
+Marin.run({ type: "seekGuide", atMs: 1797768000000 });
+Marin.run({ type: "seekGuide", atMs: 1797768000000, networkId: 32736, serviceId: 1024 });
+Marin.run({ type: "seekGuide", networkId: 32736, serviceId: 1024, eventId: 11718 });
+attempt(() => Marin.run({ type: "seekGuide" } as any));
+attempt(() => Marin.run({ type: "seekGuide", atMs: 1, networkId: 32736 } as any));
+attempt(() => Marin.run({ type: "seekGuide", atMs: Number.NaN }));
+Marin.notify(JSON.stringify(bad));
+"#;
+    let dir = inline_plugin(
+        "guide-actions",
+        r#"{"id":"dev.test.guide-actions","name":"GuideActions","version":"0.1.0","api":2,"main":"main.ts","capabilities":{}}"#,
+        &[("main.ts", main_ts)],
+    );
+    let plugin = Plugin::open(&dir).unwrap();
+    let _engine = plugin.start_headless().unwrap();
+    let out = wait_outgoing(&plugin, 9);
+    let bad: Vec<String> = serde_json::from_str(&notices(out.clone())[0]).unwrap();
+    assert_eq!(bad.len(), 3, "{bad:?}");
+    let runs: Vec<_> = out
+        .into_iter()
+        .filter_map(|o| if let Outgoing::Run { action, .. } = o { Some(serde_json::to_value(action).unwrap()) } else { None })
+        .collect();
+    assert_eq!(
+        runs,
+        [
+            json!({ "type": "command", "command": "guide-prev-day" }),
+            json!({ "type": "command", "command": "guide-next-day" }),
+            json!({ "type": "command", "command": "open-guide-date-jump" }),
+            json!({ "type": "command", "command": "toggle-guide-reserved" }),
+            json!({ "type": "command", "command": "toggle-guide-reservations" }),
+            json!({ "type": "seekGuide", "atMs": 1797768000000.0 }),
+            json!({ "type": "seekGuide", "atMs": 1797768000000.0, "networkId": 32736, "serviceId": 1024 }),
+            json!({ "type": "seekGuide", "networkId": 32736, "serviceId": 1024, "eventId": 11718 }),
+        ]
+    );
+}
