@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use marin_core::title::{extract_episode, extract_series_title};
 use serde_json::{Value, json};
 
-use crate::ProgramId;
+use crate::{ProgramId, ServiceItemId};
 use crate::recorder::{
     RecordedProgram, RecorderClient, RecorderError, RecorderInfo, RecorderKind, Reservation, array,
     decode, int, string, string_map, with_json,
@@ -29,17 +29,37 @@ pub(crate) async fn probe(client: &RecorderClient) -> Result<RecorderInfo, Recor
     })
 }
 
+const RESERVES_PAGE_LIMIT: usize = 300;
+const RESERVES_MAX_PAGES: usize = 20;
+
 pub(crate) async fn reserves(client: &RecorderClient) -> Result<Vec<Reservation>, RecorderError> {
-    let mut url = client.endpoint(&["api", "reserves"]);
-    url.query_pairs_mut()
-        .append_pair("isHalfWidth", "true")
-        .append_pair("limit", "300");
-    let body = client.get_json(url.clone()).await?;
     let channels = channel_names(client).await;
-    Ok(array(&body, "reserves", &url)?
-        .iter()
-        .filter_map(|item| parse_reserve(item, &channels))
-        .collect())
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    for _ in 0..RESERVES_MAX_PAGES {
+        let mut url = client.endpoint(&["api", "reserves"]);
+        url.query_pairs_mut()
+            .append_pair("isHalfWidth", "true")
+            .append_pair("limit", &RESERVES_PAGE_LIMIT.to_string());
+        if offset > 0 {
+            url.query_pairs_mut()
+                .append_pair("offset", &offset.to_string());
+        }
+        let body = client.get_json(url.clone()).await?;
+        let items = array(&body, "reserves", &url)?;
+        if items.is_empty() {
+            break;
+        }
+        out.extend(items.iter().filter_map(|item| parse_reserve(item, &channels)));
+        offset += items.len();
+        let total = int(&body, "total")
+            .and_then(|t| usize::try_from(t).ok())
+            .unwrap_or(offset);
+        if offset >= total || items.len() < RESERVES_PAGE_LIMIT {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) async fn add_reserve(
@@ -69,6 +89,7 @@ pub(crate) async fn add_reserve(
     Ok(Reservation {
         id,
         program_id: Some(program_id),
+        service_id: Some(ServiceItemId(program_id.0 / 100_000)),
         channel_name: String::new(),
         title: String::new(),
         start_at: 0,
@@ -137,11 +158,22 @@ fn channel_name(item: &Value, channels: &HashMap<String, String>) -> Option<Stri
 }
 
 fn parse_reserve(item: &Value, channels: &HashMap<String, String>) -> Option<Reservation> {
+    let program_id = int(item, "programId")
+        .and_then(|id| u64::try_from(id).ok())
+        .filter(|&id| id >= 100_000)
+        .map(ProgramId);
+    let service_id = program_id
+        .map(|id| ServiceItemId(id.0 / 100_000))
+        .or_else(|| {
+            int(item, "channelId")
+                .and_then(|id| u64::try_from(id).ok())
+                .filter(|&id| id >= 100_000)
+                .map(ServiceItemId)
+        });
     Some(Reservation {
         id: string(item, "id").or_else(|| string(item, "reserveId"))?,
-        program_id: int(item, "programId")
-            .and_then(|id| u64::try_from(id).ok())
-            .map(ProgramId),
+        program_id,
+        service_id,
         channel_name: channel_name(item, channels).unwrap_or_default(),
         title: string(item, "name").unwrap_or_default(),
         start_at: int(item, "startAt").unwrap_or(0),

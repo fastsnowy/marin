@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
-use crate::{ProgramId, epgstation, konomitv};
+use crate::{ProgramId, ServiceItemId, epgstation, konomitv};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -53,6 +53,9 @@ pub struct Reservation {
     pub id: String,
     /// The Mirakurun program id, which both backends can be mapped to.
     pub program_id: Option<ProgramId>,
+    /// The Mirakurun service id (`networkId * 100000 + serviceId`), when the recorder names it.
+    #[serde(default)]
+    pub service_id: Option<ServiceItemId>,
     pub channel_name: String,
     pub title: String,
     /// Unix time in milliseconds.

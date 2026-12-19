@@ -7,7 +7,7 @@ use marin_core::title::{extract_episode, extract_series_title};
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::ProgramId;
+use crate::{NetworkId, ProgramId, ServiceId, ServiceItemId};
 use crate::recorder::{
     RecordedProgram, RecorderClient, RecorderError, RecorderInfo, RecorderKind, Reservation, array,
     decode, float, int, seconds_to_ms, split_program_id, string, string_map, with_json,
@@ -145,7 +145,8 @@ pub fn konomitv_program_id(id: ProgramId) -> String {
     format!("NID{network}-SID{service}-EID{event}")
 }
 
-/// The Mirakurun program id of a KonomiTV `NID{n}-SID{s}-EID{e}` id.
+/// The Mirakurun program id of a KonomiTV `NID{n}-SID{s}-EID{e}` id. EDCB's `0xFFFF` (`65535`)
+/// sentinel marks a time-specified reservation with no event id and returns `None`.
 pub fn parse_konomitv_program_id(s: &str) -> Option<ProgramId> {
     let mut parts = s.trim().split('-');
     let mut field = |prefix: &str, max: u64| -> Option<u64> {
@@ -154,10 +155,26 @@ pub fn parse_konomitv_program_id(s: &str) -> Option<ProgramId> {
     };
     let network = field("NID", 65_535)?;
     let service = field("SID", 65_535)?;
-    let event = field("EID", 65_535)?;
+    let event = field("EID", 65_534)?;
     parts.next().is_none().then_some(ProgramId(
         network * 10_000_000_000 + service * 100_000 + event,
     ))
+}
+
+/// The Mirakurun service id of a KonomiTV `NID{n}-SID{s}` (or `NID{n}-SID{s}-EID{e}`) id.
+pub fn parse_konomitv_service_id(s: &str) -> Option<ServiceItemId> {
+    let mut parts = s.trim().split('-');
+    let mut field = |prefix: &str| -> Option<u16> {
+        parts.next()?.strip_prefix(prefix)?.parse().ok()
+    };
+    let network = field("NID")?;
+    let service = field("SID")?;
+    match parts.next() {
+        None => {}
+        Some(rest) if rest.starts_with("EID") && parts.next().is_none() => {}
+        _ => return None,
+    }
+    Some(ServiceItemId::new(NetworkId(network), ServiceId(service)))
 }
 
 /// Unix milliseconds of an ISO 8601 / RFC 3339 date-time (`2026-12-06T21:00:00+09:00`,
@@ -328,6 +345,10 @@ fn parse_reservation(item: &Value) -> Option<Reservation> {
         .get("program")
         .filter(|p| p.is_object())
         .unwrap_or(item);
+    let channel = item
+        .get("channel")
+        .or_else(|| program.get("channel"))
+        .filter(|c| c.is_object());
     let start_at = string(program, "start_time")
         .and_then(|t| parse_iso8601_ms(&t))
         .unwrap_or(0);
@@ -335,16 +356,26 @@ fn parse_reservation(item: &Value) -> Option<Reservation> {
         .and_then(|t| parse_iso8601_ms(&t))
         .or_else(|| float(program, "duration").map(|d| start_at + seconds_to_ms(d) as i64))
         .unwrap_or(start_at);
+    let program_id = program.get("id").and_then(|id| match id {
+        Value::String(s) => parse_konomitv_program_id(s),
+        Value::Number(n) => n.as_u64().filter(|&v| v >= 100_000).map(ProgramId),
+        _ => None,
+    });
+    let service_id = program_id
+        .map(|id| ServiceItemId(id.0 / 100_000))
+        .or_else(|| channel.and_then(|c| string(c, "id")).and_then(|s| parse_konomitv_service_id(&s)))
+        .or_else(|| {
+            let c = channel?;
+            let nid = u16::try_from(int(c, "network_id")?).ok()?;
+            let sid = u16::try_from(int(c, "service_id")?).ok()?;
+            Some(ServiceItemId::new(NetworkId(nid), ServiceId(sid)))
+        })
+        .or_else(|| string(program, "id").and_then(|s| parse_konomitv_service_id(&s)));
     Some(Reservation {
         id: string(item, "id")?,
-        program_id: program.get("id").and_then(|id| match id {
-            Value::String(s) => parse_konomitv_program_id(s),
-            Value::Number(n) => n.as_u64().map(ProgramId),
-            _ => None,
-        }),
-        channel_name: item
-            .get("channel")
-            .or_else(|| program.get("channel"))
+        program_id,
+        service_id,
+        channel_name: channel
             .and_then(|c| string(c, "name"))
             .unwrap_or_default(),
         title: string(program, "title").unwrap_or_default(),
@@ -403,5 +434,14 @@ mod tests {
         assert_eq!(parse_konomitv_program_id("NID1-SID2"), None);
         assert_eq!(parse_konomitv_program_id("NID1-SID2-EID3-X"), None);
         assert_eq!(parse_konomitv_program_id("NID99999999-SID2-EID3"), None);
+        assert_eq!(parse_konomitv_program_id("NID32736-SID1024-EID65535"), None);
+        assert_eq!(
+            parse_konomitv_service_id("NID32736-SID1024"),
+            Some(ServiceItemId(32736 * 100_000 + 1024))
+        );
+        assert_eq!(
+            parse_konomitv_service_id("NID32736-SID1024-EID65535"),
+            Some(ServiceItemId(32736 * 100_000 + 1024))
+        );
     }
 }
