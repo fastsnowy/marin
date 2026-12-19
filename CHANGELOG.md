@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/fastsnowy/marin/compare/v0.2.0...v0.2.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* capture popup close, timeline zoom reset, Windows update freeze, and shell/plugin bugs ([#65](https://github.com/fastsnowy/marin/issues/65)) ([b8f7f73](https://github.com/fastsnowy/marin/commit/b8f7f73cf33a71fbb4d27f01755a89293f084af3))
+
 ## [0.2.0](https://github.com/fastsnowy/marin/compare/v0.1.1...v0.2.0) (2026-12-17)
 
 
