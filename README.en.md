@@ -35,12 +35,12 @@ A desktop DTV app for watching terrestrial, BS, and CS broadcasts from a [Miraku
 | Timeshift | Pause and rewind during live playback |
 | Captions | ARIB caption rendering, audio and caption track switching |
 | Recording | Save the current channel to `.ts` from the frame on screen (no extra tuner, auto-stop at program end) |
-| Capture | Seek through the timeshift buffer and pick frame by frame, save as PNG / JPEG or copy (burn-in captions supported). Find the frame on a timeline of video, captions, and CM sections, or with shuttle playback (J / K / L) |
+| Capture | Seek through the timeshift buffer and pick frame by frame, save as PNG / JPEG or copy (burn-in captions supported) |
 | Guide | Separate window for GR / BS / CS with presets, genre filters, search, and EPGStation / KonomiTV reservations |
 | Library | Recordings (local / EPGStation / KonomiTV) and captures grouped by series |
 | Chapters | Created from KonomiTV CM sections or sidecar chapter files (OGM, `.edl`, etc.) with CM skip |
 | Plugins | Extend features with TSX, installed and updated from GitHub repositories |
-| Updates | Checks for a new release at start; update to the signed release and restart from **情報** (About) in the settings |
+| Updates | Check for and install new releases |
 
 | Guide | Capture |
 |---|---|
@@ -49,7 +49,7 @@ A desktop DTV app for watching terrestrial, BS, and CS broadcasts from a [Miraku
 | ![Library](docs/assets/screenshots/library.png) | ![Settings](docs/assets/screenshots/settings.png) |
 
 > [!NOTE]
-> Screenshots were taken against a live Mirakurun server with the broadcast video and recording thumbnails pixelated. The application UI is in Japanese.
+> Screenshots were taken against a live Mirakurun server. The application UI is in Japanese.
 
 ## Requirements
 
