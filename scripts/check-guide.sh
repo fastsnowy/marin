@@ -185,7 +185,12 @@ wait_for "$log" "guide: reserved program" 5 || fail "the reservation did not com
 wait_for_count "$log" "guide: 1 reservations" 1 5 || fail "the reservation list did not refresh"
 sleep 1
 shot "$out/shell-guide-reserved.png"
-pointer click "$pane_x" "$y"
+# Once reserved, the status badge pushes 予約を取り消す below 録画予約's original y.
+for cancel_y in $(seq "$y" 12 $((y + 80))); do
+  pointer click "$pane_x" "$cancel_y"
+  sleep 0.4
+  grep -q "recorder: delete" "$out/guide-recorder.log" && break
+done
 wait_for "$out/guide-recorder.log" "recorder: delete" 5 || fail "予約を取り消す did not reach the recorder"
 wait_for "$log" "guide: cancelled reservation" 5 || fail "the cancel did not come back"
 echo "reservation: $(grep 'guide: reserved\|guide: cancelled' "$log" | sed 's/^guide: //' | paste -sd ';' -)"
