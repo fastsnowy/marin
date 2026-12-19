@@ -40,6 +40,7 @@
 | ライブラリ | 録画（ローカル / EPGStation / KonomiTV）とキャプチャのシリーズ別一覧 |
 | チャプター | KonomiTV の CM 区間やローカル `.ts` 同名のチャプターファイル（OGM / `.edl` 等）から作成、CM スキップ |
 | プラグイン | TSX による機能拡張、GitHub リポジトリからのインストール・更新 |
+| アップデート | 新しいリリースを確認・更新 |
 
 | 番組表 | キャプチャ |
 |---|---|
@@ -48,7 +49,7 @@
 | ![ライブラリ](docs/assets/screenshots/library.png) | ![設定](docs/assets/screenshots/settings.png) |
 
 > [!NOTE]
-> スクリーンショットは実際の Mirakurun に接続して撮影したものです。放送映像にはモザイクをかけています。
+> スクリーンショットは実際の Mirakurun に接続して撮影したものです。
 
 ## 必要なもの
 

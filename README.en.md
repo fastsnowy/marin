@@ -40,6 +40,7 @@ A desktop DTV app for watching terrestrial, BS, and CS broadcasts from a [Miraku
 | Library | Recordings (local / EPGStation / KonomiTV) and captures grouped by series |
 | Chapters | Created from KonomiTV CM sections or sidecar chapter files (OGM, `.edl`, etc.) with CM skip |
 | Plugins | Extend features with TSX, installed and updated from GitHub repositories |
+| Updates | Check for and install new releases |
 
 | Guide | Capture |
 |---|---|
@@ -48,7 +49,7 @@ A desktop DTV app for watching terrestrial, BS, and CS broadcasts from a [Miraku
 | ![Library](docs/assets/screenshots/library.png) | ![Settings](docs/assets/screenshots/settings.png) |
 
 > [!NOTE]
-> Screenshots were taken against a live Mirakurun server with the broadcast video pixelated. The application UI is in Japanese.
+> Screenshots were taken against a live Mirakurun server. The application UI is in Japanese.
 
 ## Requirements
 
