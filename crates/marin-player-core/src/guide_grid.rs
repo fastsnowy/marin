@@ -10,7 +10,9 @@ use marin_source::{Program, ProgramId, Reservation};
 pub const TITLE_BAR_H: f32 = 40.;
 /// Row 2: presets, genre toggle, search, and the reservation count.
 pub const FILTER_TOOLBAR_H: f32 = 40.;
-/// Row 3, when open: one chip per genre.
+/// Row 3: day tabs and time-of-day shortcuts.
+pub const DATE_BAR_H: f32 = 36.;
+/// Row 4, when open: one chip per genre.
 pub const GENRE_BAR_H: f32 = 38.;
 pub const HEADER_H: f32 = 32.;
 pub const GUTTER_W: f32 = 46.;
@@ -25,7 +27,7 @@ pub fn floor_to(t: Millis, step: Millis) -> Millis {
 
 /// The grid's body (below the service headers, right of the hour gutter) in pixels, for a viewport of `(width, height)`.
 pub fn body_size((width, height): (f32, f32), details: bool, genre_bar: bool) -> (f32, f32) {
-    let top_chrome = TITLE_BAR_H + FILTER_TOOLBAR_H + if genre_bar { GENRE_BAR_H } else { 0. } + HEADER_H;
+    let top_chrome = TITLE_BAR_H + FILTER_TOOLBAR_H + DATE_BAR_H + if genre_bar { GENRE_BAR_H } else { 0. } + HEADER_H;
     let w = width - GUTTER_W - if details { DETAILS_W } else { 0. };
     let h = height - top_chrome;
     (w.max(COL_W), h.max(60.))
@@ -340,7 +342,7 @@ mod tests {
     #[test]
     fn body_size_leaves_out_the_chrome_details_and_genre_bar() {
         let viewport = (1200., 760.);
-        let rows = TITLE_BAR_H + FILTER_TOOLBAR_H + HEADER_H;
+        let rows = TITLE_BAR_H + FILTER_TOOLBAR_H + DATE_BAR_H + HEADER_H;
         assert_eq!(body_size(viewport, false, false), (1200. - GUTTER_W, 760. - rows));
         assert_eq!(body_size(viewport, true, false), (1200. - GUTTER_W - DETAILS_W, 760. - rows));
         assert_eq!(body_size(viewport, false, true), (1200. - GUTTER_W, 760. - rows - GENRE_BAR_H));

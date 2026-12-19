@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use marin_guide::{Filter, Preset};
 use marin_player_core::guide_grid::{
-    self, COL_W, FILTER_TOOLBAR_H, GUTTER_W, HEADER_H, PX_PER_MIN, Pan, TITLE_BAR_H, floor_to, pan_scroll,
+    self, COL_W, DATE_BAR_H, FILTER_TOOLBAR_H, GUTTER_W, HEADER_H, PX_PER_MIN, Pan, TITLE_BAR_H, floor_to, pan_scroll,
 };
 use marin_player_core::jst::{self, HOUR, MINUTE, now_ms};
 use marin_player_core::keymap::{self, COMMANDS, Command as Key};
@@ -711,7 +711,7 @@ pub fn Guide() -> impl IntoElement {
                 v.left,
                 viewport.0,
                 viewport.1,
-                TITLE_BAR_H + FILTER_TOOLBAR_H + HEADER_H,
+                TITLE_BAR_H + FILTER_TOOLBAR_H + DATE_BAR_H + HEADER_H,
                 untracked(|| columns.get())
             );
             return;
@@ -758,6 +758,7 @@ pub fn Guide() -> impl IntoElement {
         })
         .child(parts::title_row(g))
         .child(parts::toolbar(g))
+        .child(when(move || g.data.with(|d| d.status != Status::NoMirakurun), move || parts::date_bar(g)))
         .child(when(move || g.genre_bar.get(), move || parts::genre_bar(g)))
         .child(dynamic(move || {
             let status = g.data.with(|d| d.status.clone());

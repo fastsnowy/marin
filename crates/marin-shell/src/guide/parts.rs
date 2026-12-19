@@ -1,7 +1,7 @@
 //! The guide window's rows above the grid and the details pane.
 
 use marin_guide::{Band, Genre, Preset};
-use marin_player_core::guide_grid::{DETAILS_W, FILTER_TOOLBAR_H, GENRE_BAR_H, TITLE_BAR_H};
+use marin_player_core::guide_grid::{DATE_BAR_H, DETAILS_W, FILTER_TOOLBAR_H, GENRE_BAR_H, TITLE_BAR_H};
 use marin_player_core::jst::{self, HOUR, MINUTE, now_ms};
 use marin_source::{Program, Reservation};
 use nsh_core::prelude::*;
@@ -66,7 +66,7 @@ fn chip(label: impl Into<SharedString>, on: impl Fn() -> bool + 'static, press: 
         .child(text(label.into()).text_size(px(SMALL)).text_color(move || c(if fg() { ACCENT } else { TEXT_2 })))
 }
 
-/// Row 1: the title, the band tabs, the guide's state, date/time jump controls, and 現在時刻.
+/// Row 1: the title, the band tabs, the guide's state, and 現在時刻.
 pub fn title_row(g: G) -> impl IntoElement {
     let tabs = view().flex_none().flex_row().p(px(3.)).gap(px(2.)).rounded(px(R_MD)).bg(c(FILL)).child(
         Band::ALL
@@ -93,40 +93,6 @@ pub fn title_row(g: G) -> impl IntoElement {
             _ => None,
         }
     });
-    let date_label = computed(move || {
-        let top = g.view.get().top;
-        format!("{} {}", jst::date(top), jst::hhmm(top))
-    });
-    let nav = view()
-        .flex_none()
-        .flex_row()
-        .items_center()
-        .gap(px(2.))
-        .child(kit::icon_button(26., || Icon::ChevronLeft, || false, move || g.step_day(-1, "jump")))
-        .child(
-            view()
-                .flex_none()
-                .flex_row()
-                .h(px(28.))
-                .px(px(10.))
-                .gap(px(5.))
-                .items_center()
-                .rounded(px(R_MD - 4.))
-                .border_1()
-                .border_color(move || c(if g.date_jump_open.get() { ACCENT } else { BORDER }))
-                .bg(move || c(if g.date_jump_open.get() { ACCENT_SOFT } else { FILL }))
-                .hover(|s| s.bg(c(FILL_HOVER)))
-                .cursor(Cursor::Pointer)
-                .on_press(move || g.toggle_date_jump())
-                .child(dynamic(move || icon(Icon::Guide, 13., if g.date_jump_open.get() { ACCENT } else { TEXT_2 })))
-                .child(
-                    text(move || SharedString::from(date_label.get()))
-                        .text_size(px(SMALL))
-                        .text_color(move || c(if g.date_jump_open.get() { ACCENT } else { TEXT })),
-                )
-                .child(dynamic(move || icon(Icon::ChevronDown, 12., if g.date_jump_open.get() { ACCENT } else { TEXT_3 }))),
-        )
-        .child(kit::icon_button(26., || Icon::ChevronRight, || false, move || g.step_day(1, "jump")));
 
     crate::windows::moves_window(view(), super::KIND)
         .flex_none()
@@ -147,10 +113,6 @@ pub fn title_row(g: G) -> impl IntoElement {
                 None => view().into_element(),
             })),
         )
-        .child(when(
-            move || g.data.with(|d| d.status != Status::NoMirakurun),
-            move || nav.clone(),
-        ))
         .child(
             view()
                 .flex_none()
@@ -271,7 +233,172 @@ fn reserve_pill(g: G) -> AnyElement {
         .into_element()
 }
 
-/// Row 3, when open: one chip per genre, 一致局のみ and クリア.
+/// Splits a `jst::date_choices` label (`今日 12/20(日)`, `12/22(火)`) into the main tab text and weekday suffix (`(日)`).
+fn date_tab_parts(label: &str) -> (String, String, u32) {
+    let head = match label.split_once(' ') {
+        Some((rel @ ("昨日" | "今日" | "明日"), rest)) => {
+            let suffix = rest.find('(').map(|i| &rest[i..]).unwrap_or_default();
+            let color = weekday_color(suffix);
+            return (rel.to_owned(), suffix.to_owned(), color);
+        }
+        _ => label,
+    };
+    match head.find('(') {
+        Some(i) => {
+            let suffix = &head[i..];
+            (head[..i].to_owned(), suffix.to_owned(), weekday_color(suffix))
+        }
+        None => (head.to_owned(), String::new(), TEXT_2),
+    }
+}
+
+fn weekday_color(suffix: &str) -> u32 {
+    if suffix.contains('土') {
+        0x6CB8FFFF
+    } else if suffix.contains('日') {
+        0xFF7A70FF
+    } else {
+        TEXT_2
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DaySlot {
+    Morning,
+    Noon,
+    Night,
+    Late,
+}
+
+impl DaySlot {
+    const ALL: [Self; 4] = [Self::Morning, Self::Noon, Self::Night, Self::Late];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Morning => "朝",
+            Self::Noon => "昼",
+            Self::Night => "夜",
+            Self::Late => "深夜",
+        }
+    }
+
+    fn of_hour(hour: i64) -> Self {
+        match hour {
+            0..=4 => Self::Late,
+            5..=10 => Self::Morning,
+            11..=15 => Self::Noon,
+            _ => Self::Night,
+        }
+    }
+
+    fn target_ms(self, top: i64) -> i64 {
+        let day = jst::start_of_day(top);
+        match self {
+            Self::Morning => day + 7 * HOUR,
+            Self::Noon => day + 12 * HOUR,
+            Self::Night => day + 21 * HOUR,
+            // Treat 深夜 as the upcoming 24:00 when viewing daytime/evening, and 00:00 when already after midnight.
+            Self::Late if jst::hour(top) < 5 => day,
+            Self::Late => day + 24 * HOUR,
+        }
+    }
+}
+
+/// Row 3: always-visible day tabs with quick time-of-day jumps (朝 / 昼 / 夜 / 深夜).
+pub fn date_bar(g: G) -> impl IntoElement {
+    let active_day = computed(move || jst::start_of_day(g.view.get().top));
+    let active_slot = computed(move || DaySlot::of_hour(jst::hour(g.view.get().top)));
+    let today = computed(move || jst::start_of_day(g.now.get()));
+    let day_tabs = dynamic(move || {
+        let now = today.get();
+        let span = g.data.with(|d| d.guide.as_deref().and_then(|gd| gd.span()));
+        let active_day = active_day.get();
+        let items: Vec<View> = jst::date_choices(span, now)
+            .into_iter()
+            .map(|(day_start, label)| {
+                let on = active_day == day_start;
+                let (main, dow, dow_color) = date_tab_parts(&label);
+                view()
+                    .flex_none()
+                    .flex_row()
+                    .h(px(25.))
+                    .px(px(9.))
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(R_MD - 4.))
+                    .border_1()
+                    .border_color(c(if on { 0x3DB2FF8C } else { 0x00000000 }))
+                    .bg(c(if on { ACCENT_SOFT } else { 0x00000000 }))
+                    .hover(|s| s.bg(c(FILL_HOVER)))
+                    .cursor(Cursor::Pointer)
+                    .on_press(move || {
+                        let target = day_start + jst::minute_of_day(g.view.get_untracked().top) * MINUTE;
+                        g.jump_to(target, "jump");
+                    })
+                    .child(
+                        text(main)
+                            .text_size(px(CAPTION))
+                            .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                            .text_color(c(if on { ACCENT } else { TEXT_2 })),
+                    )
+                    .child(
+                        text(dow)
+                            .text_size(px(CAPTION))
+                            .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                            .text_color(c(if on { ACCENT } else { dow_color })),
+                    )
+            })
+            .collect();
+        view().flex_row().h_full().gap(px(3.)).items_center().child(items)
+    });
+
+    let slots = view()
+        .flex_none()
+        .flex_row()
+        .pl(px(8.))
+        .gap(px(2.))
+        .items_center()
+        .border_l_1()
+        .border_color(c(BORDER))
+        .child(
+            DaySlot::ALL
+                .into_iter()
+                .map(|slot| {
+                    let on = move || active_slot.get() == slot;
+                    view()
+                        .flex_none()
+                        .h(px(24.))
+                        .px(px(8.))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(R_MD - 5.))
+                        .bg(move || c(if on() { FILL_ACTIVE } else { 0x00000000 }))
+                        .hover(|s| s.bg(c(FILL_HOVER)))
+                        .cursor(Cursor::Pointer)
+                        .on_press(move || {
+                            let target = slot.target_ms(g.view.get_untracked().top);
+                            g.jump_to(target, "jump");
+                        })
+                        .child(text(slot.label()).text_size(px(CAPTION)).text_color(move || c(if on() { TEXT } else { TEXT_2 })))
+                })
+                .collect::<Vec<_>>(),
+        );
+
+    view()
+        .flex_none()
+        .flex_row()
+        .h(px(DATE_BAR_H))
+        .px(px(14.))
+        .gap(px(8.))
+        .items_center()
+        .bg(c(GUTTER_BG))
+        .border_b_1()
+        .border_color(c(BORDER))
+        .child(nsh_core::element::scroll().horizontal().flex_1().min_w(px(0.)).h_full().child(day_tabs))
+        .child(slots)
+}
+
+/// Row 4, when open: one chip per genre, 一致局のみ and クリア.
 pub fn genre_bar(g: G) -> impl IntoElement {
     let chips: Vec<View> = Genre::ALL
         .into_iter()
@@ -445,101 +572,8 @@ fn reserve_action(g: G, p: &Program) -> AnyElement {
     .into_element()
 }
 
-/// Popover anchored below the title row for jumping to a date, time-of-day, or typed JST timestamp.
+/// Compact single-line popover opened by the `d` shortcut / `open-guide-date-jump` command.
 pub fn date_jump_popover(g: G) -> View {
-    const SLOTS: [(&str, i64); 6] = [("早朝 4時", 4), ("朝 7時", 7), ("昼 12時", 12), ("夕 18時", 18), ("夜 21時", 21), ("深夜 24時", 24)];
-
-    let dates = dynamic(move || {
-        let now = g.now.get();
-        let span = g.data.with(|d| d.guide.as_deref().and_then(|gd| gd.span()));
-        let active_day = jst::start_of_day(g.view.get().top);
-        let items: Vec<View> = jst::date_choices(span, now)
-            .into_iter()
-            .map(|(day_start, label)| {
-                let on = active_day == day_start;
-                view()
-                    .h(px(26.))
-                    .px(px(9.))
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(R_MD - 4.))
-                    .border_1()
-                    .border_color(c(if on { ACCENT } else { BORDER }))
-                    .bg(c(if on { ACCENT_SOFT } else { FILL }))
-                    .hover(|s| s.bg(c(FILL_HOVER)))
-                    .cursor(Cursor::Pointer)
-                    .on_press(move || {
-                        let target = day_start + jst::minute_of_day(g.view.get_untracked().top) * MINUTE;
-                        g.jump_error.set(false);
-                        g.jump_to(target, "jump");
-                        g.jump_input.set(jst::datetime_input(g.view.get_untracked().top));
-                    })
-                    .child(text(label).text_size(px(SMALL)).text_color(c(if on { ACCENT } else { TEXT })))
-            })
-            .collect();
-        view().flex_row().flex_wrap().gap(px(5.)).child(items)
-    });
-
-    let slot_row = view().flex_row().flex_wrap().gap(px(4.)).child(
-        SLOTS
-            .into_iter()
-            .map(|(label, hour)| {
-                view()
-                    .h(px(24.))
-                    .px(px(8.))
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(R_MD - 4.))
-                    .border_1()
-                    .border_color(c(BORDER))
-                    .bg(c(FILL))
-                    .hover(|s| s.bg(c(FILL_HOVER)))
-                    .cursor(Cursor::Pointer)
-                    .on_press(move || {
-                        let target = jst::start_of_day(g.view.get_untracked().top) + hour * HOUR;
-                        g.jump_error.set(false);
-                        g.jump_to(target, "jump");
-                        g.jump_input.set(jst::datetime_input(g.view.get_untracked().top));
-                    })
-                    .child(text(label).text_size(px(CAPTION)).text_color(c(TEXT_2)))
-            })
-            .collect::<Vec<_>>(),
-    );
-
-    let hours = dynamic(move || {
-        let active_hour = jst::hour(g.view.get().top);
-        let rows: Vec<View> = (0..4)
-            .map(|row| {
-                let cells: Vec<View> = (0..6)
-                    .map(|col| {
-                        let h = row * 6 + col;
-                        let on = active_hour == h;
-                        view()
-                            .flex_1()
-                            .h(px(26.))
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(R_MD - 4.))
-                            .border_1()
-                            .border_color(c(if on { ACCENT } else { BORDER }))
-                            .bg(c(if on { ACCENT_SOFT } else { FILL }))
-                            .hover(|s| s.bg(c(FILL_HOVER)))
-                            .cursor(Cursor::Pointer)
-                            .on_press(move || {
-                                let target = jst::start_of_day(g.view.get_untracked().top) + h * HOUR;
-                                g.jump_error.set(false);
-                                g.jump_to(target, "jump");
-                                g.jump_input.set(jst::datetime_input(g.view.get_untracked().top));
-                            })
-                            .child(text(format!("{h}時")).text_size(px(CAPTION)).text_color(c(if on { ACCENT } else { TEXT })))
-                    })
-                    .collect();
-                view().flex_row().gap(px(4.)).child(cells)
-            })
-            .collect();
-        view().gap(px(4.)).child(rows)
-    });
-
     view()
         .absolute()
         .inset_0()
@@ -547,69 +581,50 @@ pub fn date_jump_popover(g: G) -> View {
         .child(
             kit::panel()
                 .absolute()
-                .top(px(TITLE_BAR_H + 6.))
+                .top(px(TITLE_BAR_H + FILTER_TOOLBAR_H + DATE_BAR_H + 6.))
                 .right(px(14.))
-                .w(px(360.))
-                .p(px(12.))
-                .gap(px(10.))
+                .w(px(290.))
+                .p(px(10.))
+                .gap(px(6.))
                 .on_press(|| {})
                 .child(
                     view()
                         .flex_row()
                         .items_center()
-                        .justify_between()
-                        .child(text("日時へ移動").text_size(px(BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)))
-                        .child(kit::icon_button(24., || Icon::Close, || false, move || g.close_date_jump())),
-                )
-                .child(
-                    view()
-                        .gap(px(4.))
+                        .gap(px(6.))
+                        .child(
+                            kit::text_input(g.jump_input, "例: 12/22 21:00 / 25:30", move || g.submit_date_jump())
+                                .flex_1()
+                                .min_w(px(0.))
+                                .h(px(28.))
+                                .auto_focus(true)
+                                .submit_behavior(SubmitBehavior::Submit)
+                                .on_key_press(move |k: &str| {
+                                    if k == "Escape" {
+                                        g.close_date_jump();
+                                    }
+                                }),
+                        )
                         .child(
                             view()
-                                .flex_row()
+                                .flex_none()
+                                .h(px(28.))
+                                .px(px(10.))
                                 .items_center()
-                                .gap(px(6.))
-                                .child(
-                                    kit::text_input(g.jump_input, "例: 12/22 21:00 / 25:30", move || g.submit_date_jump())
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .h(px(30.))
-                                        .auto_focus(true)
-                                        .submit_behavior(SubmitBehavior::Submit)
-                                        .on_key_press(move |k: &str| {
-                                            if k == "Escape" {
-                                                g.close_date_jump();
-                                            }
-                                        }),
-                                )
-                                .child(
-                                    view()
-                                        .flex_none()
-                                        .h(px(30.))
-                                        .px(px(12.))
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded(px(R_MD - 2.))
-                                        .bg(c(ACCENT))
-                                        .hover(|s| s.bg(c(0x62C2FFFF)))
-                                        .cursor(Cursor::Pointer)
-                                        .on_press(move || g.submit_date_jump())
-                                        .child(text("移動").text_size(px(SMALL)).font_weight(FontWeight::MEDIUM).text_color(c(0x04121EFF))),
-                                ),
+                                .justify_center()
+                                .rounded(px(R_MD - 3.))
+                                .bg(c(ACCENT))
+                                .hover(|s| s.bg(c(0x62C2FFFF)))
+                                .cursor(Cursor::Pointer)
+                                .on_press(move || g.submit_date_jump())
+                                .child(text("移動").text_size(px(SMALL)).font_weight(FontWeight::MEDIUM).text_color(c(0x04121EFF))),
                         )
-                        .child(when(
-                            move || g.jump_error.get(),
-                            || text("日時を確認してください（例: 12/22 21:00）").text_size(px(CAPTION)).text_color(c(WARN)),
-                        )),
+                        .child(kit::icon_button(24., || Icon::Close, || false, move || g.close_date_jump())),
                 )
-                .child(view().gap(px(5.)).child(text("日付").text_size(px(CAPTION)).text_color(c(TEXT_3))).child(dates))
-                .child(
-                    view()
-                        .gap(px(5.))
-                        .child(text("時刻").text_size(px(CAPTION)).text_color(c(TEXT_3)))
-                        .child(slot_row)
-                        .child(hours),
-                ),
+                .child(when(
+                    move || g.jump_error.get(),
+                    || text("日時を確認してください（例: 12/22 21:00）").text_size(px(CAPTION)).text_color(c(WARN)),
+                )),
         )
 }
 
@@ -946,4 +961,32 @@ fn reservation_row(
                     }),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn date_tab_parts_shortens_relative_days_and_colors_weekends() {
+        assert_eq!(date_tab_parts("今日 12/20(日)"), ("今日".into(), "(日)".into(), 0xFF7A70FF));
+        assert_eq!(date_tab_parts("明日 12/21(月)"), ("明日".into(), "(月)".into(), TEXT_2));
+        assert_eq!(date_tab_parts("12/26(土)"), ("12/26".into(), "(土)".into(), 0x6CB8FFFF));
+        assert_eq!(date_tab_parts("12/22(火)"), ("12/22".into(), "(火)".into(), TEXT_2));
+    }
+
+    #[test]
+    fn day_slot_maps_hours_and_targets_late_night() {
+        assert_eq!(DaySlot::of_hour(0), DaySlot::Late);
+        assert_eq!(DaySlot::of_hour(4), DaySlot::Late);
+        assert_eq!(DaySlot::of_hour(7), DaySlot::Morning);
+        assert_eq!(DaySlot::of_hour(12), DaySlot::Noon);
+        assert_eq!(DaySlot::of_hour(18), DaySlot::Night);
+        assert_eq!(DaySlot::of_hour(23), DaySlot::Night);
+
+        let day = jst::start_of_day(1_797_768_000_000);
+        assert_eq!(DaySlot::Late.target_ms(day + 21 * HOUR), day + 24 * HOUR);
+        assert_eq!(DaySlot::Late.target_ms(day + 2 * HOUR), day);
+        assert_eq!(DaySlot::Morning.target_ms(day + 21 * HOUR), day + 7 * HOUR);
+    }
 }
