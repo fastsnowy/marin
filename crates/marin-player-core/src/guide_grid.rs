@@ -1,9 +1,9 @@
 //! Programme guide grid geometry and interaction state: the layout constants, the grid body for
 //! a viewport, drag panning, and reservations indexed for the cells.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
-use marin_guide::Millis;
+use marin_guide::{Guide, Millis, fold};
 use marin_source::{Program, ProgramId, Reservation};
 
 /// Row 1: title, band tabs, a wide drag region, and the "now" button.
@@ -123,8 +123,84 @@ impl ReserveIndex {
         if let Some(&i) = self.by_program.get(&p.id) {
             return Some(&self.list[i]);
         }
-        let name = p.name.as_deref()?;
-        self.by_start.get(&p.start_at)?.iter().map(|&i| &self.list[i]).find(|r| r.title == name)
+        let candidates = self.by_start.get(&p.start_at)?;
+        let folded_name = p.name.as_deref().map(fold);
+        candidates.iter().map(|&i| &self.list[i]).find(|r| match r.service_id {
+            Some(sid) if sid == p.service_item_id() => {
+                r.title.is_empty()
+                    || r.end_at == p.end_at()
+                    || folded_name.as_deref().is_some_and(|n| fold(&r.title) == n)
+            }
+            Some(_) => false,
+            None => folded_name.as_deref().is_some_and(|n| fold(&r.title) == n),
+        })
+    }
+
+    pub fn list(&self) -> &[Reservation] {
+        &self.list
+    }
+
+    /// Reservations ordered by start time, end time, channel, and id.
+    pub fn sorted(&self) -> Vec<&Reservation> {
+        let mut out: Vec<&Reservation> = self.list.iter().collect();
+        out.sort_by(|a, b| {
+            a.start_at
+                .cmp(&b.start_at)
+                .then_with(|| a.end_at.cmp(&b.end_at))
+                .then_with(|| a.channel_name.cmp(&b.channel_name))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        out
+    }
+
+    /// Finds the guide programme matching reservation `r`, if it is in `guide`.
+    pub fn program_for<'g>(&self, guide: &'g Guide, r: &Reservation) -> Option<&'g Program> {
+        if let Some(id) = r.program_id
+            && let Some(p) = guide.find(id)
+        {
+            return Some(p);
+        }
+        if let Some(sid) = r.service_id {
+            let folded = (!r.title.is_empty()).then(|| fold(&r.title));
+            return guide
+                .window(sid, r.start_at, r.start_at + 1)
+                .iter()
+                .find(|p| {
+                    p.start_at == r.start_at
+                        && (r.title.is_empty()
+                            || r.end_at == p.end_at()
+                            || p.name
+                                .as_deref()
+                                .zip(folded.as_deref())
+                                .is_some_and(|(n, f)| fold(n) == f))
+                });
+        }
+        if r.title.is_empty() {
+            return None;
+        }
+        let want = fold(&r.title);
+        guide.services().iter().find_map(|s| {
+            guide
+                .window(s.id, r.start_at, r.start_at + 1)
+                .iter()
+                .find(|p| {
+                    p.start_at == r.start_at
+                        && p.name.as_deref().is_some_and(|n| fold(n) == want)
+                })
+        })
+    }
+
+    /// All programme ids in `guide` (plus explicitly mapped ids) covered by the reservations.
+    pub fn matched_program_ids(&self, guide: Option<&Guide>) -> BTreeSet<ProgramId> {
+        let mut ids: BTreeSet<ProgramId> = self.by_program.keys().copied().collect();
+        if let Some(guide) = guide {
+            for r in self.list.iter().filter(|r| r.program_id.is_none()) {
+                if let Some(p) = self.program_for(guide, r) {
+                    ids.insert(p.id);
+                }
+            }
+        }
+        ids
     }
 
     pub fn len(&self) -> usize {
@@ -174,6 +250,7 @@ mod tests {
         Reservation {
             id: id.into(),
             program_id,
+            service_id: None,
             channel_name: "NHK総合".into(),
             title: title.into(),
             start_at,
@@ -232,6 +309,18 @@ mod tests {
         // A reservation mapped to another programme is not matched by its slot.
         let mapped = ReserveIndex::new(vec![reservation("r2", Some(ProgramId(1)), p.start_at, "ニュース")]);
         assert!(mapped.find(&p).is_none());
+
+        // Full-width EPG names match half-width recorder titles, and service_id scopes time slots.
+        let fw = program(2, 1_060 * MINUTE, "［新］灯台守のマリン　＃０１");
+        let hw = reservation("r3", None, fw.start_at, "[新]灯台守のマリン #01");
+        let mut wrong_service = reservation("r4", None, fw.start_at, "");
+        wrong_service.service_id = Some(marin_source::ServiceItemId::new(NetworkId(32736), ServiceId(1032)));
+        let mut right_service = reservation("r5", None, fw.start_at, "");
+        right_service.service_id = Some(fw.service_item_id());
+        let index = ReserveIndex::new(vec![hw]);
+        assert_eq!(index.find(&fw).map(|r| r.id.as_str()), Some("r3"));
+        assert!(ReserveIndex::new(vec![wrong_service]).find(&fw).is_none());
+        assert_eq!(ReserveIndex::new(vec![right_service]).find(&fw).map(|r| r.id.as_str()), Some("r5"));
     }
 
     #[test]
