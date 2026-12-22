@@ -4,6 +4,8 @@ description: >-
   Runs scripted macOS UI and playback verification for marin-shell using scripts/check-*.sh,
   scripts/drive.sh, fake-mirakurun, and Swift Accessibility tools. Use when verifying UI changes,
   A/V sync, capture accuracy, guide rendering, recording, settings, library, or plugins on macOS.
+metadata:
+  internal: true
 ---
 
 # Marin macOS Scripted UI Checks
