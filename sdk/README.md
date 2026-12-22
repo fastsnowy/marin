@@ -1,12 +1,29 @@
 # marin-plugin-sdk
 
 The SDK for marin's TSX plugins, which run on Native Shell's QuickJS runtime: the declarations of
-`nsh` and `@marin/host`, a `tsconfig.base.json` that resolves them, and the `marin-plugin` CLI.
-The API and its rules are in
+`nsh` and `@marin/host`, a `tsconfig.base.json` that resolves them, the `marin-plugin` CLI, the
+full plugin reference (`docs/plugins.md`), and the `marin-plugin-dev` agent skill.
+The API and its rules are also in
 [docs/plugins.md](https://github.com/fastsnowy/marin/blob/main/docs/plugins.md); the samples are
 in [plugins/](https://github.com/fastsnowy/marin/tree/main/plugins).
 
-## Install
+## Quickstart (AI Agent)
+
+Open an empty folder in an AI coding agent (Claude Code, Codex, Cursor, etc.) and paste:
+
+```text
+Run `npx -y skills add fastsnowy/marin --skill marin-plugin-dev -y`, read `.agents/skills/marin-plugin-dev/SKILL.md`, and create a new marin plugin in this folder (including installing `marin-plugin-sdk`, type-checking, and verifying the build).
+
+What to build: <describe your plugin here>
+```
+
+The agent installs `marin-plugin-sdk` and `typescript` on its own, reads the bundled
+`node_modules/marin-plugin-sdk/docs/plugins.md` and `generated/types/`, scaffolds the project, and
+verifies `tsc` and `marin-plugin build`. Pass `-g` (`npx skills add fastsnowy/marin --skill marin-plugin-dev -g -y`)
+to install the skill globally across projects, or `npx skills sync -y` in an existing project that
+already depends on `marin-plugin-sdk`.
+
+## Manual Setup
 
 ```sh
 pnpm add -D marin-plugin-sdk typescript
