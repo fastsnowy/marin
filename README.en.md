@@ -129,9 +129,19 @@ Enter `owner/repo`, `owner/repo/<plugin-name>`, or a GitHub URL in settings → 
 > [!WARNING]
 > Plugins are not signed and marin does not inspect their contents. Install only plugins you trust.
 
-### Development quickstart
+### Creating a plugin
 
-Write plugins in TSX and load them with developer mode enabled.
+Open an empty folder in an AI coding agent (Claude Code, Codex, Cursor, etc.) and paste the following prompt to automatically install the SDK, implement the plugin, and verify the build:
+
+```text
+Run `npx -y skills add fastsnowy/marin --skill marin-plugin-dev -y`, read `.agents/skills/marin-plugin-dev/SKILL.md`, and create a new marin plugin in this folder (including installing `marin-plugin-sdk`, type-checking, and verifying the build).
+
+What to build: <describe your plugin here>
+```
+
+To try it in marin, enable **開発者モード** (Developer Mode) on the **設定 → プラグイン** page, run `npm run dev` (or `pnpm dev`) in the folder, and toggle the plugin on.
+
+Or set up manually with the CLI:
 
 ```bash
 pnpm add -D marin-plugin-sdk typescript   # tsconfig.json extends marin-plugin-sdk/tsconfig.base.json
@@ -140,7 +150,7 @@ pnpm marin-plugin build . dist            # bundle
 pnpm marin-plugin dev .                   # rebuild on each save into marin in developer mode
 ```
 
-See [docs/plugins.md](docs/plugins.md) for the API and manifest reference, and [plugins/hello](plugins/hello) for a sample.
+For GitHub Releases publishing see [sdk/README.md](sdk/README.md), for the API and manifest reference see [docs/plugins.md](docs/plugins.md) (also bundled in `marin-plugin-sdk`), and for a sample see [plugins/hello](plugins/hello).
 
 ## Build from source
 

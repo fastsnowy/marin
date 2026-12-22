@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { PLATFORMS, resolveBinary } from "../bin/resolve-binary.mjs";
@@ -116,5 +116,29 @@ describe("marin-plugin CLI launcher", () => {
       encoding: "utf8",
     });
     assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`);
+  });
+
+  it("stages docs/plugins.md and bundles the external agent skill", () => {
+    const scratch = mkdtempSync(join(tmpdir(), "marin-sdk-docs-"));
+    try {
+      const docsOut = join(scratch, "docs");
+      const res = spawnSync(process.execPath, [stageScript, "--docs", docsOut], {
+        cwd: sdkRoot,
+        encoding: "utf8",
+      });
+      assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`);
+      const staged = join(docsOut, "plugins.md");
+      assert.ok(existsSync(staged), "staged docs/plugins.md should exist");
+      assert.equal(
+        readFileSync(staged, "utf8"),
+        readFileSync(join(resolve(sdkRoot, ".."), "docs", "plugins.md"), "utf8"),
+      );
+
+      const skillPath = join(sdkRoot, "skills", "marin-plugin-dev", "SKILL.md");
+      assert.ok(existsSync(skillPath), "bundled SKILL.md should exist");
+      assert.match(readFileSync(skillPath, "utf8"), /^---\nname: marin-plugin-dev\n/);
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
   });
 });

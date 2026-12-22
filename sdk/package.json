@@ -9,7 +9,9 @@
   },
   "files": [
     "bin",
+    "docs",
     "generated",
+    "skills",
     "tsconfig.base.json",
     "README.md",
     "LICENSE"

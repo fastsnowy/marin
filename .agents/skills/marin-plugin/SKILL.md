@@ -4,6 +4,8 @@ description: >-
   Writes, updates, and debugs marin TSX plugins (plugin.json, @marin/host Marin module,
   nsh components, panels, overlays, enrichers, chapters, sinks, native filters, capabilities)
   and marin-plugin-sdk packaging. Use when working on plugins/, sdk/, or plugin CLI workflows.
+metadata:
+  internal: true
 ---
 
 # Marin TSX Plugin Workflow

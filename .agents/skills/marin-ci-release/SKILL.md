@@ -4,6 +4,8 @@ description: >-
   Modifies and verifies marin GitHub Actions workflows (.github/workflows/*.yml, actions.lock),
   prebuilt LGPL FFmpeg scripts, third-party license notices (about.toml, generate-notices.sh),
   and app or marin-plugin-sdk release pipelines. Use when editing CI/CD, packaging, or licensing.
+metadata:
+  internal: true
 ---
 
 # Marin CI/CD and Release Workflow

@@ -129,9 +129,19 @@ marin --no-plugins                            # プラグイン無効で起動�
 > [!WARNING]
 > プラグインに署名はなく、marin は中身を検証しません。信頼できるプラグインのみを追加してください。
 
-### 開発クイックスタート
+### プラグインを作る
 
-TSX でプラグインを作成し、設定で開発者モードを有効にして読み込みます。
+空のフォルダで AI コーディングエージェント（Claude Code / Codex / Cursor 等）を開き、以下のプロンプトを渡すと SDK の導入から実装・型チェック・ビルド確認まで自動で行われます。
+
+```text
+`npx -y skills add fastsnowy/marin --skill marin-plugin-dev -y` でスキルを導入して `.agents/skills/marin-plugin-dev/SKILL.md` を読み、このフォルダに marin のプラグインを新規作成してください（SDK の導入・型チェック・ビルド確認まで実行してください）。
+
+作りたい機能: <ここに作りたいプラグインの内容を書く>
+```
+
+作成後は marin の **設定 → プラグイン** で **開発者モード** を有効にし、そのフォルダで `npm run dev`（または `pnpm dev`）を実行して一覧のスイッチを ON にすると反映されます。
+
+もしくは、手動でセットアップする場合：
 
 ```bash
 pnpm add -D marin-plugin-sdk typescript   # tsconfig.json で marin-plugin-sdk/tsconfig.base.json を extends
@@ -140,7 +150,7 @@ pnpm marin-plugin build . dist            # バンドル
 pnpm marin-plugin dev .                   # 変更を監視して開発者モードの marin に反映
 ```
 
-API とマニフェスト仕様は [docs/plugins.md](docs/plugins.md)（英語）、サンプルは [plugins/hello](plugins/hello) を参照してください。
+GitHub Releases での配布手順は [sdk/README.md](sdk/README.md)、API とマニフェスト仕様は [docs/plugins.md](docs/plugins.md)（英語、`marin-plugin-sdk` にも同梱）、サンプルは [plugins/hello](plugins/hello) を参照してください。
 
 ## ソースからのビルド
 

@@ -9,7 +9,15 @@ marin plugins are written in TypeScript / TSX and run on Native Shell (`nsh` 0.9
 
 ## Quickstart
 
-With the npm SDK in a plugin directory:
+With an AI coding agent in an empty directory (no manual SDK install needed):
+
+```text
+Run `npx -y skills add fastsnowy/marin --skill marin-plugin-dev -y`, read `.agents/skills/marin-plugin-dev/SKILL.md`, and create a new marin plugin in this folder (including installing `marin-plugin-sdk`, type-checking, and verifying the build).
+
+What to build: <describe your plugin here>
+```
+
+Manual setup with the npm SDK:
 
 ```sh
 pnpm add -D marin-plugin-sdk typescript
@@ -18,6 +26,11 @@ pnpm tsc -p .
 pnpm marin-plugin build . dist
 pnpm marin-plugin dev .
 ```
+
+The published `marin-plugin-sdk` package bundles this specification at
+`node_modules/marin-plugin-sdk/docs/plugins.md`, the generated `.d.ts` files under
+`node_modules/marin-plugin-sdk/generated/types/`, and the `marin-plugin-dev` agent skill
+(`npx skills add fastsnowy/marin --skill marin-plugin-dev -y` or `npx skills sync -y`).
 
 From this repository:
 
