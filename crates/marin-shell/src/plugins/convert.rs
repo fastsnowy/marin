@@ -45,6 +45,7 @@ pub fn state<F: Send + 'static>(core: &PlayerCore<F>, program: Option<Program>, 
         }),
         capturing: view.capturing,
         capture: crate::capture::selection(),
+        guide: crate::guide::view_state(),
         source: core.media_source(),
         volume: decimal(core.settings().volume),
         muted: core.settings().muted,
@@ -334,10 +335,11 @@ pub fn capture_file(entry: &marin_player_core::library::CaptureEntry) -> api::Ca
 
 pub fn reservation(r: &marin_source::Reservation) -> api::Reservation {
     let parts = r.program_id.map(marin_source::ProgramId::parts);
+    let service = r.service_id.map(|s| ((s.0 / 100_000) as u32, (s.0 % 100_000) as u32));
     api::Reservation {
         id: r.id.clone(),
-        network_id: parts.map(|(n, _, _)| u32::from(n.0)),
-        service_id: parts.map(|(_, s, _)| u32::from(s.0)),
+        network_id: parts.map(|(n, _, _)| u32::from(n.0)).or_else(|| service.map(|(n, _)| n)),
+        service_id: parts.map(|(_, s, _)| u32::from(s.0)).or_else(|| service.map(|(_, s)| s)),
         event_id: parts.map(|(_, _, e)| u32::from(e.0)),
         channel: r.channel_name.clone(),
         title: r.title.clone(),

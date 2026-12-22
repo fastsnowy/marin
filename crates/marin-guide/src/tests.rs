@@ -476,3 +476,23 @@ fn band_picks_columns_and_matching_only_drops_columns_without_a_match() {
     movies.band = Band::GR;
     assert_eq!(name(g.search(&movies, T0, None)), Some("マリン劇場"));
 }
+
+#[test]
+fn reserved_preset_filters_and_keeps_known_reservations_on_clear() {
+    let g = guide();
+    let target = g.programs(id(OTHER))[1].id;
+    let mut f = Filter::default();
+    f.set_reserved([target].into_iter().collect());
+    assert!(!f.narrows());
+    f.toggle_preset(Preset::Reserved);
+    assert!(f.preset_on(Preset::Reserved) && f.narrows());
+    assert_eq!(name(g.search(&f, T0, None)), Some("マリン劇場"));
+    f.matching_only = true;
+    assert_eq!(
+        g.columns(&f, T0).iter().map(|s| s.service_id.0).collect::<Vec<_>>(),
+        [OTHER]
+    );
+    f.clear();
+    assert!(!f.narrows() && !f.preset_on(Preset::Reserved));
+    assert!(f.reserved().contains(&target));
+}

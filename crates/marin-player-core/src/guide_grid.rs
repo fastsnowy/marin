@@ -1,16 +1,18 @@
 //! Programme guide grid geometry and interaction state: the layout constants, the grid body for
 //! a viewport, drag panning, and reservations indexed for the cells.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
-use marin_guide::Millis;
+use marin_guide::{Guide, Millis, fold};
 use marin_source::{Program, ProgramId, Reservation};
 
 /// Row 1: title, band tabs, a wide drag region, and the "now" button.
 pub const TITLE_BAR_H: f32 = 40.;
 /// Row 2: presets, genre toggle, search, and the reservation count.
 pub const FILTER_TOOLBAR_H: f32 = 40.;
-/// Row 3, when open: one chip per genre.
+/// Row 3: day tabs and time-of-day shortcuts.
+pub const DATE_BAR_H: f32 = 36.;
+/// Row 4, when open: one chip per genre.
 pub const GENRE_BAR_H: f32 = 38.;
 pub const HEADER_H: f32 = 32.;
 pub const GUTTER_W: f32 = 46.;
@@ -25,7 +27,7 @@ pub fn floor_to(t: Millis, step: Millis) -> Millis {
 
 /// The grid's body (below the service headers, right of the hour gutter) in pixels, for a viewport of `(width, height)`.
 pub fn body_size((width, height): (f32, f32), details: bool, genre_bar: bool) -> (f32, f32) {
-    let top_chrome = TITLE_BAR_H + FILTER_TOOLBAR_H + if genre_bar { GENRE_BAR_H } else { 0. } + HEADER_H;
+    let top_chrome = TITLE_BAR_H + FILTER_TOOLBAR_H + DATE_BAR_H + if genre_bar { GENRE_BAR_H } else { 0. } + HEADER_H;
     let w = width - GUTTER_W - if details { DETAILS_W } else { 0. };
     let h = height - top_chrome;
     (w.max(COL_W), h.max(60.))
@@ -123,8 +125,70 @@ impl ReserveIndex {
         if let Some(&i) = self.by_program.get(&p.id) {
             return Some(&self.list[i]);
         }
-        let name = p.name.as_deref()?;
-        self.by_start.get(&p.start_at)?.iter().map(|&i| &self.list[i]).find(|r| r.title == name)
+        let candidates = self.by_start.get(&p.start_at)?;
+        let folded_name = p.name.as_deref().map(fold);
+        candidates
+            .iter()
+            .map(|&i| &self.list[i])
+            .find(|r| slot_matches(r, p, folded_name.as_deref()))
+    }
+
+    pub fn list(&self) -> &[Reservation] {
+        &self.list
+    }
+
+    /// Reservations ordered by start time, end time, channel, and id.
+    pub fn sorted(&self) -> Vec<&Reservation> {
+        let mut out: Vec<&Reservation> = self.list.iter().collect();
+        out.sort_by(|a, b| {
+            a.start_at
+                .cmp(&b.start_at)
+                .then_with(|| a.end_at.cmp(&b.end_at))
+                .then_with(|| a.channel_name.cmp(&b.channel_name))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        out
+    }
+
+    /// Finds the guide programme matching reservation `r`, if it is in `guide`.
+    pub fn program_for<'g>(&self, guide: &'g Guide, r: &Reservation) -> Option<&'g Program> {
+        if let Some(id) = r.program_id
+            && let Some(p) = guide.find(id)
+        {
+            return Some(p);
+        }
+        let matches_program = |p: &'g Program| {
+            let folded_name = p.name.as_deref().map(fold);
+            slot_matches(r, p, folded_name.as_deref())
+        };
+        if let Some(sid) = r.service_id {
+            return guide
+                .window(sid, r.start_at, r.start_at + 1)
+                .iter()
+                .find(|p| matches_program(p));
+        }
+        if r.title.is_empty() {
+            return None;
+        }
+        guide.services().iter().find_map(|s| {
+            guide
+                .window(s.id, r.start_at, r.start_at + 1)
+                .iter()
+                .find(|p| matches_program(p))
+        })
+    }
+
+    /// All programme ids in `guide` (plus explicitly mapped ids) covered by the reservations.
+    pub fn matched_program_ids(&self, guide: Option<&Guide>) -> BTreeSet<ProgramId> {
+        let mut ids: BTreeSet<ProgramId> = self.by_program.keys().copied().collect();
+        if let Some(guide) = guide {
+            for r in self.list.iter().filter(|r| r.program_id.is_none()) {
+                if let Some(p) = self.program_for(guide, r) {
+                    ids.insert(p.id);
+                }
+            }
+        }
+        ids
     }
 
     pub fn len(&self) -> usize {
@@ -146,6 +210,21 @@ impl ReserveIndex {
         let mut list = std::mem::take(&mut self.list);
         list.retain(|r| r.id != id);
         *self = Self::new(list);
+    }
+}
+
+fn slot_matches(r: &Reservation, p: &Program, folded_program_name: Option<&str>) -> bool {
+    if r.start_at != p.start_at {
+        return false;
+    }
+    match r.service_id {
+        Some(sid) if sid == p.service_item_id() => {
+            r.title.is_empty()
+                || r.end_at == p.end_at()
+                || folded_program_name.is_some_and(|n| fold(&r.title) == n)
+        }
+        Some(_) => false,
+        None => !r.title.is_empty() && folded_program_name.is_some_and(|n| fold(&r.title) == n),
     }
 }
 
@@ -174,6 +253,7 @@ mod tests {
         Reservation {
             id: id.into(),
             program_id,
+            service_id: None,
             channel_name: "NHK総合".into(),
             title: title.into(),
             start_at,
@@ -232,6 +312,18 @@ mod tests {
         // A reservation mapped to another programme is not matched by its slot.
         let mapped = ReserveIndex::new(vec![reservation("r2", Some(ProgramId(1)), p.start_at, "ニュース")]);
         assert!(mapped.find(&p).is_none());
+
+        // Full-width EPG names match half-width recorder titles, and service_id scopes time slots.
+        let fw = program(2, 1_060 * MINUTE, "［新］灯台守のマリン　＃０１");
+        let hw = reservation("r3", None, fw.start_at, "[新]灯台守のマリン #01");
+        let mut wrong_service = reservation("r4", None, fw.start_at, "");
+        wrong_service.service_id = Some(marin_source::ServiceItemId::new(NetworkId(32736), ServiceId(1032)));
+        let mut right_service = reservation("r5", None, fw.start_at, "");
+        right_service.service_id = Some(fw.service_item_id());
+        let index = ReserveIndex::new(vec![hw]);
+        assert_eq!(index.find(&fw).map(|r| r.id.as_str()), Some("r3"));
+        assert!(ReserveIndex::new(vec![wrong_service]).find(&fw).is_none());
+        assert_eq!(ReserveIndex::new(vec![right_service]).find(&fw).map(|r| r.id.as_str()), Some("r5"));
     }
 
     #[test]
@@ -250,7 +342,7 @@ mod tests {
     #[test]
     fn body_size_leaves_out_the_chrome_details_and_genre_bar() {
         let viewport = (1200., 760.);
-        let rows = TITLE_BAR_H + FILTER_TOOLBAR_H + HEADER_H;
+        let rows = TITLE_BAR_H + FILTER_TOOLBAR_H + DATE_BAR_H + HEADER_H;
         assert_eq!(body_size(viewport, false, false), (1200. - GUTTER_W, 760. - rows));
         assert_eq!(body_size(viewport, true, false), (1200. - GUTTER_W - DETAILS_W, 760. - rows));
         assert_eq!(body_size(viewport, false, true), (1200. - GUTTER_W, 760. - rows - GENRE_BAR_H));

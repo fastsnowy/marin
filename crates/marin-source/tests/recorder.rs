@@ -297,6 +297,66 @@ async fn epgstation_reserves_add_and_delete() {
 }
 
 #[tokio::test]
+async fn epgstation_reserves_paginates_beyond_300_items() {
+    let paged = serve(|r| {
+        if r.path == "/api/channels" {
+            return json_response(200, json!([]));
+        }
+        if r.path == "/api/reserves" {
+            let offset: usize = r
+                .query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("offset="))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let items: Vec<Value> = if offset == 0 {
+                (0..300)
+                    .map(|i| json!({ "id": i + 1, "channelId": 3_273_601_024u64, "name": format!("p{i}"), "startAt": 1000, "endAt": 2000 }))
+                    .collect()
+            } else {
+                (300..305)
+                    .map(|i| json!({ "id": i + 1, "channelId": 3_273_601_024u64, "name": format!("p{i}"), "startAt": 1000, "endAt": 2000 }))
+                    .collect()
+            };
+            return json_response(200, json!({ "reserves": items, "total": 305 }));
+        }
+        empty(404)
+    })
+    .await;
+    let paged_client = RecorderClient::new(RecorderKind::EpgStation, &paged.base).unwrap();
+    let all = paged_client.reserves().await.unwrap();
+    assert_eq!(all.len(), 305);
+    assert_eq!(all[304].id, "305");
+    assert_eq!(all[304].service_id, Some(marin_source::ServiceItemId(3_273_601_024)));
+
+    // Servers that cap page size below 300 continue paginating until `total` is reached.
+    let capped = serve(|r| {
+        if r.path == "/api/channels" {
+            return json_response(200, json!([]));
+        }
+        if r.path == "/api/reserves" {
+            let offset: usize = r
+                .query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("offset="))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let end = (offset + 2).min(5);
+            let items: Vec<Value> = (offset..end)
+                .map(|i| json!({ "id": i + 1, "channelId": 3_273_601_024u64, "name": format!("c{i}"), "startAt": 1000, "endAt": 2000 }))
+                .collect();
+            return json_response(200, json!({ "reserves": items, "total": 5 }));
+        }
+        empty(404)
+    })
+    .await;
+    let capped_client = RecorderClient::new(RecorderKind::EpgStation, &capped.base).unwrap();
+    let capped_all = capped_client.reserves().await.unwrap();
+    assert_eq!(capped_all.len(), 5);
+    assert_eq!(capped_all[4].id, "5");
+}
+
+#[tokio::test]
 async fn epgstation_recorded_prefers_the_ts_file() {
     let mock = serve(epgstation_handler).await;
     let client = RecorderClient::new(RecorderKind::EpgStation, &mock.base).unwrap();

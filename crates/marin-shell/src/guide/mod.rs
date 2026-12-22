@@ -11,23 +11,26 @@ mod parts;
 mod perf;
 mod recorder;
 
+#[cfg(feature = "js")]
+use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use marin_guide::{Filter, Preset};
 use marin_player_core::guide_grid::{
-    self, COL_W, FILTER_TOOLBAR_H, GUTTER_W, HEADER_H, PX_PER_MIN, Pan, TITLE_BAR_H, floor_to, pan_scroll,
+    self, COL_W, DATE_BAR_H, FILTER_TOOLBAR_H, GUTTER_W, HEADER_H, PX_PER_MIN, Pan, TITLE_BAR_H, floor_to, pan_scroll,
 };
-use marin_player_core::jst::{HOUR, MINUTE, now_ms};
+use marin_player_core::jst::{self, HOUR, MINUTE, now_ms};
 use marin_player_core::keymap::{self, COMMANDS, Command as Key};
 use marin_player_core::state::Settings;
-use marin_source::{Program, ProgramId, ServiceItemId};
+use marin_source::{EventId, NetworkId, Program, ProgramId, Reservation, ServiceId, ServiceItemId};
 use nsh_core::prelude::*;
 use nsh_engine::{HostChannel, Root};
 
 pub use feed::GuideFeed;
 use feed::{Published, Status};
-use grid::{Cell, GRID_BG, Header, Hour, Look, Span, Sticky, View};
+use grid::{Cell, GRID_BG, Header, Hour, Look, ReservationMark, Span, Sticky, View};
+use parts::ReserveFilter;
 use recorder::Recorder;
 
 use crate::core::{CoreHandle, Msg};
@@ -39,6 +42,18 @@ const TICK: Duration = Duration::from_millis(500);
 const GUTTER_BG: u32 = 0x121318FF;
 
 static CORE: OnceLock<CoreHandle> = OnceLock::new();
+#[cfg(feature = "js")]
+static VIEW_STATE: Mutex<Option<marin_plugins::api::GuideView>> = Mutex::new(None);
+
+#[cfg(feature = "js")]
+pub(crate) fn view_state() -> Option<marin_plugins::api::GuideView> {
+    VIEW_STATE.lock().unwrap().clone()
+}
+
+#[cfg(feature = "js")]
+fn set_view_state(state: Option<marin_plugins::api::GuideView>) {
+    *VIEW_STATE.lock().unwrap() = state;
+}
 
 fn core() -> &'static CoreHandle {
     CORE.get().expect("guide::open sets the core")
@@ -68,6 +83,8 @@ impl Screen for GuideScreen {
     }
 
     fn closed(&self) {
+        #[cfg(feature = "js")]
+        set_view_state(None);
         perf::remove();
         core().guide().watch(false);
         println!("guide: closed");
@@ -124,6 +141,12 @@ pub(crate) struct G {
     view: Signal<View>,
     viewport: Signal<(f32, f32)>,
     selected: Signal<Option<ProgramId>>,
+    reserves_open: Signal<bool>,
+    reserve_kind: Signal<ReserveFilter>,
+    confirm_cancel: Signal<Option<String>>,
+    date_jump_open: Signal<bool>,
+    jump_input: Signal<String>,
+    jump_error: Signal<bool>,
     genre_bar: Signal<bool>,
     search_open: Signal<bool>,
     query: Signal<String>,
@@ -143,7 +166,11 @@ pub(crate) struct G {
 
 impl G {
     fn body(self) -> (f32, f32) {
-        guide_grid::body_size(self.viewport.get(), self.selected.get().is_some(), self.genre_bar.get())
+        guide_grid::body_size(
+            self.viewport.get(),
+            self.selected.get().is_some() || self.reserves_open.get(),
+            self.genre_bar.get(),
+        )
     }
 
     /// Runs `f` with the guide and the filter's columns, when there is a guide.
@@ -199,7 +226,165 @@ impl G {
             Key::NextBand => self.set_band(grid::next_band(self.filter.with_untracked(|f| f.band))),
             Key::ToggleAnime => self.toggle_preset(Preset::Anime),
             Key::OpenSearch => self.open_search(),
+            Key::GuidePrevDay => self.step_day(-1, "key"),
+            Key::GuideNextDay => self.step_day(1, "key"),
+            Key::OpenGuideDateJump => self.toggle_date_jump(),
+            Key::ToggleGuideReserved => self.toggle_preset(Preset::Reserved),
+            Key::ToggleGuideReservations => self.toggle_reservations(),
             _ => {}
+        }
+    }
+
+    pub(crate) fn jump_to(self, at_ms: i64, by: &'static str) {
+        let v = self.view.get_untracked();
+        self.go(View { top: floor_to(at_ms, MINUTE), left: v.left }, by);
+        if by == "jump" {
+            println!("guide: jump top={}", self.view.get_untracked().top);
+        }
+    }
+
+    pub(crate) fn step_day(self, days: i64, by: &'static str) {
+        self.scroll((days * 24 * 60) as f32, 0., by);
+    }
+
+    pub(crate) fn open_date_jump(self) {
+        let top = self.view.get_untracked().top;
+        self.jump_input.set(jst::datetime_input(top));
+        self.jump_error.set(false);
+        if !self.date_jump_open.get_untracked() {
+            self.date_jump_open.set(true);
+            println!("guide: date jump open");
+        }
+    }
+
+    pub(crate) fn close_date_jump(self) {
+        if self.date_jump_open.get_untracked() {
+            self.date_jump_open.set(false);
+            self.jump_error.set(false);
+            println!("guide: date jump close");
+        }
+    }
+
+    pub(crate) fn toggle_date_jump(self) {
+        if self.date_jump_open.get_untracked() {
+            self.close_date_jump();
+        } else {
+            self.open_date_jump();
+        }
+    }
+
+    pub(crate) fn submit_date_jump(self) {
+        let raw = self.jump_input.get_untracked();
+        let base = self.view.get_untracked().top;
+        match jst::parse_jump(&raw, base, now_ms()) {
+            Some(target) => {
+                self.jump_error.set(false);
+                self.jump_to(target, "jump");
+                self.close_date_jump();
+            }
+            None => self.jump_error.set(true),
+        }
+    }
+
+    pub(crate) fn toggle_reservations(self) {
+        self.confirm_cancel.set(None);
+        if self.reserves_open.get_untracked() {
+            if self.selected.get_untracked().is_some() {
+                self.selected.set(None);
+            } else {
+                self.reserves_open.set(false);
+                println!("guide: reserves close");
+            }
+            return;
+        }
+        self.selected.set(None);
+        self.reserves_open.set(true);
+        let should_fetch = self.recorder.with(|r| r.configured() && matches!(r.state, recorder::ListState::Failed(_)));
+        if should_fetch {
+            self.recorder.with(|r| r.fetch());
+            self.rec.update(|v| *v += 1);
+        }
+        println!("guide: reserves open");
+    }
+
+    pub(crate) fn select_reservation(self, r: &Reservation) {
+        self.confirm_cancel.set(None);
+        let now = now_ms();
+        let body = guide_grid::body_size(self.viewport.get_untracked(), true, self.genre_bar.get_untracked());
+        let view = self.view.get_untracked();
+        let mut filter = self.filter.get_untracked();
+        let found = self.data.with_untracked(|d| {
+            let guide = d.guide.as_deref()?;
+            let matched = self.recorder.with(|rec| rec.reserves.program_for(guide, r).cloned());
+            match matched {
+                Some(p) => {
+                    let to = grid::reveal(guide, &mut filter, view, &p, body, now);
+                    Some((Some(p.id), to))
+                }
+                None if r.start_at > 0 => {
+                    let top_at = floor_to(r.start_at - 30 * MINUTE, 30 * MINUTE);
+                    let to = grid::reveal_at(guide, &mut filter, view, r.service_id, top_at, body, now);
+                    Some((None, to))
+                }
+                None => None,
+            }
+        });
+        let Some((program_id, to)) = found else { return };
+        self.filter.set(filter);
+        self.selected.set(program_id);
+        self.view.set(to);
+        match program_id {
+            Some(id) => println!("guide: select program {id} from reservation {}", r.id),
+            None => println!("guide: jump to reservation {} start={}", r.id, r.start_at),
+        }
+    }
+
+    fn seek_from_plugin(self, payload: &serde_json::Value) {
+        let now = now_ms();
+        let triple = (
+            payload.get("networkId").and_then(serde_json::Value::as_u64).and_then(|v| u16::try_from(v).ok()),
+            payload.get("serviceId").and_then(serde_json::Value::as_u64).and_then(|v| u16::try_from(v).ok()),
+            payload.get("eventId").and_then(serde_json::Value::as_u64).and_then(|v| u16::try_from(v).ok()),
+        );
+        if let (Some(n), Some(s), Some(e)) = triple {
+            let id = ProgramId::new(NetworkId(n), ServiceId(s), EventId(e));
+            let body = guide_grid::body_size(self.viewport.get_untracked(), true, self.genre_bar.get_untracked());
+            let view = self.view.get_untracked();
+            let mut filter = self.filter.get_untracked();
+            let hit = self.data.with_untracked(|d| {
+                let guide = d.guide.as_deref()?;
+                let p = guide.find(id)?.clone();
+                let to = grid::reveal(guide, &mut filter, view, &p, body, now);
+                Some((p.id, to))
+            });
+            if let Some((pid, to)) = hit {
+                self.filter.set(filter);
+                self.selected.set(Some(pid));
+                self.view.set(to);
+                return;
+            }
+        }
+        if let Some(at_ms) = payload.get("atMs").and_then(serde_json::Value::as_f64).filter(|v| v.is_finite()) {
+            let top_at = floor_to(at_ms as i64, MINUTE);
+            let sid = match (triple.0, triple.1) {
+                (Some(n), Some(s)) => Some(ServiceItemId::new(NetworkId(n), ServiceId(s))),
+                _ => None,
+            };
+            if sid.is_some() {
+                let body = untracked(|| self.body());
+                let view = self.view.get_untracked();
+                let mut filter = self.filter.get_untracked();
+                if let Some(to) = self.data.with_untracked(|d| {
+                    let guide = d.guide.as_deref()?;
+                    Some(grid::reveal_at(guide, &mut filter, view, sid, top_at, body, now))
+                }) {
+                    self.filter.set(filter);
+                    self.view.set(to);
+                    println!("guide: jump top={}", to.top);
+                    return;
+                }
+            }
+            self.jump_to(top_at, "jump");
         }
     }
 
@@ -217,8 +402,14 @@ impl G {
 
     fn toggle_preset(self, preset: Preset) {
         self.filter.update(|f| f.toggle_preset(preset));
-        if preset == Preset::Anime {
-            println!("guide: anime {}", if self.filter.with_untracked(|f| f.preset_on(Preset::Anime)) { "on" } else { "off" });
+        match preset {
+            Preset::Anime => {
+                println!("guide: anime {}", if self.filter.with_untracked(|f| f.preset_on(Preset::Anime)) { "on" } else { "off" });
+            }
+            Preset::Reserved => {
+                println!("guide: reserved {}", if self.filter.with_untracked(|f| f.preset_on(Preset::Reserved)) { "on" } else { "off" });
+            }
+            _ => {}
         }
     }
 
@@ -272,11 +463,18 @@ impl G {
         self.view.set(to);
     }
 
-    /// Esc: closes the details pane, then the search, then the window.
+    /// Esc: closes the date jump popover, then the details pane, then the reservation list,
+    /// then the search, then the window.
     fn close(self) {
-        if self.selected.get_untracked().is_some() {
+        if self.date_jump_open.get_untracked() {
+            self.close_date_jump();
+        } else if self.selected.get_untracked().is_some() {
             self.selected.set(None);
             println!("guide: details close");
+        } else if self.reserves_open.get_untracked() {
+            self.confirm_cancel.set(None);
+            self.reserves_open.set(false);
+            println!("guide: reserves close");
         } else if self.search_open.get_untracked() {
             self.close_search();
         } else {
@@ -397,6 +595,12 @@ pub fn Guide() -> impl IntoElement {
         view: signal(View { top: floor_to(now - 30 * MINUTE, 30 * MINUTE), left: 0. }),
         viewport: signal((0., 0.)),
         selected: signal(None),
+        reserves_open: signal(false),
+        reserve_kind: signal(ReserveFilter::All),
+        confirm_cancel: signal(None),
+        date_jump_open: signal(false),
+        jump_input: signal(String::new()),
+        jump_error: signal(false),
         genre_bar: signal(false),
         search_open: signal(false),
         query: signal(String::new()),
@@ -426,6 +630,60 @@ pub fn Guide() -> impl IntoElement {
         });
     });
 
+    // Keeps the filter's known reservation ids aligned with the recorder and the guide.
+    effect(move || {
+        g.rec.get();
+        let (configured, ids) = g.data.with(|d| {
+            g.recorder.with(|r| {
+                let configured = r.configured();
+                let ids = if configured {
+                    r.reserves.matched_program_ids(d.guide.as_deref())
+                } else {
+                    Default::default()
+                };
+                (configured, ids)
+            })
+        });
+        let needs_update = g.filter.with_untracked(|f| {
+            *f.reserved() != ids || (!configured && f.reserved_only)
+        });
+        if needs_update {
+            g.filter.update(|f| {
+                f.set_reserved(ids);
+                if !configured {
+                    f.reserved_only = false;
+                }
+            });
+        }
+    });
+
+    // Publishes the open guide window's current state to plugins (`State.guide`).
+    #[cfg(feature = "js")]
+    effect(move || {
+        let (band, reserved_only) = g.filter.with(|f| {
+            let band = match f.band {
+                marin_guide::Band::GR => "GR",
+                marin_guide::Band::BS => "BS",
+                marin_guide::Band::CS => "CS",
+            };
+            (band.to_owned(), f.reserved_only)
+        });
+        let top_ms = g.view.get().top as f64;
+        let reservations_open = g.reserves_open.get();
+        let date_jump_open = g.date_jump_open.get();
+        let parts = g.selected.get().map(ProgramId::parts);
+        set_view_state(Some(marin_plugins::api::GuideView {
+            band,
+            top_ms,
+            reserved_only,
+            reservations_open,
+            date_jump_open,
+            selected_network_id: parts.map(|(n, _, _)| u32::from(n.0)),
+            selected_service_id: parts.map(|(_, s, _)| u32::from(s.0)),
+            selected_event_id: parts.map(|(_, _, e)| u32::from(e.0)),
+        }));
+    });
+
     let columns = computed(move || g.with_columns(|_, cols| cols.len()).unwrap_or(0));
     let body = computed(move || g.body());
 
@@ -453,7 +711,7 @@ pub fn Guide() -> impl IntoElement {
                 v.left,
                 viewport.0,
                 viewport.1,
-                TITLE_BAR_H + FILTER_TOOLBAR_H + HEADER_H,
+                TITLE_BAR_H + FILTER_TOOLBAR_H + DATE_BAR_H + HEADER_H,
                 untracked(|| columns.get())
             );
             return;
@@ -495,10 +753,12 @@ pub fn Guide() -> impl IntoElement {
                 g.recorder.with(|r| r.fetch());
                 g.rec.update(|v| *v += 1);
             });
+            on_host_event("seek", move |e| g.seek_from_plugin(e));
             view()
         })
         .child(parts::title_row(g))
         .child(parts::toolbar(g))
+        .child(when(move || g.data.with(|d| d.status != Status::NoMirakurun), move || parts::date_bar(g)))
         .child(when(move || g.genre_bar.get(), move || parts::genre_bar(g)))
         .child(dynamic(move || {
             let status = g.data.with(|d| d.status.clone());
@@ -515,12 +775,18 @@ pub fn Guide() -> impl IntoElement {
                 .min_h(px(0.))
                 .flex_row()
                 .child(grid_view(g, columns, body))
-                .child(dynamic(move || match g.selected_program() {
-                    Some(p) => parts::details(g, p).into_element(),
-                    None => view().into_element(),
+                .child(dynamic(move || {
+                    if let Some(p) = g.selected_program() {
+                        parts::details(g, p).into_element()
+                    } else if g.reserves_open.get() {
+                        parts::reservations_pane(g).into_element()
+                    } else {
+                        view().into_element()
+                    }
                 }))
                 .into_element()
         }))
+        .child(when(move || g.date_jump_open.get(), move || parts::date_jump_popover(g)))
 }
 
 /// The grid: service headers, the hour gutter, the cells, the hover box and the now line.
@@ -607,7 +873,7 @@ fn grid_view(g: G, columns: Memo<usize>, body: Memo<(f32, f32)>) -> impl IntoEle
         .left(px(0.))
         .top(px(0.))
         .style_with(move |s| s.translate_x(px(-ox.get())))
-        .child(each(move || sticky.get(), |t: &Sticky| (t.id.0, t.x.to_bits(), t.h.to_bits(), t.bg, t.reserved), move |t, _| sticky_view(t.get_untracked())));
+        .child(each(move || sticky.get(), |t: &Sticky| (t.id.0, t.x.to_bits(), t.h.to_bits(), t.bg, t.reservation), move |t, _| sticky_view(t.get_untracked())));
 
     let header_layer = view()
         .absolute()
@@ -686,14 +952,14 @@ fn grid_view(g: G, columns: Memo<usize>, body: Memo<(f32, f32)>) -> impl IntoEle
         .child(view().absolute().left(px(0.)).top(px(0.)).w(px(GUTTER_W)).h(px(HEADER_H)).bg(c(GUTTER_BG)).border_b_1().border_color(c(BORDER)))
 }
 
-type CellKey = (u64, u32, u32, u32, bool, u32, bool, String);
+type CellKey = (u64, u32, u32, u32, bool, u32, Option<ReservationMark>, String);
 
 /// A cell's row is made again when anything it shows changes.
 fn cell_key(cell: &Cell) -> CellKey {
-    (cell.id.0, cell.x.to_bits(), cell.y.to_bits(), cell.h.to_bits(), cell.selected, cell.dim.to_bits(), cell.reserved, cell.text.clone())
+    (cell.id.0, cell.x.to_bits(), cell.y.to_bits(), cell.h.to_bits(), cell.selected, cell.dim.to_bits(), cell.reservation, cell.text.clone())
 }
 
-fn reserve_badge() -> nsh_core::element::View {
+fn reserve_badge(mark: ReservationMark) -> nsh_core::element::View {
     view()
         .absolute()
         .top(px(3.))
@@ -703,8 +969,8 @@ fn reserve_badge() -> nsh_core::element::View {
         .items_center()
         .justify_center()
         .rounded(px(3.))
-        .bg(c(0xFF453AD9))
-        .child(text("予約").text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(c(0xFFFFFFFF)))
+        .bg(c(mark.badge_bg()))
+        .child(text(mark.label()).text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(c(0xFFFFFFFF)))
 }
 
 /// A programme's box.
@@ -721,10 +987,18 @@ fn cell_view(cell: Cell) -> impl IntoElement {
         .pt(px(2.))
         .bg(c(cell.color))
         .opacity(cell.dim)
-        .map(|v| if cell.selected { v.border_2().border_color(c(ACCENT)) } else { v })
-        .map(|v| if cell.reserved { v.pr(px(36.)) } else { v })
+        .map(|v| {
+            if cell.selected {
+                v.border_2().border_color(c(ACCENT))
+            } else if let Some(mark) = cell.reservation {
+                v.border_2().border_color(c(mark.border_color()))
+            } else {
+                v
+            }
+        })
+        .map(|v| if cell.reservation.is_some() { v.pr(px(36.)) } else { v })
         .child(text(cell.text).text_size(px(CAPTION)).text_color(c(TEXT)))
-        .child(cell.reserved.then(reserve_badge))
+        .child(cell.reservation.map(reserve_badge))
 }
 
 /// A sticky title over the top of its cell, inside the cell's border.
@@ -739,9 +1013,9 @@ fn sticky_view(t: Sticky) -> impl IntoElement {
         .px(px(4.))
         .pt(px(2.))
         .bg(c(t.bg))
-        .map(|v| if t.reserved { v.pr(px(34.)) } else { v })
+        .map(|v| if t.reservation.is_some() { v.pr(px(34.)) } else { v })
         .child(text(t.text).text_size(px(CAPTION)).text_color(c(t.fg)))
-        .child(t.reserved.then(reserve_badge))
+        .child(t.reservation.map(reserve_badge))
 }
 
 fn header_view(h: Header) -> impl IntoElement {
@@ -787,7 +1061,16 @@ mod tests {
     fn the_guide_binds_its_own_shortcuts_and_follows_overrides() {
         let mut settings = Settings::default();
         let keys = bindings(&settings);
-        for want in [("down", Key::GuideDown), ("home", Key::GuideNow), ("tab", Key::NextBand), ("a", Key::ToggleAnime), ("escape", Key::CloseGuide)] {
+        for want in [
+            ("down", Key::GuideDown),
+            ("home", Key::GuideNow),
+            ("tab", Key::NextBand),
+            ("a", Key::ToggleAnime),
+            ("d", Key::OpenGuideDateJump),
+            ("r", Key::ToggleGuideReserved),
+            ("l", Key::ToggleGuideReservations),
+            ("escape", Key::CloseGuide),
+        ] {
             assert!(keys.contains(&(want.0.into(), want.1)), "{want:?} in {keys:?}");
         }
         assert!(keys.iter().any(|(_, k)| *k == Key::OpenSearch));

@@ -438,6 +438,39 @@ pub fn run(core: &CoreHandle, data: &Data, mode: PlaybackMode, plugin: &str, act
                 }
             });
         }
+        Action::SeekGuide { at_ms, network_id, service_id, event_id } => {
+            marin_plugins::api::validate_seek_guide(at_ms, network_id, service_id, event_id)?;
+            if let (Some(n), Some(s)) = (network_id, service_id)
+                && data.find(n, s).is_none()
+            {
+                return Err(format!("no service {n}/{s}"));
+            }
+            if let (Some(n), Some(s), Some(e)) = (network_id, service_id, event_id)
+                && let Some(guide) = data.guide()
+            {
+                let id = ProgramId::new(NetworkId(n as u16), ServiceId(s as u16), EventId(e as u16));
+                if guide.find(id).is_none() {
+                    return Err(format!("no programme {n}/{s}/{e}"));
+                }
+            }
+            let plugin = plugin.to_owned();
+            let payload = serde_json::json!({
+                "atMs": at_ms,
+                "networkId": network_id,
+                "serviceId": service_id,
+                "eventId": event_id,
+            });
+            crate::windows::on_main(move || match crate::windows::view_of(crate::guide::KIND) {
+                Some(view) => {
+                    let _ = view.host().send("seek", payload);
+                }
+                None => {
+                    if let Some(h) = host() {
+                        h.notice(&plugin, "seekGuide: 番組表ウインドウが開いていません".into(), NotifyLevel::Warn);
+                    }
+                }
+            });
+        }
     }
     Ok(())
 }
@@ -633,6 +666,16 @@ mod tests {
         let shuttle_json = serde_json::json!({ "type": "setCaptureShuttle", "rate": -2.0 });
         assert_eq!(serde_json::to_value(&shuttle).unwrap(), shuttle_json);
         assert_eq!(serde_json::from_value::<Action>(shuttle_json).unwrap(), shuttle);
+
+        let guide_time = Action::SeekGuide { at_ms: Some(1_797_768_000_000.0), network_id: None, service_id: None, event_id: None };
+        let guide_time_json = serde_json::json!({ "type": "seekGuide", "atMs": 1_797_768_000_000.0 });
+        assert_eq!(serde_json::to_value(&guide_time).unwrap(), guide_time_json);
+        assert_eq!(serde_json::from_value::<Action>(guide_time_json).unwrap(), guide_time);
+
+        let guide_prog = Action::SeekGuide { at_ms: None, network_id: Some(32736), service_id: Some(1024), event_id: Some(11718) };
+        let guide_prog_json = serde_json::json!({ "type": "seekGuide", "networkId": 32736, "serviceId": 1024, "eventId": 11718 });
+        assert_eq!(serde_json::to_value(&guide_prog).unwrap(), guide_prog_json);
+        assert_eq!(serde_json::from_value::<Action>(guide_prog_json).unwrap(), guide_prog);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::ops::Range;
 use marin_guide::{Band, Filter, Guide, Millis};
 use marin_player_core::guide_grid::{COL_W, PX_PER_MIN, ReserveIndex, floor_to};
 use marin_player_core::jst::{self, HOUR, MINUTE};
-use marin_source::{Program, ProgramId, Service, ServiceItemId};
+use marin_source::{Program, ProgramId, Reservation, Service, ServiceItemId};
 
 /// ARIB content_nibble_level_1 cell colours.
 const GENRE_COLORS: [u32; 16] = [
@@ -103,6 +103,40 @@ impl Span {
     }
 }
 
+/// How a programme was reserved on the external recorder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ReservationMark {
+    Manual,
+    Rule,
+}
+
+impl ReservationMark {
+    pub fn of(r: &Reservation) -> Self {
+        if r.is_rule { Self::Rule } else { Self::Manual }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Manual => "予約",
+            Self::Rule => "自動",
+        }
+    }
+
+    pub fn badge_bg(self) -> u32 {
+        match self {
+            Self::Manual => 0xFF453AE6,
+            Self::Rule => 0xD97706E6,
+        }
+    }
+
+    pub fn border_color(self) -> u32 {
+        match self {
+            Self::Manual => 0xFF5A4FFF,
+            Self::Rule => 0xF59E0BFF,
+        }
+    }
+}
+
 /// A programme's box in the plane.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cell {
@@ -114,7 +148,7 @@ pub struct Cell {
     pub color: u32,
     pub dim: f32,
     pub selected: bool,
-    pub reserved: bool,
+    pub reservation: Option<ReservationMark>,
 }
 
 /// What the cells are drawn from besides the span.
@@ -161,7 +195,7 @@ pub fn cells(guide: &Guide, columns: &[&Service], span: &Span, origin: Millis, l
                 color: genre_color(p),
                 dim: dim(p, look),
                 selected: look.selected == Some(p.id),
-                reserved: look.reserves.is_some_and(|r| r.find(p).is_some()),
+                reservation: look.reserves.and_then(|r| r.find(p)).map(ReservationMark::of),
             });
         }
     }
@@ -178,7 +212,7 @@ pub struct Sticky {
     pub text: String,
     pub bg: u32,
     pub fg: u32,
-    pub reserved: bool,
+    pub reservation: Option<ReservationMark>,
 }
 
 /// The sticky titles of the columns visible in a body `width` wide.
@@ -198,7 +232,7 @@ pub fn sticky(guide: &Guide, columns: &[&Service], view: View, width: f32, look:
                     text: cell_text(p),
                     bg: mix(genre_color(p), GRID_BG, d),
                     fg: mix(TEXT, GRID_BG, d),
-                    reserved: look.reserves.is_some_and(|r| r.find(p).is_some()),
+                    reservation: look.reserves.and_then(|r| r.find(p)).map(ReservationMark::of),
                 }
             })
         })
@@ -262,15 +296,41 @@ pub fn program_at<'g>(guide: &'g Guide, columns: &[&Service], view: View, point:
 /// Switches to the programme's band and scrolls it into view: its column when it is outside the
 /// body, and its start half an hour below the top.
 pub fn reveal(guide: &Guide, filter: &mut Filter, view: View, p: &Program, body: (f32, f32), now: Millis) -> View {
-    let Some(service) = guide.service(p.service_item_id()) else { return view };
-    filter.band = Band::of(service);
-    let columns = guide.columns(filter, now);
-    let c = columns.iter().position(|s| s.id == service.id).unwrap_or(0) as f32;
+    reveal_at(
+        guide,
+        filter,
+        view,
+        Some(p.service_item_id()),
+        floor_to(p.start_at - 30 * MINUTE, 30 * MINUTE),
+        body,
+        now,
+    )
+}
+
+/// Switches to `service_id`'s band (when known in `guide`), centers its column when outside the
+/// body, and places `top_at` at the top edge (clamped to `guide`).
+pub fn reveal_at(
+    guide: &Guide,
+    filter: &mut Filter,
+    view: View,
+    service_id: Option<ServiceItemId>,
+    top_at: Millis,
+    body: (f32, f32),
+    now: Millis,
+) -> View {
     let mut left = view.left;
-    if c * COL_W < left || (c + 1.) * COL_W > left + body.0 {
-        left = c * COL_W - (body.0 - COL_W) / 2.;
+    let service = service_id.and_then(|id| guide.service(id));
+    if let Some(s) = service {
+        filter.band = Band::of(s);
     }
-    View { top: floor_to(p.start_at - 30 * MINUTE, 30 * MINUTE), left }.clamped(guide, columns.len(), body, now)
+    let columns = guide.columns(filter, now);
+    if let Some(s) = service {
+        let c = columns.iter().position(|col| col.id == s.id).unwrap_or(0) as f32;
+        if c * COL_W < left || (c + 1.) * COL_W > left + body.0 {
+            left = c * COL_W - (body.0 - COL_W) / 2.;
+        }
+    }
+    View { top: top_at, left }.clamped(guide, columns.len(), body, now)
 }
 
 #[cfg(test)]
@@ -397,6 +457,43 @@ mod tests {
         let ended = cells(&g, &cols, &span, T0, &look);
         assert_eq!(ended[0].dim, 0.5);
         assert_eq!(ended[3].dim, 1.0);
+    }
+
+    #[test]
+    fn manual_and_rule_reservations_carry_distinct_marks() {
+        let g = guide();
+        let filter = Filter::default();
+        let cols = g.columns(&filter, T0);
+        let p0 = g.programs(cols[0].id)[0].id;
+        let p1 = g.programs(cols[0].id)[1].id;
+        let reserves = ReserveIndex::new(vec![
+            Reservation {
+                id: "1".into(),
+                program_id: Some(p0),
+                service_id: Some(cols[0].id),
+                channel_name: "局0".into(),
+                title: "番組0".into(),
+                start_at: T0,
+                end_at: T0 + 30 * MINUTE,
+                is_rule: false,
+            },
+            Reservation {
+                id: "2".into(),
+                program_id: Some(p1),
+                service_id: Some(cols[0].id),
+                channel_name: "局0".into(),
+                title: "番組1".into(),
+                start_at: T0 + 30 * MINUTE,
+                end_at: T0 + HOUR,
+                is_rule: true,
+            },
+        ]);
+        let span = Span { cols: 0..1, t0: T0, t1: T0 + 2 * HOUR };
+        let look = Look { filter: &filter, now: T0, selected: None, reserves: Some(&reserves) };
+        let built = cells(&g, &cols, &span, T0, &look);
+        assert_eq!(built[0].reservation, Some(ReservationMark::Manual));
+        assert_eq!(built[1].reservation, Some(ReservationMark::Rule));
+        assert_eq!(built[2].reservation, None);
     }
 
     #[test]

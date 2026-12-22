@@ -274,6 +274,9 @@ impl Marin {
                 return Err(format!("no settings page `{page}`"));
             }
             Action::SetVolume { volume } if !(0.0..=1.0).contains(volume) => return Err(format!("volume {volume} is not 0 to 1")),
+            Action::SeekGuide { at_ms, network_id, service_id, event_id } => {
+                crate::api::validate_seek_guide(*at_ms, *network_id, *service_id, *event_id)?;
+            }
             _ => {}
         }
         let b = bridge().ok_or("not attached to a plugin")?;

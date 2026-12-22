@@ -4,7 +4,9 @@
 //! filters pick the programmes. A programme that does not match stays in the grid, dimmed,
 //! unless `matching_only` drops every column without a match.
 
-use marin_source::{ChannelType, Program, Service};
+use std::collections::BTreeSet;
+
+use marin_source::{ChannelType, Program, ProgramId, Service};
 
 use crate::{Guide, Millis, fold};
 
@@ -158,16 +160,24 @@ pub enum Preset {
     Anime,
     /// Only programmes marked as a new series (`[新]` or 🈟 in the name).
     NewSeries,
+    /// Only programmes with a recording reservation.
+    Reserved,
 }
 
 impl Preset {
-    pub const ALL: [Preset; 3] = [Preset::AiringNow, Preset::Anime, Preset::NewSeries];
+    pub const ALL: [Preset; 4] = [
+        Preset::AiringNow,
+        Preset::Anime,
+        Preset::NewSeries,
+        Preset::Reserved,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Preset::AiringNow => "放送中",
             Preset::Anime => "アニメ",
             Preset::NewSeries => "新番組",
+            Preset::Reserved => "予約済み",
         }
     }
 }
@@ -180,8 +190,10 @@ pub struct Filter {
     pub genres: GenreSet,
     pub airing_now: bool,
     pub new_series: bool,
+    pub reserved_only: bool,
     /// Drop the columns that have no matching programme from now on.
     pub matching_only: bool,
+    reserved: BTreeSet<ProgramId>,
     text: String,
     /// `text` folded once, so matching a programme folds only its name.
     needle: String,
@@ -199,9 +211,22 @@ impl Filter {
         self.needle = fold(text.trim());
     }
 
+    /// Updates the set of reserved programme ids matched when `reserved_only` is on.
+    pub fn set_reserved(&mut self, reserved: BTreeSet<ProgramId>) {
+        self.reserved = reserved;
+    }
+
+    pub fn reserved(&self) -> &BTreeSet<ProgramId> {
+        &self.reserved
+    }
+
     /// Whether anything narrows the programmes. The band alone does not.
     pub fn narrows(&self) -> bool {
-        !self.genres.is_empty() || self.airing_now || self.new_series || !self.needle.is_empty()
+        !self.genres.is_empty()
+            || self.airing_now
+            || self.new_series
+            || self.reserved_only
+            || !self.needle.is_empty()
     }
 
     /// Whether the programme matches every criterion at time `now`. The band is not checked:
@@ -210,6 +235,7 @@ impl Filter {
         (self.genres.is_empty() || self.genres.matches(p))
             && (!self.airing_now || (p.start_at <= now && now < p.end_at()))
             && (!self.new_series || p.name.as_deref().is_some_and(is_new_series))
+            && (!self.reserved_only || self.reserved.contains(&p.id))
             && (self.needle.is_empty()
                 || p.name.as_deref().is_some_and(|n| fold(n).contains(&self.needle)))
     }
@@ -219,6 +245,7 @@ impl Filter {
             Preset::AiringNow => self.airing_now,
             Preset::Anime => self.genres == GenreSet::only(Genre::Anime),
             Preset::NewSeries => self.new_series,
+            Preset::Reserved => self.reserved_only,
         }
     }
 
@@ -235,13 +262,15 @@ impl Filter {
                 }
             }
             Preset::NewSeries => self.new_series = !on,
+            Preset::Reserved => self.reserved_only = !on,
         }
     }
 
-    /// Clears every criterion and keeps the band.
+    /// Clears every criterion and keeps the band and known reservation set.
     pub fn clear(&mut self) {
         *self = Filter {
             band: self.band,
+            reserved: std::mem::take(&mut self.reserved),
             ..Filter::default()
         };
     }
