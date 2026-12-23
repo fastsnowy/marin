@@ -11,7 +11,7 @@ ael.Interface("marin_host_api") {
     compatibility = "v2 (@marin/host API_VERSION = 2; breaking changes rejected by Manifest::parse and plugins/type-checks.ts)"
     delivery = "Coalescing FIFO inbox (256 discrete slots; state events coalesce) with 500 ms per-call CPU budget"
     title = "Marin Host Plugin API"
-    statement = "Exposes player state, actions, data queries, frame samplers, and UI extensions to QuickJS plugin VMs."
+    statement = "Exposes player state, actions, data queries, frame samplers, IPC, updates, title normalization, and UI extensions to QuickJS plugin VMs."
     preserves = [ref.invariant("plugin_ui_parity")]
 }
 
@@ -19,7 +19,7 @@ ael.Interface("plugin_manifest_schema") {
     mechanism = "format"
     compatibility = "api == 2 strict schema (deny_unknown_fields)"
     title = "Plugin Manifest Format"
-    statement = "Defines plugin.json entrypoints, capability grants, and typed setting schemas validated before bundle execution."
+    statement = "Defines plugin.json entrypoints, optional minMarinVersion semver gate, capability grants, and typed setting schemas validated before bundle execution."
 }
 
 ael.Interface("mirakurun_http_api") {
@@ -120,7 +120,16 @@ impl.Bind(ref.invariant("plugin_ui_parity")) {
         impl.symbol("every_message_a_window_sends_the_core_has_a_plugin_action_or_a_reason")
         impl.symbol("every_settings_page_opens_from_plugins")
         impl.symbol("every_builtin_command_is_offered_to_plugins_by_its_keymap_id")
+        impl.symbol("quick_capture_zoom_and_shuttle_actions_roundtrip")
+        impl.symbol("seek_capture_serializes_its_position_ms")
         impl.file("plugins/type-checks.ts")
+        impl.file("plugins/guide-checks.ts")
+        impl.file("plugins/host-version-checks.ts")
+        impl.file("plugins/plugin-order-checks.ts")
+        impl.file("plugins/quick-capture-checks.ts")
+        impl.file("plugins/title-checks.ts")
+        impl.file("plugins/update-checks.ts")
+        impl.file("plugins/window-checks.ts")
         impl.file("crates/marin-plugins/tests/fixtures/control/main.ts")
     ]
 }
@@ -155,6 +164,24 @@ ael.Decision("shared_core_dependency_free") {
     governs = [ref.component("core"), ref.component("image"), ref.component("caption")]
     rejected_alternatives = {
         types_in_media = "Placing VideoFrame or Pts90k in marin-media would force pure codecs and image encoders to link FFmpeg."
+    }
+}
+
+ael.Decision("plugin_first_extension_boundary") {
+    title = "Plugin-First Extension Boundary"
+    statement = "Keep core DTV playback native while building optional features as bundled or external TSX plugins over @marin/host."
+    description = "Full UI parity is enforced structurally by exhaustive reach_* tests in control.rs for core commands, messages, picks, keymaps, and settings pages, and manually plus via plugins/*-checks.ts for window-local actions. Plugin lifecycle management (installing, removing, enabling or disabling other plugins, and toggling developer mode) is intentionally not exposed to plugins via @marin/host."
+    rationale = "Routing optional features like capture-tone through the same @marin/host contract used by external authors keeps marin-shell focused on core playback, prevents API blind spots, and preserves host control over plugin installation and trust."
+    motivated_by = [ref.requirement("req_extensible_tsx_plugins"), ref.invariant("plugin_ui_parity")]
+    governs = [
+        ref.component("bundled_plugins")
+        ref.component("plugin_host")
+        ref.component("shell")
+        ref.component("plugin_sdk")
+    ]
+    rejected_alternatives = {
+        hardcoded_shell_features = "Hardcoding optional features such as capture tone adjustment directly into marin-shell bypasses @marin/host and leaves external plugins without equivalent extension points."
+        plugin_lifecycle_in_host_api = "Exposing install, uninstall, enable/disable, or developer-mode toggles to plugins would let a single plugin bypass user consent and trust boundaries across other plugins."
     }
 }
 
@@ -252,6 +279,7 @@ ael.Component("core") {
         ael.Forbid(ref.component("nsh")) { per = [ref.decision("shared_core_dependency_free")] }
         ael.Forbid(ref.component("fake_mirakurun")) { reason = "Production crates never depend on test servers." }
         ael.Forbid(ref.component("plugin_examples")) { reason = "Production crates never depend on sample plugins." }
+        ael.Forbid(ref.component("bundled_plugins")) { reason = "Production core crate never depends on bundled plugin sources." }
     ]
 }
 
@@ -278,6 +306,7 @@ ael.Component("ts") {
         ael.Forbid(ref.component("plugin_host")) { reason = "Parser leaf must not depend on plugin VMs." }
         ael.Forbid(ref.component("fake_mirakurun")) { reason = "Production crates never depend on test servers." }
         ael.Forbid(ref.component("plugin_examples")) { reason = "Production crates never depend on sample plugins." }
+        ael.Forbid(ref.component("bundled_plugins")) { reason = "Production crates never depend on bundled plugin sources." }
     ]
 }
 
@@ -302,6 +331,7 @@ ael.Component("buffer") {
         ael.Forbid(ref.component("plugin_host")) { reason = "Storage layer must not depend on plugin VMs." }
         ael.Forbid(ref.component("fake_mirakurun")) { reason = "Production crates never depend on test servers." }
         ael.Forbid(ref.component("plugin_examples")) { reason = "Production crates never depend on sample plugins." }
+        ael.Forbid(ref.component("bundled_plugins")) { reason = "Production crates never depend on bundled plugin sources." }
     ]
     satisfies = [ref.requirement("req_timeshift_and_recording")]
 }
@@ -325,6 +355,7 @@ ael.Component("caption") {
         ael.Forbid(ref.component("plugin_host")) { reason = "Caption decoder must not depend on plugins." }
         ael.Forbid(ref.component("fake_mirakurun")) { reason = "Production crates never depend on test servers." }
         ael.Forbid(ref.component("plugin_examples")) { reason = "Production crates never depend on sample plugins." }
+        ael.Forbid(ref.component("bundled_plugins")) { reason = "Production crates never depend on bundled plugin sources." }
     ]
 }
 
@@ -348,6 +379,7 @@ ael.Component("image") {
         ael.Forbid(ref.component("plugin_host")) { reason = "Image leaf must not depend on plugins." }
         ael.Forbid(ref.component("fake_mirakurun")) { reason = "Production crates never depend on test servers." }
         ael.Forbid(ref.component("plugin_examples")) { reason = "Production crates never depend on sample plugins." }
+        ael.Forbid(ref.component("bundled_plugins")) { reason = "Production crates never depend on bundled plugin sources." }
     ]
 }
 
@@ -373,6 +405,7 @@ ael.Component("source") {
         ael.Forbid(ref.component("plugin_host")) { reason = "HTTP clients must not depend on plugin VMs." }
         ael.Forbid(ref.component("fake_mirakurun")) { reason = "Production source code never imports the test fake server." }
         ael.Forbid(ref.component("plugin_examples")) { reason = "Production crates never depend on sample plugins." }
+        ael.Forbid(ref.component("bundled_plugins")) { reason = "Production crates never depend on bundled plugin sources." }
     ]
     preserves = [ref.invariant("single_tokio_runtime")]
 }
@@ -397,6 +430,7 @@ ael.Component("guide") {
         ael.Forbid(ref.component("plugin_host")) { reason = "EPG model must not depend on plugins." }
         ael.Forbid(ref.component("fake_mirakurun")) { reason = "Production crates never depend on test servers." }
         ael.Forbid(ref.component("plugin_examples")) { reason = "Production crates never depend on sample plugins." }
+        ael.Forbid(ref.component("bundled_plugins")) { reason = "Production crates never depend on bundled plugin sources." }
     ]
     satisfies = [ref.requirement("req_epg_guide_and_reservation")]
 }
@@ -427,6 +461,7 @@ ael.Component("media") {
         ael.Forbid(ref.component("plugin_host")) { reason = "Media engine stays decoupled from QuickJS plugin hosts." }
         ael.Forbid(ref.component("fake_mirakurun")) { reason = "Production crates never depend on test servers." }
         ael.Forbid(ref.component("plugin_examples")) { reason = "Production crates never depend on sample plugins." }
+        ael.Forbid(ref.component("bundled_plugins")) { reason = "Production crates never depend on bundled plugin sources." }
     ]
     satisfies = [ref.requirement("req_live_and_file_playback")]
 }
@@ -457,6 +492,7 @@ ael.Component("capture") {
         ael.Forbid(ref.component("guide")) { reason = "Capture engine takes resolved Meta values rather than querying Guide." }
         ael.Forbid(ref.component("fake_mirakurun")) { reason = "Production crates never depend on test servers." }
         ael.Forbid(ref.component("plugin_examples")) { reason = "Production crates never depend on sample plugins." }
+        ael.Forbid(ref.component("bundled_plugins")) { reason = "Production crates never depend on bundled plugin sources." }
     ]
     satisfies = [ref.requirement("req_frame_accurate_capture")]
 }
@@ -486,6 +522,7 @@ ael.Component("player_core") {
         ael.Forbid(ref.component("ffmpeg")) { reason = "PlayerCore delegates all FFmpeg work to marin-media." }
         ael.Forbid(ref.component("fake_mirakurun")) { reason = "Production crates never depend on test servers." }
         ael.Forbid(ref.component("plugin_examples")) { reason = "Production crates never depend on sample plugins." }
+        ael.Forbid(ref.component("bundled_plugins")) { reason = "PlayerCore never depends on bundled plugin sources." }
     ]
     satisfies = [
         ref.requirement("req_live_and_file_playback")
@@ -504,7 +541,10 @@ ael.Component("plugin_host") {
     runtime = "rust_lib_and_cli"
     title = "Plugin Host and CLI"
     statement = "Runs sandboxed TSX plugins on QuickJS, exposes the @marin/host API and native filters, and bundles plugins."
-    uses = [ael.Use(ref.component("nsh")) { purpose = "Embeds QuickJS engines, capability sandboxes, and nsh-bundler/ts type generation." }]
+    uses = [
+        ael.Use(ref.component("core")) { purpose = "Uses marin_core::title helpers for default EPG title normalization." }
+        ael.Use(ref.component("nsh")) { purpose = "Embeds QuickJS engines, capability sandboxes, and nsh-bundler/ts type generation." }
+    ]
     implements = [ref.interface("marin_host_api"), ref.interface("plugin_manifest_schema")]
     forbids = [
         ael.Forbid(ref.component("shell")) { reason = "Plugin host exposes generic Outgoing/HostData contracts rather than depending on marin-shell." }
@@ -516,6 +556,7 @@ ael.Component("plugin_host") {
         ael.Forbid(ref.component("ffmpeg")) { reason = "Plugin host and native filters operate on YUV slices without FFmpeg." }
         ael.Forbid(ref.component("fake_mirakurun")) { reason = "Production crates never depend on test servers." }
         ael.Forbid(ref.component("plugin_examples")) { reason = "Plugin host never imports sample plugin code." }
+        ael.Forbid(ref.component("bundled_plugins")) { reason = "Plugin host runs bundled plugins through @marin/host rather than importing their sources." }
     ]
     satisfies = [ref.requirement("req_extensible_tsx_plugins")]
     preserves = [ref.invariant("plugin_ui_parity")]
@@ -530,6 +571,7 @@ ael.Component("shell") {
     runtime = "desktop_app_macos_windows"
     title = "Native Desktop Shell"
     statement = "Presents the player, guide, capture, library, settings, and plugin windows using Native Shell on macOS and Windows."
+    description = "Embeds prebuilt artifacts from bundled_plugins under crates/marin-shell/bundled/** and stages them on startup via store::install_bundled. Parity with plugins/capture-tone/** is verified by every_bundled_plugin_matches_a_build_of_its_source."
     uses = [
         ael.Use(ref.component("player_core")) { purpose = "Runs PlayerCore on the core thread and sends Commands/Picks." }
         ael.Use(ref.component("plugin_host")) { purpose = "Hosts enabled TSX plugins, bridges HostData/Actions, and runs native filters." }
@@ -566,10 +608,11 @@ impl.Bind(ref.component("shell")) {
 ael.Component("plugin_sdk") {
     runtime = "nodejs_npm_cli"
     title = "Plugin npm SDK"
-    statement = "Distributes the marin-plugin CLI wrapper and TypeScript configuration for external TSX plugin authors."
+    statement = "Distributes the marin-plugin CLI wrapper, generated declarations, docs/plugins.md, and agent skill for external TSX plugin authors."
     forbids = [
         ael.Forbid(ref.component("shell")) { reason = "npm SDK ships standalone CLI wrappers without Rust shell dependencies." }
         ael.Forbid(ref.component("plugin_examples")) { reason = "npm SDK distribution never depends on sample plugins." }
+        ael.Forbid(ref.component("bundled_plugins")) { reason = "npm SDK distribution never depends on bundled plugin sources." }
         ael.Forbid(ref.component("fake_mirakurun")) { reason = "npm SDK distribution never depends on test servers." }
     ]
     satisfies = [ref.requirement("req_extensible_tsx_plugins")]
@@ -578,6 +621,24 @@ ael.Component("plugin_sdk") {
 impl.Bind(ref.component("plugin_sdk")) {
     owns = [impl.glob("sdk/**")]
     code = [impl.symbol("resolveBinary"), impl.symbol("checkMetadata")]
+}
+
+ael.Component("bundled_plugins") {
+    runtime = "quickjs_tsx_plugin"
+    title = "Bundled First-Party Plugins"
+    statement = "Implements first-party TSX plugins shipped inside marin-shell as prebuilt bundles under crates/marin-shell/bundled/**."
+    uses = [ael.Use(ref.component("nsh")) { purpose = "Renders bundled plugin panels with nsh and nsh/base components." }]
+    consumes = [ref.interface("marin_host_api"), ref.interface("plugin_manifest_schema")]
+    forbids = [
+        ael.Forbid(ref.component("shell")) { reason = "Bundled plugins reach marin exclusively through @marin/host, matching external plugins." }
+        ael.Forbid(ref.component("player_core")) { reason = "Bundled plugins never import Rust core internals." }
+    ]
+    satisfies = [ref.requirement("req_extensible_tsx_plugins")]
+}
+
+impl.Bind(ref.component("bundled_plugins")) {
+    owns = [impl.glob("plugins/capture-tone/**")]
+    code = [impl.file("plugins/capture-tone/main.ts"), impl.file("plugins/capture-tone/Panel.tsx")]
 }
 
 ael.Component("plugin_examples") {
@@ -593,7 +654,11 @@ ael.Component("plugin_examples") {
 }
 
 impl.Bind(ref.component("plugin_examples")) {
-    owns = [impl.glob("plugins/**")]
+    owns = [
+        impl.glob("plugins/hello/**")
+        impl.glob("plugins/*-checks.ts")
+        impl.glob("plugins/tsconfig.json")
+    ]
     code = [impl.file("plugins/type-checks.ts"), impl.file("plugins/hello/main.ts")]
 }
 
