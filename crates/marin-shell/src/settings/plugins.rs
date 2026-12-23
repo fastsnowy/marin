@@ -596,7 +596,7 @@ fn control(owner: Owner, field: &SettingField, value: JsonValue, save: Rc<dyn Fn
                     spawn(async move {
                         let mut dialog =
                             if folder { nsh_core::file_dialog::OpenDialog::folders() } else { nsh_core::file_dialog::OpenDialog::files() };
-                        if !extensions.is_empty() {
+                        if !folder && !extensions.is_empty() {
                             dialog = dialog.filter(nsh_core::file_dialog::FileFilter::new("ファイル", extensions));
                         }
                         if let Ok(Some(paths)) = nsh_core::element::pick_paths(dialog).await

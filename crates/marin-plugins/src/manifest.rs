@@ -255,16 +255,23 @@ impl Manifest {
         let files = self.capabilities.files.clone().unwrap_or_default();
         let folders = crate::settings::folder_roots(&self.settings, values);
         let write = if with_write { files.write.as_slice() } else { &[] };
-        let storage_dir = data_dir.map(|d| d.join("data")).unwrap_or_default();
-        let storage_dir = std::fs::canonicalize(&storage_dir).unwrap_or(storage_dir);
+        let storage_dir = data_dir.map(|d| {
+            let storage = d.join("data");
+            std::fs::canonicalize(&storage).unwrap_or(storage)
+        });
         let mut trusted = nsh_core::access::TrustedPaths::default();
         trusted.home_dir = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
         folders.iter().chain(&files.read).chain(write).any(|root| {
             if cfg!(windows) && root == "/" {
                 return matches!(canon.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)));
             }
+            let storage_dir = match &storage_dir {
+                Some(dir) => dir.as_path(),
+                None if root.starts_with("${dataDir}") => return false,
+                None => Path::new(""),
+            };
             trusted
-                .resolve_root(root, &storage_dir)
+                .resolve_root(root, storage_dir)
                 .and_then(|r| std::fs::canonicalize(r).map_err(|e| e.to_string()))
                 .is_ok_and(|r| canon.starts_with(r))
         })
@@ -480,6 +487,15 @@ mod tests {
         assert_eq!(m.capabilities.with_folders(&[]), m.capabilities);
         let wide = folder.replace("${dataDir}/logos", "/");
         assert!(Manifest::parse(&wide).unwrap_err().contains("under ${dataDir}"));
+    }
+
+    #[test]
+    fn without_a_data_dir_no_data_dir_root_is_reachable() {
+        let mut m = Manifest::parse(HELLO).unwrap();
+        m.capabilities.files = Some(Files { read: vec!["${dataDir}".into()], write: Vec::new() });
+        let cwd = std::env::current_dir().unwrap();
+        assert!(!m.reaches(&Map::new(), None, &cwd, true));
+        assert!(!m.reaches(&Map::new(), None, &cwd.join("Cargo.toml"), true));
     }
 
     #[test]

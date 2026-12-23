@@ -344,7 +344,7 @@ impl Marin {
         }
         let canonical = std::fs::canonicalize(&requested).map_err(|e| format!("{path}: {e}"))?;
         let values = b.shared.settings.lock().unwrap().clone();
-        if !b.shared.manifest.reaches(&values, data_dir.as_deref(), &requested, true) {
+        if !b.shared.manifest.reaches(&values, data_dir.as_deref(), &canonical, true) {
             return Err(format!("{path}: outside what the plugin may reach"));
         }
         b.send_out(|plugin| Outgoing::RevealPath { plugin, path: canonical });
@@ -740,20 +740,15 @@ impl Marin {
 
     /// Changes the plugin's own settings as the user would in its settings form: the keys given
     /// replace theirs. Values the manifest's schema refuses are reported as an error notice. A
-    /// `folder` setting takes only its current value or `""` (back to its default): throws for any
-    /// other, since the folder the user picks is what the plugin may read and write.
+    /// `folder` setting takes only its current value, which is left as it is, or `""` (back to its
+    /// default): throws for any other.
     pub fn set_settings(values: SettingValues) -> Result<(), String> {
         let Some(b) = bridge() else { return Ok(()) };
         let current = b.shared.settings.lock().unwrap().clone();
-        for field in b.shared.manifest.settings.iter().filter(|f| f.kind == crate::settings::SettingType::Folder) {
-            if let Some(value) = values.0.get(&field.key)
-                && value.as_str() != Some("")
-                && current.get(&field.key) != Some(value)
-            {
-                return Err(format!("{}: only the user picks a folder", field.key));
-            }
+        let values = crate::settings::from_plugin(&b.shared.manifest.settings, &current, values.0)?;
+        if !values.is_empty() {
+            b.send_out(|plugin| Outgoing::SetSettings { plugin, values });
         }
-        b.send_out(|plugin| Outgoing::SetSettings { plugin, values: values.0 });
         Ok(())
     }
 }

@@ -133,6 +133,23 @@ pub fn folder_roots(fields: &[SettingField], values: &Map<String, JsonValue>) ->
         .collect()
 }
 
+/// What a plugin may change through `Marin.setSettings`: `values` without the `folder` keys that
+/// hold `current`'s value. A `folder` takes only `""` (back to its default) from a plugin; any
+/// other value is an error.
+pub fn from_plugin(fields: &[SettingField], current: &Map<String, JsonValue>, mut values: Map<String, JsonValue>) -> Result<Map<String, JsonValue>, String> {
+    for field in fields.iter().filter(|f| f.kind == SettingType::Folder) {
+        match values.get(&field.key) {
+            None => {}
+            Some(v) if v.as_str() == Some("") => {}
+            Some(v) if current.get(&field.key) == Some(v) => {
+                values.remove(&field.key);
+            }
+            Some(_) => return Err(format!("{}: only the user picks a folder", field.key)),
+        }
+    }
+    Ok(values)
+}
+
 /// Every problem with a manifest's `settings`.
 pub(crate) fn validate_schema(fields: &[SettingField]) -> Vec<String> {
     let mut errors = Vec::new();
@@ -163,15 +180,20 @@ pub(crate) fn validate_schema(fields: &[SettingField]) -> Vec<String> {
 }
 
 /// The values to hand the plugin: each saved value that still fits its field, else its default.
-/// Saved values of fields the manifest no longer has are left out. A `folder` under `${dataDir}`
-/// becomes an absolute path under `data_dir` (nsh's storage directory), when there is one.
-pub fn resolve(fields: &[SettingField], saved: &Map<String, JsonValue>, data_dir: Option<&Path>) -> Map<String, JsonValue> {
+/// Saved values of fields the manifest no longer has are left out. A `folder` saved as `""` takes
+/// its default, and one under `${dataDir}` becomes an absolute path under `storage_dir` (nsh's
+/// storage directory), when there is one.
+pub fn resolve(fields: &[SettingField], saved: &Map<String, JsonValue>, storage_dir: Option<&Path>) -> Map<String, JsonValue> {
     fields
         .iter()
         .map(|f| {
-            let mut value = saved.get(&f.key).filter(|v| f.check(v).is_ok()).cloned().unwrap_or_else(|| f.default_value());
+            let mut value = saved
+                .get(&f.key)
+                .filter(|v| f.check(v).is_ok() && !(f.kind == SettingType::Folder && v.as_str() == Some("")))
+                .cloned()
+                .unwrap_or_else(|| f.default_value());
             if f.kind == SettingType::Folder
-                && let (Some(v), Some(dir)) = (value.as_str().filter(|v| v.starts_with(DATA_DIR)), data_dir)
+                && let (Some(v), Some(dir)) = (value.as_str().filter(|v| v.starts_with(DATA_DIR)), storage_dir)
                 && let Ok(path) = nsh_core::access::TrustedPaths::default().resolve_root(v, dir)
             {
                 value = JsonValue::String(path.display().to_string());
@@ -279,6 +301,8 @@ mod tests {
         let dir = std::env::temp_dir().join("marin-folder-resolve");
         let values = resolve(&fields, &Map::new(), Some(&dir));
         assert_eq!(values["logos"], json!(dir.join("logos").display().to_string()));
+        let reset = json!({ "logos": "" });
+        assert_eq!(resolve(&fields, reset.as_object().unwrap(), Some(&dir)), values);
         assert_eq!(folder_roots(&fields, &values), vec![dir.join("logos").display().to_string()]);
 
         let wide: Vec<SettingField> = serde_json::from_value(json!([

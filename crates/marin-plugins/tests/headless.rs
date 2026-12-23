@@ -1040,6 +1040,9 @@ const attempt = async (label: string, f: () => unknown) => {{
   await attempt("reveal", () => Marin.revealPath(logos + "/a.lgd"));
   await attempt("revealOutside", () => Marin.revealPath({secret}));
   await attempt("setFolder", () => Marin.setSettings({{ logos: {outside_dir} }}));
+  await attempt("revealData", () => Marin.revealPath("${{dataDir}}"));
+  await attempt("keep", () => Marin.setSettings({{ logos }}));
+  await attempt("reset", () => Marin.setSettings({{ logos: "" }}));
   Marin.notify(JSON.stringify(out));
 }})();
 "#
@@ -1047,12 +1050,15 @@ const attempt = async (label: string, f: () => unknown) => {{
     let dir = inline_plugin(
         "folder-setting",
         r#"{"id":"dev.test.folder","name":"Folder","version":"0.1.0","api":2,"main":"main.ts","capabilities":{},
-            "settings":[{"key":"logos","type":"folder","label":"ロゴ","default":"${dataDir}/logos"}]}"#,
+            "settings":[{"key":"logos","type":"folder","label":"ロゴ","default":"${dataDir}/logos"},
+                        {"key":"note","type":"string","label":"メモ"}]}"#,
         &[("main.ts", &main)],
     );
     let mut plugin = Plugin::open(&dir).unwrap();
+    std::fs::create_dir_all(base.join("data/data")).unwrap();
     plugin.set_data_dir(base.join("data"));
-    assert_eq!(plugin.settings()["logos"], json!(base.join("data/data/logos").display().to_string()));
+    let default_logos = json!(base.join("data/data/logos").display().to_string());
+    assert_eq!(plugin.settings()["logos"], default_logos);
     plugin.set_settings(json!({ "logos": picked }).as_object().unwrap().clone()).unwrap();
     let _engine = plugin.start_headless().unwrap();
 
@@ -1073,7 +1079,20 @@ const attempt = async (label: string, f: () => unknown) => {{
     assert_eq!(report["reveal"], "ok", "{report}");
     assert!(report["revealOutside"].as_str().unwrap().contains("outside what the plugin may reach"), "{report}");
     assert!(report["setFolder"].as_str().unwrap().contains("only the user picks a folder"), "{report}");
+    assert_eq!(report["revealData"], "ok", "{report}");
+    assert_eq!(report["keep"], "ok", "{report}");
+    assert_eq!(report["reset"], "ok", "{report}");
     let revealed: Vec<_> = out.iter().filter_map(|o| if let Outgoing::RevealPath { path, .. } = o { Some(path.clone()) } else { None }).collect();
-    assert_eq!(revealed, vec![std::fs::canonicalize(picked.join("a.lgd")).unwrap()]);
-    assert!(!out.iter().any(|o| matches!(o, Outgoing::SetSettings { .. })));
+    assert_eq!(
+        revealed,
+        vec![std::fs::canonicalize(picked.join("a.lgd")).unwrap(), std::fs::canonicalize(base.join("data/data")).unwrap()]
+    );
+    let sets: Vec<_> = out.iter().filter_map(|o| if let Outgoing::SetSettings { values, .. } = o { Some(values.clone()) } else { None }).collect();
+    assert_eq!(sets, vec![json!({ "logos": "" }).as_object().unwrap().clone()]);
+
+    plugin.merge_settings(sets[0].clone()).unwrap();
+    assert_eq!(plugin.settings()["logos"], default_logos);
+    plugin.merge_settings(json!({ "note": "x" }).as_object().unwrap().clone()).unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(base.join("data/settings.json")).unwrap()).unwrap();
+    assert_eq!(saved, json!({ "logos": "", "note": "x" }));
 }

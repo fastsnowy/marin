@@ -42,6 +42,8 @@ pub struct Plugin {
     pub manifest: Manifest,
     dir: PathBuf,
     shared: Arc<Shared>,
+    /// The values the user saved, before `settings::resolve`.
+    saved: Mutex<Map<String, JsonValue>>,
     bridges: Bridges,
     out_tx: Sender<Outgoing>,
     out_rx: Mutex<Receiver<Outgoing>>,
@@ -69,6 +71,7 @@ impl Plugin {
             manifest,
             dir: dir.to_path_buf(),
             shared,
+            saved: Mutex::default(),
             bridges: Arc::default(),
             out_tx,
             out_rx: Mutex::new(out_rx),
@@ -83,6 +86,7 @@ impl Plugin {
     pub fn set_data_dir(&mut self, dir: PathBuf) {
         let saved = crate::settings::load(&dir);
         *self.shared.settings.lock().unwrap() = crate::settings::resolve(&self.manifest.settings, &saved, Some(&dir.join("data")));
+        *self.saved.lock().unwrap() = saved;
         *self.shared.data_dir.lock().unwrap() = Some(dir);
     }
 
@@ -223,8 +227,20 @@ impl Plugin {
         }
         let resolved = crate::settings::resolve(&self.manifest.settings, &values, self.storage_dir().as_deref());
         *self.shared.settings.lock().unwrap() = resolved.clone();
+        *self.saved.lock().unwrap() = values;
         self.emit(Event::Settings(SettingValues(resolved)));
         Ok(())
+    }
+
+    /// Saves `values` over the values the user saved, keeping those that still fit the manifest,
+    /// and hands the result to the plugin's engines (`set_settings`).
+    pub fn merge_settings(&self, values: Map<String, JsonValue>) -> Result<(), Vec<String>> {
+        let saved = self.saved.lock().unwrap().clone();
+        let fields = &self.manifest.settings;
+        let mut all: Map<String, JsonValue> =
+            saved.into_iter().filter(|(key, value)| fields.iter().any(|f| &f.key == key && f.check(value).is_ok())).collect();
+        all.extend(values);
+        self.set_settings(all)
     }
 
     /// The commands the plugin's engines registered, for the palette and the keymap.

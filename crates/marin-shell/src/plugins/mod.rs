@@ -793,9 +793,7 @@ impl Host {
         let plugin = self.plugin(id).ok_or_else(|| vec![format!("no plugin {id}")])?;
         let folders = |values: &Map<String, JsonValue>| marin_plugins::settings::folder_roots(&plugin.manifest.settings, values);
         let before = folders(&plugin.settings());
-        let mut all = plugin.settings();
-        all.extend(values.clone());
-        plugin.set_settings(all)?;
+        plugin.merge_settings(values.clone())?;
         for (key, value) in &values {
             println!("plugins: setting {id} {key}={value}");
         }
@@ -1180,7 +1178,10 @@ impl Host {
             changed = true;
         }
         for (plugin, values) in settings {
-            let result = self.merge_settings(&plugin, values);
+            let fields = self.plugin(&plugin).map(|p| p.manifest.settings.clone()).unwrap_or_default();
+            let result = marin_plugins::settings::from_plugin(&fields, &Map::new(), values)
+                .map_err(|e| vec![e])
+                .and_then(|values| self.merge_settings(&plugin, values));
             if let Err(e) = result {
                 notices.push((plugin, e.join("; "), api::NotifyLevel::Error));
             }
@@ -1275,7 +1276,10 @@ fn item(e: &Entry, inner: &Inner) -> Item {
         enabled: config.is_enabled(&m.id),
         running: e.headless.is_some(),
         error: e.error.clone().or_else(|| e.runtime_error.clone()),
-        capabilities: store::capability_labels(&m.capabilities),
+        capabilities: store::capability_labels(&e.plugin.as_ref().map_or_else(
+            || m.capabilities.clone(),
+            |p| m.capabilities.with_folders(&marin_plugins::settings::folder_roots(&m.settings, &p.settings())),
+        )),
         panels: if e.plugin.is_some() { m.panels.clone() } else { Vec::new() },
         overlays: if e.plugin.is_some() { views(&m.overlays) } else { Vec::new() },
         settings: m.settings.clone(),
@@ -1369,20 +1373,23 @@ pub fn open_url(url: &str) {
     }
 }
 
-/// Shows `path` (checked by `Marin.revealPath`) in the file manager: a folder opened, a file
-/// selected in its folder.
+/// Shows `path` (checked by `Marin.revealPath`) in the file manager, never opening it in another
+/// app: a folder (an app bundle included) browsed, a file selected in its folder.
 pub fn reveal_path(path: &Path) {
     let folder = path.is_dir();
     #[cfg(target_os = "macos")]
     {
-        use std::process::Stdio;
-        let mut command = std::process::Command::new("open");
-        if !folder {
-            command.arg("-R");
-        }
-        let result = command.arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
-        if let Err(e) = result {
-            println!("plugins: reveal {}: {e}", path.display());
+        use objc2_app_kit::NSWorkspace;
+        use objc2_foundation::NSString;
+        let text = NSString::from_str(&path.to_string_lossy());
+        let workspace = NSWorkspace::sharedWorkspace();
+        let shown = if folder {
+            workspace.selectFile_inFileViewerRootedAtPath(None, &text)
+        } else {
+            workspace.selectFile_inFileViewerRootedAtPath(Some(&text), &NSString::from_str(""))
+        };
+        if !shown {
+            println!("plugins: reveal {}: Finder refused", path.display());
         }
     }
     #[cfg(windows)]
@@ -1390,18 +1397,13 @@ pub fn reveal_path(path: &Path) {
         use nsh_platform_windows::windows::Win32::UI::Shell::ShellExecuteW;
         use nsh_platform_windows::windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
         use nsh_platform_windows::windows::core::{HSTRING, PCWSTR, w};
-        // Explorer does not take verbatim (`\\?\`) paths, which canonicalize returns.
         let text = path.to_string_lossy();
         let plain = match text.strip_prefix(r"\\?\UNC\") {
             Some(share) => format!(r"\\{share}"),
             None => text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned(),
         };
-        let res = if folder {
-            unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(plain.as_str()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) }
-        } else {
-            let params = HSTRING::from(format!("/select,\"{plain}\""));
-            unsafe { ShellExecuteW(None, w!("open"), w!("explorer.exe"), &params, PCWSTR::null(), SW_SHOWNORMAL) }
-        };
+        let params = HSTRING::from(if folder { format!("\"{plain}\"") } else { format!("/select,\"{plain}\"") });
+        let res = unsafe { ShellExecuteW(None, w!("open"), w!("explorer.exe"), &params, PCWSTR::null(), SW_SHOWNORMAL) };
         if (res.0 as usize) <= 32 {
             println!("plugins: reveal {plain}: ShellExecuteW returned {}", res.0 as usize);
         }
