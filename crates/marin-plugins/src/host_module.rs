@@ -326,6 +326,31 @@ impl Marin {
         Ok(())
     }
 
+    /// Shows a folder in the file manager (Finder, File Explorer), or a file selected in its
+    /// folder. `path` is absolute or starts with `${dataDir}`, exists, and is one the plugin may
+    /// reach: in its data folder, under a root of `capabilities.files` or the folder of a
+    /// `folder` setting, or the file of a `file` setting. Throws for any other path.
+    pub fn reveal_path(path: String) -> Result<(), String> {
+        let b = bridge().ok_or("not attached to a plugin")?;
+        let data_dir = b.shared.data_dir.lock().unwrap().clone();
+        let requested = if path.starts_with("${") {
+            let storage = data_dir.as_ref().map(|d| d.join("data")).ok_or("the plugin keeps no data folder")?;
+            nsh_core::access::TrustedPaths::default().resolve_root(&path, &storage).map_err(|e| format!("{path}: {e}"))?
+        } else {
+            std::path::PathBuf::from(&path)
+        };
+        if !requested.is_absolute() {
+            return Err(format!("{path}: not an absolute path"));
+        }
+        let canonical = std::fs::canonicalize(&requested).map_err(|e| format!("{path}: {e}"))?;
+        let values = b.shared.settings.lock().unwrap().clone();
+        if !b.shared.manifest.reaches(&values, data_dir.as_deref(), &requested, true) {
+            return Err(format!("{path}: outside what the plugin may reach"));
+        }
+        b.send_out(|plugin| Outgoing::RevealPath { plugin, path: canonical });
+        Ok(())
+    }
+
     /// Connects to another app's local socket (macOS: a Unix domain socket `name` in the per-user
     /// temp or runtime folder) or named pipe (Windows: `\\.\pipe\<name>`), such as Discord's
     /// `discord-ipc-0`. `onData` gets what it sends; `onClose` runs once when either side closes.
@@ -714,11 +739,22 @@ impl Marin {
     }
 
     /// Changes the plugin's own settings as the user would in its settings form: the keys given
-    /// replace theirs. Values the manifest's schema refuses are reported as an error notice.
-    pub fn set_settings(values: SettingValues) {
-        if let Some(b) = bridge() {
-            b.send_out(|plugin| Outgoing::SetSettings { plugin, values: values.0 });
+    /// replace theirs. Values the manifest's schema refuses are reported as an error notice. A
+    /// `folder` setting takes only its current value or `""` (back to its default): throws for any
+    /// other, since the folder the user picks is what the plugin may read and write.
+    pub fn set_settings(values: SettingValues) -> Result<(), String> {
+        let Some(b) = bridge() else { return Ok(()) };
+        let current = b.shared.settings.lock().unwrap().clone();
+        for field in b.shared.manifest.settings.iter().filter(|f| f.kind == crate::settings::SettingType::Folder) {
+            if let Some(value) = values.0.get(&field.key)
+                && value.as_str() != Some("")
+                && current.get(&field.key) != Some(value)
+            {
+                return Err(format!("{}: only the user picks a folder", field.key));
+            }
         }
+        b.send_out(|plugin| Outgoing::SetSettings { plugin, values: values.0 });
+        Ok(())
     }
 }
 

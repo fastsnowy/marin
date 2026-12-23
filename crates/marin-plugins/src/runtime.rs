@@ -41,7 +41,6 @@ type Bridges = Arc<Mutex<Vec<Arc<Bridge>>>>;
 pub struct Plugin {
     pub manifest: Manifest,
     dir: PathBuf,
-    data_dir: Option<PathBuf>,
     shared: Arc<Shared>,
     bridges: Bridges,
     out_tx: Sender<Outgoing>,
@@ -58,12 +57,17 @@ impl Plugin {
     pub fn open(dir: &Path) -> Result<Plugin, String> {
         let manifest = Manifest::read(&dir.join("plugin.json"))?;
         let (out_tx, out_rx) = channel();
-        let shared = Arc::new(Shared::default());
-        *shared.settings.lock().unwrap() = crate::settings::resolve(&manifest.settings, &Map::new());
+        let shared = Arc::new(Shared {
+            manifest: manifest.clone(),
+            data_dir: Mutex::default(),
+            state: Mutex::default(),
+            settings: Mutex::new(crate::settings::resolve(&manifest.settings, &Map::new(), None)),
+            data: Mutex::default(),
+            errors: Mutex::default(),
+        });
         Ok(Plugin {
             manifest,
             dir: dir.to_path_buf(),
-            data_dir: None,
             shared,
             bridges: Arc::default(),
             out_tx,
@@ -78,25 +82,32 @@ impl Plugin {
     /// and the plugin's own storage (`data/`). Without one, both live in memory.
     pub fn set_data_dir(&mut self, dir: PathBuf) {
         let saved = crate::settings::load(&dir);
-        *self.shared.settings.lock().unwrap() = crate::settings::resolve(&self.manifest.settings, &saved);
-        self.data_dir = Some(dir);
+        *self.shared.settings.lock().unwrap() = crate::settings::resolve(&self.manifest.settings, &saved, Some(&dir.join("data")));
+        *self.shared.data_dir.lock().unwrap() = Some(dir);
     }
 
     /// The directory nsh keeps the plugin's own storage in.
     pub fn storage_dir(&self) -> Option<PathBuf> {
-        self.data_dir.as_ref().map(|d| d.join("data"))
+        self.shared.data_dir.lock().unwrap().as_ref().map(|d| d.join("data"))
     }
 
-    /// The bundle of `surface` with the plugin's declared capabilities and the user's grant.
+    /// The bundle of `surface` with the plugin's declared capabilities and the user's grant, both
+    /// widened by the folders the user picked in `folder` settings. An engine keeps what it
+    /// started with.
     pub fn bundle(&self, surface: &Surface) -> Result<Bundle, String> {
         if !self.manifest.has(surface) {
             return Err(format!("{} has no {surface:?}", self.manifest.id));
         }
         let path = self.dir.join(surface.file_name());
         let code = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let capabilities = self.manifest.capabilities.to_nsh().to_string();
+        let folders = crate::settings::folder_roots(&self.manifest.settings, &self.settings());
+        let capabilities = self.manifest.capabilities.with_folders(&folders).to_nsh().to_string();
         let mut bundle = Bundle::source(code).with_capabilities_json(Some(&capabilities))?.with_app_id(Some(&self.manifest.id));
-        bundle.policy.granted = self.granted.clone();
+        bundle.policy.granted = self.granted.clone().map(|mut granted| {
+            granted.fs.read.extend_from_slice(&folders);
+            granted.fs.write.extend_from_slice(&folders);
+            granted
+        });
         Ok(bundle)
     }
 
@@ -206,10 +217,11 @@ impl Plugin {
     /// engines with a `settings` event.
     pub fn set_settings(&self, values: Map<String, JsonValue>) -> Result<(), Vec<String>> {
         crate::settings::validate(&self.manifest.settings, &values)?;
-        if let Some(dir) = &self.data_dir {
+        let data_dir = self.shared.data_dir.lock().unwrap().clone();
+        if let Some(dir) = &data_dir {
             crate::settings::save(dir, &values).map_err(|e| vec![e])?;
         }
-        let resolved = crate::settings::resolve(&self.manifest.settings, &values);
+        let resolved = crate::settings::resolve(&self.manifest.settings, &values, self.storage_dir().as_deref());
         *self.shared.settings.lock().unwrap() = resolved.clone();
         self.emit(Event::Settings(SettingValues(resolved)));
         Ok(())

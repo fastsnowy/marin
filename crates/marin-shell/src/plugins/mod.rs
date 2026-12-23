@@ -787,14 +787,24 @@ impl Host {
         self.merge_settings(id, Map::from_iter([(key.to_owned(), value)]))
     }
 
-    /// Saves `values` over plugin `id`'s settings and hands them to its engines.
+    /// Saves `values` over plugin `id`'s settings and hands them to its engines. A changed `folder`
+    /// setting loads the plugin again, since its engines' file access is set when they start.
     fn merge_settings(&self, id: &str, values: Map<String, JsonValue>) -> Result<(), Vec<String>> {
         let plugin = self.plugin(id).ok_or_else(|| vec![format!("no plugin {id}")])?;
+        let folders = |values: &Map<String, JsonValue>| marin_plugins::settings::folder_roots(&plugin.manifest.settings, values);
+        let before = folders(&plugin.settings());
         let mut all = plugin.settings();
         all.extend(values.clone());
         plugin.set_settings(all)?;
         for (key, value) in &values {
             println!("plugins: setting {id} {key}={value}");
+        }
+        if folders(&plugin.settings()) != before {
+            let dev = self.inner.lock().unwrap().entries.iter().any(|e| e.manifest.id == id && e.dev);
+            let id = id.to_owned();
+            println!("plugins: {id} folder access changed");
+            self.replace(if dev { Found::Dev { id } } else { Found::Installed { id } });
+            return Ok(());
         }
         self.publish();
         Ok(())
@@ -1106,6 +1116,10 @@ impl Host {
                             println!("plugins: open url {plugin} {url}");
                             open_url(&url);
                         }
+                        Outgoing::RevealPath { plugin, path } => {
+                            println!("plugins: reveal {plugin} {}", path.display());
+                            reveal_path(&path);
+                        }
                         Outgoing::CloseWindow { plugin, id } => window::close(plugin, id),
                         Outgoing::OpenPanel { plugin, id } => drawer::request(&entry.manifest, plugin, id, true),
                         Outgoing::ClosePanel { plugin, id } => drawer::request(&entry.manifest, plugin, id, false),
@@ -1273,9 +1287,9 @@ fn item(e: &Entry, inner: &Inner) -> Item {
     }
 }
 
-/// Drops any plugin-submitted `delogo` filter whose `lgd` path is outside the plugin's authorized
-/// locations: a current `file` setting value, its data directory, or its declared
-/// `capabilities.files.read` roots.
+/// Drops any plugin-submitted `delogo` filter whose `lgd` path is outside what the plugin may read
+/// (`Manifest::reaches`): a current `file` setting value, its data directory, under a current
+/// `folder` setting value, or its declared `capabilities.files.read` roots.
 fn authorize_filters(
     plugin: &str,
     specs: Vec<FilterSpec>,
@@ -1288,7 +1302,7 @@ fn authorize_filters(
     for spec in specs {
         if spec.name == "delogo"
             && let Some(raw) = spec.params.get("lgd").and_then(JsonValue::as_str)
-            && !delogo_path_allowed(Path::new(raw), manifest, settings, data_dir)
+            && !manifest.reaches(settings, Some(data_dir), Path::new(raw), false)
         {
             errors.push(format!("{plugin}: delogo: path `{raw}` is not authorized"));
             continue;
@@ -1296,51 +1310,6 @@ fn authorize_filters(
         allowed.push(spec);
     }
     (allowed, errors)
-}
-
-fn delogo_path_allowed(lgd: &Path, manifest: &marin_plugins::Manifest, settings: &Map<String, JsonValue>, data_dir: &Path) -> bool {
-    if lgd.as_os_str().is_empty() {
-        return false;
-    }
-    let canon = std::fs::canonicalize(lgd).ok();
-    for field in manifest.settings.iter().filter(|f| f.kind == marin_plugins::settings::SettingType::File) {
-        let Some(val) = settings.get(&field.key).and_then(JsonValue::as_str).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let setting_path = Path::new(val);
-        if setting_path == lgd || (canon.is_some() && std::fs::canonicalize(setting_path).ok() == canon) {
-            return true;
-        }
-    }
-    let Some(canon) = canon else { return false };
-    if let Ok(canon_data) = std::fs::canonicalize(data_dir)
-        && canon.starts_with(&canon_data)
-    {
-        return true;
-    }
-    let Some(files) = &manifest.capabilities.files else { return false };
-    let storage_dir = data_dir.join("data");
-    let storage_dir = std::fs::canonicalize(&storage_dir).unwrap_or(storage_dir);
-    let mut trusted = nsh_core::access::TrustedPaths::default();
-    trusted.home_dir = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from);
-    for root in &files.read {
-        if cfg!(windows) && root == "/" {
-            if matches!(
-                canon.components().next(),
-                Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))
-            ) {
-                return true;
-            }
-            continue;
-        }
-        if let Ok(resolved) = trusted.resolve_root(root, &storage_dir)
-            && let Ok(canon_root) = std::fs::canonicalize(&resolved)
-            && canon.starts_with(&canon_root)
-        {
-            return true;
-        }
-    }
-    false
 }
 
 /// A plugin that did not load, kept in the list under its id so it can be removed.
@@ -1396,6 +1365,45 @@ pub fn open_url(url: &str) {
         };
         if (res.0 as usize) <= 32 {
             println!("plugins: open {url}: ShellExecuteW returned {}", res.0 as usize);
+        }
+    }
+}
+
+/// Shows `path` (checked by `Marin.revealPath`) in the file manager: a folder opened, a file
+/// selected in its folder.
+pub fn reveal_path(path: &Path) {
+    let folder = path.is_dir();
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Stdio;
+        let mut command = std::process::Command::new("open");
+        if !folder {
+            command.arg("-R");
+        }
+        let result = command.arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        if let Err(e) = result {
+            println!("plugins: reveal {}: {e}", path.display());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use nsh_platform_windows::windows::Win32::UI::Shell::ShellExecuteW;
+        use nsh_platform_windows::windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use nsh_platform_windows::windows::core::{HSTRING, PCWSTR, w};
+        // Explorer does not take verbatim (`\\?\`) paths, which canonicalize returns.
+        let text = path.to_string_lossy();
+        let plain = match text.strip_prefix(r"\\?\UNC\") {
+            Some(share) => format!(r"\\{share}"),
+            None => text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned(),
+        };
+        let res = if folder {
+            unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(plain.as_str()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) }
+        } else {
+            let params = HSTRING::from(format!("/select,\"{plain}\""));
+            unsafe { ShellExecuteW(None, w!("open"), w!("explorer.exe"), &params, PCWSTR::null(), SW_SHOWNORMAL) }
+        };
+        if (res.0 as usize) <= 32 {
+            println!("plugins: reveal {plain}: ShellExecuteW returned {}", res.0 as usize);
         }
     }
 }
@@ -1544,7 +1552,7 @@ mod tests {
     }
 
     #[test]
-    fn delogo_path_requires_file_setting_data_dir_or_read_capability() {
+    fn delogo_path_requires_file_or_folder_setting_data_dir_or_read_capability() {
         let base = std::env::temp_dir().join(format!("marin-delogo-auth-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let data_dir = base.join("data");
@@ -1610,6 +1618,17 @@ mod tests {
             assert!(allowed.is_empty());
             assert_eq!(errors.len(), 1);
         }
+
+        // A file under the folder a `folder` setting names is allowed; outside still refused.
+        let mut folder_manifest = placeholder("dev.example.delogo");
+        folder_manifest.settings.push(SettingField { key: "logos".into(), kind: SettingType::Folder, extensions: Vec::new(), ..manifest.settings[0].clone() });
+        let mut settings = Map::new();
+        settings.insert("logos".into(), json!(logos_dir.to_string_lossy()));
+        let (allowed, errors) =
+            authorize_filters("dev.example.delogo", vec![spec(&in_logos), spec(&secret)], &folder_manifest, &settings, &data_dir);
+        assert_eq!(allowed.len(), 1);
+        assert_eq!(allowed[0].params["lgd"], json!(in_logos));
+        assert_eq!(errors.len(), 1);
 
         // A path covered by `capabilities.files.read` is allowed; outside still refused.
         manifest.capabilities.files = Some(Files { read: vec![logos_dir.to_string_lossy().into_owned()], write: Vec::new() });

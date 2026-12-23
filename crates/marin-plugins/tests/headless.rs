@@ -1013,3 +1013,67 @@ Marin.notify(JSON.stringify(bad));
         ]
     );
 }
+
+#[test]
+fn a_folder_setting_grants_files_under_the_picked_folder_and_reveal_stays_in_reach() {
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("folder-setting");
+    let _ = std::fs::remove_dir_all(&base);
+    let (picked, outside) = (base.join("picked"), base.join("outside"));
+    std::fs::create_dir_all(&picked).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(picked.join("a.lgd"), "logo").unwrap();
+    std::fs::write(outside.join("secret.lgd"), "secret").unwrap();
+    let secret = serde_json::to_string(&outside.join("secret.lgd")).unwrap();
+    let outside_dir = serde_json::to_string(&outside).unwrap();
+    let main = format!(
+        r#"import {{ Marin }} from "@marin/host";
+import {{ readFile, writeFile }} from "fs/promises";
+const logos = String(Marin.settings().logos);
+const out: Record<string, string> = {{}};
+const attempt = async (label: string, f: () => unknown) => {{
+  try {{ await f(); out[label] = "ok"; }} catch (e: any) {{ out[label] = String(e.message ?? e); }}
+}};
+(async () => {{
+  await attempt("read", () => readFile(logos + "/a.lgd", "utf8"));
+  await attempt("write", () => writeFile(logos + "/b.lgd", "new"));
+  await attempt("outside", () => readFile({secret}, "utf8"));
+  await attempt("reveal", () => Marin.revealPath(logos + "/a.lgd"));
+  await attempt("revealOutside", () => Marin.revealPath({secret}));
+  await attempt("setFolder", () => Marin.setSettings({{ logos: {outside_dir} }}));
+  Marin.notify(JSON.stringify(out));
+}})();
+"#
+    );
+    let dir = inline_plugin(
+        "folder-setting",
+        r#"{"id":"dev.test.folder","name":"Folder","version":"0.1.0","api":2,"main":"main.ts","capabilities":{},
+            "settings":[{"key":"logos","type":"folder","label":"ロゴ","default":"${dataDir}/logos"}]}"#,
+        &[("main.ts", &main)],
+    );
+    let mut plugin = Plugin::open(&dir).unwrap();
+    plugin.set_data_dir(base.join("data"));
+    assert_eq!(plugin.settings()["logos"], json!(base.join("data/data/logos").display().to_string()));
+    plugin.set_settings(json!({ "logos": picked }).as_object().unwrap().clone()).unwrap();
+    let _engine = plugin.start_headless().unwrap();
+
+    let mut out = Vec::new();
+    for _ in 0..300 {
+        out.extend(plugin.take_outgoing());
+        if out.iter().any(|o| matches!(o, Outgoing::Notify { .. })) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let report: serde_json::Value =
+        serde_json::from_str(&notices(out.clone()).pop().unwrap_or_else(|| panic!("no notice; errors: {:?}", plugin.errors()))).unwrap();
+    assert_eq!(report["read"], "ok", "{report}");
+    assert_eq!(report["write"], "ok", "{report}");
+    assert_eq!(std::fs::read_to_string(picked.join("b.lgd")).unwrap(), "new");
+    assert!(report["outside"].as_str().unwrap().contains("not granted"), "{report}");
+    assert_eq!(report["reveal"], "ok", "{report}");
+    assert!(report["revealOutside"].as_str().unwrap().contains("outside what the plugin may reach"), "{report}");
+    assert!(report["setFolder"].as_str().unwrap().contains("only the user picks a folder"), "{report}");
+    let revealed: Vec<_> = out.iter().filter_map(|o| if let Outgoing::RevealPath { path, .. } = o { Some(path.clone()) } else { None }).collect();
+    assert_eq!(revealed, vec![std::fs::canonicalize(picked.join("a.lgd")).unwrap()]);
+    assert!(!out.iter().any(|o| matches!(o, Outgoing::SetSettings { .. })));
+}

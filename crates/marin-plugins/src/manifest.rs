@@ -1,12 +1,13 @@
 //! `plugin.json`: what a plugin is, its entries, what it may reach and its settings.
 
-use std::path::Path;
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use nsh_core::JsonValue;
 use serde::{Deserialize, Serialize};
+use serde_json::Map;
 
 use crate::api::Place;
-use crate::settings::SettingField;
+use crate::settings::{SettingField, SettingType};
 
 /// The `@marin/host` API version this host implements.
 pub const API_VERSION: u32 = 2;
@@ -145,6 +146,17 @@ impl Capabilities {
         JsonValue::Object(obj)
     }
 
+    /// With `folders` (what the user picked in `folder` settings) as roots to read and write.
+    pub fn with_folders(&self, folders: &[String]) -> Capabilities {
+        let mut caps = self.clone();
+        if !folders.is_empty() {
+            let files = caps.files.get_or_insert_with(Files::default);
+            files.read.extend_from_slice(folders);
+            files.write.extend_from_slice(folders);
+        }
+        caps
+    }
+
     /// Converts from nsh's capability JSON; unsupported nsh keys are refused.
     pub fn from_nsh(value: &JsonValue) -> Result<Capabilities, String> {
         let mut obj = value.as_object().cloned().ok_or("capabilities are not an object")?;
@@ -216,6 +228,46 @@ impl Manifest {
 
     pub fn has(&self, surface: &Surface) -> bool {
         self.surfaces().iter().any(|(s, _)| s == surface)
+    }
+
+    /// Whether the plugin may reach `path` with the settings `values`: inside its data folder
+    /// `data_dir` (`<state>/plugins/<id>`), under a `folder` setting or a root of
+    /// `capabilities.files.read` (and `write` when `with_write`), or a `file` setting's file.
+    /// Links are followed, so one out of those places is refused.
+    pub fn reaches(&self, values: &Map<String, JsonValue>, data_dir: Option<&Path>, path: &Path, with_write: bool) -> bool {
+        if path.as_os_str().is_empty() {
+            return false;
+        }
+        let canon = std::fs::canonicalize(path).ok();
+        let file_settings = self.settings.iter().filter(|f| f.kind == SettingType::File);
+        for value in file_settings.filter_map(|f| values.get(&f.key)?.as_str().filter(|v| !v.is_empty())) {
+            let file = Path::new(value);
+            if file == path || (canon.is_some() && std::fs::canonicalize(file).ok() == canon) {
+                return true;
+            }
+        }
+        let Some(canon) = canon else { return false };
+        if let Some(data_dir) = data_dir
+            && std::fs::canonicalize(data_dir).is_ok_and(|d| canon.starts_with(d))
+        {
+            return true;
+        }
+        let files = self.capabilities.files.clone().unwrap_or_default();
+        let folders = crate::settings::folder_roots(&self.settings, values);
+        let write = if with_write { files.write.as_slice() } else { &[] };
+        let storage_dir = data_dir.map(|d| d.join("data")).unwrap_or_default();
+        let storage_dir = std::fs::canonicalize(&storage_dir).unwrap_or(storage_dir);
+        let mut trusted = nsh_core::access::TrustedPaths::default();
+        trusted.home_dir = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
+        folders.iter().chain(&files.read).chain(write).any(|root| {
+            if cfg!(windows) && root == "/" {
+                return matches!(canon.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)));
+            }
+            trusted
+                .resolve_root(root, &storage_dir)
+                .and_then(|r| std::fs::canonicalize(r).map_err(|e| e.to_string()))
+                .is_ok_and(|r| canon.starts_with(r))
+        })
     }
 
     pub fn validate(&self) -> Result<(), Vec<String>> {
@@ -413,6 +465,21 @@ mod tests {
             m.capabilities.to_nsh(),
             serde_json::json!({ "network": { "hosts": ["api.example.com"] }, "clipboard": true })
         );
+    }
+
+    #[test]
+    fn a_folder_setting_is_accepted_and_its_folder_becomes_a_read_write_root() {
+        let folder = HELLO.replace(
+            r#""type": "string", "label": "あいさつ", "default": "hi""#,
+            r#""type": "folder", "label": "ロゴの保存先", "default": "${dataDir}/logos""#,
+        );
+        let m = Manifest::parse(&folder).unwrap();
+        assert_eq!(m.settings[0].kind, SettingType::Folder);
+        let caps = m.capabilities.with_folders(&["/picked".into()]);
+        assert_eq!(caps.files, Some(Files { read: vec!["/picked".into()], write: vec!["/picked".into()] }));
+        assert_eq!(m.capabilities.with_folders(&[]), m.capabilities);
+        let wide = folder.replace("${dataDir}/logos", "/");
+        assert!(Manifest::parse(&wide).unwrap_err().contains("under ${dataDir}"));
     }
 
     #[test]

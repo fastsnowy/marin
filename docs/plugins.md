@@ -114,7 +114,7 @@ Plugins declare a `settings` array in `plugin.json`; marin renders the form in *
 | Field key | Meaning |
 | --- | --- |
 | `key` | 1–64 characters of `a-z 0-9 _`, unique. |
-| `type` | `string`, `secret`, `number`, `integer`, `boolean`, `select`, `file`. |
+| `type` | `string`, `secret`, `number`, `integer`, `boolean`, `select`, `file`, `folder`. |
 | `label`, `description` | Form label and help text. |
 | `default` | Validated against the field; defaults to `""`, `0` (or `min`), `false`, or first option. |
 | `min`, `max` | Bounds for `number` and `integer`. |
@@ -123,6 +123,12 @@ Plugins declare a `settings` array in `plugin.json`; marin renders the form in *
 | `extensions` | File picker filter extensions for `file` (e.g. `["lgd", "lgd2"]`). |
 
 Saved values that no longer match the schema after an update fall back to defaults, and removed keys are dropped. JS reads current values via `Marin.settings()` and subscribes to updates via `Marin.on("settings", ...)`.
+
+A `folder` field shows a folder picker; its value is an absolute path (or `""`). The plugin's `fs` / `fs/promises` may read and write under the folder the user picked, and `delogo` may read `.lgd` files there, without a `capabilities.files` entry. Its `default` must be `""` or under `${dataDir}` (`"${dataDir}/logos"`), which `Marin.settings()` hands over as an absolute path under `<state>/plugins/<id>/data/`. Engines get the folder's access when they start, so changing it loads the plugin again: `main` restarts and open panels, overlays and windows reload. `Marin.setSettings` cannot point a `folder` elsewhere (it throws), only keep its value or reset it with `""`.
+
+```json
+"settings": [{ "key": "logos", "type": "folder", "label": "ロゴの保存先", "default": "${dataDir}/logos" }]
+```
 
 ## `@marin/host` API v2
 
@@ -142,7 +148,7 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 | Capture | `captureImage(options?): Promise<CaptureImage \| null>`, `captureImages(options?): Promise<CaptureImage[]>` (`options.caption`: `"none"` / `"burned"` for `captureImage` (1 image), plus `"both"` for `captureImages` (1–2 images); omit to follow the capture window's setting) |
 | Frames | `sampleFrames(region, { count?, everyMs?, timeoutMs? }): Promise<FrameSample[]>` (regions of the frames shown, read only) |
 | Pipelines | `provideEnricher`, `provideTitleNormalizer`, `provideChapters`, `provideSink`, `setFilters(filters)`, `pluginOrder()` (the order enabled plugins load and their filters run; change it with `run({ type: "setPluginOrder" })`), `provideRegionProcessor` |
-| System | `openUrl(url)` (http/https), `ipcConnect(name, onData, onClose)` (requires `capabilities.ipc`), `ipcWrite(handle, bytes)`, `ipcClose(handle)`, plus nsh's `fetch` / WebSocket / files / clipboard per `capabilities` |
+| System | `openUrl(url)` (http/https), `revealPath(path)` (a folder opened, or a file selected, in Finder / File Explorer; only paths the plugin may reach: its data directory, under `capabilities.files` roots or a `folder` setting, or a `file` setting's file; others throw), `ipcConnect(name, onData, onClose)` (requires `capabilities.ipc`), `ipcWrite(handle, bytes)`, `ipcClose(handle)`, plus nsh's `fetch` / WebSocket / files / clipboard per `capabilities` |
 
 ### State
 
