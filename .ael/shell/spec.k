@@ -26,11 +26,26 @@ ael.State(ref.component("shell"), "plugin_host_state") {
     access = "owner_only"
     concurrency = "mutex"
     title = "Shell Plugin Host Listing"
-    statement = "Manages loaded plugin engines, developer-mode watcher reloads, GitHub install previews, and merged enricher metadata."
+    statement = "Manages staged bundled plugins, plugin load and filter order, developer-mode watcher reloads, GitHub install previews, and merged enricher metadata."
+    preserves = [ref.invariant("bundled_plugin_parity")]
 }
 
 impl.Bind(ref.component("shell").state("plugin_host_state")) {
     code = [impl.symbol("Host", file="crates/marin-shell/src/plugins/mod.rs"), impl.symbol("Listing", file="crates/marin-shell/src/plugins/mod.rs")]
+}
+
+ael.Invariant("bundled_plugin_parity") {
+    category = "consistency"
+    scope = [ref.component("shell"), ref.component("bundled_plugins")]
+    title = "Bundled Plugin Source-to-Artifact Parity"
+    statement = "Every prebuilt plugin under crates/marin-shell/bundled/** matches a clean build of its plugins/<name> source and stages on startup."
+}
+
+impl.Bind(ref.invariant("bundled_plugin_parity")) {
+    verified_by = [
+        impl.symbol("every_bundled_plugin_matches_a_build_of_its_source")
+        impl.symbol("a_bundled_plugin_installs_on_start_keeps_its_settings_and_is_written_again_when_changed")
+    ]
 }
 
 ael.Invariant("app_setting_validation_gate") {
@@ -67,7 +82,8 @@ impl.Bind(ref.component("shell").operation("core_tick_loop")) {
 ael.Operation(ref.component("shell"), "dispatch_plugin_action") {
     interface = ref.interface("marin_host_api")
     title = "Dispatch Plugin Action to Shell or Core"
-    statement = "Routes Marin.run Actions to CoreHandle, validated with_setting mutations, or the target window's keymap run handler."
+    statement = "Routes Marin.run Actions including plugin ordering, capture timeline/quick-capture, guide seeking, and app updates to CoreHandle, validated with_setting mutations, or window handlers."
+    description = "Supports setPluginOrder, quickCapture, setCaptureZoom, panCapture, setCaptureShuttle, seekCapture, seekGuide, and checkUpdate/installUpdate alongside core commands and keymap actions."
     calls = [
         ref.component("player_core").operation("send_command")
         ref.component("source").operation("manage_reservations")
@@ -98,6 +114,6 @@ impl.Bind(ref.component("shell").operation("pump_plugins")) {
     code = [impl.symbol("pump")]
 }
 
-security.Bind(ref.component("shell").operation("dispatch_plugin_action")) {
+security.Label(ref.component("shell").operation("dispatch_plugin_action")) {
     sanitizes = [ref.invariant("app_setting_validation_gate")]
 }

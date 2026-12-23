@@ -79,7 +79,7 @@ ael.State(ref.component("plugin_host"), "engine_state") {
         }
     ]
     title = "Per-Engine Thread-Local State"
-    statement = "Holds each QuickJS engine's active Bridge, event listeners, commands, buttons, IPC handles, and providers."
+    statement = "Holds each QuickJS engine's active Bridge, event listeners, commands, buttons, IPC handles, title normalizer, and providers."
 }
 
 impl.Bind(ref.component("plugin_host").state("engine_state")) {
@@ -92,7 +92,7 @@ ael.State(ref.component("plugin_host"), "filter_chain") {
     access = "owner_only"
     concurrency = "single_owner"
     title = "Native Filter Chain"
-    statement = "Orders enabled plugin delogo and color native filters with per-filter last-run cost estimates."
+    statement = "Orders enabled plugin delogo, color, and sharpen native filters according to plugin_order with per-filter last-run cost estimates."
     preserves = [ref.invariant("filter_deadline_budget")]
 }
 
@@ -108,14 +108,19 @@ ael.Invariant("manifest_capability_allowlist") {
     category = "security"
     scope = [ref.component("plugin_host")]
     title = "Strict Manifest and Capability Allowlist"
-    statement = "Manifest::parse rejects unknown fields, api != 2, invalid IDs/sizes, and capabilities outside network, clipboard, and files."
+    statement = "Manifest::parse rejects unknown fields, api != 2, incompatible minMarinVersion, invalid IDs/sizes, and capabilities outside network, clipboard, files, and ipc."
 }
 
 impl.Bind(ref.invariant("manifest_capability_allowlist")) {
     verified_by = [
         impl.symbol("capabilities_are_required_and_unknown_keys_are_refused")
         impl.symbol("bad_ids_versions_and_api_are_reported_together")
+        impl.symbol("min_marin_version_validates_format_and_compares_semver")
+        impl.symbol("ipc_capabilities_validate_and_match_patterns")
         impl.symbol("fetch_outside_declared_hosts_is_refused")
+        impl.symbol("ipc_connect_is_gated_by_capabilities_ipc")
+        impl.symbol("ipc_connect_allows_matching_pattern_and_caps_open_connections")
+        impl.symbol("host_version_returns_running_package_version")
     ]
 }
 
@@ -154,6 +159,9 @@ impl.Bind(ref.invariant("filter_deadline_budget")) {
         impl.symbol("a_filter_over_the_deadline_is_skipped_and_reported_while_the_others_run")
         impl.symbol("delogo_on_a_1440x1080_frame_takes_under_2_ms")
         impl.symbol("color_on_a_1440x1080_frame_takes_under_2_ms")
+        impl.symbol("sharpen_steepens_an_edge_and_leaves_flat_areas_and_chroma_alone")
+        impl.symbol("sharpen_at_zero_leaves_the_frame_alone_and_refuses_unknown_params")
+        impl.symbol("sharpen_on_a_1440x1080_frame_takes_under_4_ms")
     ]
 }
 
@@ -207,11 +215,11 @@ ael.Tradeoff("playback_filter_budget_vs_completeness") {
 ael.Operation(ref.component("plugin_host"), "validate_manifest") {
     interface = ref.interface("plugin_manifest_schema")
     title = "Validate Plugin Manifest"
-    statement = "Parses plugin.json with unknown-field denial, enforces API_VERSION == 2, and maps only network/clipboard/files capabilities."
+    statement = "Parses plugin.json with unknown-field denial, enforces API_VERSION == 2 and minMarinVersion semver, and maps only network/clipboard/files/ipc capabilities."
     pre = ["Input bytes come from an untrusted plugin.json file on disk or a release archive."]
-    post = ["Returns validated Manifest with bounded window sizes (200..=2000) and sanitized Capabilities."]
+    post = ["Returns validated Manifest with bounded window sizes (200..=2000), checked host version, and sanitized Capabilities."]
     errors = {
-        InvalidManifest = "Rejects unknown keys, invalid reverse-DNS ID, bad semver, unsupported api version, or forbidden capability."
+        InvalidManifest = "Rejects unknown keys, invalid reverse-DNS ID, bad or newer minMarinVersion, bad semver, unsupported api version, or forbidden capability."
     }
     preserves = [ref.invariant("manifest_capability_allowlist")]
 }
@@ -265,7 +273,7 @@ impl.Bind(ref.component("plugin_host").operation("emit_event")) {
 
 ael.Operation(ref.component("plugin_host"), "apply_filters") {
     title = "Apply Native Filter Chain"
-    statement = "Applies configured delogo and color native filters in place on YUV420p frames, enforcing budget during playback."
+    statement = "Applies configured delogo, color, and sharpen native filters in plugin order on YUV420p frames, enforcing budget during playback."
     reads = [ref.component("plugin_host").state("filter_chain")]
     writes = [ref.component("plugin_host").state("filter_chain")]
     when = [ael.ConfigGate { config = ref.component("plugin_host").config("execution_stage"), any_of = ["playback_deadline", "capture_unbounded"] }]
@@ -306,14 +314,37 @@ impl.Bind(ref.component("plugin_host").operation("build_bundle")) {
     code = [impl.symbol("build", file="crates/marin-plugins/src/build.rs"), impl.symbol("type_definitions")]
 }
 
-security.Bind(ref.interface("plugin_manifest_schema")) {
+ael.Operation(ref.component("plugin_host"), "host_services") {
+    interface = ref.interface("marin_host_api")
+    title = "Expose Host Version, IPC, Updates, and Titles"
+    statement = "Exposes hostVersion, capability-gated ipcConnect/ipcWrite/ipcClose, checkUpdate/installUpdate, pluginOrder, and provideTitleNormalizer to plugins."
+    description = "Enforces capabilities.ipc pattern matching and per-plugin connection caps before connecting local IPC sockets, delegates app update checks/installs to HostData, and routes title normalization requests sequentially to registered providers."
+    preserves = [ref.invariant("manifest_capability_allowlist"), ref.invariant("plugin_ui_parity")]
+}
+
+impl.Bind(ref.component("plugin_host").operation("host_services")) {
+    code = [
+        impl.symbol("Marin::host_version", file="crates/marin-plugins/src/host_module.rs")
+        impl.symbol("Marin::ipc_connect", file="crates/marin-plugins/src/host_module.rs")
+        impl.symbol("Marin::ipc_write", file="crates/marin-plugins/src/host_module.rs")
+        impl.symbol("Marin::ipc_close", file="crates/marin-plugins/src/host_module.rs")
+        impl.symbol("Marin::provide_title_normalizer", file="crates/marin-plugins/src/host_module.rs")
+    ]
+    verified_by = [
+        impl.symbol("the_title_normalizer_reads_titles_in_order_and_leaves_others_to_marin")
+        impl.symbol("a_plugin_reads_and_changes_the_plugin_order")
+        impl.symbol("a_plugin_installs_the_update_and_learns_that_marin_restarts")
+    ]
+}
+
+security.Label(ref.interface("plugin_manifest_schema")) {
     integrity = "untrusted"
 }
 
-security.Bind(ref.component("plugin_host").operation("validate_manifest")) {
+security.Label(ref.component("plugin_host").operation("validate_manifest")) {
     sanitizes = [ref.invariant("manifest_capability_allowlist")]
 }
 
-security.Bind(ref.component("plugin_host").state("inbox")) {
+security.Label(ref.component("plugin_host").state("inbox")) {
     integrity = "validated"
 }
