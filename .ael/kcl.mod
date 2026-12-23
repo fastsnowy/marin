@@ -1,5 +1,5 @@
 [package]
-name = "queenfish"
+name = "marin"
 edition = "v0.13.3"
 version = "0.1.0"
 

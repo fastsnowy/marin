@@ -61,6 +61,20 @@
         }
       }
     },
+    "invariant.bundled_plugin_parity": {
+      "verifier_symbols": {
+        "crates::marin-plugins::tests::bundled::every_bundled_plugin_matches_a_build_of_its_source": {
+          "file": "crates/marin-plugins/tests/bundled.rs",
+          "signature_hash": "7bc7cd82d2bc0356e19b544fc734821b0deb538e4e9c2836039f5c4bff3da984",
+          "body_hash": "b47e2d3a77c0fe233ad510948091fa815b5054ed148197cbe8094e98eb675640"
+        },
+        "crates::marin-shell::src::plugins::store::tests::a_bundled_plugin_installs_on_start_keeps_its_settings_and_is_written_again_when_changed": {
+          "file": "crates/marin-shell/src/plugins/store.rs",
+          "signature_hash": "ef97db415bd4ff926e27897277a43c4bcdc94c81b402bbb46e789bd8329f3017",
+          "body_hash": "6e4446ed71a40a92d92c6e9379e03d3674c8873d6152f0ab56da6dd8aae72354"
+        }
+      }
+    },
     "invariant.caption_decode_no_panic": {
       "verifier_symbols": {
         "crates::marin-caption::tests::decode::malformed_payloads_yield_nothing": {
@@ -162,6 +176,21 @@
           "file": "crates/marin-plugins/tests/filters.rs",
           "signature_hash": "d17e5fe99e3a7e021a3ee513c2ff5199ea97a926562fe66b6a7270ad9ed333c7",
           "body_hash": "595613b4be380d66ce0da99257edb856e8a731465aff39a306cc9da59d8e1f9f"
+        },
+        "crates::marin-plugins::tests::filters::sharpen_at_zero_leaves_the_frame_alone_and_refuses_unknown_params": {
+          "file": "crates/marin-plugins/tests/filters.rs",
+          "signature_hash": "17257ef863066c9ed5d370346e31035bf72e0481cfdc9584f5a5fef960566f4d",
+          "body_hash": "457210bcc14d1f27957dc4e80a17a124eb6e26a19fc0df324af61e6e8ae8fff3"
+        },
+        "crates::marin-plugins::tests::filters::sharpen_on_a_1440x1080_frame_takes_under_4_ms": {
+          "file": "crates/marin-plugins/tests/filters.rs",
+          "signature_hash": "13c3f961587f281145cb219403fefc7c86a15f418cfb2af6680da2c947110059",
+          "body_hash": "a09979baed3f6b3665c6243c8752220fd5517ccf155e9a565c607518e8b3d7a6"
+        },
+        "crates::marin-plugins::tests::filters::sharpen_steepens_an_edge_and_leaves_flat_areas_and_chroma_alone": {
+          "file": "crates/marin-plugins/tests/filters.rs",
+          "signature_hash": "a26e29b002d483174629103308ffddeca9867999fcb6519446888b9c4061027d",
+          "body_hash": "630385343605a2c27ac670e65f8f14dcefd26ee5802226ea1628561b5043a2e1"
         }
       }
     },
@@ -248,10 +277,35 @@
           "signature_hash": "22ce571e43a1b567c2633f29b7d45780cac59737f660717f9ff0a42d308f7837",
           "body_hash": "ab0126a97c2b1876abefe1d696885ef2c50600fc0f23225a0807304ab62608cd"
         },
+        "crates::marin-plugins::src::manifest::tests::ipc_capabilities_validate_and_match_patterns": {
+          "file": "crates/marin-plugins/src/manifest.rs",
+          "signature_hash": "a19b025b8952a40c7d6daa76b33a68b3f9282c83b598aaa9aa0b91da2ef66158",
+          "body_hash": "58a026da988d5807ff5cc50f536a992374a46e9983e340f0e18f3ef7f28f6ef0"
+        },
+        "crates::marin-plugins::src::manifest::tests::min_marin_version_validates_format_and_compares_semver": {
+          "file": "crates/marin-plugins/src/manifest.rs",
+          "signature_hash": "985f1ae802c118bf42c29b8c86591d2f744d4da80e75e53bf1a77ccb1c32b0a0",
+          "body_hash": "9b9489dda8f6a0a7ea1834b1696c9c2d2bd6ff6a7c22573ba9d8b873f4f99eab"
+        },
         "crates::marin-plugins::tests::headless::fetch_outside_declared_hosts_is_refused": {
           "file": "crates/marin-plugins/tests/headless.rs",
           "signature_hash": "2ac4649e21aee27dd4f927c6936b229133cab1a347adfb273379bb3846a3ba82",
           "body_hash": "524ff64262c31a4d3ee1a0eac03ccb74536a2a58d4913e615580b57af9e85d6d"
+        },
+        "crates::marin-plugins::tests::headless::host_version_returns_running_package_version": {
+          "file": "crates/marin-plugins/tests/headless.rs",
+          "signature_hash": "6252afe747740b84703c6ea57b5d1493d655a5a865a6f9082bc3a709a516c1d2",
+          "body_hash": "46aea0327aad25c0910d6b76a9a36fcdd14178950620e9ec6cb67abb9c03b838"
+        },
+        "crates::marin-plugins::tests::headless::ipc_connect_allows_matching_pattern_and_caps_open_connections": {
+          "file": "crates/marin-plugins/tests/headless.rs",
+          "signature_hash": "6e37905d2cf5bb8c03a3b8d89cd7c5311edefaa5e25c4b494e48b1a9502060e2",
+          "body_hash": "f9f775fbffeff8f83766db3662d9a59708dbc748c0a4ec5f58b4f9319ec16d65"
+        },
+        "crates::marin-plugins::tests::headless::ipc_connect_is_gated_by_capabilities_ipc": {
+          "file": "crates/marin-plugins/tests/headless.rs",
+          "signature_hash": "a7568cfa7ef61ff208a2d580f867ac5961327853d49d350fba9825b2eeee2ba1",
+          "body_hash": "1cf6026730abe930106ec1169dd7d9ab223c1366d4814ff193546675d0b990e6"
         }
       }
     },
@@ -312,8 +366,29 @@
         "crates/marin-plugins/tests/fixtures/control/main.ts": {
           "content_hash": "9aafc0a1fa3b795a16cc612c2a4484411989c132a1b12d70a8dcacf603623b30"
         },
+        "plugins/guide-checks.ts": {
+          "content_hash": "aa7dc1b476e887c1d27fc317089927841588d30b4dd3d79e9a5937cc9e2eb2c3"
+        },
+        "plugins/host-version-checks.ts": {
+          "content_hash": "77c983fe072c728e154eb598843cd6601d26a884fd14bafd9184c56f6e07ef29"
+        },
+        "plugins/plugin-order-checks.ts": {
+          "content_hash": "b3a40535fc642d40a87b3c54b553fe2506f6623842ab317e8a599472afe37868"
+        },
+        "plugins/quick-capture-checks.ts": {
+          "content_hash": "5a20ab3cb3b59956bad9a0e253cc195341ab03932a9ae20cd9137df1aed724d9"
+        },
+        "plugins/title-checks.ts": {
+          "content_hash": "0423f7e3d215cbd02334c6f507c18f5177e2365f5619b794be9e05bda8dc64d5"
+        },
         "plugins/type-checks.ts": {
           "content_hash": "b64d928b88b18b408f316921afa69c94fd5e17450005716e6ed44729744bb81c"
+        },
+        "plugins/update-checks.ts": {
+          "content_hash": "1eb3561110cacbfc1d42560dc620ae870b82f8cd73918defedc4f3d0e469e98c"
+        },
+        "plugins/window-checks.ts": {
+          "content_hash": "5ac658070ddda2dd6a50c338be9f62345eeaa695531a2d34162e94cc5e3c6b3d"
         }
       },
       "verifier_symbols": {
@@ -331,6 +406,16 @@
           "file": "crates/marin-shell/src/plugins/control.rs",
           "signature_hash": "65331e3d528c1fe4f66aa21d9499b9a892f52344a9fe573941e19b6a755d58c5",
           "body_hash": "04601262aa57e077c8d4b8e2ea12a60268620d604838ff489994bb5b2d748589"
+        },
+        "crates::marin-shell::src::plugins::control::tests::quick_capture_zoom_and_shuttle_actions_roundtrip": {
+          "file": "crates/marin-shell/src/plugins/control.rs",
+          "signature_hash": "3ac9ee727af39efb160eb7d03beff9329e1f079df4983317227abd9246fceaf7",
+          "body_hash": "aec2b3ccf07408ca2e7d6acfca7fb5a69f2513f937a889a474b3ac5b439a1e90"
+        },
+        "crates::marin-shell::src::plugins::control::tests::seek_capture_serializes_its_position_ms": {
+          "file": "crates/marin-shell/src/plugins/control.rs",
+          "signature_hash": "0385304cb3d0756dc61449bc3d4a87c4c7a29fdd9e854fc57db41a47a939004c",
+          "body_hash": "b332838bea38213d8d91cee614109400913959116a15898361ce41281a812925"
         }
       }
     },
@@ -1121,6 +1206,47 @@
         }
       }
     },
+    "operation.plugin_host::host_services": {
+      "signatures": {
+        "crates::marin-plugins::src::host_module::Marin::host_version": {
+          "file": "crates/marin-plugins/src/host_module.rs",
+          "signature_hash": "eea5a79f23aec29973e93827c1a56c3d166d685332d05c905b8a39a6616f393f"
+        },
+        "crates::marin-plugins::src::host_module::Marin::ipc_close": {
+          "file": "crates/marin-plugins/src/host_module.rs",
+          "signature_hash": "7fcf51cef2e2446f5a702fe301ab187ae0a9ab7433821beae263cc60d23b3804"
+        },
+        "crates::marin-plugins::src::host_module::Marin::ipc_connect": {
+          "file": "crates/marin-plugins/src/host_module.rs",
+          "signature_hash": "aa2a6bf43561c06621a1d9725c395a3204e355ae27dc12ff5b0a94fb2ee6b38b"
+        },
+        "crates::marin-plugins::src::host_module::Marin::ipc_write": {
+          "file": "crates/marin-plugins/src/host_module.rs",
+          "signature_hash": "cdc4f353733dbfb048161c79a0311ebaa944c7c9fbf71d2710825b1b1766d005"
+        },
+        "crates::marin-plugins::src::host_module::Marin::provide_title_normalizer": {
+          "file": "crates/marin-plugins/src/host_module.rs",
+          "signature_hash": "d926e74be3f5ca851fb5063ec8668ed60a88e5771cfdff06182a9cc33b017635"
+        }
+      },
+      "verifier_symbols": {
+        "crates::marin-plugins::tests::headless::a_plugin_installs_the_update_and_learns_that_marin_restarts": {
+          "file": "crates/marin-plugins/tests/headless.rs",
+          "signature_hash": "caa8e62eace1aa03460a50a6069c0d72891011d447d66ee5fc527200d3597eac",
+          "body_hash": "5e7605d1da68994fca6ccf71ea1dea4e37e4a579221ddd55ca8efb69cd950edd"
+        },
+        "crates::marin-plugins::tests::headless::a_plugin_reads_and_changes_the_plugin_order": {
+          "file": "crates/marin-plugins/tests/headless.rs",
+          "signature_hash": "67180f51be903d59aeb997b256bc2918b84e052f994e1027f989ec9aca0ab997",
+          "body_hash": "ebf65d7391ad92f2828ffc5148dd4b574ec171ef067f4de4c361335f1ce65464"
+        },
+        "crates::marin-plugins::tests::headless::the_title_normalizer_reads_titles_in_order_and_leaves_others_to_marin": {
+          "file": "crates/marin-plugins/tests/headless.rs",
+          "signature_hash": "b7e8688d091f6aabefdcaf590c495ee93cacdc85eee3122cce168314ebd3adfd",
+          "body_hash": "07a2c9f763699e699d785e21e444e696855bacc419c8044678e878ffa28cff91"
+        }
+      }
+    },
     "operation.plugin_host::process_region": {
       "signatures": {
         "crates::marin-plugins::src::filter::clip": {
@@ -1182,6 +1308,14 @@
         "sdk::test::cli.test::marin_plugin_cli_launcher::reports_a_clear_error_on_unsupported_platforms_or_missing_optional_packages": {
           "file": "sdk/test/cli.test.mjs",
           "body_hash": "526e542ca166fed90372454a88887cdf5639e8a21dc3f5b4279faa46ed84962f"
+        }
+      }
+    },
+    "operation.plugin_sdk::stage_docs_and_skill": {
+      "verifier_symbols": {
+        "sdk::test::cli.test::marin_plugin_cli_launcher::stages_docs_plugins_md_and_bundles_the_external_agent_skill": {
+          "file": "sdk/test/cli.test.mjs",
+          "body_hash": "f91b9a90dd91ec73aebf5e18cffc5609a48b43f047dd9677c4158061eae5c63f"
         }
       }
     },

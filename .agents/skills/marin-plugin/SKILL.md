@@ -18,7 +18,7 @@ Read `docs/plugins.md` for the current `@marin/host` API v2 specification (state
 - Every panel, overlay, or window entry (`Panel.tsx`, `Overlay.tsx`, `Window.tsx`) must call `Marin.attach(host.params.marin as string)` before invoking other `Marin` methods.
 - `capabilities` is required in `plugin.json` (`{}` grants access only to the plugin's own engines and `data/` directory; only `network`, `clipboard`, `files`, and `ipc` are permitted). Optional `minMarinVersion` (`major.minor.patch[-pre]`) gates loading against the running host version (`Marin.hostVersion()`).
 - TypeScript declarations for `@marin/host` are generated from Rust `///` doc comments in `crates/marin-plugins/src/{api,host_module}.rs`.
-- Do not edit `.ael/ael.lock`-locked verifier files (`crates/marin-plugins/tests/fixtures/control/main.ts`, `plugins/type-checks.ts`); add new runtime checks in `crates/marin-plugins/tests/headless.rs` and new TS contract checks in a separate `plugins/<feature>-checks.ts` file.
+- Do not edit `.ael/ael.pins`-locked verifier files (`crates/marin-plugins/tests/fixtures/control/main.ts`, `plugins/type-checks.ts`); add new runtime checks in `crates/marin-plugins/tests/headless.rs` and new TS contract checks in a separate `plugins/<feature>-checks.ts` file.
 
 ## Commands (From Repository Root)
 
