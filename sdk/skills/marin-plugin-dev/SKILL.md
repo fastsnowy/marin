@@ -158,7 +158,7 @@ mount(() => <Panel />);
     - `clipboard`: `true`
     - `files`: `{ "read": ["${dataDir}"], "write": [] }` (`${dataDir}`, `${home}`, etc.)
     - `ipc`: `["discord-ipc-*"]` (for `Marin.ipcConnect`; 1–100 chars of `A-Z a-z 0-9 . _ -` with optional trailing `*`; bare `"*"` is rejected)
-- `settings`: optional array of `{ key, type, label, description?, default?, ... }` where `key` is `a-z 0-9 _` and `type` is `"string"` (`multiline?`), `"secret"`, `"number"` / `"integer"` (`min?`, `max?`), `"boolean"`, `"select"` (`options: [{ value, label }]`), or `"file"` (`extensions?: ["lgd", "lgd2"]`).
+- `settings`: optional array of `{ key, type, label, description?, default?, ... }` where `key` is `a-z 0-9 _` and `type` is `"string"` (`multiline?`), `"secret"`, `"number"` / `"integer"` (`min?`, `max?`), `"boolean"`, `"select"` (`options: [{ value, label }]`), `"file"` (`extensions?: ["lgd", "lgd2"]`), or `"folder"` (an absolute path the user picks; `fs` may read and write under it; `default` only `""` or under `"${dataDir}"`).
 
 ## 5. Common `@marin/host` Patterns
 

@@ -54,6 +54,9 @@ pub enum Outgoing {
     Run { plugin: String, action: Action },
     /// Open an `http(s)` URL in the default browser.
     OpenUrl { plugin: String, url: String },
+    /// Show a folder, or a file selected in its folder, in the file manager. The path is
+    /// canonical and one the plugin may reach (`Manifest::reaches`).
+    RevealPath { plugin: String, path: std::path::PathBuf },
 }
 
 /// The extension points an engine provides.
@@ -179,8 +182,10 @@ pub(crate) fn push_error(errors: &Mutex<VecDeque<String>>, message: String) {
 }
 
 /// State every engine of a plugin reads.
-#[derive(Default)]
 pub struct Shared {
+    pub(crate) manifest: crate::manifest::Manifest,
+    /// `<state>/plugins/<id>`, when the plugin keeps its data on disk.
+    pub(crate) data_dir: Mutex<Option<std::path::PathBuf>>,
     pub state: Mutex<State>,
     pub settings: Mutex<Map<String, serde_json::Value>>,
     pub data: Mutex<Option<Arc<dyn HostData>>>,

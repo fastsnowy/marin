@@ -579,23 +579,24 @@ fn control(owner: Owner, field: &SettingField, value: JsonValue, save: Rc<dyn Fn
             };
             committed_input(initial, move |raw| save(parse(raw))).0.into_element()
         }
-        SettingType::String | SettingType::Secret | SettingType::File => {
+        SettingType::String | SettingType::Secret | SettingType::File | SettingType::Folder => {
             let (input, text_value, committed) = {
                 let save = save.clone();
                 committed_input(value.as_str().unwrap_or_default().to_owned(), move |raw| save(JsonValue::String(raw)))
             };
             let input = input.masked(field.kind == SettingType::Secret).multiline(field.multiline);
-            if field.kind != SettingType::File {
+            if !matches!(field.kind, SettingType::File | SettingType::Folder) {
                 return input.into_element();
             }
-            let extensions = field.extensions.clone();
+            let (folder, extensions) = (field.kind == SettingType::Folder, field.extensions.clone());
             rows::field_row(
                 input,
                 vec![button("参照...", Some(Icon::FolderOpen), false, move || {
                     let (extensions, save, committed) = (extensions.clone(), save.clone(), committed.clone());
                     spawn(async move {
-                        let mut dialog = nsh_core::file_dialog::OpenDialog::files();
-                        if !extensions.is_empty() {
+                        let mut dialog =
+                            if folder { nsh_core::file_dialog::OpenDialog::folders() } else { nsh_core::file_dialog::OpenDialog::files() };
+                        if !folder && !extensions.is_empty() {
                             dialog = dialog.filter(nsh_core::file_dialog::FileFilter::new("ファイル", extensions));
                         }
                         if let Ok(Some(paths)) = nsh_core::element::pick_paths(dialog).await

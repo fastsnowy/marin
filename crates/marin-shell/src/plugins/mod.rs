@@ -787,14 +787,22 @@ impl Host {
         self.merge_settings(id, Map::from_iter([(key.to_owned(), value)]))
     }
 
-    /// Saves `values` over plugin `id`'s settings and hands them to its engines.
+    /// Saves `values` over plugin `id`'s settings and hands them to its engines. A changed `folder`
+    /// setting loads the plugin again, since its engines' file access is set when they start.
     fn merge_settings(&self, id: &str, values: Map<String, JsonValue>) -> Result<(), Vec<String>> {
         let plugin = self.plugin(id).ok_or_else(|| vec![format!("no plugin {id}")])?;
-        let mut all = plugin.settings();
-        all.extend(values.clone());
-        plugin.set_settings(all)?;
+        let folders = |values: &Map<String, JsonValue>| marin_plugins::settings::folder_roots(&plugin.manifest.settings, values);
+        let before = folders(&plugin.settings());
+        plugin.merge_settings(values.clone())?;
         for (key, value) in &values {
             println!("plugins: setting {id} {key}={value}");
+        }
+        if folders(&plugin.settings()) != before {
+            let dev = self.inner.lock().unwrap().entries.iter().any(|e| e.manifest.id == id && e.dev);
+            let id = id.to_owned();
+            println!("plugins: {id} folder access changed");
+            self.replace(if dev { Found::Dev { id } } else { Found::Installed { id } });
+            return Ok(());
         }
         self.publish();
         Ok(())
@@ -1106,6 +1114,10 @@ impl Host {
                             println!("plugins: open url {plugin} {url}");
                             open_url(&url);
                         }
+                        Outgoing::RevealPath { plugin, path } => {
+                            println!("plugins: reveal {plugin} {}", path.display());
+                            reveal_path(&path);
+                        }
                         Outgoing::CloseWindow { plugin, id } => window::close(plugin, id),
                         Outgoing::OpenPanel { plugin, id } => drawer::request(&entry.manifest, plugin, id, true),
                         Outgoing::ClosePanel { plugin, id } => drawer::request(&entry.manifest, plugin, id, false),
@@ -1166,7 +1178,10 @@ impl Host {
             changed = true;
         }
         for (plugin, values) in settings {
-            let result = self.merge_settings(&plugin, values);
+            let fields = self.plugin(&plugin).map(|p| p.manifest.settings.clone()).unwrap_or_default();
+            let result = marin_plugins::settings::from_plugin(&fields, &Map::new(), values)
+                .map_err(|e| vec![e])
+                .and_then(|values| self.merge_settings(&plugin, values));
             if let Err(e) = result {
                 notices.push((plugin, e.join("; "), api::NotifyLevel::Error));
             }
@@ -1261,7 +1276,10 @@ fn item(e: &Entry, inner: &Inner) -> Item {
         enabled: config.is_enabled(&m.id),
         running: e.headless.is_some(),
         error: e.error.clone().or_else(|| e.runtime_error.clone()),
-        capabilities: store::capability_labels(&m.capabilities),
+        capabilities: store::capability_labels(&e.plugin.as_ref().map_or_else(
+            || m.capabilities.clone(),
+            |p| m.capabilities.with_folders(&marin_plugins::settings::folder_roots(&m.settings, &p.settings())),
+        )),
         panels: if e.plugin.is_some() { m.panels.clone() } else { Vec::new() },
         overlays: if e.plugin.is_some() { views(&m.overlays) } else { Vec::new() },
         settings: m.settings.clone(),
@@ -1273,9 +1291,9 @@ fn item(e: &Entry, inner: &Inner) -> Item {
     }
 }
 
-/// Drops any plugin-submitted `delogo` filter whose `lgd` path is outside the plugin's authorized
-/// locations: a current `file` setting value, its data directory, or its declared
-/// `capabilities.files.read` roots.
+/// Drops any plugin-submitted `delogo` filter whose `lgd` path is outside what the plugin may read
+/// (`Manifest::reaches`): a current `file` setting value, its data directory, under a current
+/// `folder` setting value, or its declared `capabilities.files.read` roots.
 fn authorize_filters(
     plugin: &str,
     specs: Vec<FilterSpec>,
@@ -1288,7 +1306,7 @@ fn authorize_filters(
     for spec in specs {
         if spec.name == "delogo"
             && let Some(raw) = spec.params.get("lgd").and_then(JsonValue::as_str)
-            && !delogo_path_allowed(Path::new(raw), manifest, settings, data_dir)
+            && !manifest.reaches(settings, Some(data_dir), Path::new(raw), false)
         {
             errors.push(format!("{plugin}: delogo: path `{raw}` is not authorized"));
             continue;
@@ -1296,51 +1314,6 @@ fn authorize_filters(
         allowed.push(spec);
     }
     (allowed, errors)
-}
-
-fn delogo_path_allowed(lgd: &Path, manifest: &marin_plugins::Manifest, settings: &Map<String, JsonValue>, data_dir: &Path) -> bool {
-    if lgd.as_os_str().is_empty() {
-        return false;
-    }
-    let canon = std::fs::canonicalize(lgd).ok();
-    for field in manifest.settings.iter().filter(|f| f.kind == marin_plugins::settings::SettingType::File) {
-        let Some(val) = settings.get(&field.key).and_then(JsonValue::as_str).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let setting_path = Path::new(val);
-        if setting_path == lgd || (canon.is_some() && std::fs::canonicalize(setting_path).ok() == canon) {
-            return true;
-        }
-    }
-    let Some(canon) = canon else { return false };
-    if let Ok(canon_data) = std::fs::canonicalize(data_dir)
-        && canon.starts_with(&canon_data)
-    {
-        return true;
-    }
-    let Some(files) = &manifest.capabilities.files else { return false };
-    let storage_dir = data_dir.join("data");
-    let storage_dir = std::fs::canonicalize(&storage_dir).unwrap_or(storage_dir);
-    let mut trusted = nsh_core::access::TrustedPaths::default();
-    trusted.home_dir = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from);
-    for root in &files.read {
-        if cfg!(windows) && root == "/" {
-            if matches!(
-                canon.components().next(),
-                Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))
-            ) {
-                return true;
-            }
-            continue;
-        }
-        if let Ok(resolved) = trusted.resolve_root(root, &storage_dir)
-            && let Ok(canon_root) = std::fs::canonicalize(&resolved)
-            && canon.starts_with(&canon_root)
-        {
-            return true;
-        }
-    }
-    false
 }
 
 /// A plugin that did not load, kept in the list under its id so it can be removed.
@@ -1396,6 +1369,43 @@ pub fn open_url(url: &str) {
         };
         if (res.0 as usize) <= 32 {
             println!("plugins: open {url}: ShellExecuteW returned {}", res.0 as usize);
+        }
+    }
+}
+
+/// Shows `path` (checked by `Marin.revealPath`) in the file manager, never opening it in another
+/// app: a folder (an app bundle included) browsed, a file selected in its folder.
+pub fn reveal_path(path: &Path) {
+    let folder = path.is_dir();
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::NSWorkspace;
+        use objc2_foundation::NSString;
+        let text = NSString::from_str(&path.to_string_lossy());
+        let workspace = NSWorkspace::sharedWorkspace();
+        let shown = if folder {
+            workspace.selectFile_inFileViewerRootedAtPath(None, &text)
+        } else {
+            workspace.selectFile_inFileViewerRootedAtPath(Some(&text), &NSString::from_str(""))
+        };
+        if !shown {
+            println!("plugins: reveal {}: Finder refused", path.display());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use nsh_platform_windows::windows::Win32::UI::Shell::ShellExecuteW;
+        use nsh_platform_windows::windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use nsh_platform_windows::windows::core::{HSTRING, PCWSTR, w};
+        let text = path.to_string_lossy();
+        let plain = match text.strip_prefix(r"\\?\UNC\") {
+            Some(share) => format!(r"\\{share}"),
+            None => text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned(),
+        };
+        let params = HSTRING::from(if folder { format!("\"{plain}\"") } else { format!("/select,\"{plain}\"") });
+        let res = unsafe { ShellExecuteW(None, w!("open"), w!("explorer.exe"), &params, PCWSTR::null(), SW_SHOWNORMAL) };
+        if (res.0 as usize) <= 32 {
+            println!("plugins: reveal {plain}: ShellExecuteW returned {}", res.0 as usize);
         }
     }
 }
@@ -1544,7 +1554,7 @@ mod tests {
     }
 
     #[test]
-    fn delogo_path_requires_file_setting_data_dir_or_read_capability() {
+    fn delogo_path_requires_file_or_folder_setting_data_dir_or_read_capability() {
         let base = std::env::temp_dir().join(format!("marin-delogo-auth-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let data_dir = base.join("data");
@@ -1610,6 +1620,17 @@ mod tests {
             assert!(allowed.is_empty());
             assert_eq!(errors.len(), 1);
         }
+
+        // A file under the folder a `folder` setting names is allowed; outside still refused.
+        let mut folder_manifest = placeholder("dev.example.delogo");
+        folder_manifest.settings.push(SettingField { key: "logos".into(), kind: SettingType::Folder, extensions: Vec::new(), ..manifest.settings[0].clone() });
+        let mut settings = Map::new();
+        settings.insert("logos".into(), json!(logos_dir.to_string_lossy()));
+        let (allowed, errors) =
+            authorize_filters("dev.example.delogo", vec![spec(&in_logos), spec(&secret)], &folder_manifest, &settings, &data_dir);
+        assert_eq!(allowed.len(), 1);
+        assert_eq!(allowed[0].params["lgd"], json!(in_logos));
+        assert_eq!(errors.len(), 1);
 
         // A path covered by `capabilities.files.read` is allowed; outside still refused.
         manifest.capabilities.files = Some(Files { read: vec![logos_dir.to_string_lossy().into_owned()], write: Vec::new() });
