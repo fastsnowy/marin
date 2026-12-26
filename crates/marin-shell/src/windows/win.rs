@@ -32,7 +32,7 @@ use nsh_platform_windows::windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenD
 use nsh_platform_windows::windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_STYLE, GetClientRect, GetCursorPos, GetMessageW,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextW, HTCAPTION, HTCLIENT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOP,
-    HWND_TOPMOST, IDC_ARROW, IsChild, IsIconic, IsZoomed, LoadCursorW, LoadIconW, MINMAXINFO, MSG, MoveWindow, NCCALCSIZE_PARAMS, PostMessageW,
+    HWND_TOPMOST, IDC_ARROW, IsChild, IsIconic, IsWindowVisible, IsZoomed, LoadCursorW, LoadIconW, MINMAXINFO, MSG, MoveWindow, NCCALCSIZE_PARAMS, PostMessageW,
     PostQuitMessage, RegisterClassW, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
     SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
@@ -42,7 +42,8 @@ use nsh_platform_windows::windows::Win32::UI::WindowsAndMessaging::{
 use nsh_platform_windows::windows::core::{HSTRING, PCWSTR, w};
 use nsh_platform_windows::{AppOptions, AppView};
 
-use super::Screen;
+use super::place::{Desk, Frame};
+use super::{ON_TOP_EVENT, Screen, on_top, set_on_top};
 
 const CLASS: PCWSTR = w!("MarinShell");
 const MSG_CLASS: PCWSTR = w!("MarinShellMsg");
@@ -60,21 +61,26 @@ const BUTTON_PRESSED: COLORREF = COLORREF(0x00363130);
 const CLOSE_HOVER: COLORREF = COLORREF(0x001C2BC4);
 const CLOSE_PRESSED: COLORREF = COLORREF(0x001824A8);
 const WHITE: COLORREF = COLORREF(0x00FFFFFF);
+/// `theme::ACCENT`.
+const PINNED: COLORREF = COLORREF(0x00FFB23D);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Button {
+    Pin,
     Minimize,
     Maximize,
     Close,
 }
 
 impl Button {
-    /// Ordered from the right edge.
-    const ALL: [Button; 3] = [Button::Close, Button::Maximize, Button::Minimize];
+    /// Ordered from the right edge. The pin is only on a [`super::WindowSpec::standard_title_bar`].
+    const ALL: [Button; 4] = [Button::Close, Button::Maximize, Button::Minimize, Button::Pin];
 
     /// Segoe MDL2 Assets glyph.
-    fn glyph(self, zoomed: bool) -> u16 {
+    fn glyph(self, zoomed: bool, pinned: bool) -> u16 {
         match self {
+            Button::Pin if pinned => 0xE840,
+            Button::Pin => 0xE718,
             Button::Minimize => 0xE921,
             Button::Maximize if zoomed => 0xE923,
             Button::Maximize => 0xE922,
@@ -95,10 +101,10 @@ struct Entry {
     /// Minimum client area, in points.
     min_size: (f64, f64),
     own_caption: bool,
+    /// Whether the caption strip has the pin button.
+    pin: bool,
     /// Style and frame restored when leaving full screen.
     restore: Option<(isize, RECT)>,
-    /// Floats above other windows outside full screen.
-    always_on_top: bool,
     hover: Option<Button>,
     pressed: Option<Button>,
     active: bool,
@@ -227,17 +233,30 @@ pub fn open(screen: impl Screen + 'static) {
             font: crate::theme::follow_ui_font(&host),
             min_size: spec.min_size,
             own_caption: spec.own_caption,
+            pin: spec.standard_title_bar,
             restore: None,
-            always_on_top: false,
             hover: None,
             pressed: None,
             active: true,
         })
     });
+    let desk = desk(spec.kind).filter(|_| !spec.keeps_app);
+    if let Some(desk) = &desk {
+        // On the player's monitor first: the size below is at the DPI of the window's monitor.
+        let _ = unsafe { SetWindowPos(window, None, desk.area.x as i32, desk.area.y as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+    }
     let (w, h) = frame_size(window, spec.size);
     let _ = unsafe { SetWindowPos(window, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED) };
+    if let Some(desk) = &desk {
+        settle(spec.kind, window, desk);
+    }
     fill(window);
+    apply_on_top(spec.kind);
     let _ = unsafe { ShowWindow(window, SW_SHOW) };
+}
+
+fn kind_of(window: HWND) -> Option<&'static str> {
+    WINDOWS.with_borrow(|w| w.iter().find(|e| e.window == window).map(|e| e.kind))
 }
 
 fn window_of(kind: &str) -> Option<HWND> {
@@ -256,12 +275,61 @@ pub fn hwnd_of(kind: &str) -> Option<HWND> {
     window_of(kind)
 }
 
-/// Brings the window of `kind` forward; false when none is open. Main thread only.
-pub fn raise(kind: &str) -> bool {
+fn frame(rect: RECT) -> Frame {
+    Frame { x: rect.left.into(), y: rect.top.into(), w: (rect.right - rect.left).into(), h: (rect.bottom - rect.top).into() }
+}
+
+fn frame_of(window: HWND) -> Option<Frame> {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(window, &mut rect) }.ok()?;
+    Some(frame(rect))
+}
+
+/// The desktop the window of `kind` opens on, in pixels, while the player's (or the setup's) is
+/// on it.
+fn desk(kind: &str) -> Option<Desk> {
+    let open = WINDOWS.with_borrow(|w| {
+        w.iter().filter(|e| e.kind != kind && e.restore.is_none()).map(|e| (e.kind, e.keeps_app, e.window)).collect::<Vec<_>>()
+    });
+    let shown = |w: HWND| unsafe { IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() };
+    let open: Vec<_> = open.into_iter().filter(|(_, _, w)| shown(*w)).filter_map(|(kind, keeps, w)| Some((kind, keeps, w, frame_of(w)?))).collect();
+    let (_, _, window, player) = *open.iter().find(|(_, keeps_app, _, _)| *keeps_app)?;
+    let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if !unsafe { GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &mut monitor) }.as_bool() {
+        return None;
+    }
+    Some(Desk {
+        area: frame(monitor.rcWork),
+        player,
+        floating: open.iter().filter(|(kind, ..)| on_top(kind)).map(|(.., f)| *f).collect(),
+        others: open.iter().map(|(.., f)| *f).collect(),
+        header: (CAPTION_H * scale(window)).round(),
+    })
+}
+
+/// Moves `window` to its place on `desk`, or floats it where every place is under a floating one.
+fn settle(kind: &'static str, window: HWND, desk: &Desk) {
+    let Some(now) = frame_of(window) else { return };
+    let at = desk.place((now.w, now.h));
+    let _ = unsafe { SetWindowPos(window, None, at.x as i32, at.y as i32, at.w as i32, at.h as i32, SWP_NOZORDER | SWP_NOACTIVATE) };
+    if desk.hides(at) {
+        set_on_top(kind, true);
+    }
+}
+
+/// Brings the window of `kind` forward, from under a floating window too; false when none is open.
+/// Main thread only.
+pub fn raise(kind: &'static str) -> bool {
     let Some(window) = window_of(kind) else { return false };
     unsafe {
         if IsIconic(window).as_bool() {
             let _ = ShowWindow(window, SW_RESTORE);
+        }
+        if let Some(desk) = desk(kind)
+            && !on_top(kind)
+            && frame_of(window).is_some_and(|f| desk.hides(f))
+        {
+            settle(kind, window, &desk);
         }
         let _ = SetForegroundWindow(window);
     }
@@ -286,32 +354,34 @@ pub fn set_title(kind: &'static str, title: String) {
     });
 }
 
-pub fn set_on_top(kind: &'static str, on_top: bool) {
-    on_main(move || {
-        // Full screen leaves the topmost band; leaving it applies `always_on_top`.
-        let Some(window) = WINDOWS.with_borrow_mut(|w| {
-            let e = w.iter_mut().find(|e| e.kind == kind)?;
-            e.always_on_top = on_top;
-            e.restore.is_none().then_some(e.window)
-        }) else {
-            return;
-        };
-        let after = if on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+/// Puts the window of `kind` in its band and shows it on its pin button.
+pub(super) fn apply_on_top(kind: &'static str) {
+    let on = on_top(kind);
+    let Some((window, full, pin, view)) =
+        WINDOWS.with_borrow(|w| w.iter().find(|e| e.kind == kind).map(|e| (e.window, e.restore.is_some(), e.pin, e.view.clone())))
+    else {
+        return;
+    };
+    // Full screen leaves the topmost band; leaving it comes back to the one chosen.
+    if !full {
+        let after = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
         let _ = unsafe { SetWindowPos(window, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
-    });
+    }
+    if pin {
+        invalidate_caption(window);
+    } else {
+        let _ = view.host().send(ON_TOP_EVENT, on.into());
+    }
 }
 
 /// Switches the window of `kind` between its frame and a borderless window over its monitor.
 /// Its entry changes before the window does, so that the caption follows the new size.
 pub fn toggle_fullscreen(kind: &'static str) {
     on_main(move || {
-        let Some((window, restore, always_on_top)) = WINDOWS.with_borrow_mut(|w| {
-            w.iter_mut()
-                .find(|e| e.kind == kind)
-                .map(|e| (e.window, e.restore.take(), e.always_on_top))
-        }) else {
+        let Some((window, restore)) = WINDOWS.with_borrow_mut(|w| w.iter_mut().find(|e| e.kind == kind).map(|e| (e.window, e.restore.take()))) else {
             return;
         };
+        let always_on_top = on_top(kind);
         unsafe {
             match restore {
                 Some((style, frame)) => {
@@ -473,6 +543,12 @@ fn client_rect(window: HWND) -> RECT {
     rect
 }
 
+/// The buttons in `window`'s caption strip, from the right edge.
+fn buttons(window: HWND) -> &'static [Button] {
+    let pin = WINDOWS.with_borrow(|w| w.iter().any(|e| e.window == window && e.pin));
+    if pin { &Button::ALL } else { &Button::ALL[..3] }
+}
+
 /// The caption button at client pixel `(x, y)`.
 fn button_at(window: HWND, x: i32, y: i32) -> Option<Button> {
     if !(0..caption(window)).contains(&y) {
@@ -483,7 +559,7 @@ fn button_at(window: HWND, x: i32, y: i32) -> Option<Button> {
     if from_right < 0 || width <= 0 {
         return None;
     }
-    Button::ALL.get((from_right / width) as usize).copied()
+    buttons(window).get((from_right / width) as usize).copied()
 }
 
 /// The outer size of `window` with `size` points below its caption, at its DPI and in its style.
@@ -572,6 +648,11 @@ fn press(window: HWND, button: Button) {
     });
     unsafe {
         match button {
+            Button::Pin => {
+                if let Some(kind) = kind_of(window) {
+                    super::toggle_on_top(kind);
+                }
+            }
             Button::Minimize => {
                 let _ = ShowWindow(window, SW_MINIMIZE);
             }
@@ -618,6 +699,8 @@ fn paint_caption(window: HWND, dc: HDC) {
     if height == 0 {
         return;
     }
+    let pinned = kind_of(window).is_some_and(on_top);
+    let buttons = buttons(window);
     let Some((hover, pressed, active)) = WINDOWS.with_borrow(|w| w.iter().find(|e| e.window == window).map(|e| (e.hover, e.pressed, e.active)))
     else {
         return;
@@ -635,11 +718,11 @@ fn paint_caption(window: HWND, dc: HDC) {
         let old = SelectObject(dc, title_font.into());
         let mut title = [0u16; 512];
         let len = GetWindowTextW(window, &mut title).max(0) as usize;
-        let mut rect = RECT { left: (12. * scale).round() as i32, top: 0, right: width - 3 * button_w - (8. * scale).round() as i32, bottom: height };
+        let mut rect = RECT { left: (12. * scale).round() as i32, top: 0, right: width - buttons.len() as i32 * button_w - (8. * scale).round() as i32, bottom: height };
         SetTextColor(dc, text);
         DrawTextW(dc, &mut title[..len], &mut rect, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
         SelectObject(dc, glyph_font.into());
-        for (i, button) in Button::ALL.into_iter().enumerate() {
+        for (i, button) in buttons.iter().copied().enumerate() {
             let i = i as i32;
             let mut rect = RECT { left: width - (i + 1) * button_w, top: 0, right: width - i * button_w, bottom: height };
             let close = button == Button::Close;
@@ -654,8 +737,15 @@ fn paint_caption(window: HWND, dc: HDC) {
             if let Some(bg) = bg {
                 fill_rect(dc, &rect, bg);
             }
-            SetTextColor(dc, if close && (held || over) { WHITE } else { text });
-            DrawTextW(dc, &mut [button.glyph(zoomed)], &mut rect, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+            SetTextColor(
+                dc,
+                match button {
+                    Button::Close if held || over => WHITE,
+                    Button::Pin if pinned => PINNED,
+                    _ => text,
+                },
+            );
+            DrawTextW(dc, &mut [button.glyph(zoomed, pinned)], &mut rect, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
         }
         SelectObject(dc, old);
         let _ = DeleteObject(title_font.into());

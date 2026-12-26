@@ -349,5 +349,8 @@ fn SettingsRoot() -> impl IntoElement {
             })),
     );
 
-    crate::theme::with_ui_font(view()).size_full().flex_row().bg(c(CONTENT_BG)).child(sidebar).child(pane).child(windows::title_bar_strip())
+    crate::theme::with_ui_font(view()).size_full().flex_row().bg(c(CONTENT_BG)).child(sidebar).child(pane).child(windows::title_bar_strip()).child(
+        // Over the strip, which would take its presses, and over the page scrolling under it.
+        view().absolute().top(px(8.)).right(px(16.)).rounded_full().bg(c(CONTENT_BG)).child(windows::pin_button(KIND)),
+    )
 }
