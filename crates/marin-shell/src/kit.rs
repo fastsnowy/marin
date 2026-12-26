@@ -209,6 +209,7 @@ pub fn text_input(value: Signal<String>, placeholder: &'static str, on_submit: i
         .border_color(c(BORDER))
         .text_size(px(BODY))
         .text_color(c(TEXT))
+        .selection_color(c(ACCENT))
 }
 
 pub fn section_label(label: impl Into<SharedString>) -> Text {

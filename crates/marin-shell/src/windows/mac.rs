@@ -6,11 +6,11 @@ use std::rc::Rc;
 
 use nsh_platform_macos::{AppOptions, AppView};
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
-use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::runtime::{AnyObject, ProtocolObject, Sel};
+use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSCursor, NSEvent, NSEventModifierFlags,
-    NSEventType, NSFloatingWindowLevel, NSNormalWindowLevel, NSOpenPanel, NSWindow, NSWindowDelegate,
+    NSAppearance, NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSCursor, NSEvent, NSEventModifierFlags,
+    NSEventType, NSFloatingWindowLevel, NSMenu, NSMenuItem, NSNormalWindowLevel, NSOpenPanel, NSWindow, NSWindowDelegate,
     NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_foundation::{NSArray, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
@@ -31,11 +31,66 @@ struct Entry {
 
 thread_local! {
     static WINDOWS: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
+    static MENU_TARGET: RefCell<Option<Retained<Target>>> = const { RefCell::new(None) };
 }
 
 pub fn init() {
     let mtm = MainThreadMarker::new().expect("main thread");
-    NSApplication::sharedApplication(mtm).setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    // The screens are dark: in the light appearance selected text, context menus and file panels
+    // would not match them.
+    app.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
+    app.setMainMenu(Some(&main_menu(mtm)));
+}
+
+/// The menu bar. A text field takes the editing keys (⌘C, ⌘V, ...) only as key equivalents of a
+/// menu. Any other key here would shadow a shortcut the user can assign (`crate::keys`).
+fn main_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
+    let item = |title: &str, action: Option<Sel>, key: &str| unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), &NSString::from_str(title), action, &NSString::from_str(key))
+    };
+    let submenu = |title: &str, items: &[Retained<NSMenuItem>]| {
+        let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(title));
+        items.iter().for_each(|i| menu.addItem(i));
+        let head = item(title, None, "");
+        head.setSubmenu(Some(&menu));
+        head
+    };
+    let hide_others = item("ほかを隠す", Some(sel!(hideOtherApplications:)), "h");
+    hide_others.setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Option);
+    let redo = item("やり直す", Some(sel!(redo:)), "Z");
+    redo.setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Shift);
+    let quit = item("marin を終了", Some(sel!(quitMarin:)), "q");
+    let target = Target::new(mtm);
+    unsafe { quit.setTarget(Some(&target)) };
+    // A menu item holds its target weakly.
+    MENU_TARGET.set(Some(target));
+
+    let bar = NSMenu::new(mtm);
+    bar.addItem(&submenu(
+        "marin",
+        &[
+            item("marin を隠す", Some(sel!(hide:)), "h"),
+            hide_others,
+            item("すべてを表示", Some(sel!(unhideAllApplications:)), ""),
+            NSMenuItem::separatorItem(mtm),
+            quit,
+        ],
+    ));
+    bar.addItem(&submenu(
+        "編集",
+        &[
+            item("取り消す", Some(sel!(undo:)), "z"),
+            redo,
+            NSMenuItem::separatorItem(mtm),
+            item("カット", Some(sel!(cut:)), "x"),
+            item("コピー", Some(sel!(copy:)), "c"),
+            item("ペースト", Some(sel!(paste:)), "v"),
+            item("すべてを選択", Some(sel!(selectAll:)), "a"),
+        ],
+    ));
+    bar
 }
 
 pub fn run() {
@@ -243,6 +298,38 @@ define_class!(
 );
 
 impl Delegate {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(());
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+define_class!(
+    /// The target of the app's own menu items.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "MarinActionTarget"]
+    struct Target;
+
+    unsafe impl NSObjectProtocol for Target {}
+
+    impl Target {
+        /// Quits by closing the windows, so that `run()` returns to `main()`; `terminate:` would
+        /// exit the process there, cutting off a recording.
+        #[unsafe(method(quitMarin:))]
+        fn quit(&self, _sender: Option<&AnyObject>) {
+            on_main(close_all);
+        }
+
+        #[unsafe(method(validateMenuItem:))]
+        fn validate(&self, _item: &NSMenuItem) -> bool {
+            // A file panel's own loop would take the stop meant for `run()`.
+            NSApplication::sharedApplication(self.mtm()).modalWindow().is_none()
+        }
+    }
+);
+
+impl Target {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(());
         unsafe { msg_send![super(this), init] }
