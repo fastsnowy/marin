@@ -46,6 +46,8 @@ pub enum Outgoing {
     OpenWindow { plugin: String, id: String },
     /// Close the plugin's window `id` if it is open.
     CloseWindow { plugin: String, id: String },
+    /// Float the plugin's window `id` above other windows, or stop it.
+    SetWindowAlwaysOnTop { plugin: String, id: String, always_on_top: bool },
     /// Show the plugin's panel `id` in its window's drawer.
     OpenPanel { plugin: String, id: String },
     /// Close the drawer if it shows the plugin's panel `id`.
@@ -138,6 +140,9 @@ pub trait HostData: Send + Sync {
     /// The order the enabled plugins load and their native filters run in (`Marin.pluginOrder`):
     /// plugin ids, first to last.
     fn plugin_order(&self) -> Vec<String>;
+    /// Whether window `id` of `plugin` floats above others, as the user (its pin button) or the
+    /// plugin last chose; `None` when neither did.
+    fn window_always_on_top(&self, plugin: &str, id: &str) -> Option<bool>;
     /// marin's own settings as their JSON.
     fn app_settings(&self) -> serde_json::Value;
     /// Calls `reply`, from any thread, with the capture window's selected frame rendered per

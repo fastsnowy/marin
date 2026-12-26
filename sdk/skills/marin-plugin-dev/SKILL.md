@@ -149,7 +149,7 @@ mount(() => <Panel />);
   - `main`: `"main.ts"` -> outputs `main.js`
   - `panels`: `[{ "id", "title", "entry", "place"?: "player" | "capture" }]` -> `panel.<id>.js`
   - `overlays`: `[{ "id", "title", "entry" }]` -> `overlay.<id>.js`
-  - `windows`: `[{ "id", "title", "entry", "width"?: 200..2000, "height"?: 200..2000 }]` (opened via `Marin.openWindow(id)`) -> `window.<id>.js`
+  - `windows`: `[{ "id", "title", "entry", "width"?: 200..2000, "height"?: 200..2000, "alwaysOnTop"?: boolean }]` (opened via `Marin.openWindow(id)`; float it with `Marin.setWindowAlwaysOnTop(id, true)`) -> `window.<id>.js`
   - View `id`s must be 1–32 characters of `a-z 0-9 -`, unique within their surface kind.
 - `capabilities` (**required**; use `{}` when no external OS/network access is needed):
   - Player state, `Marin.run(...)` actions, EPG/library/reservation queries, native filters, and plugin `settings` / `data/` storage require **no capabilities** (`{}`).

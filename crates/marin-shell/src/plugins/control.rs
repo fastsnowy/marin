@@ -13,7 +13,7 @@ use marin_player_core::library::{RecordingEntry, RecordingTarget, scan_captures,
 use marin_player_core::player::Command;
 use marin_player_core::state::Settings;
 use marin_player_core::timeshift::Goal;
-use marin_plugins::api::{Action, AppUpdate, CaptureFile, CommandInfo, NotifyLevel, PlaybackMode, Program, Recording, RecordingSource, Reservation, Service};
+use marin_plugins::api::{Action, AppUpdate, AppWindow, CaptureFile, CommandInfo, NotifyLevel, PlaybackMode, Program, Recording, RecordingSource, Reservation, Service};
 use marin_plugins::{HostData, HostReply};
 use marin_source::{EventId, NetworkId, ProgramId, RecorderClient, ServiceId};
 
@@ -202,6 +202,10 @@ impl HostData for Data {
         crate::capture::request_images(caption, single, reply);
     }
 
+    fn window_always_on_top(&self, plugin: &str, id: &str) -> Option<bool> {
+        super::window::always_on_top(plugin, id)
+    }
+
     fn app_settings(&self) -> serde_json::Value {
         convert::app_settings(&self.core.settings().settings)
     }
@@ -367,6 +371,17 @@ pub fn run(core: &CoreHandle, data: &Data, mode: PlaybackMode, plugin: &str, act
             let page = page.as_deref().map_or(Some(Category::Appearance), Category::parse).ok_or("no such settings page")?;
             crate::settings::open(core.clone(), page);
         }
+        Action::SetAlwaysOnTop { window, always_on_top } => match window {
+            AppWindow::Player => core.edit(true, move |s| s.always_on_top = always_on_top),
+            AppWindow::Capture => {
+                crate::capture::selection().ok_or("キャプチャウインドウが開いていません")?;
+                crate::windows::set_on_top(crate::capture::KIND, always_on_top);
+            }
+            AppWindow::Settings => {
+                crate::settings::window_state().ok_or("設定ウインドウが開いていません")?;
+                crate::windows::set_on_top(crate::settings::KIND, always_on_top);
+            }
+        },
         Action::SetPluginOrder { order } => {
             host().ok_or("no plugin host")?.set_plugin_order(order);
         }
@@ -685,6 +700,17 @@ mod tests {
         assert_eq!(next.copy_on_save, !settings.copy_on_save);
         assert!(with_setting(&settings, "no_such_key", serde_json::json!(1)).unwrap_err().contains("no setting"));
         assert!(with_setting(&settings, "copy_on_save", serde_json::json!("yes")).is_err());
+    }
+
+    #[test]
+    fn set_always_on_top_names_a_window_of_marin() {
+        for (window, name) in [(AppWindow::Player, "player"), (AppWindow::Capture, "capture"), (AppWindow::Settings, "settings")] {
+            let action = Action::SetAlwaysOnTop { window, always_on_top: true };
+            let json = serde_json::json!({ "type": "setAlwaysOnTop", "window": name, "alwaysOnTop": true });
+            assert_eq!(serde_json::to_value(&action).unwrap(), json);
+            assert_eq!(serde_json::from_value::<Action>(json).unwrap(), action);
+        }
+        assert!(serde_json::from_value::<Action>(serde_json::json!({ "type": "setAlwaysOnTop", "window": "tone", "alwaysOnTop": true })).is_err());
     }
 
     #[test]

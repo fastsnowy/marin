@@ -610,6 +610,23 @@ impl Marin {
         Ok(())
     }
 
+    /// Floats the plugin's window `id` above other windows, or stops it, as the pin button in its
+    /// title bar does; while it is closed, from the next time it opens.
+    pub fn set_window_always_on_top(id: String, always_on_top: bool) -> Result<(), String> {
+        let b = window_bridge(&id)?;
+        b.send_out(|plugin| Outgoing::SetWindowAlwaysOnTop { plugin, id, always_on_top });
+        Ok(())
+    }
+
+    /// Whether the plugin's window `id` floats above other windows (while it is closed, whether it
+    /// opens so): what its pin button or `setWindowAlwaysOnTop` last chose, else the manifest's
+    /// `alwaysOnTop`.
+    pub fn window_always_on_top(id: String) -> Result<bool, String> {
+        let b = window_bridge(&id)?;
+        let chosen = b.shared.data.lock().unwrap().clone().and_then(|d| d.window_always_on_top(&b.plugin_id, &id));
+        Ok(chosen.unwrap_or_else(|| b.shared.manifest.windows.iter().any(|w| w.id == id && w.always_on_top)))
+    }
+
     /// Shows the plugin's panel `id` (declared in the manifest's `panels`) in the drawer of the
     /// window it is placed in, opening the drawer. A capture panel shows only while the capture
     /// window is open.

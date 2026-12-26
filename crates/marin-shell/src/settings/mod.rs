@@ -27,7 +27,7 @@ use crate::windows::{self, AppView, Screen, TITLE_BAR, WindowSpec};
 use model::{Category, FontTarget};
 use rows::Probe;
 
-const KIND: &str = "settings";
+pub const KIND: &str = "settings";
 
 /// The capture folder used while none is set, as field placeholder.
 pub static CAPTURE_DIR: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| marin_capture::default_dir().display().to_string());
@@ -64,6 +64,13 @@ pub fn open(core: CoreHandle, page: Category) {
             windows::open(SettingsScreen { core, page });
         }
     });
+}
+
+/// The settings window as plugins see it, while it is open.
+#[cfg(feature = "js")]
+pub fn window_state() -> Option<marin_plugins::api::SettingsWindow> {
+    let open = CONTEXT.lock().unwrap().is_some();
+    open.then(|| marin_plugins::api::SettingsWindow { always_on_top: windows::on_top(KIND) })
 }
 
 /// Shows what an update check found in the open settings window: the 情報 page's line and the
@@ -349,5 +356,8 @@ fn SettingsRoot() -> impl IntoElement {
             })),
     );
 
-    crate::theme::with_ui_font(view()).size_full().flex_row().bg(c(CONTENT_BG)).child(sidebar).child(pane).child(windows::title_bar_strip())
+    crate::theme::with_ui_font(view()).size_full().flex_row().bg(c(CONTENT_BG)).child(sidebar).child(pane).child(windows::title_bar_strip()).child(
+        // Over the strip, which would take its presses, and over the page scrolling under it.
+        view().absolute().top(px(8.)).right(px(16.)).rounded_full().bg(c(CONTENT_BG)).child(windows::pin_button(KIND)),
+    )
 }

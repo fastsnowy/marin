@@ -93,6 +93,7 @@ fn open_now(plugin: &str, id: &str) {
     match p.open_view(Surface::Window(id.to_owned())) {
         Ok(view) => {
             OPEN.with_borrow_mut(|o| o.push(Open { plugin: p.clone(), id: id.to_owned(), kind }));
+            windows::set_default_on_top(kind, p.manifest.windows.iter().any(|w| w.id == id && w.always_on_top));
             windows::open(PluginWindow { plugin: p, id: id.to_owned(), kind, view });
             println!("plugins: opened {plugin} window {id}");
         }
@@ -101,6 +102,18 @@ fn open_now(plugin: &str, id: &str) {
             p.record_error(format!("window {id}: {e}"));
         }
     }
+}
+
+/// Floats window `id` of plugin `plugin` above others, or stops it; while it is closed, from the
+/// next time it opens.
+pub fn set_always_on_top(plugin: &str, id: &str, on_top: bool) {
+    println!("plugins: window {plugin}/{id} always_on_top={on_top}");
+    windows::set_on_top(kind(plugin, id), on_top);
+}
+
+/// What the user or the plugin chose for window `id` of plugin `plugin`, if anything.
+pub fn always_on_top(plugin: &str, id: &str) -> Option<bool> {
+    windows::chosen_on_top(kind(plugin, id))
 }
 
 /// Closes window `id` of plugin `plugin` if it is open.

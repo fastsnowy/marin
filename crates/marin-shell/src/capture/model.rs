@@ -227,6 +227,7 @@ impl Scene {
             domain_start_ms,
             domain_end_ms,
             zoom_span_ms: Some((view_end_ms - view_start_ms).max(0.0)),
+            ..Default::default()
         }
     }
 

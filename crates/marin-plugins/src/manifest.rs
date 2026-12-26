@@ -93,6 +93,10 @@ pub struct WindowEntry {
     pub width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
+    /// It opens floating above other windows, until its pin button or the plugin
+    /// (`Marin.setWindowAlwaysOnTop`) changes that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub always_on_top: bool,
 }
 
 impl WindowEntry {
@@ -523,6 +527,19 @@ mod tests {
         let only = r#"{ "id": "dev.example.w", "name": "W", "version": "0.1.0", "api": 2, "capabilities": {},
             "windows": [{ "id": "a", "title": "A", "entry": "A.tsx" }] }"#;
         assert!(Manifest::parse(only).is_ok(), "a window alone is an entry");
+    }
+
+    #[test]
+    fn a_window_floats_above_others_only_when_it_says_so() {
+        let with = |field: &str| {
+            Manifest::parse(&HELLO.replace(
+                r#""main": "main.ts","#,
+                &format!(r#""main": "main.ts", "windows": [{{ "id": "tone", "title": "色調", "entry": "Tone.tsx"{field} }}],"#),
+            ))
+        };
+        assert!(!with("").unwrap().windows[0].always_on_top);
+        assert!(with(r#", "alwaysOnTop": true"#).unwrap().windows[0].always_on_top);
+        assert!(with(r#", "alwaysOnTop": "yes""#).is_err());
     }
 
     #[test]

@@ -1933,6 +1933,7 @@ fn top_bar(cap: Cap) -> View {
                 text(n).flex_shrink(1.).min_w_0().max_w(px(360.)).truncate().text_size(px(SMALL)).text_color(c(color))
             })
         }))
+        .child(windows::pin_button(KIND))
         .child(drawer_button(cap))
         .child(icon_button(28., || Icon::Settings, || false, || crate::settings::open(core().clone(), Category::Capture)))
         .child((!cfg!(windows)).then(|| icon_button(28., || Icon::Close, || false, || windows::close(KIND))))
