@@ -235,6 +235,9 @@ impl HostData for Data {
     fn plugin_order(&self) -> Vec<String> {
         vec!["dev.test.control".into()]
     }
+    fn window_always_on_top(&self, plugin: &str, id: &str) -> Option<bool> {
+        (plugin == "dev.test.on-top" && id == "chosen").then_some(false)
+    }
     fn app_settings(&self) -> serde_json::Value {
         json!({ "format": "png" })
     }
@@ -1095,4 +1098,60 @@ const attempt = async (label: string, f: () => unknown) => {{
     plugin.merge_settings(json!({ "note": "x" }).as_object().unwrap().clone()).unwrap();
     let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(base.join("data/settings.json")).unwrap()).unwrap();
     assert_eq!(saved, json!({ "logos": "", "note": "x" }));
+}
+
+#[test]
+fn a_plugin_floats_marins_windows_and_its_own_and_reads_which_float() {
+    let main_ts = r#"import { Marin } from "@marin/host";
+const attempt = (f: () => unknown) => {
+  try { return f(); } catch (e: any) { return String(e.message ?? e); }
+};
+const state = Marin.state();
+Marin.run({ type: "setAlwaysOnTop", window: "capture", alwaysOnTop: !state.capture!.alwaysOnTop });
+Marin.run({ type: "setAlwaysOnTop", window: "settings", alwaysOnTop: !state.settingsWindow!.alwaysOnTop });
+Marin.run({ type: "setAlwaysOnTop", window: "player", alwaysOnTop: true });
+Marin.setWindowAlwaysOnTop("plain", true);
+Marin.notify(JSON.stringify([
+  Marin.windowAlwaysOnTop("plain"),
+  Marin.windowAlwaysOnTop("declared"),
+  Marin.windowAlwaysOnTop("chosen"),
+  attempt(() => Marin.windowAlwaysOnTop("nope")),
+  attempt(() => Marin.setWindowAlwaysOnTop("nope", true)),
+  typeof attempt(() => Marin.run({ type: "setAlwaysOnTop", window: "guide", alwaysOnTop: true } as any)),
+]));
+"#;
+    let dir = inline_plugin(
+        "on-top",
+        r#"{"id":"dev.test.on-top","name":"OnTop","version":"0.1.0","api":2,"main":"main.ts","capabilities":{},"windows":[
+            {"id":"plain","title":"P","entry":"W.tsx"},
+            {"id":"declared","title":"D","entry":"W.tsx","alwaysOnTop":true},
+            {"id":"chosen","title":"C","entry":"W.tsx","alwaysOnTop":true}]}"#,
+        &[("main.ts", main_ts), ("W.tsx", "import { mount, Text } from \"nsh\";\nmount(() => <Text>W</Text>);\n")],
+    );
+    let plugin = Plugin::open(&dir).unwrap();
+    plugin.set_host_data(std::sync::Arc::new(Data));
+    plugin.set_state(State {
+        capture: Some(marin_plugins::api::CaptureSelection { always_on_top: true, ..Default::default() }),
+        settings_window: Some(marin_plugins::api::SettingsWindow::default()),
+        ..Default::default()
+    });
+    let _engine = plugin.start_headless().unwrap();
+    let out = wait_outgoing(&plugin, 5);
+    assert_eq!(
+        notices(out.clone()),
+        [r#"[false,true,false,"no window `nope` in plugin.json","no window `nope` in plugin.json","string"]"#]
+    );
+    assert!(out.contains(&Outgoing::SetWindowAlwaysOnTop { plugin: "dev.test.on-top".into(), id: "plain".into(), always_on_top: true }));
+    let runs: Vec<_> = out
+        .into_iter()
+        .filter_map(|o| if let Outgoing::Run { action, .. } = o { Some(serde_json::to_value(action).unwrap()) } else { None })
+        .collect();
+    assert_eq!(
+        runs,
+        [
+            json!({ "type": "setAlwaysOnTop", "window": "capture", "alwaysOnTop": false }),
+            json!({ "type": "setAlwaysOnTop", "window": "settings", "alwaysOnTop": true }),
+            json!({ "type": "setAlwaysOnTop", "window": "player", "alwaysOnTop": true }),
+        ]
+    );
 }

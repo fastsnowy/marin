@@ -1109,6 +1109,7 @@ impl Host {
                             changed = true;
                         }
                         Outgoing::OpenWindow { plugin, id } => window::open(plugin, id),
+                        Outgoing::SetWindowAlwaysOnTop { plugin, id, always_on_top } => window::set_always_on_top(&plugin, &id, always_on_top),
                         Outgoing::Run { plugin, action } => runs.push((plugin, action)),
                         Outgoing::OpenUrl { plugin, url } => {
                             println!("plugins: open url {plugin} {url}");

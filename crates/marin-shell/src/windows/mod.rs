@@ -61,10 +61,22 @@ fn pin(kind: &str) -> Pin {
     PINS.lock().unwrap().get(kind).copied().unwrap_or_default()
 }
 
+/// Whether the window of `kind` floats while nothing was chosen for it. Set before it opens.
+#[cfg_attr(not(feature = "js"), allow(dead_code))]
+pub fn set_default_on_top(kind: &'static str, on_top: bool) {
+    PINS.lock().unwrap().entry(kind).or_default().default = on_top;
+}
+
 /// Whether the window of `kind` floats above others outside full screen. From any thread.
 pub fn on_top(kind: &str) -> bool {
     let pin = pin(kind);
     pin.chosen.unwrap_or(pin.default)
+}
+
+/// What [`set_on_top`] last chose for `kind`, if anything. From any thread.
+#[cfg_attr(not(feature = "js"), allow(dead_code))]
+pub fn chosen_on_top(kind: &str) -> Option<bool> {
+    pin(kind).chosen
 }
 
 /// Floats the window of `kind` above others outside full screen, or stops it. While none is open,

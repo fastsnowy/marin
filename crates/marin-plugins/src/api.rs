@@ -145,12 +145,33 @@ pub struct State {
     pub capture: Option<CaptureSelection>,
     /// The programme guide window's view and filters while it is open.
     pub guide: Option<GuideView>,
+    /// The settings window while it is open.
+    pub settings_window: Option<SettingsWindow>,
     /// The URL or path of what plays.
     pub source: Option<String>,
     /// The volume, 0 to 1.
     pub volume: f64,
     pub muted: bool,
+    /// The player window floats above other windows.
     pub always_on_top: bool,
+}
+
+/// The settings window while it is open (`state.settingsWindow`).
+#[derive(Debug, Clone, Default, PartialEq, JsObject, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SettingsWindow {
+    /// It floats above other windows.
+    pub always_on_top: bool,
+}
+
+/// One of marin's windows, for `Marin.run({ type: "setAlwaysOnTop" })`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PropEnum, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AppWindow {
+    #[default]
+    Player,
+    Capture,
+    Settings,
 }
 
 /// The capture window's selected frame and visible timeline viewport.
@@ -178,6 +199,8 @@ pub struct CaptureSelection {
     pub domain_end_ms: f64,
     /// Width of the visible timeline viewport (`viewEndMs - viewStartMs`), ms.
     pub zoom_span_ms: Option<f64>,
+    /// The capture window floats above other windows.
+    pub always_on_top: bool,
 }
 
 /// The programme guide window's view and filters while it is open (`state.guide`).
@@ -404,6 +427,10 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         page: Option<String>,
     },
+    /// Floats a window of marin above other windows, or stops it, as its pin button does. The
+    /// player's is its setting `always_on_top`; the others must be open. A plugin's own window
+    /// takes `Marin.setWindowAlwaysOnTop`.
+    SetAlwaysOnTop { window: AppWindow, always_on_top: bool },
     /// Plays a recording of `Marin.recordings()`, as the library's play button does; with
     /// `new_window`, in a new player window as its 新しいウインドウで再生 does.
     PlayRecording {
@@ -504,6 +531,7 @@ impl JsValue for Action {
     fn ts_type(types: &mut TsTypes) -> String {
         let dual = DualMono::ts_type(types);
         let source = RecordingSource::ts_type(types);
+        let window = AppWindow::ts_type(types);
         types.declare("Action", |_| {
             let commands = BUILTIN_COMMANDS.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>().join(" | ");
             let pages = SETTINGS_PAGES.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>().join(" | ");
@@ -538,6 +566,8 @@ impl JsValue for Action {
                  \x20 | {{ type: \"setAppSetting\"; key: string; value: unknown }}\n\
                  \x20 /** Opens marin's settings window, at a page (the first without one). */\n\
                  \x20 | {{ type: \"openSettings\"; page?: SettingsPage }}\n\
+                 \x20 /** Floats a window of marin above other windows, or stops it, as its pin button does; the capture and settings windows must be open. A plugin's own window takes `Marin.setWindowAlwaysOnTop`. */\n\
+                 \x20 | {{ type: \"setAlwaysOnTop\"; window: {window}; alwaysOnTop: boolean }}\n\
                  \x20 /** Plays a recording of `Marin.recordings()`, as the library's play button does; with `newWindow`, in a new player window. */\n\
                  \x20 | {{ type: \"playRecording\"; source: {source}; id: string; newWindow?: boolean }}\n\
                  \x20 /** Opens a capture session on the frame on screen without waiting for the frames after it. */\n\

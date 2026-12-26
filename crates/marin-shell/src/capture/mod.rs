@@ -272,7 +272,8 @@ pub fn request_images(caption: Option<marin_plugins::api::CaptureCaption>, singl
 /// The open window's selected frame.
 #[cfg(feature = "js")]
 pub fn selection() -> Option<marin_plugins::api::CaptureSelection> {
-    SELECTION.lock().unwrap().clone()
+    let selection = SELECTION.lock().unwrap().clone()?;
+    Some(marin_plugins::api::CaptureSelection { always_on_top: windows::on_top(KIND), ..selection })
 }
 
 #[cfg(feature = "js")]

@@ -99,7 +99,7 @@ Validation rules (`Manifest::parse`, unknown fields rejected):
 - `minMarinVersion` (optional): `major.minor.patch[-pre]`. marin refuses to load or install the plugin when the running marin version is older than this value.
 - Entries: at least one of `main`, `panels`, `overlays`, or `windows`. View `id` values are 1–32 characters of `a-z 0-9 -`, unique per kind. Output bundles are `main.js`, `panel.<id>.js`, `overlay.<id>.js`, and `window.<id>.js`.
 - `panels` entries take an optional `place`: `player` (default) or `capture`.
-- `windows` entries take an optional `width` and `height` in points (200–2000, default 420×560).
+- `windows` entries take an optional `width` and `height` in points (200–2000, default 420×560), and `alwaysOnTop: true` to open floating above other windows (default `false`). marin 0.3.0 and older refuse a manifest with `alwaysOnTop`.
 - `capabilities` (required; `{}` grants access only to the plugin's own engines and data directory):
   - `network`: `nsh` network rules (`{ "hosts": [...] }` or `{ "http": [...] }`).
   - `clipboard`: boolean.
@@ -144,7 +144,7 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 | Reservations | `reservations(): Promise<Reservation[]>`, `reserve(networkId, serviceId, eventId): Promise<Reservation>`, `cancelReservation(id)` |
 | Updates | `checkUpdate(): Promise<AppUpdate>`, `installUpdate(): Promise<boolean>` (the settings' 情報 page) |
 | Events | `on(name, listener) => stop`, `postMessage(data)` (to the plugin's other engines) |
-| UI | `registerCommand(spec, run)` (palette and keymap; `shortcuts` take keys and the mouse buttons `mousemiddle`, `mouseback`, `mouseforward`), `addButton({ id, label, place }, run)`, `openPanel(id)` / `closePanel(id)`, overlays, `openWindow(id)` / `closeWindow(id)`, `notify(text, level?)` |
+| UI | `registerCommand(spec, run)` (palette and keymap; `shortcuts` take keys and the mouse buttons `mousemiddle`, `mouseback`, `mouseforward`), `addButton({ id, label, place }, run)`, `openPanel(id)` / `closePanel(id)`, overlays, `openWindow(id)` / `closeWindow(id)`, `setWindowAlwaysOnTop(id, alwaysOnTop)` / `windowAlwaysOnTop(id): boolean`, `notify(text, level?)` |
 | Capture | `captureImage(options?): Promise<CaptureImage \| null>`, `captureImages(options?): Promise<CaptureImage[]>` (`options.caption`: `"none"` / `"burned"` for `captureImage` (1 image), plus `"both"` for `captureImages` (1–2 images); omit to follow the capture window's setting) |
 | Frames | `sampleFrames(region, { count?, everyMs?, timeoutMs? }): Promise<FrameSample[]>` (regions of the frames shown, read only) |
 | Pipelines | `provideEnricher`, `provideTitleNormalizer`, `provideChapters`, `provideSink`, `setFilters(filters)`, `pluginOrder()` (the order enabled plugins load and their filters run; change it with `run({ type: "setPluginOrder" })`), `provideRegionProcessor` |
@@ -152,7 +152,7 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 
 ### State
 
-`State` is everything the player shows: `mode` (`idle` / `live` / `file` / `recorded`), `title`, `paused`, `busy`, `failed`, `positionMs`, `durationMs`, `broadcastTimeMs` (TOT-based Unix ms of the frame on screen), `timeshift` (`oldestMs`, `liveMs`, `atMs`, `atLive`), `chapters`, `tracks` (video, audio and caption streams, the picks), `service`, `program`, `enrichment` (merged from the enrichers), `recording` (`elapsedMs`, `stopAtMs`, `stopping`), `capturing`, `capture` (the capture window's selected frame and timeline viewport while it is open: `index`, `count`, `offsetMs`, `positionMs`, `broadcastTimeMs`, `shuttleRate`, `viewStartMs`, `viewEndMs`, `domainStartMs`, `domainEndMs`, `zoomSpanMs`), `guide` (the programme guide window's view while it is open: `band`, `topMs`, `reservedOnly`, `reservationsOpen`, `dateJumpOpen`, `selectedNetworkId`, `selectedServiceId`, `selectedEventId`), `source`, `volume`, `muted` and `alwaysOnTop`.
+`State` is everything the player shows: `mode` (`idle` / `live` / `file` / `recorded`), `title`, `paused`, `busy`, `failed`, `positionMs`, `durationMs`, `broadcastTimeMs` (TOT-based Unix ms of the frame on screen), `timeshift` (`oldestMs`, `liveMs`, `atMs`, `atLive`), `chapters`, `tracks` (video, audio and caption streams, the picks), `service`, `program`, `enrichment` (merged from the enrichers), `recording` (`elapsedMs`, `stopAtMs`, `stopping`), `capturing`, `capture` (the capture window's selected frame and timeline viewport while it is open: `index`, `count`, `offsetMs`, `positionMs`, `broadcastTimeMs`, `shuttleRate`, `viewStartMs`, `viewEndMs`, `domainStartMs`, `domainEndMs`, `zoomSpanMs`, `alwaysOnTop`), `guide` (the programme guide window's view while it is open: `band`, `topMs`, `reservedOnly`, `reservationsOpen`, `dateJumpOpen`, `selectedNetworkId`, `selectedServiceId`, `selectedEventId`), `settingsWindow` (the settings window while it is open: `alwaysOnTop`), `source`, `volume`, `muted` and `alwaysOnTop` (the player window).
 
 `state` is emitted when anything but the time fields changes, or when a time field (`positionMs`, `broadcastTimeMs`, `timeshift`, `recording.elapsedMs`) moves by 1 s or more: about once a second while playing.
 
@@ -184,6 +184,7 @@ v2 exposes what marin's windows show and what they let the user do, through a fe
 | `seekGuide` | `atMs?`, `networkId?`, `serviceId?`, `eventId?` | Scroll the open programme guide window so `atMs` (Unix ms) sits at its top edge (with `networkId` and `serviceId`, also switch to that service's band and column), or with `networkId`, `serviceId` and `eventId` reveal (30 min below the top) and select that programme in the guide. |
 | `setAppSetting` | `key`, `value` | Change one of marin's settings (`appSettings()` keys); a value that does not fit is refused. |
 | `openSettings` | `page?` (`appearance`, `connection`, `playback`, `capture`, `fileName`, `keyboard`, `plugins`, `about`) | Open the settings window at a page. |
+| `setAlwaysOnTop` | `window` (`player`, `capture`, `settings`), `alwaysOnTop` | Float one of marin's windows above other windows, or stop it, as its pin button does. The player's is the `always_on_top` setting; the capture and settings windows must be open, and keep the choice until marin quits. |
 | `setPluginOrder` | `order` | Puts the enabled plugins in this order: they load in it and their filters run in it. |
 
 Settings that `setVolume`, `setMuted` and `setAppSetting` change are saved once they stop changing for 0.5 s.
@@ -282,7 +283,7 @@ Each view runs in its own `AppView` and QuickJS VM, receiving marin's active lig
 - **Overlays**: Transparent views covering the video area while the plugin is enabled.
   - macOS: hosted inside a transparent `NSView` whose `hitTest:` returns `nil` so clicks pass through to player controls (display-only).
   - Windows: hosted in an owned, frameless, transparent top-level window (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`) tracking the player client rect on `WM_MOVE` / `WM_SIZE`.
-- **Windows**: Top-level marin windows with a standard title bar (the manifest's `title`), opened only by the plugin with `Marin.openWindow(id)`, typically from a command, a button, or a panel. Each open window runs its own VM; it closes when the user closes it, on `Marin.closeWindow(id)`, or when the plugin is turned off or removed. When the plugin is replaced (an update or a `marin-plugin dev` rebuild), open windows close and open again from the new bundle. The hello sample's `tone` window drives a capture-scoped `color` filter with `nsh/base` sliders.
+- **Windows**: Top-level marin windows with a standard title bar (the manifest's `title`), opened only by the plugin with `Marin.openWindow(id)`, typically from a command, a button, or a panel. Each open window runs its own VM; it closes when the user closes it, on `Marin.closeWindow(id)`, or when the plugin is turned off or removed. When the plugin is replaced (an update or a `marin-plugin dev` rebuild), open windows close and open again from the new bundle. A window opens inside the work area of the player's monitor, beside the player when there is room, so that a player pinned above it does not hide it. The pin button in its title bar (the caption strip on Windows) and `Marin.setWindowAlwaysOnTop(id, alwaysOnTop)` float it above other windows; the last choice wins over the manifest's `alwaysOnTop` and holds until marin quits, across closing, reopening and hot reloads. `Marin.windowAlwaysOnTop(id)` reads it. The hello sample's `tone` window drives a capture-scoped `color` filter with `nsh/base` sliders.
 
 ## Runtime Limits
 
