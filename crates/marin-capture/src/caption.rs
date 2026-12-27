@@ -117,6 +117,7 @@ pub fn extract_caption_timeline(
 ) -> CaptionTimeline {
     extract(
         buffer,
+        None,
         target,
         window,
         pid,
@@ -134,7 +135,7 @@ pub fn extract_caption_timeline_cancelable(
     language: u8,
     stop: &AtomicBool,
 ) -> CaptionTimeline {
-    extract(buffer, target, window, pid, language, stop)
+    extract(buffer, None, target, window, pid, language, stop)
 }
 
 /// Reads all ARIB caption statements from a TS `reader` (such as a recording slice prefixed with
@@ -161,8 +162,10 @@ pub fn extract_caption_at(
         .cloned()
 }
 
+/// [`extract_caption_timeline`] around a target frame of the video on `video_pid`.
 pub(crate) fn extract(
     buffer: &RingBuffer,
+    video_pid: Option<Pid>,
     target: Target,
     window: Duration,
     pid: Option<Pid>,
@@ -171,7 +174,7 @@ pub(crate) fn extract(
 ) -> CaptionTimeline {
     let back = ticks(window.max(MIN_LOOKBACK));
     let ahead = ticks(window + LOOKAHEAD);
-    let Some(span) = buffer.with_index(|index| span(index, &target, back, ahead)) else {
+    let Some(span) = buffer.with_index(|index| span(index, video_pid, &target, back, ahead)) else {
         return CaptionTimeline::default();
     };
     let start = span.start.max(buffer.retained().start);
@@ -242,14 +245,15 @@ struct Span {
 
 /// Finds the picture that shows the target the way [`crate::open_session`] does, then walks back
 /// up to `back` ticks and forward past `ahead` ticks without crossing a timestamp jump.
-fn span(index: &StreamIndex, target: &Target, back: i64, ahead: i64) -> Option<Span> {
-    let pos = index.frames().rposition(|f| {
+fn span(index: &StreamIndex, video_pid: Option<Pid>, target: &Target, back: i64, ahead: i64) -> Option<Span> {
+    let frames_of = || index.frames_for_pid(video_pid);
+    let pos = frames_of().rposition(|f| {
         f.offset < target.read_before && (0..MAX_FRAME_TICKS).contains(&target.pts.since(f.pts))
     })?;
-    let found = *index.frames().nth(pos)?;
+    let found = *frames_of().nth(pos)?;
     let mut frames = vec![(found.offset, found.pts)];
     let mut newer = found.pts;
-    for f in index.frames().take(pos).rev() {
+    for f in frames_of().take(pos).rev() {
         if f.pts.since(newer).abs() > MAX_STEP_TICKS || target.pts.since(f.pts) > back {
             break;
         }
@@ -259,7 +263,7 @@ fn span(index: &StreamIndex, target: &Target, back: i64, ahead: i64) -> Option<S
     frames.reverse();
     let mut end = None;
     let mut prev = found.pts;
-    for f in index.frames().skip(pos + 1) {
+    for f in frames_of().skip(pos + 1) {
         if f.pts.since(prev).abs() > MAX_STEP_TICKS || f.pts.since(target.pts) > ahead {
             end = Some(f.offset);
             break;
