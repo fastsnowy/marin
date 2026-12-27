@@ -19,7 +19,7 @@ marin is a desktop DTV player for [Mirakurun](https://github.com/Chinachu/Miraku
 - `crates/fake-mirakurun`: Local fake Mirakurun HTTP server for tests and check scripts.
 - `plugins/`: Sample TSX plugin (`hello`), the bundled `capture-tone` plugin (built output committed in `crates/marin-shell/bundled/`), and `@ts-expect-error` contract tests (`type-checks.ts`).
 - `sdk/`: `marin-plugin-sdk` npm package and platform CLI packages (`sdk/npm/{darwin-arm64,linux-x64,win32-x64}`).
-- `scripts/`: FFmpeg builders, license staging/verification, fixture generators, and macOS UI check scripts.
+- `scripts/`: FFmpeg builders, license staging/verification, fixture generators, macOS UI check scripts, and the README's feature video (`scripts/promo/make.sh`).
 
 ## Essential Commands
 

@@ -1,0 +1,8 @@
+<!doctype html>
+<meta charset="utf-8">
+<canvas id="c" width="1920" height="1080"></canvas>
+<script>
+// render.mjs passes {script, out, takes} in the URL fragment.
+const STAGE = JSON.parse(decodeURIComponent(location.hash.slice(1)));
+document.write(`<script src="${STAGE.script}"><\/script>`);
+</script>
