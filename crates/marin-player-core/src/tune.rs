@@ -159,6 +159,8 @@ pub struct Tuned<F> {
     /// The read position the file pump paces itself by: the current playhead's.
     pace: Arc<Mutex<Arc<AtomicU64>>>,
     receive_error: Arc<Mutex<Option<String>>>,
+    /// The viewer was told of `receive_error` while the buffer still had something to play.
+    pub(crate) receive_error_notified: bool,
     _receiver: Receiver,
 }
 
@@ -260,7 +262,16 @@ impl<F: Send + 'static> Tuned<F> {
             return Err("cancelled".into());
         }
         println!("tune: {describe} opened in {} ms", started.elapsed().as_millis());
-        Ok(Tuned { buffer, head: Playhead { player, read_position, mode: Playback::Live }, live, base_elapsed_ms, pace, receive_error, _receiver: receiver })
+        Ok(Tuned {
+            buffer,
+            head: Playhead { player, read_position, mode: Playback::Live },
+            live,
+            base_elapsed_ms,
+            pace,
+            receive_error,
+            receive_error_notified: false,
+            _receiver: receiver,
+        })
     }
 
     /// Swaps in a playhead opened on this buffer; the old player stops as it drops.
@@ -274,6 +285,11 @@ impl<F> Tuned<F> {
     /// The receive or buffer write error that ended the receive thread, if any.
     pub fn receive_error(&self) -> Option<String> {
         self.receive_error.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Whether the buffer holds bytes the player has not read yet.
+    pub fn has_unread(&self) -> bool {
+        self.head.read_position.load(Ordering::Acquire) < self.buffer.retained().end
     }
 }
 
@@ -333,7 +349,14 @@ fn pump_seekable(
 /// bytes were received (e.g. a tuner briefly busy or warming up on first launch).
 const INITIAL_RETRY_BACKOFFS: [Duration; 2] = [Duration::from_millis(300), Duration::from_millis(800)];
 
-/// Appends the service's stream until `stop` (or pre-open `cancel`) is set or the server ends it.
+/// Backoff delays before reopening a stream that dropped after it had delivered something.
+const RECONNECT_BACKOFFS: [Duration; 3] = [Duration::from_millis(300), Duration::from_millis(800), Duration::from_millis(2000)];
+
+/// A connection that delivered this much worked, so the next drop starts over with the retries.
+const SUSTAINED_BYTES: usize = 188 * 1024;
+
+/// Appends the service's stream until `stop` (or pre-open `cancel`) is set, reopening it when it
+/// drops. Fails once the retries run out.
 fn receive_stream(
     client: &Client,
     service: &Service,
@@ -357,6 +380,7 @@ fn receive_stream(
                 Ok(mut stream) => {
                     startup.mark(Mark::ResponseHeaders);
                     let mut stream_err = None;
+                    let mut delivered = 0;
                     while !should_stop(stop, cancel, opened) {
                         // Wake now and then to see `stop`/`cancel` even if the server goes quiet.
                         match tokio::time::timeout(Duration::from_millis(50), stream.next()).await {
@@ -372,6 +396,10 @@ fn receive_stream(
                                         startup.mark_with(Mark::FirstBytes, format_args!("len={}", chunk.len()));
                                     }
                                     writer.append(&chunk).map_err(|e| e.to_string())?;
+                                    delivered += chunk.len();
+                                    if delivered >= SUSTAINED_BYTES {
+                                        attempt = 0;
+                                    }
                                 }
                                 Err(e) => {
                                     stream_err = Some(e.to_string());
@@ -391,12 +419,10 @@ fn receive_stream(
             if should_stop(stop, cancel, opened) {
                 return Ok(());
             }
-            if received_any || attempt >= INITIAL_RETRY_BACKOFFS.len() {
-                return Err(err);
-            }
-            let wait = INITIAL_RETRY_BACKOFFS[attempt];
+            let backoffs: &[Duration] = if received_any { &RECONNECT_BACKOFFS } else { &INITIAL_RETRY_BACKOFFS };
+            let Some(&wait) = backoffs.get(attempt) else { return Err(err) };
             attempt += 1;
-            eprintln!("marin: receive {} attempt {attempt} failed before first bytes ({err}); retrying in {} ms", service.id, wait.as_millis());
+            eprintln!("marin: receive {} failed ({err}); retry {attempt} in {} ms", service.id, wait.as_millis());
             let slept_until = Instant::now() + wait;
             while Instant::now() < slept_until && !should_stop(stop, cancel, opened) {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -407,6 +433,7 @@ fn receive_stream(
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
     use std::net::TcpListener;
     use std::sync::mpsc;
 
@@ -534,5 +561,68 @@ mod tests {
                 stop.store(true, Ordering::Release);
             });
         }
+    }
+
+    fn service() -> Service {
+        Service {
+            id: ServiceItemId(1),
+            service_id: ServiceId(1),
+            network_id: NetworkId(1),
+            name: "Test".into(),
+            service_type: 1,
+            logo_id: None,
+            has_logo_data: false,
+            remote_control_key_id: None,
+            channel: None,
+        }
+    }
+
+    /// Runs `receive_stream` against a server that answers its connections with `bodies` in turn,
+    /// closing each, and refuses any more. Returns the result, the connections made and the bytes
+    /// received.
+    fn receive(name: &str, bodies: Vec<Vec<u8>>) -> (Result<(), String>, usize, Vec<u8>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut served = 0;
+            for body in bodies {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 512];
+                while !request.ends_with(b"\r\n\r\n") {
+                    let n = socket.read(&mut chunk).unwrap();
+                    request.extend_from_slice(&chunk[..n]);
+                }
+                socket.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").unwrap();
+                socket.write_all(&body).unwrap();
+                served += 1;
+            }
+            served
+        });
+        let scratch = ScratchDir::new(name);
+        let (writer, buffer) = marin_buffer::create(&scratch.0.join("ring.buf"), NonZeroU64::new(20_000).unwrap()).unwrap();
+        let client = Client::new(BaseUrl::parse(&format!("http://{addr}")).unwrap());
+        let idle = AtomicBool::new(false);
+        let result = receive_stream(&client, &service(), writer, &idle, &idle, &idle, &Startup::new(Instant::now()));
+        let mut received = Vec::new();
+        buffer.stream(0, AtEnd::Stop).unwrap().read_to_end(&mut received).unwrap();
+        (result, server.join().unwrap(), received)
+    }
+
+    #[test]
+    fn a_stream_that_keeps_dropping_after_working_is_reopened_every_time() {
+        let bodies: Vec<Vec<u8>> = (1..=5).map(|n| vec![n; SUSTAINED_BYTES]).collect();
+        let (result, connections, received) = receive("reopen", bodies.clone());
+        assert!(result.is_err(), "the server is gone for good");
+        assert_eq!(connections, 5);
+        assert!(received == bodies.concat(), "every connection's bytes are appended in order");
+    }
+
+    #[test]
+    fn a_stream_that_drops_at_once_every_time_fails_after_the_retries() {
+        let (result, connections, received) = receive("exhausted", vec![vec![1; 188]; 1 + RECONNECT_BACKOFFS.len()]);
+        assert_eq!(result.unwrap_err(), "the server ended the stream");
+        assert_eq!(connections, 1 + RECONNECT_BACKOFFS.len());
+        assert_eq!(received.len(), 188 * connections);
     }
 }
