@@ -338,7 +338,7 @@ fn open_active_stream<T: Send + 'static>(shared: &Arc<Shared<T>>, supervisor: &s
                 let ts = info.timestamp();
                 let latency = ts.playback.duration_since(ts.callback);
                 shared_cb.stats.latency_us.store(latency.as_micros() as u64, Ordering::Relaxed);
-                if !update_primed(&shared_cb) || shared_cb.paused.load(Ordering::Relaxed) {
+                if !update_primed(&shared_cb) || shared_cb.paused.load(Ordering::Acquire) {
                     out.fill(0.0);
                     return;
                 }
@@ -426,7 +426,7 @@ fn run_audio_loop<T: Send + 'static>(shared: Arc<Shared<T>>, ready: mpsc::SyncSe
         }
 
         shared.stats.latency_us.store(0, Ordering::Relaxed);
-        let running = update_primed(&shared) && !shared.paused.load(Ordering::Relaxed);
+        let running = update_primed(&shared) && !shared.paused.load(Ordering::Acquire);
         let wait = silent.tick(Instant::now(), running, &shared.audio, &shared.clock, &shared.startup);
         let wait = match &reconnect {
             Some(sched) => wait.min(sched.time_until(Instant::now())),

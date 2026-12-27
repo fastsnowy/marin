@@ -213,7 +213,9 @@ impl<T: Send + 'static> Player<T> {
 
 impl<T> Player<T> {
     pub fn set_paused(&self, paused: bool) {
-        self.tap.shared.paused.store(paused, Ordering::Relaxed);
+        // The clock resumes before the audio callback can write its first resumed anchor.
+        self.tap.shared.clock.set_paused(paused, Instant::now());
+        self.tap.shared.paused.store(paused, Ordering::Release);
     }
 
     pub fn is_paused(&self) -> bool {
