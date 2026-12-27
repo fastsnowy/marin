@@ -29,6 +29,7 @@ struct QuickJob {
     meta: Meta,
     buffer: RingBuffer,
     target: Target,
+    video_pid: Option<Pid>,
     caption_track: (Option<Pid>, u8),
     settings: Settings,
     out: Option<PathBuf>,
@@ -64,6 +65,7 @@ fn worker_loop(rx: mpsc::Receiver<QuickJob>) {
             &job.meta,
             &job.buffer,
             job.target,
+            job.video_pid,
             job.caption_track,
             &job.settings,
             job.out,
@@ -96,6 +98,7 @@ pub(crate) fn spawn(
     meta: Meta,
     buffer: RingBuffer,
     target: Target,
+    video_pid: Option<Pid>,
     caption_track: (Option<Pid>, u8),
     settings: Settings,
     out: Option<PathBuf>,
@@ -106,6 +109,7 @@ pub(crate) fn spawn(
         meta,
         buffer,
         target,
+        video_pid,
         caption_track,
         settings,
         out,
@@ -159,13 +163,14 @@ pub(crate) fn execute(
     meta: &Meta,
     buffer: &RingBuffer,
     target: Target,
+    video_pid: Option<Pid>,
     caption_track: (Option<Pid>, u8),
     settings: &Settings,
     out: Option<PathBuf>,
     filter: Option<&FrameFilter>,
     copy_only: bool,
 ) -> Result<QuickOutcome, String> {
-    execute_with_clipboard(meta, buffer, target, caption_track, settings, out, filter, copy_only, Clipboard::System)
+    execute_with_clipboard(meta, buffer, target, video_pid, caption_track, settings, out, filter, copy_only, Clipboard::System)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -173,6 +178,7 @@ fn execute_with_clipboard(
     meta: &Meta,
     buffer: &RingBuffer,
     target: Target,
+    video_pid: Option<Pid>,
     caption_track: (Option<Pid>, u8),
     settings: &Settings,
     out: Option<PathBuf>,
@@ -180,9 +186,9 @@ fn execute_with_clipboard(
     copy_only: bool,
     clipboard: Clipboard,
 ) -> Result<QuickOutcome, String> {
-    let frame = marin_capture::decode_frame_with(buffer, target, filter).map_err(|e| e.to_string())?;
+    let frame = marin_capture::decode_frame_with_video(buffer, target, video_pid, filter).map_err(|e| e.to_string())?;
     let caption = (settings.capture_caption_mode != CaptureCaptionMode::None)
-        .then(|| marin_capture::extract_caption_at(buffer, target, caption_track.0, caption_track.1))
+        .then(|| marin_capture::extract_caption_at_with_video(buffer, target, video_pid, caption_track.0, caption_track.1))
         .flatten()
         .filter(|s| !s.runs.is_empty());
 
@@ -314,7 +320,7 @@ mod tests {
         let target = Target { pts, read_before: len };
         let settings = Settings { copy_on_save: false, capture_caption_mode: CaptureCaptionMode::None, ..Settings::default() };
 
-        let outcome = execute(&test_meta("fixtures/sample.ts"), &buf, target, (None, 0), &settings, Some(out_dir.clone()), None, false).unwrap();
+        let outcome = execute(&test_meta("fixtures/sample.ts"), &buf, target, None, (None, 0), &settings, Some(out_dir.clone()), None, false).unwrap();
         assert_eq!(outcome.level, NotifyLevel::Info);
         assert!(outcome.text.starts_with("保存完了: "), "{}", outcome.text);
         assert!(!outcome.text.contains("字幕付き"), "{}", outcome.text);
@@ -337,7 +343,7 @@ mod tests {
 
         let both_dir = scratch.0.join("both");
         let both_settings = Settings { copy_on_save: false, capture_caption_mode: CaptureCaptionMode::Both, ..Settings::default() };
-        let both = execute(&meta, &buf, target, (None, 0), &both_settings, Some(both_dir.clone()), None, false).unwrap();
+        let both = execute(&meta, &buf, target, None, (None, 0), &both_settings, Some(both_dir.clone()), None, false).unwrap();
         assert_eq!(both.level, NotifyLevel::Info);
         assert!(both.text.starts_with("保存完了: "), "{}", both.text);
         assert!(both.text.contains(" + "), "{}", both.text);
@@ -347,7 +353,7 @@ mod tests {
 
         let burned_dir = scratch.0.join("burned");
         let burned_settings = Settings { copy_on_save: false, capture_caption_mode: CaptureCaptionMode::Burned, ..Settings::default() };
-        let burned = execute(&meta, &buf, target, (None, 0), &burned_settings, Some(burned_dir.clone()), None, false).unwrap();
+        let burned = execute(&meta, &buf, target, None, (None, 0), &burned_settings, Some(burned_dir.clone()), None, false).unwrap();
         assert_eq!(burned.level, NotifyLevel::Info);
         assert!(burned.text.starts_with("保存完了: "), "{}", burned.text);
         assert!(burned.text.ends_with(" (字幕付き)"), "{}", burned.text);
@@ -370,6 +376,7 @@ mod tests {
             &test_meta("fixtures/sample.ts"),
             &buf,
             target,
+            None,
             (None, 0),
             &settings,
             Some(out_dir.clone()),
@@ -388,6 +395,7 @@ mod tests {
             &test_meta("fixtures/sample.ts"),
             &buf,
             target,
+            None,
             (None, 0),
             &settings,
             Some(out_dir),
@@ -397,6 +405,23 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("unavailable"), "{err}");
+    }
+
+    #[test]
+    fn quick_capture_saves_the_picked_second_video() {
+        let scratch = ScratchDir::new("sub-video");
+        let (_w, buf, len) = load_buffer(&scratch.0, "tracks.ts");
+        let settings = Settings { copy_on_save: false, capture_caption_mode: CaptureCaptionMode::None, capture_size: marin_player_core::state::CaptureSize::Source, ..Settings::default() };
+        let sub = Pid::new(0x101);
+        for (name, pid, size) in [("main", None, (1920, 1080)), ("sub", Some(sub), (640, 480))] {
+            let pts = buf.with_index(|i| i.frames_for_pid(pid).nth(30).unwrap().pts);
+            let out_dir = scratch.0.join(name);
+            let target = Target { pts, read_before: len };
+            execute(&test_meta("fixtures/tracks.ts"), &buf, target, pid, (None, 0), &settings, Some(out_dir.clone()), None, false).unwrap();
+            let png = std::fs::read(&collect_files(&out_dir)[0]).unwrap();
+            let dim = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+            assert_eq!((dim(16), dim(20)), size, "{name}");
+        }
     }
 
     #[test]
@@ -413,7 +438,7 @@ mod tests {
         let target = Target { pts: first_pts.add_ticks(9_000_000), read_before: len };
         let settings = Settings { copy_on_save: false, ..Settings::default() };
 
-        let err = execute(&test_meta("fixtures/sample.ts"), &buf, target, (None, 0), &settings, Some(scratch.0.join("out")), None, false).unwrap_err();
+        let err = execute(&test_meta("fixtures/sample.ts"), &buf, target, None, (None, 0), &settings, Some(scratch.0.join("out")), None, false).unwrap_err();
         assert!(!err.is_empty());
     }
 }

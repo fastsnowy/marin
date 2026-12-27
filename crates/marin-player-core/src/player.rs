@@ -212,6 +212,8 @@ pub struct CaptureReady {
     pub session: Session,
     pub meta: Meta,
     pub buffer: RingBuffer,
+    /// The video `session` is of; `None` is the main one.
+    pub video_pid: Option<Pid>,
     pub caption_pid: Option<Pid>,
     pub caption_language: u8,
     pub recording: Option<CaptureRecording>,
@@ -298,6 +300,7 @@ impl Drop for CancelOnDrop {
 struct PendingCapture {
     meta: Meta,
     buffer: RingBuffer,
+    video_pid: Option<Pid>,
     caption_pid: Option<Pid>,
     caption_language: u8,
     recording: Option<CaptureRecording>,
@@ -767,6 +770,13 @@ impl<F: Send + 'static> PlayerCore<F> {
         let (Some(tuned), Some(pts)) = (&self.tuned, self.shown_pts) else { return None };
         let target = Target { pts, read_before: tuned.head.read_position.load(Ordering::Acquire) };
         Some((self.capture_meta(), tuned.buffer.clone(), target))
+    }
+
+    /// The video a capture decodes: the track the viewer picked, or `None` for the main video.
+    pub fn capture_video_track(&self) -> Option<Pid> {
+        let tracks = self.tuned.as_ref()?.head.player.tracks();
+        let main = tracks.video_for(None)?.pid;
+        tracks.video_for(self.selection.video).map(|t| t.pid).filter(|&pid| pid != main)
     }
 
     /// The caption stream and language a capture reads: the track the viewer picked, or `None`
@@ -1337,6 +1347,7 @@ impl<F: Send + 'static> PlayerCore<F> {
         let recording = self.capture_recording();
         println!("capture: shown pts={} read_before={}", target.pts.ticks(), target.read_before);
         let capture_window = Duration::from_millis(u64::from(DEFAULT_CAPTURE_WINDOW_MS));
+        let video_pid = self.capture_video_track();
         let (caption_pid, caption_language) = self.capture_caption_track();
         let bg_buffer = buffer.clone();
         let filter = self.capture_filter.clone();
@@ -1346,11 +1357,11 @@ impl<F: Send + 'static> PlayerCore<F> {
         std::thread::Builder::new()
             .name("marin-capture".into())
             .spawn(move || {
-                let session = marin_capture::open_target_preview_with_caption(&bg_buffer, target, bg_cancel, caption_pid, caption_language, filter.as_ref());
+                let session = marin_capture::open_target_preview_with_tracks(&bg_buffer, target, bg_cancel, video_pid, caption_pid, caption_language, filter.as_ref());
                 let _ = tx.send(session);
             })
             .expect("spawn capture thread");
-        self.opening_capture = Some(PendingCapture { meta, buffer, caption_pid, caption_language, recording, expand, rx, _cancel: cancel });
+        self.opening_capture = Some(PendingCapture { meta, buffer, video_pid, caption_pid, caption_language, recording, expand, rx, _cancel: cancel });
     }
 
     fn poll_capture(&mut self) {
@@ -1363,14 +1374,14 @@ impl<F: Send + 'static> PlayerCore<F> {
                 return;
             }
         };
-        let PendingCapture { meta, buffer, caption_pid, caption_language, recording, mut expand, .. } = self.opening_capture.take().expect("checked above");
+        let PendingCapture { meta, buffer, video_pid, caption_pid, caption_language, recording, mut expand, .. } = self.opening_capture.take().expect("checked above");
         match result {
             Ok(session) => {
                 if let Some(first) = session.frames.first() {
                     expand.target.pts = first.pts;
                     expand.target.read_before = session.read_before();
                 }
-                self.events.push(CoreEvent::CaptureReady(Box::new(CaptureReady { session, meta, buffer, caption_pid, caption_language, recording, expand: Some(expand) })));
+                self.events.push(CoreEvent::CaptureReady(Box::new(CaptureReady { session, meta, buffer, video_pid, caption_pid, caption_language, recording, expand: Some(expand) })));
             }
             Err(marin_capture::Error::Cancelled) => {}
             Err(e) => {
@@ -1523,6 +1534,33 @@ mod tests {
         assert_eq!(core.view().status, None);
         let (at, _) = core.playback_position_ms().unwrap();
         assert!((3_000..=7_000).contains(&at), "{at}");
+    }
+
+    #[test]
+    fn a_capture_is_of_the_video_the_viewer_picked() {
+        let scratch = Scratch::new("capture-video");
+        let mut core = player(&scratch);
+        core.command(Command::OpenFile(fixture_path().with_file_name("tracks.ts")));
+        assert_eq!(core.capture_video_track(), None, "nothing plays yet");
+        if run_until_opened(&mut core).is_none() {
+            return;
+        }
+        let (main, sub) = (Pid::new(0x100), Pid::new(0x101));
+        for (pick, expected, size) in [(None, None, (720, 540)), (Some(sub), Some(sub), (360, 240)), (Some(main), None, (720, 540)), (Some(Pid::new(0x1AA)), None, (720, 540))] {
+            core.command(Command::SelectTracks(Selection { video: pick, ..core.selection() }));
+            assert_eq!(core.capture_video_track(), expected, "{pick:?}");
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while core.present().is_none() {
+                assert!(Instant::now() < deadline, "the player showed no frame");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            core.command(Command::Capture);
+            let events = run_until(&mut core, |_, e| matches!(e, CoreEvent::CaptureReady(_)));
+            let Some(CoreEvent::CaptureReady(ready)) = events.last() else { unreachable!() };
+            assert_eq!(ready.video_pid, expected);
+            let frame = &ready.session.frames[0];
+            assert_eq!((frame.width, frame.height), size, "{pick:?}");
+        }
     }
 
     /// Captures the frame on screen once the player shows one, returning its recording.
@@ -1766,6 +1804,7 @@ mod tests {
         core.opening_capture = Some(PendingCapture {
             meta: Meta::default(),
             buffer: buf,
+            video_pid: None,
             caption_pid: None,
             caption_language: 0,
             recording: None,

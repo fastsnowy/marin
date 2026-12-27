@@ -439,6 +439,7 @@ fn v1_filmstrip(cap: Cap) -> View {
                 bucket_ms: u64,
             },
         }
+        let video_pid = cap.with_scene(|s| s.video_pid).flatten();
         let plans: [SlotPlan; FILMSTRIP_COUNT] = cap
             .with_scene(|s| {
                 if let Some(rec) = &s.recording {
@@ -456,7 +457,7 @@ fn v1_filmstrip(cap: Cap) -> View {
                             if rec_span.is_some_and(|(a, b)| (a..=b).contains(&target_ms)) {
                                 let elapsed =
                                     (target_ms as i64 - rec.base_elapsed_ms as i64) * SECOND / 1000;
-                                if let Some(kf) = index.nearest_keyframe_elapsed(elapsed) {
+                                if let Some(kf) = timeshift::nearest_keyframe(index, s.video_pid, elapsed) {
                                     return SlotPlan::Buffer {
                                         buffer: s.buffer.clone(),
                                         offset: kf.offset,
@@ -479,7 +480,7 @@ fn v1_filmstrip(cap: Cap) -> View {
                                 return SlotPlan::None;
                             }
                             let elapsed = (slot_times[slot] * 90.0).round() as i64;
-                            match index.nearest_keyframe_elapsed(elapsed) {
+                            match timeshift::nearest_keyframe(index, s.video_pid, elapsed) {
                                 Some(kf) => SlotPlan::Buffer {
                                     buffer: s.buffer.clone(),
                                     offset: kf.offset,
@@ -502,7 +503,7 @@ fn v1_filmstrip(cap: Cap) -> View {
                     match plan {
                         SlotPlan::None => None,
                         SlotPlan::Buffer { buffer, offset } => {
-                            let key = ThumbKey::Buffer { buffer_id, offset };
+                            let key = ThumbKey::Buffer { buffer_id, offset, video_pid };
                             thumbs::lookup_or_request(key, || {
                                 Some(ThumbReq::Buffer { key, buffer, offset })
                             })
@@ -512,6 +513,7 @@ fn v1_filmstrip(cap: Cap) -> View {
                                 source_ptr,
                                 total_bytes: probe.total_bytes,
                                 bucket_ms,
+                                video_pid,
                             };
                             thumbs::lookup_or_request(key, || {
                                 Some(ThumbReq::Recording {
