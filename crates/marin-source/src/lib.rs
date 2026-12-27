@@ -28,12 +28,16 @@ pub enum Error {
     BaseUrl { input: String, reason: String },
     #[error("cannot reach {url}: {source}")]
     Connect { url: Url, source: reqwest::Error },
+    #[error("{url} sent no response headers within {timeout:?}")]
+    HeaderTimeout { url: Url, timeout: Duration },
     #[error("{url} returned HTTP {status}")]
     Status { url: Url, status: StatusCode },
     #[error("{url}: reading the body failed: {source}")]
     Body { url: Url, source: reqwest::Error },
     #[error("{url}: unexpected response shape: {source}")]
     Decode { url: Url, source: serde_json::Error },
+    #[error("{url}: an event line exceeds {limit} bytes")]
+    EventTooLong { url: Url, limit: usize },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -82,8 +86,12 @@ impl std::fmt::Display for BaseUrl {
 }
 
 /// Total request timeout for finite Mirakurun metadata endpoints (`services`, `programs`, `logo`,
-/// `tuners`). Infinite streaming endpoints (`stream`, `events`) do not use this timeout.
+/// `tuners`). For the infinite streaming endpoints (`stream`, `events`) it covers only the wait for
+/// the response headers.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Longest event line [`Client::events`] buffers while waiting for its newline.
+const MAX_EVENT_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Client {
@@ -103,6 +111,7 @@ impl Client {
             .user_agent(concat!("marin/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(5))
             .pool_idle_timeout(Duration::from_secs(30))
+            .tcp_keepalive(Duration::from_secs(30))
             .build()
             .expect("reqwest client with rustls builds");
         Self {
@@ -159,7 +168,7 @@ impl Client {
             .http
             .get(url.clone())
             .header("X-Mirakurun-Priority", priority);
-        let response = send(request, &url).await?;
+        let response = self.send_streaming(request, &url).await?;
         Ok(response
             .bytes_stream()
             .map_err(move |source| Error::Body {
@@ -173,23 +182,35 @@ impl Client {
     /// (`[`, then `<event>` and `,` lines), so each non-separator line is one event.
     pub async fn events(&self) -> Result<BoxStream<'static, Result<Event>>> {
         let url = self.base.endpoint("events/stream");
-        let body = send(self.http.get(url.clone()), &url).await?.bytes_stream();
+        let request = self.http.get(url.clone());
+        let body = self.send_streaming(request, &url).await?.bytes_stream();
         Ok(futures_util::stream::try_unfold(
             (body, Vec::<u8>::new(), url),
             |(mut body, mut buf, url)| async move {
                 loop {
                     if let Some(end) = buf.iter().position(|&b| b == b'\n') {
-                        let line: Vec<u8> = buf.drain(..=end).collect();
-                        let line = line.trim_ascii();
-                        if matches!(line, b"" | b"[" | b"," | b"]") {
-                            continue;
+                        let line = buf[..end].trim_ascii();
+                        let event = if matches!(line, b"" | b"[" | b"," | b"]") {
+                            None
+                        } else {
+                            Some(serde_json::from_slice(line).map_err(|source| {
+                                Error::Decode {
+                                    url: url.clone(),
+                                    source,
+                                }
+                            })?)
+                        };
+                        buf.drain(..=end);
+                        match event {
+                            Some(event) => return Ok(Some((event, (body, buf, url)))),
+                            None => continue,
                         }
-                        let event =
-                            serde_json::from_slice(line).map_err(|source| Error::Decode {
-                                url: url.clone(),
-                                source,
-                            })?;
-                        return Ok(Some((event, (body, buf, url))));
+                    }
+                    if buf.len() > MAX_EVENT_LINE_BYTES {
+                        return Err(Error::EventTooLong {
+                            url,
+                            limit: MAX_EVENT_LINE_BYTES,
+                        });
                     }
                     match body.next().await {
                         Some(chunk) => {
@@ -204,6 +225,23 @@ impl Client {
             },
         )
         .boxed())
+    }
+
+    /// [`send`] for an endless body: only the wait for the response headers is bounded.
+    async fn send_streaming(
+        &self,
+        request: reqwest::RequestBuilder,
+        url: &Url,
+    ) -> Result<reqwest::Response> {
+        let timeout = self.request_timeout;
+        tokio::time::timeout(timeout, send(request, url))
+            .await
+            .unwrap_or_else(|_| {
+                Err(Error::HeaderTimeout {
+                    url: url.clone(),
+                    timeout,
+                })
+            })
     }
 
     async fn get_json<T: DeserializeOwned>(&self, url: Url) -> Result<T> {
@@ -233,6 +271,8 @@ async fn send(request: reqwest::RequestBuilder, url: &Url) -> Result<reqwest::Re
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     use super::*;
 
     #[test]
@@ -307,5 +347,110 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    const TEST_TIMEOUT: Duration = Duration::from_millis(200);
+
+    /// A client of a server that reads each request and hands the socket to `respond`.
+    async fn client_of<F>(respond: impl Fn(tokio::net::TcpStream) -> F + Send + 'static) -> Client
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    if socket.read_buf(&mut request).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                }
+                tokio::spawn(respond(socket));
+            }
+        });
+        Client::new(BaseUrl::parse(&base).unwrap()).with_request_timeout(TEST_TIMEOUT)
+    }
+
+    const HEADERS: &[u8] = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+
+    #[tokio::test]
+    async fn streaming_requests_time_out_when_no_headers_arrive() {
+        let client = client_of(|socket| async move {
+            let _held = socket;
+            std::future::pending::<()>().await;
+        })
+        .await;
+        let started = std::time::Instant::now();
+        let stream = client.stream(ServiceItemId(1), 0).await.err();
+        assert!(
+            matches!(stream, Some(Error::HeaderTimeout { .. })),
+            "{stream:?}"
+        );
+        let events = client.events().await.err();
+        assert!(
+            matches!(events, Some(Error::HeaderTimeout { .. })),
+            "{events:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stream_outlives_the_request_timeout_once_headers_arrive() {
+        let client = client_of(|mut socket| async move {
+            socket.write_all(HEADERS).await.unwrap();
+            for _ in 0..4 {
+                tokio::time::sleep(TEST_TIMEOUT).await;
+                socket.write_all(b"chunk").await.unwrap();
+            }
+        })
+        .await;
+        let started = std::time::Instant::now();
+        let chunks: Vec<Bytes> = client
+            .stream(ServiceItemId(1), 0)
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(chunks.concat(), b"chunk".repeat(4));
+        assert!(started.elapsed() >= TEST_TIMEOUT * 4);
+    }
+
+    #[tokio::test]
+    async fn events_split_across_chunks_arrive_whole_and_in_order() {
+        let client = client_of(|mut socket| async move {
+            socket.write_all(HEADERS).await.unwrap();
+            for part in [
+                "[\n{\"resource\":\"job\",\"type\":\"upd",
+                "ate\",\"data\":{},\"time\":1}\n,\n{\"resource\":\"job\",",
+                "\"type\":\"create\",\"data\":{},\"time\":2}\r\n",
+            ] {
+                socket.write_all(part.as_bytes()).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        let events: Vec<Event> = client.events().await.unwrap().try_collect().await.unwrap();
+        let kinds: Vec<EventType> = events.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, [EventType::Update, EventType::Create]);
+    }
+
+    #[tokio::test]
+    async fn an_endless_event_line_is_an_error() {
+        let client = client_of(|mut socket| async move {
+            let _ = socket.write_all(HEADERS).await;
+            while socket.write_all(&[b'x'; 64 * 1024]).await.is_ok() {}
+        })
+        .await;
+        let next = client.events().await.unwrap().next().await;
+        assert!(
+            matches!(next, Some(Err(Error::EventTooLong { .. }))),
+            "{next:?}"
+        );
     }
 }
