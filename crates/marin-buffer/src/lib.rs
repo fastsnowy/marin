@@ -12,7 +12,8 @@
 //! can live on any thread. They share the file through positional reads and writes (`pread` /
 //! `pwrite`), so no file cursor is shared, and two atomics:
 //!
-//! - `end`, one past the last byte written. The writer raises it after the bytes are in the file.
+//! - `end`, one past the last byte written. The writer raises it after the bytes are in the file
+//!   and the index covers them.
 //! - `oldest`, the first byte that is still intact. The writer raises it before it overwrites
 //!   anything.
 //!
@@ -174,13 +175,14 @@ impl Writer {
         let end = s.end.load(SeqCst);
         let new_end = end + data.len() as u64;
         let new_oldest = new_end.saturating_sub(s.capacity);
-        s.oldest
-            .store(new_oldest.max(s.oldest.load(SeqCst)), SeqCst);
+        {
+            let mut index = s.index.lock().unwrap_or_else(PoisonError::into_inner);
+            index.drop_before(new_oldest);
+            s.oldest
+                .store(new_oldest.max(s.oldest.load(SeqCst)), SeqCst);
+        }
         let kept = &data[data.len() - data.len().min(s.capacity as usize)..];
         s.write_at(new_end - kept.len() as u64, kept)?;
-        s.end.store(new_end, SeqCst);
-
-        s.signal();
 
         self.parser.feed(data, &mut self.events);
         if self
@@ -191,11 +193,17 @@ impl Writer {
             *s.psi.lock().unwrap_or_else(PoisonError::into_inner) =
                 self.parser.psi_packets().into();
         }
+        // `end` rises under the index lock, so an indexed frame can always be opened and a reader
+        // that sees the new `end` finds its frames in the index.
         let mut index = s.index.lock().unwrap_or_else(PoisonError::into_inner);
         for event in self.events.drain(..) {
             index.push(&event);
         }
+        // A chunk longer than the buffer overwrites its own start.
         index.drop_before(new_oldest);
+        s.end.store(new_end, SeqCst);
+        drop(index);
+        s.signal();
         Ok(())
     }
 
