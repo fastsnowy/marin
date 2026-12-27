@@ -54,7 +54,8 @@ pub enum Glyph {
     Drcs(Arc<Drcs>),
 }
 
-/// Characters on one row that share position, size and colour, drawn left to right.
+/// Characters on one row that share position, size and colour, drawn left to right. Vertical
+/// writing gives each character a run of its own.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Run {
     /// Top-left of the first character cell, in plane pixels. A cell is the character box plus
@@ -80,25 +81,46 @@ pub struct Screen {
 }
 
 impl Screen {
-    /// The text, one line per row, with DRCS glyphs as U+3013 (〓). For logs and tests.
+    /// The text, one line per row (or per column, from the right, in vertical writing), with
+    /// DRCS glyphs as U+3013 (〓). For logs and tests.
     pub fn text(&self) -> String {
-        let mut runs: Vec<&Run> = self.runs.iter().collect();
+        let vertical = self.is_vertical();
         // A row is the runs that share a baseline; small text above a line is a row of its own.
-        runs.sort_by_key(|r| (u32::from(r.y) + u32::from(r.cell.height), r.x));
+        // A column is the runs that share a centre.
+        let line = |r: &Run| {
+            if vertical {
+                -(2 * i32::from(r.x) + i32::from(r.cell.width))
+            } else {
+                i32::from(r.y) + i32::from(r.cell.height)
+            }
+        };
+        let mut runs: Vec<&Run> = self.runs.iter().collect();
+        runs.sort_by_key(|r| (line(r), if vertical { r.y } else { r.x }));
         let mut text = String::new();
-        let mut baseline = None;
+        let mut current = None;
         for run in runs {
-            let b = u32::from(run.y) + u32::from(run.cell.height);
-            if baseline.is_some_and(|prev| prev != b) {
+            let l = line(run);
+            if current.is_some_and(|prev| prev != l) {
                 text.push('\n');
             }
-            baseline = Some(b);
+            current = Some(l);
             text.extend(run.glyphs.iter().map(|g| match g {
                 Glyph::Char(c) => *c,
                 Glyph::Drcs(_) => charset::GETA,
             }));
         }
         text
+    }
+
+    /// Whether the runs come from a vertical format: one character each, with the wider line
+    /// spacing beside the character box instead of above and below it.
+    fn is_vertical(&self) -> bool {
+        !self.runs.is_empty()
+            && self.runs.iter().all(|r| {
+                let beside = i32::from(r.cell.width) - i32::from(r.glyph.width);
+                let above = i32::from(r.cell.height) - i32::from(r.glyph.height);
+                r.glyphs.len() == 1 && beside > above
+            })
     }
 }
 
@@ -177,8 +199,10 @@ impl Decoder {
         if info.is_some_and(|l| l.tcs != 0) {
             return None;
         }
-        // The management Format field is the SWF value plus one.
-        let format = info.map_or(DEFAULT_FORMAT, |l| l.format.wrapping_sub(1));
+        // The management Format field is the SWF value plus one; 0 names no format.
+        let format = info
+            .and_then(|l| l.format.checked_sub(1))
+            .unwrap_or(DEFAULT_FORMAT);
         let slot = &mut self.writers[usize::from(language)];
         let writer = slot.get_or_insert_with(|| Writer::new(format));
         writer.format = format;

@@ -4,8 +4,12 @@
 //! Parsed and ignored: flashing (FLC), conceal (CDC), polarity (POL), writing mode (WMM),
 //! highlighting (HLC), underline (STL/SPL), half colours, ornaments and the other CSI controls
 //! that do not move or size characters, macro definitions, TIME (the screen shows the state at the
-//! end of the statement, not the steps a WAIT would pace) and DEL (which advances nothing). Vertical
-//! writing formats are laid out horizontally.
+//! end of the statement, not the steps a WAIT would pace) and DEL (which advances nothing).
+//!
+//! Positions are kept along the two writing directions, so one set of motions serves both kinds of
+//! format: `along` the characters of a line, and `across` from line to line. Horizontal lines run
+//! left to right and follow each other downwards; vertical ones run top to bottom and follow each
+//! other from right to left.
 
 use crate::charset::{self, CodeSet, DEFAULT_MACROS, GETA};
 use crate::clut::CLUT;
@@ -29,11 +33,16 @@ impl Scale {
     const SMALL: Scale = Scale(1, 1);
 }
 
-/// One written character. `x` and `bottom` follow the active position, which ARIB puts at the
-/// lower left of the character cell.
+/// One written character.
 struct Cell {
+    /// Active position it was written at, and how far it advanced.
+    along: i32,
+    across: i32,
+    advance: i32,
+    vertical: bool,
+    /// Top-left of the cell and its size, on the plane.
     x: i32,
-    bottom: i32,
+    y: i32,
     cell: (i32, i32),
     glyph_size: (i32, i32),
     fg: Rgba,
@@ -45,12 +54,15 @@ pub(crate) struct Writer {
     /// The format management data gave; CS returns to it.
     pub format: u8,
     plane: Size,
+    vertical: bool,
     /// Display area: SDP origin and SDF size.
     area: (i32, i32, i32, i32),
     /// SSM character box.
     char_box: (i32, i32),
-    /// SHS and SVS spacing.
+    /// SHS and SVS spacing: between the characters of a line, and between lines.
     spacing: (i32, i32),
+    /// Active position, along and across the lines. ARIB puts it at the lower left of a character
+    /// cell in horizontal writing and at the centre of its top edge in vertical writing.
     pos: Option<(i32, i32)>,
     sets: [CodeSet; 4],
     gl: usize,
@@ -71,6 +83,7 @@ impl Writer {
                 width: 0,
                 height: 0,
             },
+            vertical: false,
             area: (0, 0, 0, 0),
             char_box: (0, 0),
             spacing: (0, 0),
@@ -101,15 +114,16 @@ impl Writer {
         let mut prev: Option<&Cell> = None;
         for c in &self.cells {
             let joins = prev.is_some_and(|p| {
-                p.x + p.cell.0 == c.x
-                    && p.bottom == c.bottom
+                !c.vertical
+                    && p.x + p.cell.0 == c.x
+                    && p.y + p.cell.1 == c.y + c.cell.1
                     && (p.cell, p.glyph_size, p.fg, p.bg) == (c.cell, c.glyph_size, c.fg, c.bg)
             });
             match runs.last_mut() {
                 Some(run) if joins => run.glyphs.push(c.glyph.clone()),
                 _ => runs.push(Run {
                     x: px(c.x),
-                    y: px(c.bottom - c.cell.1),
+                    y: px(c.y),
                     cell: size(c.cell),
                     glyph: size(c.glyph_size),
                     fg: c.fg,
@@ -167,10 +181,13 @@ impl Writer {
             0x1B => self.escape(r)?,
             // APS
             0x1C => {
-                let row = i32::from(r.next()? & 0x3F);
-                let col = i32::from(r.next()? & 0x3F);
-                let (cw, ch) = self.cell();
-                self.pos = Some((self.area.0 + col * cw, self.area.1 + (row + 1) * ch));
+                let line = i32::from(r.next()? & 0x3F);
+                let column = i32::from(r.next()? & 0x3F);
+                let (along, across) = self.first_pos();
+                self.pos = Some((
+                    along + column * self.advance_len(),
+                    across + line * self.line_len(),
+                ));
             }
             // BKF..WHF
             0x80..=0x87 => self.fg = CLUT[self.palette * 16 + usize::from(b - 0x80)],
@@ -353,7 +370,13 @@ impl Writer {
             0x58 => self.spacing.0 = p[0],
             0x59 => self.spacing.1 = p[0],
             // ACPS
-            0x61 => self.pos = Some((p[0], p[1])),
+            0x61 => {
+                self.pos = Some(if self.vertical {
+                    (p[1], i32::from(self.plane.width) - p[0])
+                } else {
+                    (p[0], p[1])
+                });
+            }
             _ => {}
         }
         Some(())
@@ -377,17 +400,19 @@ impl Writer {
     /// SWF: the plane, display area, character box and spacing of a writing format, and the
     /// initialization that comes with it.
     fn set_format(&mut self, format: u8) {
-        let (width, height, h_space, v_space) = match format {
+        let (width, height, char_space, line_space) = match format {
             5 => (1920, 1080, 4, 24),
+            6 => (1920, 1080, 12, 24),
             8 => (960, 540, 12, 24),
             9 => (720, 480, 4, 16),
             10 => (720, 480, 8, 24),
             _ => (960, 540, 4, 24),
         };
         self.plane = Size { width, height };
+        self.vertical = matches!(format, 6 | 8 | 10);
         self.area = (0, 0, i32::from(width), i32::from(height));
         self.char_box = (36, 36);
-        self.spacing = (h_space, v_space);
+        self.spacing = (char_space, line_space);
         self.pos = None;
         self.reset_coding();
     }
@@ -398,39 +423,91 @@ impl Writer {
         self.set_format(self.format);
     }
 
-    /// Cell size: character box plus spacing, scaled.
+    /// Cell size on the plane: character box plus spacing, scaled.
     fn cell(&self) -> (i32, i32) {
         let Scale(h, v) = self.scale;
+        let (char_space, line_space) = self.spacing;
+        let (h_space, v_space) = if self.vertical {
+            (line_space, char_space)
+        } else {
+            (char_space, line_space)
+        };
         (
-            (self.char_box.0 + self.spacing.0) * h / 2,
-            (self.char_box.1 + self.spacing.1) * v / 2,
+            (self.char_box.0 + h_space) * h / 2,
+            (self.char_box.1 + v_space) * v / 2,
         )
     }
 
-    fn pos(&self) -> (i32, i32) {
-        self.pos
-            .unwrap_or((self.area.0, self.area.1 + self.cell().1))
+    /// Cell size along a line: what one character advances.
+    fn advance_len(&self) -> i32 {
+        let (w, h) = self.cell();
+        if self.vertical { h } else { w }
     }
 
-    /// The position the next character goes to: past the right edge it moves to the next line.
-    fn wrapped(&self) -> (i32, i32) {
-        let (x, y) = self.pos();
-        let right = self.area.0 + self.area.2;
-        if x + self.cell().0 > right && x > self.area.0 {
-            (self.area.0, self.line_below(y))
+    /// Cell size across lines: what one line takes.
+    fn line_len(&self) -> i32 {
+        let (w, h) = self.cell();
+        if self.vertical { w } else { h }
+    }
+
+    /// From a line's leading edge to its active position: the bottom of a horizontal line, the
+    /// centre of a vertical one.
+    fn line_lead(&self) -> i32 {
+        if self.vertical {
+            self.line_len() / 2
         } else {
-            (x, y)
+            self.line_len()
+        }
+    }
+
+    /// Start and end of the display area along a line.
+    fn along_area(&self) -> (i32, i32) {
+        let (x, y, w, h) = self.area;
+        if self.vertical {
+            (y, y + h)
+        } else {
+            (x, x + w)
+        }
+    }
+
+    /// Start and end of the display area across lines. Vertical lines count from the right edge
+    /// of the plane.
+    fn across_area(&self) -> (i32, i32) {
+        let (x, y, w, h) = self.area;
+        if self.vertical {
+            let right = i32::from(self.plane.width) - (x + w);
+            (right, right + w)
+        } else {
+            (y, y + h)
+        }
+    }
+
+    fn first_pos(&self) -> (i32, i32) {
+        (self.along_area().0, self.across_area().0 + self.line_lead())
+    }
+
+    fn pos(&self) -> (i32, i32) {
+        self.pos.unwrap_or(self.first_pos())
+    }
+
+    /// The position the next character goes to: past the end of the line it moves to the next.
+    fn wrapped(&self) -> (i32, i32) {
+        let (along, across) = self.pos();
+        let (start, end) = self.along_area();
+        if along + self.advance_len() > end && along > start {
+            (start, self.line_after(across))
+        } else {
+            (along, across)
         }
     }
 
     fn write(&mut self, glyph: Glyph) {
-        let (cw, _) = self.cell();
         let times = match self.repeat.take() {
             None => 1,
             // RPC 04/0 repeats to the end of the line.
             Some(0) => {
-                let (x, _) = self.wrapped();
-                ((self.area.0 + self.area.2 - x) / cw.max(1)).clamp(1, 255)
+                let left = self.along_area().1 - self.wrapped().0;
+                (left / self.advance_len().max(1)).clamp(1, 255)
             }
             Some(n) => i32::from(n),
         };
@@ -440,75 +517,92 @@ impl Writer {
     }
 
     fn put(&mut self, glyph: Glyph) {
-        let (cw, ch) = self.cell();
+        let cell = self.cell();
+        let advance = self.advance_len();
         let Scale(h, v) = self.scale;
-        let (x, bottom) = self.wrapped();
+        let (along, across) = self.wrapped();
+        let (x, y) = if self.vertical {
+            let centre = i32::from(self.plane.width) - across;
+            (centre - (cell.0 - self.line_lead()), along)
+        } else {
+            (along, across - cell.1)
+        };
         // A character written over another on the same line replaces it.
-        self.cells
-            .retain(|c| c.bottom != bottom || c.x + c.cell.0 <= x || x + cw <= c.x);
+        self.cells.retain(|c| {
+            (c.vertical, c.across) != (self.vertical, across)
+                || c.along + c.advance <= along
+                || along + advance <= c.along
+        });
         if self.cells.len() >= MAX_CELLS {
             self.cells.remove(0);
         }
         self.cells.push(Cell {
+            along,
+            across,
+            advance,
+            vertical: self.vertical,
             x,
-            bottom,
-            cell: (cw, ch),
+            y,
+            cell,
             glyph_size: (self.char_box.0 * h / 2, self.char_box.1 * v / 2),
             fg: self.fg,
             bg: self.bg,
             glyph,
         });
-        self.pos = Some((x + cw, bottom));
+        self.pos = Some((along + advance, across));
     }
 
     fn advance(&mut self) {
-        let (x, y) = self.wrapped();
-        self.pos = Some((x + self.cell().0, y));
+        let (along, across) = self.wrapped();
+        self.pos = Some((along + self.advance_len(), across));
     }
 
     fn back(&mut self) {
-        let (cw, _) = self.cell();
-        let (mut x, mut y) = self.pos();
-        x -= cw;
-        if x < self.area.0 {
-            x = self.area.0 + self.area.2 - cw;
-            y = self.line_above(y);
+        let step = self.advance_len();
+        let (mut along, mut across) = self.pos();
+        let (start, end) = self.along_area();
+        along -= step;
+        if along < start {
+            along = end - step;
+            across = self.line_before(across);
         }
-        self.pos = Some((x, y));
+        self.pos = Some((along, across));
     }
 
     fn down(&mut self) {
-        let (x, y) = self.pos();
-        self.pos = Some((x, self.line_below(y)));
+        let (along, across) = self.pos();
+        self.pos = Some((along, self.line_after(across)));
     }
 
     fn up(&mut self) {
-        let (x, y) = self.pos();
-        self.pos = Some((x, self.line_above(y)));
+        let (along, across) = self.pos();
+        self.pos = Some((along, self.line_before(across)));
     }
 
     fn newline(&mut self) {
-        let (_, y) = self.pos();
-        self.pos = Some((self.area.0, self.line_below(y)));
+        let (_, across) = self.pos();
+        self.pos = Some((self.along_area().0, self.line_after(across)));
     }
 
-    /// The next line down; below the display area it wraps to the first line.
-    fn line_below(&self, y: i32) -> i32 {
-        let ch = self.cell().1;
-        if y + ch > self.area.1 + self.area.3 {
-            self.area.1 + ch
+    /// The next line; past the display area it wraps to the first line.
+    fn line_after(&self, across: i32) -> i32 {
+        let (line, lead) = (self.line_len(), self.line_lead());
+        let (start, end) = self.across_area();
+        if across + line + (line - lead) > end {
+            start + lead
         } else {
-            y + ch
+            across + line
         }
     }
 
-    /// The line above; above the display area it wraps to the last line.
-    fn line_above(&self, y: i32) -> i32 {
-        let ch = self.cell().1;
-        if y - ch < self.area.1 + ch {
-            self.area.1 + self.area.3
+    /// The previous line; before the display area it wraps to the last line.
+    fn line_before(&self, across: i32) -> i32 {
+        let (line, lead) = (self.line_len(), self.line_lead());
+        let (start, end) = self.across_area();
+        if across - line < start + lead {
+            end - (line - lead)
         } else {
-            y - ch
+            across - line
         }
     }
 }
