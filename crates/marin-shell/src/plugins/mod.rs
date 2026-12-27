@@ -1181,8 +1181,8 @@ impl Host {
             changed = true;
         }
         for (plugin, values) in settings {
-            let fields = self.plugin(&plugin).map(|p| p.manifest.settings.clone()).unwrap_or_default();
-            let result = marin_plugins::settings::from_plugin(&fields, &Map::new(), values)
+            let Some(p) = self.plugin(&plugin) else { continue };
+            let result = marin_plugins::settings::from_plugin(&p.manifest.settings, &p.settings(), values)
                 .map_err(|e| vec![e])
                 .and_then(|values| self.merge_settings(&plugin, values));
             if let Err(e) = result {
