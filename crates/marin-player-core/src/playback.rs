@@ -15,6 +15,10 @@ use crate::tune::{HttpRangeTsSource, Source};
 /// "Previous chapter" goes back to the start of the current chapter after this much of it.
 pub const PREV_CHAPTER_THRESHOLD_MS: u64 = 3000;
 
+/// How far ahead of the player a recorder's recording is fetched: about 15 s of a 17 Mbps
+/// broadcast, so opening one does not download half a timeshift buffer.
+const REMOTE_READ_AHEAD: u64 = 32 << 20;
+
 pub struct FilePlayback {
     pub path: PathBuf,
     pub source: Arc<dyn TsSource>,
@@ -80,7 +84,8 @@ impl PlaybackOrigin {
     /// The source to start a buffer from: at the start, or at a seek target.
     pub fn seekable_source(&self, start_offset: u64, start_psi: Vec<u8>, start_ms: u64) -> Option<Source> {
         let source = self.source()?.clone();
-        Some(Source::Seekable { source, describe: self.describe()?, start_offset, start_psi, start_ms })
+        let max_ahead = matches!(self, PlaybackOrigin::Recorded(_)).then_some(REMOTE_READ_AHEAD);
+        Some(Source::Seekable { source, describe: self.describe()?, max_ahead, start_offset, start_psi, start_ms })
     }
 
     /// The same recording with `chapters` in place of the ones it opened with, such as chapters
@@ -348,6 +353,35 @@ mod tests {
         assert!(seeked.base_elapsed_ms + ticks_to_ms(newest) <= probe.duration_ms + 100);
         drop(seeked);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_recorders_recording_limits_its_read_ahead() {
+        let file = open_file(&fixture_path()).unwrap();
+        let program = RecordedProgram {
+            id: "1".into(),
+            title: "灯台守のマリン #03".into(),
+            series_title: String::new(),
+            episode: None,
+            description: None,
+            extended: None,
+            channel_name: None,
+            start_at: 0,
+            duration_ms: 0,
+            size_bytes: None,
+            stream_url: "http://recorder/1".into(),
+            is_mpeg_ts: true,
+            thumbnail_url: None,
+            chapters: Vec::new(),
+            backend: RecorderKind::EpgStation,
+        };
+        let recorded = RecordedPlayback { program, source: file.source.clone(), probe: file.probe.clone(), chapters: Vec::new() };
+        let max_ahead = |origin: PlaybackOrigin| match origin.seekable_source(0, Vec::new(), 0) {
+            Some(Source::Seekable { max_ahead, .. }) => max_ahead,
+            _ => panic!("not seekable"),
+        };
+        assert_eq!(max_ahead(PlaybackOrigin::File(Arc::new(file))), None);
+        assert_eq!(max_ahead(PlaybackOrigin::Recorded(Arc::new(recorded))), Some(REMOTE_READ_AHEAD));
     }
 
     #[test]

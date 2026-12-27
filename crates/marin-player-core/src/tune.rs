@@ -41,8 +41,8 @@ pub enum Source {
     Mirakurun { client: Client, service: Service },
     /// A whole recording read from `start_offset` on. Past offset 0 the buffer starts with
     /// `start_psi` (the PAT and PMT in effect there), and `start_ms` is the time of the first
-    /// frame in the recording.
-    Seekable { source: Arc<dyn TsSource>, describe: String, start_offset: u64, start_psi: Vec<u8>, start_ms: u64 },
+    /// frame in the recording. `max_ahead` caps the bytes read ahead of the player.
+    Seekable { source: Arc<dyn TsSource>, describe: String, max_ahead: Option<u64>, start_offset: u64, start_psi: Vec<u8>, start_ms: u64 },
 }
 
 impl Source {
@@ -225,7 +225,7 @@ impl<F: Send + 'static> Tuned<F> {
                 .name("marin-receive".into())
                 .spawn(move || {
                     let result = match &source {
-                        Source::Seekable { source, start_offset, .. } => pump_seekable(&**source, *start_offset, writer, &stop, &cancel, &opened, &pace),
+                        Source::Seekable { source, max_ahead, start_offset, .. } => pump_seekable(&**source, *start_offset, *max_ahead, writer, &stop, &cancel, &opened, &pace),
                         Source::Mirakurun { client, service } => receive_stream(client, service, writer, &stop, &cancel, &opened, &startup),
                     };
                     if let Err(e) = result {
@@ -293,11 +293,14 @@ impl Drop for Receiver {
     }
 }
 
-/// Copies the recording from `start` into the buffer as the player reads it, at most half the
-/// buffer ahead, so the half behind the player stays available for capture and rewinding.
+/// Copies the recording from `start` into the buffer as the player reads it, at most `max_ahead`
+/// and half the buffer ahead, so the half behind the player stays available for capture and
+/// rewinding.
+#[allow(clippy::too_many_arguments)]
 fn pump_seekable(
     source: &dyn TsSource,
     start: u64,
+    max_ahead: Option<u64>,
     mut writer: Writer,
     stop: &AtomicBool,
     cancel: &AtomicBool,
@@ -305,11 +308,13 @@ fn pump_seekable(
     pace: &Mutex<Arc<AtomicU64>>,
 ) -> Result<(), String> {
     let buffer = writer.buffer();
+    let half = buffer.capacity() / 2;
+    let ahead = max_ahead.map_or(half, |max| max.min(half));
     let mut chunk = vec![0; 188 * 1024];
     let mut pos = start;
     while !should_stop(stop, cancel, opened) {
         let read = pace.lock().unwrap_or_else(PoisonError::into_inner).load(Ordering::Acquire);
-        if buffer.retained().end.saturating_sub(read) > buffer.capacity() / 2 {
+        if buffer.retained().end.saturating_sub(read) > ahead {
             std::thread::sleep(Duration::from_millis(10));
             continue;
         }
@@ -481,5 +486,53 @@ mod tests {
         assert!(cancelled_at.elapsed() < Duration::from_secs(1), "cancelled tune took too long: {:?}", cancelled_at.elapsed());
         assert!(closed_rx.recv_timeout(Duration::from_secs(1)).is_ok(), "stalled stream socket should close on cancel");
         let _ = server.join();
+    }
+
+    /// An endless recording that counts what was read of it.
+    struct CountedSource(AtomicU64);
+
+    impl TsSource for CountedSource {
+        fn len(&self) -> u64 {
+            u64::MAX
+        }
+
+        fn read_at(&self, _: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            buf.fill(0);
+            self.0.fetch_add(buf.len() as u64, Ordering::Relaxed);
+            Ok(buf.len())
+        }
+    }
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn the_pump_reads_ahead_of_the_player_only_as_far_as_allowed() {
+        const CHUNK: u64 = 188 * 1024;
+        let scratch = ScratchDir::new("ahead");
+        for (max_ahead, ahead) in [(Some(1 << 20), 1 << 20), (None, 188 * 20_000), (Some(1 << 30), 188 * 20_000)] {
+            let (writer, _buffer) = marin_buffer::create(&scratch.0.join("ring.buf"), NonZeroU64::new(40_000).unwrap()).unwrap();
+            let source = CountedSource(AtomicU64::new(0));
+            let read = Arc::new(AtomicU64::new(0));
+            let (stop, idle) = (AtomicBool::new(false), AtomicBool::new(false));
+            std::thread::scope(|s| {
+                let pace = Mutex::new(read.clone());
+                let (source, stop, idle) = (&source, &stop, &idle);
+                s.spawn(move || pump_seekable(source, 0, max_ahead, writer, stop, idle, idle, &pace));
+                for position in [0, 3 << 20] {
+                    read.store(position, Ordering::Release);
+                    wait_until("the pump to fill its allowance", || source.0.load(Ordering::Relaxed) > position + ahead);
+                    std::thread::sleep(Duration::from_millis(50));
+                    let got = source.0.load(Ordering::Relaxed);
+                    assert!(got <= position + ahead + CHUNK, "{max_ahead:?}: {got} bytes read at {position}");
+                }
+                stop.store(true, Ordering::Release);
+            });
+        }
     }
 }

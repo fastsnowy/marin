@@ -944,7 +944,7 @@ impl<F: Send + 'static> PlayerCore<F> {
         if self.shown_pts.is_none() {
             self.stop_playback();
         }
-        let http = self.settings.recorder_client().map(|c| c.http_client().clone());
+        let http = self.settings.recorder_client_for(program.backend).map(|c| c.http_client().clone());
         let request = OpenRequest::Recorded(Box::new(program.clone()));
         self.open_seekable(request, move || {
             let reader = match http {
@@ -1144,7 +1144,8 @@ impl<F: Send + 'static> PlayerCore<F> {
 
     /// Seeks a recording to `target_ms` with a new buffer from the keyframe found in the source.
     fn relocate_ms(&mut self, target_ms: u64) {
-        let (Some(source), Some(probe), Some(describe)) = (self.playback.source().cloned(), self.playback.probe().cloned(), self.playback.describe()) else { return };
+        let (Some(source), Some(probe)) = (self.playback.source().cloned(), self.playback.probe().cloned()) else { return };
+        let origin = self.playback.clone();
         println!("seek: {target_ms} ms from the source");
         let (buffer_bytes, buffer_dir) = self.buffer_config();
         let (selection, present) = (self.selection, self.presenter());
@@ -1158,7 +1159,7 @@ impl<F: Send + 'static> PlayerCore<F> {
                         return Err("cancelled".into());
                     }
                     println!("seek: keyframe at {} ms, offset {}", target.actual_ms, target.byte_offset);
-                    let source = Source::Seekable { source, describe, start_offset: target.byte_offset, start_psi: target.psi_packets, start_ms: target.actual_ms };
+                    let source = origin.seekable_source(target.byte_offset, target.psi_packets, target.actual_ms).ok_or("not seekable")?;
                     Tuned::start_cancellable(source, buffer_bytes, buffer_dir, selection, present, bg_cancel)
                 });
                 let _ = tx.send(result);
@@ -1644,6 +1645,7 @@ mod tests {
         let source = Source::Seekable {
             source: Arc::new(FailingSource { data, hold_at: 188 * 5000, fail_now: fail_now.clone() }),
             describe: "test://failing".into(),
+            max_ahead: None,
             start_offset: 0,
             start_psi: Vec::new(),
             start_ms: 0,
@@ -1684,6 +1686,7 @@ mod tests {
         let source = Source::Seekable {
             source: Arc::new(marin_ts::seek::SliceTsSource(std::fs::read(fixture_path()).unwrap())),
             describe: "test://playing".into(),
+            max_ahead: None,
             start_offset: 0,
             start_psi: Vec::new(),
             start_ms: 0,
