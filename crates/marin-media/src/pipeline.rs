@@ -1030,10 +1030,11 @@ pub(crate) fn decode_video(
 /// previews starting from a keyframe offset.
 pub(crate) fn decode_first_frame(
     mut input: format::context::Input,
+    pid: Option<Pid>,
     stop: &AtomicBool,
 ) -> Result<Option<VideoFrame>, ffmpeg::Error> {
     const MAX_VIDEO_PACKETS: usize = 256;
-    let (mut video, mut prefetched) = match select_video_with_prefetch(&mut input, None, stop) {
+    let (mut video, mut prefetched) = match select_video_with_prefetch(&mut input, pid, stop) {
         Ok(v) => v,
         Err(ffmpeg::Error::Exit) if stop.load(Ordering::Acquire) => return Ok(None),
         Err(e) => return Err(e),

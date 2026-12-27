@@ -46,9 +46,15 @@ struct Lane {
 }
 
 impl Lane {
-    fn push(&mut self, pes: &Pes) {
+    /// Adds a picture. `axis` is the newest frame of the track whose `elapsed` this one follows
+    /// wherever the two are on the same stretch of PTS.
+    fn push(&mut self, pes: &Pes, axis: Option<(Pts90k, i64)>) {
         let Some(pts) = pes.pts else { return };
-        let elapsed = match self.newest {
+        let on_axis = axis
+            .map(|(last, e)| (pts.since(last), e))
+            .filter(|(step, _)| step.abs() <= MAX_STEP_TICKS)
+            .map(|(step, e)| e + step);
+        let elapsed = on_axis.unwrap_or_else(|| match self.newest {
             None => 0,
             Some((last, e)) => {
                 let step = pts.since(last);
@@ -58,7 +64,7 @@ impl Lane {
                     JUMP_TICKS
                 }
             }
-        };
+        });
         self.newest = Some((pts, elapsed));
         self.frames.push_back(IndexEntry {
             offset: pes.offset,
@@ -66,6 +72,20 @@ impl Lane {
             keyframe: pes.random_access,
             elapsed,
         });
+    }
+
+    /// Moves frames indexed before the first frame of `axis` onto its `elapsed`.
+    fn align(&mut self, axis: (Pts90k, i64)) {
+        let Some((pts, elapsed)) = self.newest else { return };
+        let step = pts.since(axis.0);
+        if step.abs() > MAX_STEP_TICKS {
+            return;
+        }
+        let shift = axis.1 + step - elapsed;
+        self.newest = Some((pts, elapsed + shift));
+        for f in &mut self.frames {
+            f.elapsed += shift;
+        }
     }
 
     fn locate(&self, pts: Pts90k, read_before: u64) -> Option<IndexEntry> {
@@ -76,6 +96,47 @@ impl Lane {
             .take(LOCATE_REACH)
             .find(|f| (0..MAX_FRAME_TICKS).contains(&pts.since(f.pts)))
             .copied()
+    }
+
+    /// The retained keyframe whose `elapsed` is closest to `target_elapsed`, found by binary
+    /// search across `frames` (accounting for [`MAX_REORDER`] B-frame reordering).
+    fn nearest_keyframe_elapsed(&self, target_elapsed: i64) -> Option<IndexEntry> {
+        if self.frames.is_empty() {
+            return None;
+        }
+        let mid = self.frames.partition_point(|f| f.elapsed < target_elapsed);
+        let back_end = (mid + MAX_REORDER + 1).min(self.frames.len());
+        let fwd_start = mid.saturating_sub(MAX_REORDER + 1);
+
+        let mut best: Option<IndexEntry> = None;
+        let mut consider = |entry: IndexEntry| {
+            let better = best.is_none_or(|b| {
+                entry.elapsed.abs_diff(target_elapsed) < b.elapsed.abs_diff(target_elapsed)
+            });
+            if better {
+                best = Some(entry);
+            }
+        };
+
+        // Nearest keyframe at or before `target_elapsed` (plus reorder slack around `mid`).
+        for f in self.frames.range(..back_end).rev() {
+            if f.keyframe {
+                consider(*f);
+                if f.elapsed <= target_elapsed {
+                    break;
+                }
+            }
+        }
+        // Nearest keyframe at or after `target_elapsed` (minus reorder slack around `mid`).
+        for f in self.frames.range(fwd_start..) {
+            if f.keyframe {
+                consider(*f);
+                if f.elapsed >= target_elapsed {
+                    break;
+                }
+            }
+        }
+        best
     }
 
     fn drop_before(&mut self, offset: u64) {
@@ -106,10 +167,16 @@ impl StreamIndex {
     pub fn push(&mut self, event: &TsEvent) {
         match event {
             TsEvent::Pmt(pmt) => self.set_videos(pmt),
-            TsEvent::Pes(pes) if Some(pes.pid) == self.video_pid => self.primary.push(pes),
+            TsEvent::Pes(pes) if Some(pes.pid) == self.video_pid => {
+                let first = self.primary.newest.is_none();
+                self.primary.push(pes, None);
+                if first && let Some(axis) = self.primary.newest {
+                    self.secondary.iter_mut().for_each(|(_, lane)| lane.align(axis));
+                }
+            }
             TsEvent::Pes(pes) => {
                 if let Some((_, lane)) = self.secondary.iter_mut().find(|(p, _)| *p == pes.pid) {
-                    lane.push(pes);
+                    lane.push(pes, self.primary.newest);
                 }
             }
             TsEvent::Tot(tot) => {
@@ -156,7 +223,7 @@ impl StreamIndex {
     }
 
     /// The frames of the video on `pid`, or of the primary video for `None` or a PID that is not
-    /// an indexed video. `elapsed` counts from each track's own first frame.
+    /// an indexed video. `elapsed` is on the primary video's timeline for every track.
     pub fn frames_for_pid(
         &self,
         pid: Option<Pid>,
@@ -219,48 +286,19 @@ impl StreamIndex {
             .or(first)
     }
 
-    /// The retained keyframe whose `elapsed` is closest to `target_elapsed`, found by binary
-    /// search across `frames` (accounting for [`MAX_REORDER`] B-frame reordering).
+    /// The retained keyframe whose `elapsed` is closest to `target_elapsed`.
     pub fn nearest_keyframe_elapsed(&self, target_elapsed: i64) -> Option<IndexEntry> {
-        if self.primary.frames.is_empty() {
-            return None;
-        }
-        let mid = self
-            .primary
-            .frames
-            .partition_point(|f| f.elapsed < target_elapsed);
-        let back_end = (mid + MAX_REORDER + 1).min(self.primary.frames.len());
-        let fwd_start = mid.saturating_sub(MAX_REORDER + 1);
+        self.primary.nearest_keyframe_elapsed(target_elapsed)
+    }
 
-        let mut best: Option<IndexEntry> = None;
-        let mut consider = |entry: IndexEntry| {
-            let better = best.is_none_or(|b| {
-                entry.elapsed.abs_diff(target_elapsed) < b.elapsed.abs_diff(target_elapsed)
-            });
-            if better {
-                best = Some(entry);
-            }
-        };
-
-        // Nearest keyframe at or before `target_elapsed` (plus reorder slack around `mid`).
-        for f in self.primary.frames.range(..back_end).rev() {
-            if f.keyframe {
-                consider(*f);
-                if f.elapsed <= target_elapsed {
-                    break;
-                }
-            }
-        }
-        // Nearest keyframe at or after `target_elapsed` (minus reorder slack around `mid`).
-        for f in self.primary.frames.range(fwd_start..) {
-            if f.keyframe {
-                consider(*f);
-                if f.elapsed >= target_elapsed {
-                    break;
-                }
-            }
-        }
-        best
+    /// [`nearest_keyframe_elapsed`](Self::nearest_keyframe_elapsed) on the video
+    /// [`frames_for_pid`](Self::frames_for_pid) picks.
+    pub fn nearest_keyframe_elapsed_for_pid(
+        &self,
+        pid: Option<Pid>,
+        target_elapsed: i64,
+    ) -> Option<IndexEntry> {
+        self.lane(pid).nearest_keyframe_elapsed(target_elapsed)
     }
 
     /// Broadcast time of `pts`: the nearest anchor at or before it (else the first anchor) plus the
@@ -544,6 +582,45 @@ mod tests {
         index.drop_before(200);
         assert_eq!(offsets(&index, None), [376]);
         assert_eq!(offsets(&index, Some(0x101)), [564]);
+    }
+
+    #[test]
+    fn every_video_counts_elapsed_on_the_primary_timeline() {
+        let mut index = StreamIndex::new();
+        for e in [
+            pmt(&[0x100, 0x101]),
+            // The second video is muxed ahead of the first at the start.
+            frame_on(0x101, 0, 90_900),
+            frame_on(0x100, 188, 90_000),
+            frame_on(0x101, 376, 93_903),
+            // It pauses for more than the longest step.
+            frame_on(0x100, 564, 170_000),
+            frame_on(0x100, 752, 250_000),
+            frame_on(0x101, 940, 250_900),
+            // The source loops, and the first video jumps back before the second.
+            frame_on(0x100, 1128, 90_000),
+            frame_on(0x101, 1316, 253_903),
+            frame_on(0x101, 1504, 90_900),
+        ] {
+            index.push(&e);
+        }
+        let elapsed = |pid: u16| {
+            index
+                .frames_for_pid(Some(Pid::new(pid)))
+                .map(|f| f.elapsed)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(elapsed(0x100), [0, 80_000, 160_000, 163_003]);
+        assert_eq!(elapsed(0x101), [900, 3_903, 160_900, 163_903, 163_903]);
+
+        let nearest = |pid, at| {
+            index
+                .nearest_keyframe_elapsed_for_pid(pid, at)
+                .map(|f| f.offset)
+        };
+        assert_eq!(nearest(None, 150_000), Some(752));
+        assert_eq!(nearest(Some(Pid::new(0x101)), 150_000), Some(940));
+        assert_eq!(nearest(Some(Pid::new(0x1AA)), 150_000), Some(752));
     }
 
     #[test]

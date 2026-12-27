@@ -19,7 +19,8 @@ use marin_core::{Plane, Pts90k, VideoFrame};
 use marin_ts::{IndexEntry, StreamIndex};
 
 pub use caption::{
-    CaptionSpan, CaptionTimeline, burn_caption, extract_caption_at, extract_caption_timeline,
+    CaptionSpan, CaptionTimeline, burn_caption, extract_caption_at,
+    extract_caption_at_with_video, extract_caption_timeline,
     extract_caption_timeline_cancelable, extract_caption_timeline_reader, render_caption,
 };
 pub use jiff::Timestamp;
@@ -413,6 +414,31 @@ pub fn open_preview_session_immediate_with_caption(
     caption_language: u8,
     filter: Option<&FrameFilter>,
 ) -> Result<Session, Error> {
+    open_preview_session_immediate_with_tracks(
+        buffer,
+        target,
+        window,
+        stop,
+        None,
+        caption_pid,
+        caption_language,
+        filter,
+    )
+}
+
+/// Like [`open_preview_session_immediate_with_caption`], with the pictures of the video on
+/// `video_pid` (`None`: the first video stream). `target` is a frame of that video.
+#[allow(clippy::too_many_arguments)]
+pub fn open_preview_session_immediate_with_tracks(
+    buffer: &RingBuffer,
+    target: Target,
+    window: Duration,
+    stop: Arc<AtomicBool>,
+    video_pid: Option<marin_ts::Pid>,
+    caption_pid: Option<marin_ts::Pid>,
+    caption_language: u8,
+    filter: Option<&FrameFilter>,
+) -> Result<Session, Error> {
     let pick = CaptionPick {
         pid: caption_pid,
         language: caption_language,
@@ -421,7 +447,10 @@ pub fn open_preview_session_immediate_with_caption(
         buffer,
         target,
         window,
-        Mode::IMMEDIATE,
+        Mode {
+            video_pid,
+            ..Mode::IMMEDIATE
+        },
         pick,
         stop,
         filtered(filter, downsample_half),
@@ -464,11 +493,22 @@ pub fn decode_keyframe_preview(
     keyframe_offset: u64,
     stop: Arc<AtomicBool>,
 ) -> Result<VideoFrame, Error> {
+    decode_keyframe_preview_with_video(buffer, keyframe_offset, None, stop)
+}
+
+/// Like [`decode_keyframe_preview`], from the video on `video_pid` (`None`: the first video
+/// stream). `keyframe_offset` is a keyframe of that video.
+pub fn decode_keyframe_preview_with_video(
+    buffer: &RingBuffer,
+    keyframe_offset: u64,
+    video_pid: Option<marin_ts::Pid>,
+    stop: Arc<AtomicBool>,
+) -> Result<VideoFrame, Error> {
     if stop.load(Ordering::Acquire) {
         return Err(Error::Cancelled);
     }
     let stream = buffer.stream(keyframe_offset, AtEnd::Stop)?;
-    decode_keyframe_preview_reader(stream, stop)
+    decode_keyframe_preview_reader_with_video(stream, video_pid, stop)
 }
 
 /// Like [`decode_keyframe_preview`], from a reader of the stream at a keyframe (its PAT and PMT
@@ -477,10 +517,20 @@ pub fn decode_keyframe_preview_reader<R: std::io::Read + Send + 'static>(
     reader: R,
     stop: Arc<AtomicBool>,
 ) -> Result<VideoFrame, Error> {
+    decode_keyframe_preview_reader_with_video(reader, None, stop)
+}
+
+/// Like [`decode_keyframe_preview_reader`], from the video on `video_pid` (`None`: the first video
+/// stream).
+pub fn decode_keyframe_preview_reader_with_video<R: std::io::Read + Send + 'static>(
+    reader: R,
+    video_pid: Option<marin_ts::Pid>,
+    stop: Arc<AtomicBool>,
+) -> Result<VideoFrame, Error> {
     if stop.load(Ordering::Acquire) {
         return Err(Error::Cancelled);
     }
-    let frame = match marin_media::decode_first_frame(reader, stop.clone()) {
+    let frame = match marin_media::decode_first_frame_for_pid(reader, video_pid, stop.clone()) {
         Ok(frame) => frame,
         Err(_) if stop.load(Ordering::Acquire) => return Err(Error::Cancelled),
         Err(e) => return Err(Error::Decode(e)),

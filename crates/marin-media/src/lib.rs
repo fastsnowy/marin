@@ -429,12 +429,21 @@ pub fn decode_video_for_pid_cancelable(
 /// Decodes only the first complete video picture from `input` without running bwdif deinterlacing.
 /// Intended for instant scrubbing previews starting from a keyframe offset.
 pub fn decode_first_frame(input: impl Read + Send + 'static, stop: Arc<AtomicBool>) -> Result<Option<VideoFrame>, Error> {
+    decode_first_frame_for_pid(input, None, stop)
+}
+
+/// Like [`decode_first_frame`], for the video [`decode_video_for_pid_cancelable`] picks.
+pub fn decode_first_frame_for_pid(
+    input: impl Read + Send + 'static,
+    video_pid: Option<Pid>,
+    stop: Arc<AtomicBool>,
+) -> Result<Option<VideoFrame>, Error> {
     ffmpeg::init()?;
     if stop.load(Ordering::Acquire) {
         return Ok(None);
     }
     let input = open_input(input, stop.clone(), None, None)?;
-    Ok(pipeline::decode_first_frame(input, &stop)?)
+    Ok(pipeline::decode_first_frame(input, video_pid, &stop)?)
 }
 
 /// Opens the container, which reads up to the PMT. Reads end once `stop` is set.

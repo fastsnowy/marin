@@ -157,7 +157,20 @@ pub fn extract_caption_at(
     pid: Option<Pid>,
     language: u8,
 ) -> Option<Arc<Screen>> {
-    extract_caption_timeline(buffer, target, Duration::ZERO, pid, language)
+    extract_caption_at_with_video(buffer, target, None, pid, language)
+}
+
+/// [`extract_caption_at`], with `target` a frame of the video on `video_pid` (`None`: the first
+/// video stream).
+pub fn extract_caption_at_with_video(
+    buffer: &RingBuffer,
+    target: Target,
+    video_pid: Option<Pid>,
+    pid: Option<Pid>,
+    language: u8,
+) -> Option<Arc<Screen>> {
+    let video_pid = buffer.with_index(|index| crate::video_with(index, video_pid, &target));
+    extract(buffer, video_pid, target, Duration::ZERO, pid, language, &AtomicBool::new(false))
         .shared_at(target.pts)
         .cloned()
 }

@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use marin_buffer::{RingBuffer, Writer};
 use marin_capture::{
-    Screen, Target, decode_frame, decode_frame_with_video, open_preview_session_cancelable_with_tracks,
+    Screen, Target, decode_frame, decode_frame_with_video, decode_keyframe_preview,
+    decode_keyframe_preview_reader_with_video, decode_keyframe_preview_with_video, extract_caption_at_with_video,
+    open_preview_session_cancelable_with_tracks, open_preview_session_immediate_with_tracks,
     open_target_preview_with_tracks,
 };
 use marin_core::{Pts90k, VideoFrame};
@@ -95,6 +97,36 @@ fn previews_of_the_second_video_hold_its_pictures_and_the_captions() {
     let one = open_target_preview_with_tracks(&buf, at, Arc::default(), Some(SUB), None, 0, None).unwrap();
     assert_eq!((one.frames[0].width, one.frames[0].height), (360, 240));
     assert!(text(one.caption_at(0)).contains("字幕テスト"));
+}
+
+#[test]
+fn immediate_previews_and_keyframes_are_of_the_picked_video() {
+    let (_w, buf, len) = buffer("immediate");
+    let at = target(&buf, SUB, len, 60);
+    let window = Duration::from_millis(500);
+    let session = open_preview_session_immediate_with_tracks(&buf, at, window, Arc::default(), Some(SUB), None, 0, None).unwrap();
+    assert_eq!(session.frames[session.selected].pts, at.pts);
+    assert!(session.frames.iter().all(|f| (f.width, f.height) == (360, 240)));
+
+    let key = buf.with_index(|i| *i.frames_for_pid(Some(SUB)).filter(|f| f.keyframe).nth(3).unwrap());
+    let sub = decode_keyframe_preview_with_video(&buf, key.offset, Some(SUB), Arc::default()).unwrap();
+    assert_eq!((sub.pts, sub.width, sub.height), (key.pts, 360, 240));
+    let read = decode_keyframe_preview_reader_with_video(std::fs::File::open(fixture()).unwrap(), Some(SUB), Arc::default()).unwrap();
+    assert_eq!((read.width, read.height), (360, 240));
+    let main = decode_keyframe_preview(&buf, 0, Arc::default()).unwrap();
+    assert_eq!((main.width, main.height), (720, 540), "the first video is the default");
+}
+
+#[test]
+fn a_caption_is_found_from_every_frame_of_the_picked_video() {
+    let (_w, buf, _) = buffer("caption");
+    let frames: Vec<_> = buf.with_index(|i| i.frames_for_pid(Some(SUB)).copied().collect());
+    for f in &frames[60..75] {
+        // Only this picture and what came before it, as a jump in the capture window aims.
+        let at = Target { pts: f.pts, read_before: f.offset + 1 };
+        let caption = extract_caption_at_with_video(&buf, at, Some(SUB), None, 0);
+        assert!(caption.is_some_and(|s| s.text().contains("字幕テスト")), "{f:?}");
+    }
 }
 
 #[test]
