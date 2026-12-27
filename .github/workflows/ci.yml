@@ -365,8 +365,9 @@ jobs:
       - name: Check CLI platform package metadata
         run: node sdk/scripts/stage-cli.mjs --check
 
-  # marin-shell tests read fixtures/sample.ts; the macOS and Windows runners carry FFmpeg's
-  # libraries but no ffmpeg CLI, so the fixture is made here and handed over as an artifact.
+  # marin-shell tests read fixtures/sample.ts and fixtures/tracks.ts; the macOS and Windows
+  # runners carry FFmpeg's libraries but no ffmpeg CLI, so the fixtures are made here and handed
+  # over as an artifact.
   fixtures:
     name: Test fixtures
     runs-on: ubuntu-latest
@@ -378,21 +379,32 @@ jobs:
         id: fixture-cache
         uses: actions/cache@v6.1.0
         with:
-          path: fixtures/sample.ts
-          key: fixture-sample-${{ hashFiles('scripts/make-fixture.sh') }}
+          path: |
+            fixtures/sample.ts
+            fixtures/tracks.ts
+          key: fixtures-${{ hashFiles('scripts/make-fixture.sh', 'scripts/make-tracks-fixture.sh', 'crates/marin-caption/examples/inject_captions.rs') }}
 
-      - name: Generate fixture
+      - name: Setup Rust toolchain
+        if: steps.fixture-cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+
+      - name: Generate fixtures
         if: steps.fixture-cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg
           scripts/make-fixture.sh fixtures/sample.ts
+          scripts/make-tracks-fixture.sh fixtures/tracks.ts
 
-      - name: Upload fixture
+      - name: Upload fixtures
         uses: actions/upload-artifact@v7.0.2
         with:
           name: fixture-sample
-          path: fixtures/sample.ts
+          path: |
+            fixtures/sample.ts
+            fixtures/tracks.ts
           if-no-files-found: error
           retention-days: 1
 
