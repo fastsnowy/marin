@@ -380,6 +380,8 @@ pub fn init(core: CoreHandle, install: Option<&Path>) {
             Ok(id) => println!("plugins: installed {id} from {}", dir.display()),
             Err(e) => println!("plugins: install {} failed: {e}", dir.display()),
         },
+        // The process that started this one checks.
+        None if crate::start::is_child_process() => {}
         None => host.check_updates(false),
     }
     std::thread::Builder::new().name("marin-plugins".into()).spawn(|| pump(HOST.get().expect("set"))).expect("spawn plugin pump");

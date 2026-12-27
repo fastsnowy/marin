@@ -205,10 +205,6 @@ impl Drop for LogGuard {
     }
 }
 
-fn is_child_process() -> bool {
-    std::env::var_os(crate::start::CHILD_PROCESS_ENV).is_some_and(|v| !v.is_empty() && v != "0")
-}
-
 /// Picks the session log file inside `dir`, rotating `marin.log` only for primary processes.
 /// Child processes log to `marin-child-<pid>.log` so they do not rotate or truncate the running
 /// parent's active `marin.log`.
@@ -225,7 +221,7 @@ fn prepare_session_log_path(dir: &Path, is_child: bool, pid: u32) -> PathBuf {
 pub fn init() -> LogGuard {
     let dir = state::logs_dir();
     let _ = fs::create_dir_all(&dir);
-    let session_path = prepare_session_log_path(&dir, is_child_process(), std::process::id());
+    let session_path = prepare_session_log_path(&dir, crate::start::is_child_process(), std::process::id());
     let session = match SessionLog::create(&session_path, MAX_SESSION_LOG_BYTES) {
         Ok(mut log) => {
             let now = jst::rfc3339(jst::now_ms());
