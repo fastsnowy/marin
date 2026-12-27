@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::Parser;
+use fake_mirakurun::edcb::{Edcb, Options};
 use fake_mirakurun::{Config, TsSource};
 
 /// Fake Mirakurun for testing marin without a tuner.
@@ -10,6 +11,9 @@ struct Args {
     /// Address to listen on.
     #[arg(long, default_value = "127.0.0.1:40772")]
     listen: SocketAddr,
+    /// Also serve the same channels, guide and TS as a fake EDCB (EpgTimerSrv) on this address.
+    #[arg(long)]
+    edcb_listen: Option<SocketAddr>,
     /// TOML config with services, tuners and the program schedule. Defaults to the bundled one.
     #[arg(long)]
     config: Option<PathBuf>,
@@ -40,6 +44,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.ts.display(),
         ts.bytes_per_sec() * 8.0 / 1e6
     );
+    if let Some(address) = args.edcb_listen {
+        let listener = tokio::net::TcpListener::bind(address).await?;
+        eprintln!("fake-edcb on tcp://{}", listener.local_addr()?);
+        let options = Options {
+            log: true,
+            ..Options::new(&config)
+        };
+        tokio::spawn(Edcb::new(config.clone(), ts.clone(), options).serve(listener));
+    }
     fake_mirakurun::serve(listener, fake_mirakurun::router(config, ts)).await?;
     Ok(())
 }

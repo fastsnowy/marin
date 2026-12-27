@@ -17,10 +17,11 @@ use futures_util::StreamExt;
 use futures_util::future::{Either, select};
 use marin_buffer::{AtEnd, RingBuffer, Writer};
 use marin_media::{Mark, Player, Selection, Startup, VideoFrame};
-use marin_source::{Client, HttpRangeReader, Service};
+use marin_source::{Backend, HttpRangeReader, Service};
 use marin_ts::seek::TsSource;
 
 use crate::model::Playback;
+use crate::service_filter::ServiceFilter;
 
 /// A recorder's TS file read with HTTP `Range` requests, as a [`TsSource`].
 pub struct HttpRangeTsSource(pub Arc<HttpRangeReader>);
@@ -35,10 +36,10 @@ impl TsSource for HttpRangeTsSource {
     }
 }
 
-/// Where the stream comes from. Every tune of a Mirakurun service opens a new stream.
+/// Where the stream comes from. Every tune of a live service opens a new stream.
 #[derive(Clone)]
 pub enum Source {
-    Mirakurun { client: Client, service: Service },
+    Live { backend: Box<Backend>, service: Service },
     /// A whole recording read from `start_offset` on. Past offset 0 the buffer starts with
     /// `start_psi` (the PAT and PMT in effect there), and `start_ms` is the time of the first
     /// frame in the recording. `max_ahead` caps the bytes read ahead of the player.
@@ -49,7 +50,7 @@ impl Source {
     /// Recorded in capture metadata.
     pub fn describe(&self) -> String {
         match self {
-            Source::Mirakurun { client, service } => format!("{}services/{}/stream", client.base(), service.id),
+            Source::Live { backend, service } => backend.stream_name(service.id),
             Source::Seekable { describe, .. } => describe.clone(),
         }
     }
@@ -209,10 +210,10 @@ impl<F: Send + 'static> Tuned<F> {
         let opened = Arc::new(AtomicBool::new(false));
         let receive_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let describe = source.describe();
-        let live = matches!(source, Source::Mirakurun { .. });
+        let live = matches!(source, Source::Live { .. });
         let base_elapsed_ms = match &source {
             Source::Seekable { start_ms, .. } => *start_ms,
-            Source::Mirakurun { .. } => 0,
+            Source::Live { .. } => 0,
         };
         let thread = {
             let (stop, cancel, opened, pace, startup, receive_error) = (
@@ -228,7 +229,7 @@ impl<F: Send + 'static> Tuned<F> {
                 .spawn(move || {
                     let result = match &source {
                         Source::Seekable { source, max_ahead, start_offset, .. } => pump_seekable(&**source, *start_offset, *max_ahead, writer, &stop, &cancel, &opened, &pace),
-                        Source::Mirakurun { client, service } => receive_stream(client, service, writer, &stop, &cancel, &opened, &startup),
+                        Source::Live { backend, service } => receive_stream(backend, service, writer, &stop, &cancel, &opened, &startup),
                     };
                     if let Err(e) = result {
                         eprintln!("marin: receive {}: {e}", source.describe());
@@ -345,7 +346,7 @@ fn pump_seekable(
     Ok(())
 }
 
-/// Backoff delays before retrying an initial Mirakurun stream request that failed before any
+/// Backoff delays before retrying an initial stream request that failed before any
 /// bytes were received (e.g. a tuner briefly busy or warming up on first launch).
 const INITIAL_RETRY_BACKOFFS: [Duration; 2] = [Duration::from_millis(300), Duration::from_millis(800)];
 
@@ -355,10 +356,13 @@ const RECONNECT_BACKOFFS: [Duration; 3] = [Duration::from_millis(300), Duration:
 /// A connection that delivered this much worked, so the next drop starts over with the retries.
 const SUSTAINED_BYTES: usize = 188 * 1024;
 
+/// How long an open EDCB stream may go without the PAT of the service tuned.
+const SERVICE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 15 });
+
 /// Appends the service's stream until `stop` (or pre-open `cancel`) is set, reopening it when it
 /// drops. Fails once the retries run out.
 fn receive_stream(
-    client: &Client,
+    backend: &Backend,
     service: &Service,
     mut writer: Writer,
     stop: &AtomicBool,
@@ -373,7 +377,7 @@ fn receive_stream(
             if should_stop(stop, cancel, opened) {
                 return Ok(());
             }
-            let Some(stream_res) = run_until_stop(stop, cancel, opened, client.stream(service.id, 0)).await else {
+            let Some(stream_res) = run_until_stop(stop, cancel, opened, backend.stream(service.id)).await else {
                 return Ok(());
             };
             let err = match stream_res {
@@ -381,7 +385,12 @@ fn receive_stream(
                     startup.mark(Mark::ResponseHeaders);
                     let mut stream_err = None;
                     let mut delivered = 0;
+                    let mut filter = matches!(backend, Backend::Edcb(_)).then(|| ServiceFilter::new(service.service_id.0));
+                    let opened_at = Instant::now();
                     while !should_stop(stop, cancel, opened) {
+                        if filter.as_ref().is_some_and(|f| !f.started()) && opened_at.elapsed() >= SERVICE_TIMEOUT {
+                            return Err(format!("{} の放送を受信できません。EDCB のチューナーの受信状況を確認してください", service.name));
+                        }
                         // Wake now and then to see `stop`/`cancel` even if the server goes quiet.
                         match tokio::time::timeout(Duration::from_millis(50), stream.next()).await {
                             Err(_) => {}
@@ -391,11 +400,13 @@ fn receive_stream(
                             }
                             Ok(Some(chunk)) => match chunk {
                                 Ok(chunk) => {
+                                    let filtered = filter.as_mut().map(|f| f.push(&chunk));
+                                    let chunk = filtered.as_deref().unwrap_or(&chunk);
                                     if !chunk.is_empty() {
                                         received_any = true;
                                         startup.mark_with(Mark::FirstBytes, format_args!("len={}", chunk.len()));
                                     }
-                                    writer.append(&chunk).map_err(|e| e.to_string())?;
+                                    writer.append(chunk).map_err(|e| e.to_string())?;
                                     delivered += chunk.len();
                                     if delivered >= SUSTAINED_BYTES {
                                         attempt = 0;
@@ -413,6 +424,8 @@ fn receive_stream(
                         Some(e) => e,
                     }
                 }
+                // The EDCB client has retried for as long as a tuner takes to start.
+                Err(e) if matches!(backend, Backend::Edcb(_)) && !received_any => return Err(e.to_string()),
                 Err(e) => e.to_string(),
             };
 
@@ -437,9 +450,11 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::mpsc;
 
-    use marin_source::{BaseUrl, NetworkId, ServiceId, ServiceItemId};
+    use marin_source::{NetworkId, ServerUrl, ServiceId, ServiceItemId};
 
     use super::*;
+    use crate::service_filter::tests::{data_packet, pat_packets};
+    use crate::test_edcb;
 
     struct ScratchDir(PathBuf);
 
@@ -484,7 +499,7 @@ mod tests {
         });
 
         let scratch = ScratchDir::new("cancel");
-        let client = Client::new(BaseUrl::parse(&format!("http://{addr}")).unwrap());
+        let backend = Backend::new(ServerUrl::parse(&format!("http://{addr}")).unwrap(), || 1);
         let service = Service {
             id: ServiceItemId(1),
             service_id: ServiceId(1),
@@ -501,7 +516,7 @@ mod tests {
         let dir = scratch.0.clone();
 
         let tune = std::thread::spawn(move || {
-            Tuned::start_cancellable(Source::Mirakurun { client, service }, 1 << 20, dir, Selection::default(), |_| (), bg_cancel)
+            Tuned::start_cancellable(Source::Live { backend: Box::new(backend), service }, 1 << 20, dir, Selection::default(), |_| (), bg_cancel)
         });
 
         accepted_rx.recv_timeout(Duration::from_secs(5)).expect("client should connect to stream endpoint");
@@ -601,9 +616,9 @@ mod tests {
         });
         let scratch = ScratchDir::new(name);
         let (writer, buffer) = marin_buffer::create(&scratch.0.join("ring.buf"), NonZeroU64::new(20_000).unwrap()).unwrap();
-        let client = Client::new(BaseUrl::parse(&format!("http://{addr}")).unwrap());
+        let backend = Backend::new(ServerUrl::parse(&format!("http://{addr}")).unwrap(), || 1);
         let idle = AtomicBool::new(false);
-        let result = receive_stream(&client, &service(), writer, &idle, &idle, &idle, &Startup::new(Instant::now()));
+        let result = receive_stream(&backend, &service(), writer, &idle, &idle, &idle, &Startup::new(Instant::now()));
         let mut received = Vec::new();
         buffer.stream(0, AtEnd::Stop).unwrap().read_to_end(&mut received).unwrap();
         (result, server.join().unwrap(), received)
@@ -624,5 +639,66 @@ mod tests {
         assert_eq!(result.unwrap_err(), "the server ended the stream");
         assert_eq!(connections, 1 + RECONNECT_BACKOFFS.len());
         assert_eq!(received.len(), 188 * connections);
+    }
+
+    /// Runs `receive_stream` for service 1024 of an EDCB that relays `ts`, until the first `want`
+    /// bytes arrived or it failed.
+    fn receive_edcb(name: &str, ts: Vec<u8>, want: u64) -> (Result<(), String>, Vec<u8>) {
+        let backend = test_edcb::serve(move |command| match command {
+            test_edcb::FILE_COPY => Some(test_edcb::channels(&[1024])),
+            test_edcb::NWTV_ID_SET_CH => Some(7i32.to_le_bytes().to_vec()),
+            test_edcb::RELAY_VIEW_STREAM => Some(ts.clone()),
+            _ => None,
+        });
+        let (network, service_id) = (NetworkId(32736), ServiceId(1024));
+        let service = Service { id: ServiceItemId::new(network, service_id), service_id, network_id: network, ..service() };
+        let scratch = ScratchDir::new(name);
+        let (writer, buffer) = marin_buffer::create(&scratch.0.join("ring.buf"), NonZeroU64::new(2_000).unwrap()).unwrap();
+        let (stop, idle) = (AtomicBool::new(false), AtomicBool::new(false));
+        let result = std::thread::scope(|s| {
+            let receiving = s.spawn(|| receive_stream(&backend, &service, writer, &stop, &idle, &idle, &Startup::new(Instant::now())));
+            wait_until("the stream", || receiving.is_finished() || buffer.retained().end >= want);
+            stop.store(true, Ordering::Release);
+            receiving.join().unwrap()
+        });
+        let mut received = Vec::new();
+        buffer.stream(0, AtEnd::Stop).unwrap().read_to_end(&mut received).unwrap();
+        (result, received)
+    }
+
+    #[test]
+    fn an_edcb_stream_is_buffered_from_the_service_tuned() {
+        let stale = [pat_packets(&[(101, 0x100)]), data_packet(0x111, 1)].concat();
+        let wanted = [pat_packets(&[(1024, 0x1F0)]), data_packet(0x111, 2), data_packet(0x112, 3)].concat();
+        let (result, received) = receive_edcb("edcb", [stale, wanted.clone()].concat(), wanted.len() as u64);
+        assert_eq!(result, Ok(()));
+        assert!(received == wanted);
+    }
+
+    #[test]
+    fn an_edcb_tuner_that_does_not_start_is_reported_without_more_tries() {
+        let tries = Arc::new(AtomicU64::new(0));
+        let counted = tries.clone();
+        let backend = test_edcb::serve(move |command| match command {
+            test_edcb::FILE_COPY => Some(test_edcb::channels(&[1024])),
+            test_edcb::NWTV_ID_SET_CH => {
+                counted.fetch_add(1, Ordering::SeqCst);
+                None
+            }
+            _ => None,
+        });
+        let service = Service { id: ServiceItemId::new(NetworkId(32736), ServiceId(1024)), ..service() };
+        let scratch = ScratchDir::new("edcb-refused");
+        let result = Tuned::start(Source::Live { backend: Box::new(backend), service }, 1 << 20, scratch.0.clone(), Selection::default(), |_| ());
+        assert!(result.is_err_and(|e| e.contains("受信エラー")));
+        assert_eq!(tries.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn an_edcb_stream_without_the_service_is_an_error() {
+        let other = [pat_packets(&[(101, 0x100)]), data_packet(0x111, 1), data_packet(0x111, 2)].concat();
+        let (result, received) = receive_edcb("edcb-other", other, 1);
+        assert!(result.unwrap_err().contains("Test"), "the error names the service");
+        assert!(received.is_empty());
     }
 }

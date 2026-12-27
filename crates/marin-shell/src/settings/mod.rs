@@ -9,6 +9,7 @@ mod pages;
 #[cfg(feature = "js")]
 mod plugins;
 pub mod rows;
+pub mod server;
 
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -25,6 +26,7 @@ use crate::theme::{ACCENT, ACCENT_SOFT, BORDER, CAPTION, CONTENT_BG, TEXT, TEXT_
 use crate::windows::{self, AppView, Screen, TITLE_BAR, WindowSpec};
 use model::{Category, FontTarget, Shortcut};
 use rows::Probe;
+use server::ServerField;
 
 pub const KIND: &str = "settings";
 
@@ -153,7 +155,7 @@ fn probe(test: Test, work: impl FnOnce() -> Result<String, String> + Send + 'sta
 pub struct State {
     view: Signal<Arc<SettingsView>>,
     page: Signal<Category>,
-    mirakurun: Signal<String>,
+    server: ServerField,
     connection: Signal<Probe>,
     epgstation: (Signal<String>, Signal<Probe>),
     konomitv: (Signal<String>, Signal<Probe>),
@@ -221,7 +223,7 @@ fn field_texts(view: &SettingsView) -> [String; 7] {
 
 impl State {
     fn text_fields(self) -> [Signal<String>; 7] {
-        [self.mirakurun, self.epgstation.0, self.konomitv.0, self.buffer_dir, self.record_dir, self.capture_dir, self.template]
+        [self.server.url, self.epgstation.0, self.konomitv.0, self.buffer_dir, self.record_dir, self.capture_dir, self.template]
     }
 
     /// Shows settings changed elsewhere (a plugin, another window) in the text fields, except in
@@ -240,7 +242,7 @@ fn SettingsRoot() -> impl IntoElement {
     let core = core();
     let first = core.settings();
     let page = CONTEXT.lock().unwrap().as_ref().map_or(Category::Appearance, |c| c.page);
-    let [mirakurun, epgstation, konomitv, buffer_dir, record_dir, capture_dir, template] = field_texts(&first);
+    let [server, epgstation, konomitv, buffer_dir, record_dir, capture_dir, template] = field_texts(&first);
     #[cfg(feature = "js")]
     let found = crate::update::shown();
     #[cfg(not(feature = "js"))]
@@ -248,7 +250,7 @@ fn SettingsRoot() -> impl IntoElement {
     let state = State {
         view: signal(first.clone()),
         page: signal(page),
-        mirakurun: signal(mirakurun),
+        server: ServerField::new(server),
         connection: signal(Probe::Idle),
         epgstation: (signal(epgstation), signal(Probe::Idle)),
         konomitv: (signal(konomitv), signal(Probe::Idle)),

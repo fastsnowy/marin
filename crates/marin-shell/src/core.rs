@@ -86,7 +86,7 @@ impl Feed {
     }
 }
 
-/// What the settings window shows of the core: the settings, the Mirakurun playing, the timeshift
+/// What the settings window shows of the core: the settings, the server playing, the timeshift
 /// buffer's retained seconds and size in MB while live TV plays, and what plays.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SettingsView {
@@ -108,7 +108,7 @@ impl SettingsView {
         });
         let meta = core.capture_meta();
         let meta = (meta.service, meta.program, meta.broadcast_time);
-        let playing = core.live().map(|l| l.client.base().to_string());
+        let playing = core.live().map(|l| l.client.url().to_string());
         if !settings_changed && (&playing, &buffer, &meta) == (&current.playing, &current.buffer, &current.meta) {
             return None;
         }
@@ -117,7 +117,7 @@ impl SettingsView {
     }
 }
 
-/// The service logos fetched for the Mirakurun connected, as `data:` URIs.
+/// The service logos fetched for the server connected, as `data:` URIs.
 #[derive(Default)]
 struct LogoCache {
     fetch: Logos,
@@ -312,7 +312,7 @@ impl crate::video::VideoFeed for CoreHandle {
 pub enum Origin {
     File(PathBuf),
     Recorded(Box<marin_source::RecordedProgram>),
-    Mirakurun(Box<Live>),
+    Live(Box<Live>),
 }
 
 pub fn spawn(origin: Origin, settings: Settings, launched: Instant) -> CoreHandle {
@@ -333,8 +333,8 @@ pub fn spawn(origin: Origin, settings: Settings, launched: Instant) -> CoreHandl
     std::thread::Builder::new()
         .name("marin-core".into())
         .spawn(move || {
-            let (mirakurun, first) = match origin {
-                Origin::Mirakurun(live) => (Some(live), Command::Tune),
+            let (live, first) = match origin {
+                Origin::Live(live) => (Some(live), Command::Tune),
                 Origin::File(path) => (None, Command::OpenFile(path)),
                 Origin::Recorded(program) => (None, Command::OpenRecorded(program)),
             };
@@ -346,7 +346,7 @@ pub fn spawn(origin: Origin, settings: Settings, launched: Instant) -> CoreHandl
                     present(frame)
                 }
             };
-            let mut core = PlayerCore::new(Arc::new(present), settings, mirakurun, launched);
+            let mut core = PlayerCore::new(Arc::new(present), settings, live, launched);
             if let Some(filter) = thread_handle.capture_filter() {
                 core.set_capture_filter(filter);
             }

@@ -1,16 +1,19 @@
 //! What marin remembers between runs, in one folder: the last service watched on each
-//! Mirakurun (`last-service`) and the settings (`settings.json`).
+//! server (`last-service`), the settings (`settings.json`) and the ids of the EDCB tuners it uses
+//! (`edcb-tuner-N`).
 //!
 //! `MARIN_STATE_DIR` overrides the folder, so check scripts start from a known channel and
 //! default settings, and find plugins in `$MARIN_STATE_DIR/plugins`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::fs::{File, TryLockError};
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, mpsc};
 
-use marin_source::{BaseUrl, RecorderClient, RecorderKind, ServiceItemId};
+use marin_source::{RecorderClient, RecorderKind, ServerUrl, ServiceItemId};
 use serde::{Deserialize, Serialize};
 
 use crate::command::Command;
@@ -180,8 +183,8 @@ impl ToolbarItem {
     pub fn description(self) -> &'static str {
         match self {
             ToolbarItem::Tracks => "映像・音声・字幕の切替メニュー（切替可能な番組で表示）",
-            ToolbarItem::Channels => "チャンネル一覧ドロワー（Mirakurun 接続時に表示）",
-            ToolbarItem::Guide => "番組表ウインドウを開く（Mirakurun 接続時に表示）",
+            ToolbarItem::Channels => "チャンネル一覧ドロワー（Mirakurun / EDCB 接続時に表示）",
+            ToolbarItem::Guide => "番組表ウインドウを開く（Mirakurun / EDCB 接続時に表示）",
             ToolbarItem::Library => "録画ライブラリウインドウを開く",
             ToolbarItem::OpenFile => "ローカルの TS ファイルを開く",
             ToolbarItem::Info => "番組情報・チャプター一覧ドロワー",
@@ -252,7 +255,8 @@ pub const MAX_CONTROLS_HIDE_MS: u32 = 15_000;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// The Mirakurun to watch when no source is given on the command line.
+    /// The Mirakurun (`http://`) or EDCB (`tcp://`) to watch when no source is given on the
+    /// command line.
     pub mirakurun: Option<String>,
     /// Legacy single external recording server kind (fallback when `epgstation_url`/`konomitv_url` are unset).
     pub recorder_kind: RecorderKind,
@@ -657,23 +661,23 @@ pub fn save_settings(settings: &Settings) {
     });
 }
 
-/// One line per server: `<base url>\t<service id>`.
+/// One line per server: `<server url>\t<service id>`.
 fn read_last_services(dir: &Path) -> Vec<(String, String)> {
     let Some(text) = std::fs::read_to_string(dir.join(LAST_SERVICE)).ok() else { return Vec::new() };
     text.lines().filter_map(|l| l.split_once('\t')).map(|(a, b)| (a.to_owned(), b.to_owned())).collect()
 }
 
-pub fn last_service(base: &BaseUrl) -> Option<ServiceItemId> {
+pub fn last_service(server: &ServerUrl) -> Option<ServiceItemId> {
     flush();
-    let base = base.to_string();
+    let base = server.to_string();
     let dir = dir()?;
     read_last_services(&dir).into_iter().find(|(b, _)| *b == base).and_then(|(_, id)| id.parse().ok()).map(ServiceItemId)
 }
 
 /// Best effort: a read-only home folder only costs the memory of the channel.
-pub fn save_last_service(base: &BaseUrl, id: ServiceItemId) {
+pub fn save_last_service(server: &ServerUrl, id: ServiceItemId) {
     let Some(dir) = dir() else { return };
-    let base = base.to_string();
+    let base = server.to_string();
     write_later(move || {
         let mut lines = read_last_services(&dir);
         lines.retain(|(b, _)| *b != base);
@@ -683,6 +687,60 @@ pub fn save_last_service(base: &BaseUrl, id: ServiceItemId) {
             eprintln!("marin: saving the last service in {}: {e}", dir.display());
         }
     });
+}
+
+const TUNER_SLOTS: u32 = 32;
+
+/// The id this process opens its EDCB viewing tuner with. EDCB keeps a tuner running until its id
+/// is closed, so an id is kept in a file and reused: after a crash the next marin takes over the
+/// tuner left running. Marins running at the same time get different ids.
+pub fn edcb_tuner_id() -> i32 {
+    static ID: OnceLock<(i32, Option<File>)> = OnceLock::new();
+    let (id, _) = ID.get_or_init(|| match dir().map(|dir| claim_tuner_slot(&dir)) {
+        Some(Ok((id, lock))) => (id, Some(lock)),
+        failed => {
+            if let Some(Err(e)) = failed {
+                eprintln!("marin: EDCB tuner id: {e}; using one for this run only");
+            }
+            (random_id(), None)
+        }
+    });
+    *id
+}
+
+/// The id in the first slot file no other marin holds, and the file, which holds the slot until
+/// it is closed.
+fn claim_tuner_slot(dir: &Path) -> std::io::Result<(i32, File)> {
+    std::fs::create_dir_all(dir)?;
+    for slot in 0..TUNER_SLOTS {
+        let mut file = File::options().read(true).write(true).create(true).truncate(false).open(dir.join(format!("edcb-tuner-{slot}")))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => continue,
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+        let mut saved = Vec::new();
+        file.read_to_end(&mut saved)?;
+        let saved = std::str::from_utf8(&saved).ok().and_then(|s| s.trim().parse().ok()).filter(|&id: &i32| id > 0);
+        let id = match saved {
+            Some(id) => id,
+            None => {
+                let id = random_id();
+                file.set_len(0)?;
+                file.rewind()?;
+                file.write_all(id.to_string().as_bytes())?;
+                file.sync_all()?;
+                id
+            }
+        };
+        return Ok((id, file));
+    }
+    Err(std::io::Error::other("every slot is in use"))
+}
+
+/// A random positive number. Other EDCB clients number their tuners from 0 up.
+fn random_id() -> i32 {
+    (RandomState::new().build_hasher().finish() as i32 & i32::MAX).max(1)
 }
 
 #[cfg(test)]
@@ -886,6 +944,35 @@ mod tests {
     impl Drop for ScratchDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_tuner_id_stays_the_same_across_runs_and_is_not_shared_while_held() {
+        let dir = ScratchDir::new("tuner-slots");
+        let (first, held) = claim_tuner_slot(&dir.0).unwrap();
+        let (second, held_too) = claim_tuner_slot(&dir.0).unwrap();
+        assert!(first > 0 && second > 0);
+        assert_ne!(first, second);
+
+        drop(held);
+        let (again, held) = claim_tuner_slot(&dir.0).unwrap();
+        assert_eq!(again, first, "the next marin takes over the tuner of one that is gone");
+        drop((held, held_too));
+        let (a, _held) = claim_tuner_slot(&dir.0).unwrap();
+        let (b, _held_too) = claim_tuner_slot(&dir.0).unwrap();
+        assert_eq!((a, b), (first, second));
+    }
+
+    #[test]
+    fn a_tuner_slot_with_a_broken_file_gets_a_new_id() {
+        let dir = ScratchDir::new("tuner-broken");
+        for broken in [&b""[..], b"-5", b"0", b"\xff\xfe", b"99999999999"] {
+            std::fs::write(dir.0.join("edcb-tuner-0"), broken).unwrap();
+            let (id, held) = claim_tuner_slot(&dir.0).unwrap();
+            assert!(id > 0);
+            drop(held);
+            assert_eq!(claim_tuner_slot(&dir.0).unwrap().0, id);
         }
     }
 

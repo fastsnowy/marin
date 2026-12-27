@@ -1,11 +1,11 @@
-//! Service logos from Mirakurun: fetched once per logo on a background thread and kept as the
-//! PNGs Mirakurun serves. Services of one network often share a logo id, so each id is fetched
+//! Service logos from the server: fetched once per logo on a background thread and kept as the
+//! PNGs it serves. Services of one network often share a logo id, so each id is fetched
 //! once.
 
 use std::collections::HashMap;
 use std::sync::{Arc, mpsc};
 
-use marin_source::{Client, Service, ServiceItemId};
+use marin_source::{Backend, Service, ServiceItemId};
 
 pub type Png = Arc<[u8]>;
 
@@ -16,7 +16,7 @@ pub struct Logos {
 }
 
 impl Logos {
-    pub fn fetch(client: Client, services: &[Service]) -> Self {
+    pub fn fetch(client: Backend, services: &[Service]) -> Self {
         let groups = groups(services);
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()

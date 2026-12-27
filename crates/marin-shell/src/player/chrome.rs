@@ -427,7 +427,7 @@ fn pill(
 fn right_controls(ui: Ui, inner_w: Memo<f32>, left_spec: Memo<LeftSpec>) -> View {
     let toolbar = ui.read(|s| s.prefs.toolbar.clone());
     let has_tracks = ui.read(|s| !s.tracks.is_empty());
-    let has_mirakurun = ui.read(|s| s.has_mirakurun);
+    let has_server = ui.read(|s| s.has_server);
     let live_source = ui.read(|s| s.live_source);
     let recording = ui.read(|s| s.record_label.is_some());
     let on_top = ui.read(|s| s.prefs.always_on_top);
@@ -442,7 +442,7 @@ fn right_controls(ui: Ui, inner_w: Memo<f32>, left_spec: Memo<LeftSpec>) -> View
             let items = toolbar.get();
             let active_builtin = |item: ToolbarItem| match item {
                 ToolbarItem::Tracks => has_tracks.get(),
-                ToolbarItem::Channels | ToolbarItem::Guide => has_mirakurun.get(),
+                ToolbarItem::Channels | ToolbarItem::Guide => has_server.get(),
                 ToolbarItem::Record => live_source.get(),
                 ToolbarItem::Plugins => false,
                 _ => true,

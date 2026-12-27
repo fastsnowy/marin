@@ -33,7 +33,7 @@ pub struct RecordedPlayback {
     pub chapters: Vec<Chapter>,
 }
 
-/// What the player window plays. The connected Mirakurun stays in `Marin::mirakurun` while a
+/// What the player window plays. The connected server stays in `PlayerCore::live` while a
 /// recording plays, so the guide and the channel drawer keep working.
 #[derive(Clone, Default)]
 pub enum PlaybackOrigin {

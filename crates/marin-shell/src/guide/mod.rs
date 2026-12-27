@@ -758,16 +758,16 @@ pub fn Guide() -> impl IntoElement {
         })
         .child(parts::title_row(g))
         .child(parts::toolbar(g))
-        .child(when(move || g.data.with(|d| d.status != Status::NoMirakurun), move || parts::date_bar(g)))
+        .child(when(move || g.data.with(|d| d.status != Status::NotConnected), move || parts::date_bar(g)))
         .child(when(move || g.genre_bar.get(), move || parts::genre_bar(g)))
         .child(dynamic(move || {
             let status = g.data.with(|d| d.status.clone());
-            if status == Status::NoMirakurun {
+            if status == Status::NotConnected {
                 return view()
                     .flex_1()
                     .items_center()
                     .justify_center()
-                    .child(text("Mirakurun に接続していないため番組表を表示できません").text_size(px(13.)).text_color(c(TEXT_2)))
+                    .child(text("Mirakurun / EDCB に接続していないため番組表を表示できません").text_size(px(13.)).text_color(c(TEXT_2)))
                     .into_element();
             }
             view()

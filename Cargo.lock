@@ -1465,6 +1465,7 @@ dependencies = [
  "bytes",
  "clap",
  "futures-util",
+ "jiff",
  "png",
  "serde",
  "serde_json",
@@ -2837,6 +2838,7 @@ dependencies = [
 name = "marin-player-core"
 version = "0.3.0"
 dependencies = [
+ "fake-mirakurun",
  "futures-util",
  "image",
  "marin-buffer",
@@ -2921,13 +2923,16 @@ name = "marin-source"
 version = "0.3.0"
 dependencies = [
  "bytes",
+ "encoding_rs",
  "fake-mirakurun",
  "futures-util",
+ "jiff",
  "marin-core",
  "reqwest",
  "rustls",
  "serde",
  "serde_json",
+ "socket2",
  "thiserror 2.0.21",
  "tokio",
  "url",

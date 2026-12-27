@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 pub enum PlaybackMode {
     #[default]
     Idle,
-    /// A live service from Mirakurun.
+    /// A live service from Mirakurun or EDCB.
     Live,
     /// A local file.
     File,

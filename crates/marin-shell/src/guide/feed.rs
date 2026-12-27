@@ -18,7 +18,7 @@ const COPY_EVERY: Duration = Duration::from_secs(1);
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Status {
     #[default]
-    NoMirakurun,
+    NotConnected,
     Loading,
     Ready,
     Failed(String),
@@ -61,7 +61,7 @@ impl GuideFeed {
         let mut s = self.state.lock().unwrap();
         let live = core.live();
         let status = match live.map(|l| &l.guide_state) {
-            None => Status::NoMirakurun,
+            None => Status::NotConnected,
             Some(GuideState::Loading) => Status::Loading,
             Some(GuideState::Ready) => Status::Ready,
             Some(GuideState::Failed(e)) => Status::Failed(e.clone()),

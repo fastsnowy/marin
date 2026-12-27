@@ -129,11 +129,11 @@ mod decide {
     }
 
     /// A source given on the command line must open; a failure there ends the run, so check
-    /// scripts fail fast. A saved Mirakurun that fails opens the setup window instead.
+    /// scripts fail fast. A saved server that fails opens the setup window instead.
     pub fn start(args: &Args, settings: &Settings, launched: Instant) -> Result<Start, String> {
         if let Some(url) = &args.mirakurun {
             let live = Live::connect(url, args.service.as_deref(), launched)?;
-            return Ok(Start::Play(Origin::Mirakurun(Box::new(live))));
+            return Ok(Start::Play(Origin::Live(Box::new(live))));
         }
         if let Some(file) = &args.file {
             return Ok(Start::Play(Origin::File(file.clone())));
@@ -143,7 +143,7 @@ mod decide {
         }
         let Some(url) = &settings.mirakurun else { return Ok(Start::Setup(None)) };
         Ok(match Live::connect(url, args.service.as_deref(), launched) {
-            Ok(live) => Start::Play(Origin::Mirakurun(Box::new(live))),
+            Ok(live) => Start::Play(Origin::Live(Box::new(live))),
             Err(e) => {
                 eprintln!("marin: {url}: {e}");
                 Start::Setup(Some(format!("保存されている {url} に接続できませんでした: {e}")))

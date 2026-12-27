@@ -297,7 +297,7 @@ impl Marin {
         data(|d| d.plugin_order())
     }
 
-    /// The services of the connected Mirakurun, in guide order.
+    /// The services of the connected Mirakurun or EDCB, in guide order.
     pub fn services() -> Vec<Service> {
         data(|d| d.services())
     }

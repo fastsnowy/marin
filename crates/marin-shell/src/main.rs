@@ -2,8 +2,9 @@
 //! (Windows) backend, with the video in a native component (Metal on macOS, Direct2D on Windows).
 //!
 //! Usage: `marin [--out DIR] [--file] FILE.ts`, or
-//! `marin [--out DIR] --mirakurun http://host:40772 [--service NAME_OR_ID]`. With neither, it
-//! plays the saved Mirakurun, or opens the setup window when there is none or it does not answer.
+//! `marin [--out DIR] --mirakurun URL [--service NAME_OR_ID]`, where URL is a Mirakurun
+//! (`http://host:40772`) or an EDCB (`tcp://host:4510`). With neither, it plays the saved server,
+//! or opens the setup window when there is none or it does not answer.
 //! `--settings PAGE` opens a settings page over the player; `--install-plugin DIR|OWNER/REPO`
 //! installs a built plugin folder (developer mode) or opens the GitHub release install prompt;
 //! `--no-plugins` starts in safe mode without loading plugins; `--kit` opens the component kit;
@@ -113,8 +114,8 @@ fn main() -> std::process::ExitCode {
                 let title = match &origin {
                     core::Origin::File(path) => file_window_title(path),
                     core::Origin::Recorded(program) => format!("{} - marin", program.title),
-                    core::Origin::Mirakurun(live) if !live.service.name.is_empty() => format!("{} - marin", live.service.name),
-                    core::Origin::Mirakurun(_) => "marin".into(),
+                    core::Origin::Live(live) if !live.service.name.is_empty() => format!("{} - marin", live.service.name),
+                    core::Origin::Live(_) => "marin".into(),
                 };
                 let core = core::spawn(origin, settings, launched);
                 #[cfg(feature = "js")]

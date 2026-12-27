@@ -17,7 +17,7 @@
   日本語 | <a href="README.en.md">English</a>
 </p>
 
-[Mirakurun](https://github.com/Chinachu/Mirakurun) サーバーに接続して地デジ・BS・CS を視聴する、デスクトップ向け DTV アプリです。
+フレーム単位でシークしてキャプチャ可能なデスクトップ向け DTV アプリです。[Mirakurun](https://github.com/Chinachu/Mirakurun) または [EDCB](https://github.com/xtne6f/EDCB)（実機での動作は未確認）に接続して、地デジ・BS・CS を視聴します。
 
 ![プレーヤー](docs/assets/screenshots/player.png)
 
@@ -25,8 +25,8 @@
 
 | 特徴 | 内容 |
 |---|---|
+| **タイムシフト・1 フレーム単位キャプチャ** | タイムシフトをシークし、1 フレーム単位で選んで PNG / JPEG で保存・コピー（字幕焼き込み対応） |
 | **Plugin-first** | TSX [プラグイン](#プラグイン)で拡張可能（パネル・オーバーレイ・映像フィルタ・チャプター連携まで追加） |
-| **タイムシフト・1 フレーム単位キャプチャ** | タイムシフトをシークし、1 フレーム単位で好きな瞬間を選択・PNG / JPEG 保存・コピー |
 | **ネイティブ UI** | macOS は AppKit + Metal、Windows は Win32 + Direct2D で描画 |
 
 | 機能 | 内容 |
@@ -49,11 +49,11 @@
 | ![ライブラリ](docs/assets/screenshots/library.png) | ![設定](docs/assets/screenshots/settings.png) |
 
 > [!NOTE]
-> スクリーンショットは実際の Mirakurun に接続して撮影したものです。
+> スクリーンショットは実際の Mirakurun に接続して撮影したものです（設定画面のアドレスは例です）。
 
 ## 必要なもの
 
-- **必須:** チューナー付きの [Mirakurun](https://github.com/Chinachu/Mirakurun) サーバー（同一ネットワーク上）
+- **必須:** チューナー付きの [Mirakurun](https://github.com/Chinachu/Mirakurun) サーバー、または [EDCB](https://github.com/xtne6f/EDCB)（xtne6f 版、実機での動作は未確認）の EpgTimerSrv（同一ネットワーク上）
 - **対応 OS:** macOS（Apple Silicon）または Windows（x86_64）
 - **任意（録画連携）:** [EPGStation](https://github.com/l3tnun/EPGStation) v2 または [KonomiTV](https://github.com/tsukumijima/KonomiTV)（録画番組の再生・録画予約を使う場合）
 
@@ -94,9 +94,20 @@ scoop install marin
 > [!TIP]
 > ダウンロードしたファイルはリリースに添付された `SHA256SUMS.txt` で検証できます。
 
-### 2. Mirakurun に接続
+### 2. Mirakurun / EDCB に接続
 
-歯車アイコンから設定を開き、**接続・録画サーバー** に Mirakurun の URL（例: `http://192.168.1.10:40772`）を入力して「接続テスト＆適用」を実行します（EPGStation / KonomiTV も同ページで設定可能）。
+歯車アイコンから設定を開き、**接続・録画サーバー** の「視聴サーバー」で Mirakurun（例: `http://192.168.1.10:40772`）または EDCB（例: `tcp://192.168.1.10:4510`）を選び、URL を入力して「接続テスト＆適用」を実行します（EPGStation / KonomiTV も同ページで設定可能）。
+
+> [!WARNING]
+> EDCB への接続は、テスト用の疑似サーバーでのみ確認しており、**実機の EDCB では動作を確認していません**。不具合は [Issues](https://github.com/fastsnowy/marin/issues) で報告してください。
+
+EDCB を使う場合は、先に EDCB 側で次の 3 つを設定してください。
+
+- EpgTimerSrv でネットワーク接続を許可し、marin を動かす PC からのアクセスを許可する（既定のポートは 4510）
+- EpgTimerSrv の「視聴に使用するBonDriver」に、視聴に使う BonDriver を設定する
+- EpgDataCap_Bon の TCP 送信先に「SrvPipe」を追加する
+
+EDCB では局ロゴは表示されません。番組表は 5 分ごとに読み込みます。
 
 ### コマンドラインからの起動
 
@@ -104,6 +115,7 @@ macOS 版は `/Applications/marin.app/Contents/MacOS/marin` から起動でき�
 
 ```bash
 marin --mirakurun http://192.168.1.10:40772   # Mirakurun に接続
+marin --mirakurun tcp://192.168.1.10:4510     # EDCB に接続
 marin path/to/recording.ts                    # ローカルの MPEG-TS を再生
 marin --no-plugins                            # プラグイン無効で起動（セーフモード）
 ```
@@ -182,7 +194,7 @@ marin は次のプロジェクトとサービスを利用しています。
 | [Chinachu/Mirakurun](https://github.com/Chinachu/Mirakurun) | チューナーサーバー。放送の受信と番組情報 |
 | [l3tnun/EPGStation](https://github.com/l3tnun/EPGStation) | 録画番組の再生、録画予約 |
 | [tsukumijima/KonomiTV](https://github.com/tsukumijima/KonomiTV) | 録画番組の再生、CM 区間のチャプター、録画予約 |
-| [xtne6f/EDCB](https://github.com/xtne6f/EDCB) | KonomiTV 経由の録画予約のバックエンド |
+| [xtne6f/EDCB](https://github.com/xtne6f/EDCB) | チューナーサーバー（放送の受信と番組情報）、KonomiTV 経由の録画予約のバックエンド |
 
 **ライブラリ・素材**
 

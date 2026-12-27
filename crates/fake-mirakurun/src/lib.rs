@@ -1,6 +1,7 @@
 //! A fake Mirakurun serving services, programs, tuners, events and a looping TS stream.
 //! Wire shapes follow Mirakurun's `api.d.ts` and `src/Mirakurun/api/*`.
 
+pub mod edcb;
 mod logo;
 pub mod ts;
 

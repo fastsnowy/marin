@@ -1,4 +1,4 @@
-//! The window shown when there is nothing to play: asks for a Mirakurun (and a capture folder),
+//! The window shown when there is nothing to play: asks for a server (and a capture folder),
 //! connects to it, saves it and opens the player, or opens a local MPEG-TS file instead.
 
 use std::path::PathBuf;
@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use marin_player_core::player::Live;
 use marin_player_core::state;
-use marin_source::BaseUrl;
+use marin_source::ServerUrl;
 use nsh_core::prelude::*;
 use nsh_engine::{HostChannel, Root};
 
@@ -16,6 +16,7 @@ use crate::icons::{Icon, icon};
 use crate::kit::{button, text_input};
 use crate::player::PlayerScreen;
 use crate::settings::rows::{self, Probe, probe_note};
+use crate::settings::server::ServerField;
 use crate::theme::{ACCENT, BODY, BORDER, CAPTION, CONTENT_BG, SMALL, TEXT, TEXT_2, TEXT_3, TITLE, c};
 use crate::windows::{self, AppView, Screen, TITLE_BAR, WindowSpec};
 
@@ -89,7 +90,7 @@ fn connect(url: String) {
             settings.mirakurun = Some(url);
             state::save_settings(&settings);
             let title = format!("{} - marin", live.service.name);
-            play(Origin::Mirakurun(Box::new(live)), title);
+            play(Origin::Live(Box::new(live)), title);
         }),
         Err(e) => {
             println!("setup: connect failed {url}: {e}");
@@ -106,7 +107,7 @@ fn label(line: &'static str) -> Text {
 fn Setup() -> impl IntoElement {
     let context = CONTEXT.get().expect("set on load");
     let saved = state::load_settings();
-    let url = signal(saved.mirakurun.clone().unwrap_or_default());
+    let server = ServerField::new(saved.mirakurun.clone().unwrap_or_default());
     let capture_dir = signal(saved.capture_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
     let probe = signal(context.error.clone().map_or(Probe::Idle, |e| Probe::Done(Err(e))));
     on_host_event("error", move |e| probe.set(Probe::Done(Err(e.as_str().unwrap_or_default().to_owned()))));
@@ -115,12 +116,12 @@ fn Setup() -> impl IntoElement {
         if probe.get_untracked().running() {
             return;
         }
-        let target = url.get_untracked().trim().to_owned();
+        let target = server.complete();
         if target.is_empty() {
-            probe.set(Probe::Done(Err("Mirakurun URL を入力してください".into())));
+            probe.set(Probe::Done(Err("サーバーの URL を入力してください".into())));
             return;
         }
-        if let Err(e) = BaseUrl::parse(&target) {
+        if let Err(e) = ServerUrl::parse(&target) {
             probe.set(Probe::Done(Err(format!("URLが不正です: {e}"))));
             return;
         }
@@ -157,18 +158,24 @@ fn Setup() -> impl IntoElement {
         .child(icon(Icon::Channels, 15., ACCENT))
         .child(text("marin 初期設定").text_size(px(BODY)).font_weight(FontWeight::MEDIUM).text_color(c(TEXT)));
     let body = view()
-        .flex_1()
         .p(px(24.))
         .gap(px(18.))
         .child(
             view()
                 .gap(px(6.))
-                .child(text("Mirakurun に接続").text_size(px(TITLE)).font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)))
+                .child(text("視聴サーバーに接続").text_size(px(TITLE)).font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)))
                 .child(
-                    text("視聴する Mirakurun サーバーの URL を入力してください。設定画面から後から変更できます。").text_size(px(BODY)).text_color(c(TEXT_2)),
+                    text("サーバーの種類を選び、URL を入力してください。設定画面から後から変更できます。").text_size(px(BODY)).text_color(c(TEXT_2)),
                 ),
         )
-        .child(view().gap(px(6.)).child(label("Mirakurun URL")).child(text_input(url, "http://localhost:40772", submit).auto_focus(true)).child(probe_note(probe)))
+        .child(
+            view()
+                .gap(px(6.))
+                .child(view().flex_row().items_center().justify_between().child(label("サーバー URL")).child(server.kinds(probe)))
+                .child(server.input(submit).auto_focus(true))
+                .child(server.requirements())
+                .child(probe_note(probe)),
+        )
         .child(
             view()
                 .gap(px(6.))
@@ -195,5 +202,5 @@ fn Setup() -> impl IntoElement {
         .border_color(c(BORDER))
         .child(button("TS ファイルを開く...", Some(Icon::FolderOpen), false, open_file).opacity(dimmed))
         .child(button("接続して開始", Some(Icon::Play), true, submit).opacity(dimmed));
-    crate::theme::with_ui_font(view()).size_full().bg(c(CONTENT_BG)).child(title_bar).child(body).child(footer)
+    crate::theme::with_ui_font(view()).size_full().bg(c(CONTENT_BG)).child(title_bar).child(scroll().flex_1().min_h(px(0.)).child(body)).child(footer)
 }

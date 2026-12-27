@@ -8,12 +8,13 @@ use marin_capture::{DEFAULT_TEMPLATE, Meta, NameTemplate, Timestamp};
 use marin_core::Pts90k;
 use marin_player_core::prefs;
 use marin_player_core::state::{self, Format, MAX_JPEG_QUALITY, MIN_JPEG_QUALITY, Settings, SinkCaptionMode, ToolbarItem};
-use marin_source::{BaseUrl, RecorderClient, RecorderKind};
+use marin_source::{RecorderClient, RecorderKind, ServerUrl};
 use nsh_core::element::scroll;
 use nsh_core::prelude::*;
 
 use super::model::{self, FontTarget};
 use super::rows::{self, Probe, RowDrag, block, group_heading, item, note, probe_note, segmented};
+use super::server::ServerKind;
 use super::{CAPTURE_DIR, State, Test, edit, fonts, probe};
 use crate::icons::{Icon, icon, toolbar_icon};
 use crate::kit::{Action, button, switch, text_input};
@@ -327,25 +328,30 @@ fn caption_preview(font: Memo<Option<String>>) -> View {
 // --- 接続・録画サーバー ------------------------------------------------------
 
 /// Tests the URL in the field and saves it once it answers; the player then switches to it. An
-/// empty field forgets the saved Mirakurun.
+/// empty field forgets the saved server.
 fn apply_connection(s: State) {
     if s.connection.get_untracked().running() {
         return;
     }
-    let url = s.mirakurun.get_untracked().trim().to_owned();
+    let url = s.server.complete();
     if url.is_empty() {
+        let saved = s.view.with_untracked(|v| v.settings.mirakurun.as_deref().and_then(ServerKind::of));
+        if saved.is_some_and(|saved| saved != s.server.kind.get_untracked()) {
+            s.connection.set(Probe::Done(Err("サーバーの URL を入力してください".into())));
+            return;
+        }
         edit(|st| st.mirakurun = None);
         s.connection.set(Probe::Done(Ok("接続設定をクリアしました".into())));
         return;
     }
-    if let Err(e) = BaseUrl::parse(&url) {
+    if let Err(e) = ServerUrl::parse(&url) {
         s.connection.set(Probe::Done(Err(format!("URLが不正です: {e}"))));
         return;
     }
     s.connection.set(Probe::Running);
     let core = super::core();
     probe(Test::Mirakurun, move || {
-        let services = marin_player_core::player::probe_mirakurun(&url).map_err(|e| format!("接続エラー: {e}"))?;
+        let services = marin_player_core::player::probe_server(&url).map_err(|e| format!("接続エラー: {e}"))?;
         core.edit(true, move |st| st.mirakurun = Some(url));
         Ok(format!("接続しました（テレビ {services} サービス）"))
     });
@@ -382,21 +388,23 @@ pub fn connection(s: State) -> AnyElement {
     let both = s.read(|st| st.effective_epgstation_url().is_some() && st.effective_konomitv_url().is_some());
     let running = computed(move || s.connection.get().running());
     page()
-        .child(group_heading("Mirakurun"))
+        .child(group_heading("視聴サーバー"))
+        .child(item("サーバーの種類", None, s.server.kinds(s.connection)))
         .child(block(
             "サーバー URL",
-            Some(note("接続を確認してから保存し、プレーヤーをこの Mirakurun に切り替えます。空にして適用すると設定を消去します").into_element()),
+            Some(note("接続を確認してから保存し、プレーヤーをこのサーバーに切り替えます。空にして適用すると設定を消去します").into_element()),
             view()
                 .gap(px(8.))
                 .child(rows::field_row(
-                    text_input(s.mirakurun, "http://localhost:40772", move || apply_connection(s)),
+                    s.server.input(move || apply_connection(s)),
                     vec![
                         button("接続テスト＆適用", Some(Icon::Check), true, move || apply_connection(s))
                             .opacity(move || if running.get() { 0.5_f32 } else { 1.0 })
                             .into_element(),
                     ],
                 ))
-                .child(probe_note(s.connection)),
+                .child(probe_note(s.connection))
+                .child(s.server.requirements()),
         ))
         .child(group_heading("録画サーバー"))
         .child(server(s, RecorderKind::EpgStation, Test::EpgStation, "番組表からの録画予約と録画一覧の取得に使用します"))

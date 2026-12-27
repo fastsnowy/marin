@@ -1,5 +1,5 @@
 //! The player controller: what plays, and the background work around it (tuning, seeking,
-//! recording, capture sessions, the Mirakurun connection and its guide feed). A UI sends
+//! recording, capture sessions, the server connection and its guide feed). A UI sends
 //! [`Command`]s, calls [`PlayerCore::tick`] once per frame, reacts to the [`CoreEvent`]s it
 //! returns, and draws from [`PlayerCore::view`].
 
@@ -15,7 +15,7 @@ use marin_core::chapter::Chapter;
 use marin_core::title::{extract_episode, extract_series_title};
 use marin_guide::{Guide, Millis};
 use marin_media::{Due, FrameTap, Pid, Selection, Startup, Tracks, VideoFrame};
-use marin_source::{BaseUrl, Client, HttpRangeReader, Program, RecordedProgram, Service};
+use marin_source::{Backend, HttpRangeReader, Program, RecordedProgram, ServerUrl, Service};
 use marin_ts::seek::{TsProbe, TsSource};
 
 use crate::feed::{self, Feed, FeedHandle};
@@ -48,6 +48,9 @@ pub const NOTICE_FOR: Duration = Duration::from_secs(6);
 /// long: the player still holds decoded frames then.
 const DRAINED_AFTER: Duration = Duration::from_millis(500);
 
+/// How long quitting waits for a tune in progress to stop.
+const CANCELLED_TUNE_TIMEOUT: Duration = Duration::from_secs(1);
+
 #[derive(Clone, Debug)]
 pub struct Notice {
     pub text: String,
@@ -55,9 +58,9 @@ pub struct Notice {
     pub level: NotifyLevel,
 }
 
-/// A Mirakurun: the service playing and the guide, which fills in on a background thread.
+/// A Mirakurun or an EDCB: the service playing and the guide, which fills in on a background thread.
 pub struct Live {
-    pub client: Client,
+    pub client: Backend,
     /// Starts with services only; programmes arrive from `feed`.
     pub guide: Guide,
     pub guide_state: GuideState,
@@ -75,17 +78,17 @@ pub enum GuideState {
 }
 
 impl Live {
-    /// Lists the services of the Mirakurun at `url` and starts following its guide. Plays
+    /// Lists the services of the server at `url` and starts following its guide. Plays
     /// `want_service` (a name or an id), else the service last played there, else the first.
     pub fn connect(url: &str, want_service: Option<&str>, launched: Instant) -> Result<Live, String> {
-        let client = Client::new(BaseUrl::parse(url).map_err(|e| e.to_string())?);
+        let client = open_backend(url)?;
         let services = crate::tokio_runtime().block_on(client.services()).map_err(|e| e.to_string())?;
         let guide = Guide::new(services, Vec::new());
         let services = guide.services();
         let found = |want: &str| services.iter().find(|s| s.name == want || s.id.to_string() == want);
         let service = match want_service {
             Some(want) => found(want).ok_or(format!("no service {want}"))?,
-            None => state::last_service(client.base())
+            None => state::last_service(&client.url())
                 .and_then(|id| services.iter().find(|s| s.id == id))
                 .or(services.first())
                 .ok_or(format!("{url} lists no TV services"))?,
@@ -121,14 +124,18 @@ impl Live {
     }
 }
 
-/// Asks a Mirakurun for its services, to test a connection. Returns how many TV services it lists.
-pub fn probe_mirakurun(url: &str) -> Result<usize, String> {
-    let client = Client::new(BaseUrl::parse(url).map_err(|e| e.to_string())?);
+fn open_backend(url: &str) -> Result<Backend, String> {
+    Ok(Backend::new(ServerUrl::parse(url).map_err(|e| e.to_string())?, state::edcb_tuner_id))
+}
+
+/// Asks a server for its services, to test a connection. Returns how many TV services it lists.
+pub fn probe_server(url: &str) -> Result<usize, String> {
+    let client = open_backend(url)?;
     let services = crate::tokio_runtime().block_on(client.services()).map_err(|e| e.to_string())?;
     Ok(Guide::new(services, Vec::new()).services().len())
 }
 
-pub fn should_reconnect(wanted: &BaseUrl, playing: Option<&BaseUrl>) -> bool {
+pub fn should_reconnect(wanted: &ServerUrl, playing: Option<&ServerUrl>) -> bool {
     playing != Some(wanted)
 }
 
@@ -163,9 +170,9 @@ pub enum Command {
     SeekChapter(Chapter),
     /// Tunes the service `delta` places away in the guide, while live TV plays.
     StepChannel(isize),
-    /// Tunes a service on the connected Mirakurun, returning to live TV from a recording.
+    /// Tunes a service on the connected server, returning to live TV from a recording.
     SelectService(Service),
-    /// Tunes the connected Mirakurun's current service.
+    /// Tunes the connected server's current service.
     Tune,
     OpenFile(PathBuf),
     OpenRecorded(Box<RecordedProgram>),
@@ -177,7 +184,7 @@ pub enum Command {
     /// Decodes the session around the frame on screen; [`CoreEvent::CaptureReady`] follows.
     Capture,
     SelectTracks(Selection),
-    /// Connects to the Mirakurun at the URL, replacing the connected one.
+    /// Connects to the Mirakurun or EDCB at the URL, replacing the connected one.
     Reconnect(String),
     /// Chapters from elsewhere (a plugin) for the media `source` names. An empty list, or one
     /// for other media, changes nothing.
@@ -234,7 +241,7 @@ pub enum CoreEvent {
     /// [`PlayerCore::frame_source`] changed: a tune, seek or timeshift swapped the player.
     FrameSourceChanged,
     FirstFrame,
-    /// A new Mirakurun connection replaced the old one.
+    /// A new server connection replaced the old one.
     Connected,
     ServiceChanged(Service),
     RecordingStarted { path: PathBuf },
@@ -263,7 +270,7 @@ pub struct PlayerView {
     /// Nothing plays and nothing is being opened: the last tune or open failed.
     pub failed: bool,
     pub paused: bool,
-    /// The source has a live edge (a Mirakurun stream).
+    /// The source has a live edge (live TV).
     pub live_source: bool,
     pub at_live: bool,
     pub timeline: Option<Timeline>,
@@ -273,8 +280,8 @@ pub struct PlayerView {
     pub has_commercials: bool,
     pub tracks: Option<Tracks>,
     pub selection: Selection,
-    pub has_mirakurun: bool,
-    /// The connected Mirakurun's service.
+    pub has_server: bool,
+    /// The connected server's service.
     pub service: Option<Service>,
     pub recording: Option<RecordingView>,
     pub capturing: bool,
@@ -336,10 +343,10 @@ pub struct PlayerCore<F> {
     capture_filter: Option<marin_capture::FrameFilter>,
     settings: Settings,
     launched: Instant,
-    /// The connected Mirakurun. It stays while a recording plays, so the guide, the channel
+    /// The connected server. It stays while a recording plays, so the guide, the channel
     /// drawer and returning to live TV keep working.
-    mirakurun: Option<Box<Live>>,
-    /// What plays: the Mirakurun service, a local file, or a recorder's recording.
+    live: Option<Box<Live>>,
+    /// What plays: the live service, a local file, or a recorder's recording.
     playback: PlaybackOrigin,
     tuned: Option<Tuned<F>>,
     reconnecting: Pending<Live>,
@@ -376,13 +383,13 @@ pub struct PlayerCore<F> {
 }
 
 impl<F: Send + 'static> PlayerCore<F> {
-    pub fn new(present: Present<F>, settings: Settings, mirakurun: Option<Box<Live>>, launched: Instant) -> Self {
+    pub fn new(present: Present<F>, settings: Settings, live: Option<Box<Live>>, launched: Instant) -> Self {
         let mut core = PlayerCore {
             present,
             capture_filter: None,
             settings,
             launched,
-            mirakurun,
+            live,
             playback: PlaybackOrigin::Live,
             tuned: None,
             reconnecting: None,
@@ -505,7 +512,7 @@ impl<F: Send + 'static> PlayerCore<F> {
         let recorded = self.tick_recording();
         self.events.extend(recorded);
         self.poll_auto_cm_skip();
-        if let Some(live) = &mut self.mirakurun {
+        if let Some(live) = &mut self.live {
             live.poll_feed();
         }
         if self.notice.as_ref().is_some_and(|n| now.saturating_duration_since(n.at) > NOTICE_FOR) {
@@ -594,16 +601,16 @@ impl<F: Send + 'static> PlayerCore<F> {
         self.tuned.as_ref().map(|t| t.head.player.tap())
     }
 
-    /// Follows changed settings: the volume, and the saved Mirakurun, which the player switches
+    /// Follows changed settings: the volume, and the saved server, which the player switches
     /// to when it differs from the one connected.
     pub fn set_settings(&mut self, settings: Settings) {
-        let mirakurun_changed = settings.mirakurun != self.settings.mirakurun;
+        let server_changed = settings.mirakurun != self.settings.mirakurun;
         self.settings = settings;
         self.apply_volume();
-        if mirakurun_changed
+        if server_changed
             && let Some(url) = self.settings.mirakurun.clone()
-            && let Ok(base) = BaseUrl::parse(&url)
-            && should_reconnect(&base, self.live().map(|l| l.client.base()))
+            && let Ok(wanted) = ServerUrl::parse(&url)
+            && should_reconnect(&wanted, self.live().map(|l| l.client.url()).as_ref())
         {
             self.start_reconnect(url);
         }
@@ -619,11 +626,11 @@ impl<F: Send + 'static> PlayerCore<F> {
     }
 
     pub fn live(&self) -> Option<&Live> {
-        self.mirakurun.as_deref()
+        self.live.as_deref()
     }
 
     pub fn live_mut(&mut self) -> Option<&mut Live> {
-        self.mirakurun.as_deref_mut()
+        self.live.as_deref_mut()
     }
 
     pub fn playback(&self) -> &PlaybackOrigin {
@@ -750,11 +757,11 @@ impl<F: Send + 'static> PlayerCore<F> {
         }
     }
 
-    /// What is playing as capture metadata and plugins name it: a file path or a Mirakurun stream
+    /// What is playing as capture metadata and plugins name it: a file path or a live stream
     /// URL.
     pub fn media_source(&self) -> Option<String> {
         match (&self.playback, self.live()) {
-            (PlaybackOrigin::Live, Some(live)) => Some(Source::Mirakurun { client: live.client.clone(), service: live.service.clone() }.describe()),
+            (PlaybackOrigin::Live, Some(live)) => Some(live.client.stream_name(live.service.id)),
             (playback, _) => playback.describe(),
         }
     }
@@ -829,7 +836,7 @@ impl<F: Send + 'static> PlayerCore<F> {
             has_commercials: self.playback.has_commercials(),
             tracks: self.current_tracks(),
             selection: self.selection,
-            has_mirakurun: self.mirakurun.is_some(),
+            has_server: self.live.is_some(),
             service: self.live().map(|l| l.service.clone()),
             recording: self.recording.as_ref().map(|r| RecordingView {
                 elapsed: r.elapsed(),
@@ -894,14 +901,20 @@ impl<F: Send + 'static> PlayerCore<F> {
         }
     }
 
-    /// Tunes the Mirakurun's service: live playback.
+    /// Tunes the server's service: live playback.
     fn tune(&mut self) {
         let requested = Instant::now();
         self.stop_playback();
         self.last_request = Some(OpenRequest::Live);
-        let Some(live) = &self.mirakurun else { return };
-        state::save_last_service(live.client.base(), live.service.id);
-        let source = Source::Mirakurun { client: live.client.clone(), service: live.service.clone() };
+        let Some(live) = &self.live else { return };
+        // The reconnect releases this EDCB: a tuner opened now could outlive that, or be closed
+        // under the new connection, which has the same tuner id.
+        if self.reconnecting.is_some() && matches!(live.client, Backend::Edcb(_)) {
+            self.set_status(Some("接続中...".into()));
+            return;
+        }
+        state::save_last_service(&live.client.url(), live.service.id);
+        let source = Source::Live { backend: Box::new(live.client.clone()), service: live.service.clone() };
         let (buffer_bytes, buffer_dir) = self.buffer_config();
         let present = self.presenter();
         println!("tune: start {} at {} ms after launch, {} ms after the request", source.describe(), self.launched.elapsed().as_millis(), requested.elapsed().as_millis());
@@ -982,6 +995,7 @@ impl<F: Send + 'static> PlayerCore<F> {
             self.stop_playback();
         }
         let launched = self.launched;
+        let replaced = self.live().map(|l| l.client.clone());
         let (tx, rx) = mpsc::channel();
         let (cancel, bg_cancel) = CancelOnDrop::new();
         std::thread::Builder::new()
@@ -993,6 +1007,9 @@ impl<F: Send + 'static> PlayerCore<F> {
                 let live = Live::connect(&url, None, launched);
                 if bg_cancel.load(Ordering::Acquire) {
                     return;
+                }
+                if let (Ok(_), Some(replaced)) = (&live, replaced) {
+                    crate::tokio_runtime().block_on(replaced.release());
                 }
                 let _ = tx.send(live);
             })
@@ -1009,7 +1026,7 @@ impl<F: Send + 'static> PlayerCore<F> {
             Ok(Ok(live)) => {
                 self.reconnecting = None;
                 self.events.push(CoreEvent::ServiceChanged(live.service.clone()));
-                self.mirakurun = Some(Box::new(live));
+                self.live = Some(Box::new(live));
                 self.events.push(CoreEvent::Connected);
                 if self.playback.is_live() {
                     self.tune();
@@ -1297,7 +1314,7 @@ impl<F: Send + 'static> PlayerCore<F> {
         if !self.playback.is_live() {
             return;
         }
-        let Some(live) = &self.mirakurun else { return };
+        let Some(live) = &self.live else { return };
         let services = live.guide.services();
         if services.is_empty() {
             return;
@@ -1308,7 +1325,7 @@ impl<F: Send + 'static> PlayerCore<F> {
     }
 
     fn select_service(&mut self, service: Service) {
-        let Some(live) = &mut self.mirakurun else { return };
+        let Some(live) = &mut self.live else { return };
         live.service = service.clone();
         self.events.push(CoreEvent::ServiceChanged(service));
         self.playback = PlaybackOrigin::Live;
@@ -1389,6 +1406,22 @@ impl<F: Send + 'static> PlayerCore<F> {
                 self.set_status(Some(format!("capture failed: {e}")));
             }
         }
+    }
+}
+
+impl<F> Drop for PlayerCore<F> {
+    /// Closes the EDCB tuner in use, which nothing else closes once marin has exited.
+    fn drop(&mut self) {
+        let Some(client @ Backend::Edcb(_)) = self.live.as_ref().map(|l| l.client.clone()) else { return };
+        // Stops the guide feed, whose requests the server would answer before the close.
+        self.live = None;
+        self.tuned = None;
+        if let Some(PendingJob { rx, _cancel: cancel }) = self.tuning.take() {
+            drop(cancel);
+            // The cancelled tune may be about to open a tuner; its result comes once it cannot.
+            drop(rx.recv_timeout(CANCELLED_TUNE_TIMEOUT));
+        }
+        crate::tokio_runtime().block_on(client.release());
     }
 }
 
@@ -1605,12 +1638,16 @@ mod tests {
 
     #[test]
     fn should_reconnect_compares_against_the_server_playing() {
-        let a = BaseUrl::parse("http://localhost:40772").unwrap();
-        let a_slash = BaseUrl::parse("http://localhost:40772/api/").unwrap();
-        let b = BaseUrl::parse("http://192.168.0.10:40772").unwrap();
+        let a = ServerUrl::parse("http://localhost:40772").unwrap();
+        let a_slash = ServerUrl::parse("http://localhost:40772/api/").unwrap();
+        let b = ServerUrl::parse("http://192.168.0.10:40772").unwrap();
+        let edcb = ServerUrl::parse("tcp://localhost").unwrap();
+        let edcb_port = ServerUrl::parse("tcp://localhost:4510/").unwrap();
         assert!(!should_reconnect(&a, Some(&a_slash)));
         assert!(should_reconnect(&b, Some(&a)));
         assert!(should_reconnect(&a, None));
+        assert!(!should_reconnect(&edcb, Some(&edcb_port)));
+        assert!(should_reconnect(&edcb, Some(&a)));
     }
 
     #[test]

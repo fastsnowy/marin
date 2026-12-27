@@ -43,7 +43,7 @@ fn entries(s: &Snapshot) -> Vec<Entry> {
         out.push(item("ライブに戻る", Act::Live));
     }
     out.push(Entry::Separator);
-    if s.has_mirakurun {
+    if s.has_server {
         out.push(item("チャンネル", Act::Panel(Panel::Channels)));
         out.push(item("番組表", Act::Key(Key::OpenGuide)));
     }
@@ -182,7 +182,7 @@ mod tests {
         assert!(items.contains(&"キャプチャ") && items.contains(&"今すぐキャプチャ") && items.contains(&"今すぐコピー") && items.contains(&"設定..."));
         assert!(!items.contains(&"録画を開始") && !items.contains(&"番組表") && !items.contains(&"ライブに戻る"));
 
-        let behind = Snapshot { live_source: true, at_live: false, has_mirakurun: true, ..Snapshot::default() };
+        let behind = Snapshot { live_source: true, at_live: false, has_server: true, ..Snapshot::default() };
         let items = labels(&behind);
         assert_eq!(items[0], "一時停止");
         for want in ["ライブに戻る", "チャンネル", "番組表", "録画を開始"] {
@@ -202,7 +202,7 @@ mod tests {
 
     #[test]
     fn the_menu_fits_a_minimum_size_window() {
-        let s = Snapshot { live_source: true, at_live: false, has_mirakurun: true, tracks: Vec::new(), ..Snapshot::default() };
+        let s = Snapshot { live_source: true, at_live: false, has_server: true, tracks: Vec::new(), ..Snapshot::default() };
         let list = entries(&s);
         assert!(height(&list) > 270.);
         let h = capped_height(&list, 270.);
