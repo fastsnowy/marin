@@ -115,6 +115,13 @@ jobs:
                   about.toml|LICENSE|scripts/third-party-notices.hbs|scripts/stage-licenses.sh|scripts/check-release-licenses.sh|scripts/generate-notices.sh)
                     notices=true
                     ;;
+                  crates/marin-shell/Cargo.toml)
+                    ael=true
+                    rust=true
+                    notices=true
+                    macos_code=true
+                    windows_code=true
+                    ;;
                   Cargo.toml|Cargo.lock|crates/*/Cargo.toml)
                     ael=true
                     rust=true
@@ -129,9 +136,19 @@ jobs:
                     ael=true
                     macos_code=true
                     ;;
+                  crates/marin-shell/src/win/*|crates/marin-shell/src/windows/win.rs|crates/marin-shell/src/capture/preview_win.rs)
+                    ael=true
+                    windows_code=true
+                    ;;
                   docs/*|*.md|.gitignore|.github/CODEOWNERS|.agents/*|.claude)
                     ;;
                   scripts/check-*.sh|scripts/drive.sh|scripts/shot.sh|scripts/measure-startup.sh|scripts/make-icons.py|scripts/tools/*)
+                    ;;
+                  crates/marin-shell/*|crates/marin-capture/src/caption.rs)
+                    ael=true
+                    rust=true
+                    macos_code=true
+                    windows_code=true
                     ;;
                   plugins/*|crates/fake-mirakurun/*|crates/marin-plugins/src/build.rs|crates/marin-plugins/src/dev.rs|crates/marin-plugins/src/bin/*|crates/*/tests/*|crates/*/examples/*|scripts/build-ffmpeg-linux.sh|scripts/make-*)
                     ael=true
