@@ -21,6 +21,13 @@
 
 ![ライブ視聴、巻き戻し、1 フレーム単位のキャプチャ、番組表、ライブラリ、プラグインの操作](docs/assets/demo.webp)
 
+<details>
+<summary>BGM 付きの全編を見る（35 秒）</summary>
+
+https://github.com/user-attachments/assets/755b466d-95f8-4222-881b-e85fb5a431cb
+
+</details>
+
 ## 機能
 
 | 特徴 | 内容 |

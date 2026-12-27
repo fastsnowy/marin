@@ -21,6 +21,13 @@ A desktop DTV app that lets you seek frame by frame and capture any frame. It pl
 
 ![Live viewing, rewinding, frame-by-frame capture, the guide, the library and a plugin in use](docs/assets/demo.en.webp)
 
+<details>
+<summary>Watch the full video with music (35 s)</summary>
+
+https://github.com/user-attachments/assets/c396ce41-4ae3-437e-ae9e-da70c761863c
+
+</details>
+
 ## Features
 
 | Highlight | Details |
