@@ -1261,7 +1261,8 @@ impl<F: Send + 'static> PlayerCore<F> {
         match rx.try_recv() {
             Ok(Ok(head)) => {
                 if let Some(tuned) = &mut self.tuned {
-                    if !tuned.live {
+                    // Going live resumes; any other seek stays paused.
+                    if !tuned.live || head.mode == Playback::Shifted {
                         head.player.set_paused(tuned.head.player.is_paused());
                     }
                     tuned.replace_head(head);
@@ -1883,5 +1884,20 @@ mod tests {
         let notice = core.view().notice.as_ref().expect("a notice");
         assert_eq!((notice.text.as_str(), notice.level), ("録画エラー: write: no space left", NotifyLevel::Error));
         assert_eq!(core.status(), Some("録画エラー: write: no space left"));
+    }
+
+    #[test]
+    fn a_timeshift_seek_while_paused_stays_paused_and_going_live_resumes() {
+        let scratch = Scratch::new("shifted-pause");
+        let Some((mut core, _fail_now)) = live_player(&scratch, usize::MAX) else { return };
+        core.command(Command::SetPaused(true));
+        let oldest = core.current_timeline().unwrap().oldest;
+        core.command(Command::SeekTimeshift(Goal::At(oldest + timeshift::SECOND)));
+        run_until(&mut core, |_, e| matches!(e, CoreEvent::FrameSourceChanged));
+        assert!(core.view().paused && !core.view().at_live);
+
+        core.command(Command::SeekTimeshift(Goal::Live));
+        run_until(&mut core, |_, e| matches!(e, CoreEvent::FrameSourceChanged));
+        assert!(!core.view().paused && core.view().at_live);
     }
 }
