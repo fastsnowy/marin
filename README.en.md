@@ -96,7 +96,7 @@ Without a package manager, download a package from [Releases](https://github.com
 
 ### 2. Connect to Mirakurun or EDCB
 
-Open settings (gear icon) → **接続・録画サーバー** (Connection and recorders), enter the URL of your Mirakurun (e.g., `http://192.168.1.10:40772`) or EDCB (e.g., `tcp://192.168.1.10:4510`), and click 接続テスト＆適用 (Test and apply). EPGStation / KonomiTV can be configured on the same page.
+Open settings (gear icon) → **接続・録画サーバー** (Connection and recorders), pick Mirakurun or EDCB under 視聴サーバー (Live TV server), enter its URL (e.g., `http://192.168.1.10:40772` or `tcp://192.168.1.10:4510`), and click 接続テスト＆適用 (Test and apply). EPGStation / KonomiTV can be configured on the same page.
 
 EDCB needs three settings of its own first:
 

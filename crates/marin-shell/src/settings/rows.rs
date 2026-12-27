@@ -47,9 +47,6 @@ impl Probe {
     }
 }
 
-/// What an EDCB needs set up before marin can play from it.
-pub const EDCB_NOTE: &str = "EDCB を使うには、EpgTimerSrv でネットワーク接続を許可し、「視聴に使用するBonDriver」を設定し、EpgDataCap_Bon の TCP 送信先に「SrvPipe」を追加してください";
-
 /// The line under a URL field saying how its test went.
 pub fn probe_note(probe: Signal<Probe>) -> AnyElement {
     dynamic(move || {

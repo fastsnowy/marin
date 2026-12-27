@@ -14,6 +14,7 @@ use nsh_core::prelude::*;
 
 use super::model::{self, FontTarget};
 use super::rows::{self, Probe, RowDrag, block, group_heading, item, note, probe_note, segmented};
+use super::server::ServerKind;
 use super::{CAPTURE_DIR, State, Test, edit, fonts, probe};
 use crate::icons::{Icon, icon, toolbar_icon};
 use crate::kit::{Action, button, switch, text_input};
@@ -332,8 +333,13 @@ fn apply_connection(s: State) {
     if s.connection.get_untracked().running() {
         return;
     }
-    let url = s.mirakurun.get_untracked().trim().to_owned();
+    let url = s.server.complete();
     if url.is_empty() {
+        let saved = s.view.with_untracked(|v| v.settings.mirakurun.as_deref().and_then(ServerKind::of));
+        if saved.is_some_and(|saved| saved != s.server.kind.get_untracked()) {
+            s.connection.set(Probe::Done(Err("サーバーの URL を入力してください".into())));
+            return;
+        }
         edit(|st| st.mirakurun = None);
         s.connection.set(Probe::Done(Ok("接続設定をクリアしました".into())));
         return;
@@ -382,14 +388,15 @@ pub fn connection(s: State) -> AnyElement {
     let both = s.read(|st| st.effective_epgstation_url().is_some() && st.effective_konomitv_url().is_some());
     let running = computed(move || s.connection.get().running());
     page()
-        .child(group_heading("Mirakurun / EDCB"))
+        .child(group_heading("視聴サーバー"))
+        .child(item("サーバーの種類", None, s.server.kinds(s.connection)))
         .child(block(
             "サーバー URL",
             Some(note("接続を確認してから保存し、プレーヤーをこのサーバーに切り替えます。空にして適用すると設定を消去します").into_element()),
             view()
                 .gap(px(8.))
                 .child(rows::field_row(
-                    text_input(s.mirakurun, "http://localhost:40772 / tcp://localhost:4510", move || apply_connection(s)),
+                    s.server.input(move || apply_connection(s)),
                     vec![
                         button("接続テスト＆適用", Some(Icon::Check), true, move || apply_connection(s))
                             .opacity(move || if running.get() { 0.5_f32 } else { 1.0 })
@@ -397,7 +404,7 @@ pub fn connection(s: State) -> AnyElement {
                     ],
                 ))
                 .child(probe_note(s.connection))
-                .child(note(rows::EDCB_NOTE)),
+                .child(s.server.requirements()),
         ))
         .child(group_heading("録画サーバー"))
         .child(server(s, RecorderKind::EpgStation, Test::EpgStation, "番組表からの録画予約と録画一覧の取得に使用します"))

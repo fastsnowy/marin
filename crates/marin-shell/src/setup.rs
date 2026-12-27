@@ -15,7 +15,8 @@ use crate::core::{self, Origin};
 use crate::icons::{Icon, icon};
 use crate::kit::{button, text_input};
 use crate::player::PlayerScreen;
-use crate::settings::rows::{self, EDCB_NOTE, Probe, probe_note};
+use crate::settings::rows::{self, Probe, probe_note};
+use crate::settings::server::ServerField;
 use crate::theme::{ACCENT, BODY, BORDER, CAPTION, CONTENT_BG, SMALL, TEXT, TEXT_2, TEXT_3, TITLE, c};
 use crate::windows::{self, AppView, Screen, TITLE_BAR, WindowSpec};
 
@@ -106,7 +107,7 @@ fn label(line: &'static str) -> Text {
 fn Setup() -> impl IntoElement {
     let context = CONTEXT.get().expect("set on load");
     let saved = state::load_settings();
-    let url = signal(saved.mirakurun.clone().unwrap_or_default());
+    let server = ServerField::new(saved.mirakurun.clone().unwrap_or_default());
     let capture_dir = signal(saved.capture_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
     let probe = signal(context.error.clone().map_or(Probe::Idle, |e| Probe::Done(Err(e))));
     on_host_event("error", move |e| probe.set(Probe::Done(Err(e.as_str().unwrap_or_default().to_owned()))));
@@ -115,7 +116,7 @@ fn Setup() -> impl IntoElement {
         if probe.get_untracked().running() {
             return;
         }
-        let target = url.get_untracked().trim().to_owned();
+        let target = server.complete();
         if target.is_empty() {
             probe.set(Probe::Done(Err("サーバーの URL を入力してください".into())));
             return;
@@ -156,24 +157,23 @@ fn Setup() -> impl IntoElement {
         .border_color(c(BORDER))
         .child(icon(Icon::Channels, 15., ACCENT))
         .child(text("marin 初期設定").text_size(px(BODY)).font_weight(FontWeight::MEDIUM).text_color(c(TEXT)));
-    let for_edcb = computed(move || url.with(|u| u.trim_start().to_ascii_lowercase().starts_with("tcp:")));
     let body = view()
         .p(px(24.))
         .gap(px(18.))
         .child(
             view()
                 .gap(px(6.))
-                .child(text("Mirakurun / EDCB に接続").text_size(px(TITLE)).font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)))
+                .child(text("視聴サーバーに接続").text_size(px(TITLE)).font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)))
                 .child(
-                    text("視聴する Mirakurun または EDCB サーバーの URL を入力してください。設定画面から後から変更できます。").text_size(px(BODY)).text_color(c(TEXT_2)),
+                    text("サーバーの種類を選び、URL を入力してください。設定画面から後から変更できます。").text_size(px(BODY)).text_color(c(TEXT_2)),
                 ),
         )
         .child(
             view()
                 .gap(px(6.))
-                .child(label("サーバー URL（Mirakurun: http://ホスト:40772、EDCB: tcp://ホスト:4510）"))
-                .child(text_input(url, "http://localhost:40772", submit).auto_focus(true))
-                .child(when(move || for_edcb.get(), || text(EDCB_NOTE).text_size(px(CAPTION)).text_color(c(TEXT_3))))
+                .child(view().flex_row().items_center().justify_between().child(label("サーバー URL")).child(server.kinds(probe)))
+                .child(server.input(submit).auto_focus(true))
+                .child(server.requirements())
                 .child(probe_note(probe)),
         )
         .child(
