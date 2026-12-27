@@ -1465,6 +1465,7 @@ dependencies = [
  "bytes",
  "clap",
  "futures-util",
+ "jiff",
  "png",
  "serde",
  "serde_json",
