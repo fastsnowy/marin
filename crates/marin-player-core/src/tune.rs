@@ -17,7 +17,7 @@ use futures_util::StreamExt;
 use futures_util::future::{Either, select};
 use marin_buffer::{AtEnd, RingBuffer, Writer};
 use marin_media::{Mark, Player, Selection, Startup, VideoFrame};
-use marin_source::{Client, HttpRangeReader, Service};
+use marin_source::{Backend, HttpRangeReader, Service};
 use marin_ts::seek::TsSource;
 
 use crate::model::Playback;
@@ -35,10 +35,10 @@ impl TsSource for HttpRangeTsSource {
     }
 }
 
-/// Where the stream comes from. Every tune of a Mirakurun service opens a new stream.
+/// Where the stream comes from. Every tune of a live service opens a new stream.
 #[derive(Clone)]
 pub enum Source {
-    Mirakurun { client: Client, service: Service },
+    Live { backend: Box<Backend>, service: Service },
     /// A whole recording read from `start_offset` on. Past offset 0 the buffer starts with
     /// `start_psi` (the PAT and PMT in effect there), and `start_ms` is the time of the first
     /// frame in the recording. `max_ahead` caps the bytes read ahead of the player.
@@ -49,7 +49,7 @@ impl Source {
     /// Recorded in capture metadata.
     pub fn describe(&self) -> String {
         match self {
-            Source::Mirakurun { client, service } => format!("{}services/{}/stream", client.base(), service.id),
+            Source::Live { backend, service } => backend.stream_name(service.id),
             Source::Seekable { describe, .. } => describe.clone(),
         }
     }
@@ -209,10 +209,10 @@ impl<F: Send + 'static> Tuned<F> {
         let opened = Arc::new(AtomicBool::new(false));
         let receive_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let describe = source.describe();
-        let live = matches!(source, Source::Mirakurun { .. });
+        let live = matches!(source, Source::Live { .. });
         let base_elapsed_ms = match &source {
             Source::Seekable { start_ms, .. } => *start_ms,
-            Source::Mirakurun { .. } => 0,
+            Source::Live { .. } => 0,
         };
         let thread = {
             let (stop, cancel, opened, pace, startup, receive_error) = (
@@ -228,7 +228,7 @@ impl<F: Send + 'static> Tuned<F> {
                 .spawn(move || {
                     let result = match &source {
                         Source::Seekable { source, max_ahead, start_offset, .. } => pump_seekable(&**source, *start_offset, *max_ahead, writer, &stop, &cancel, &opened, &pace),
-                        Source::Mirakurun { client, service } => receive_stream(client, service, writer, &stop, &cancel, &opened, &startup),
+                        Source::Live { backend, service } => receive_stream(backend, service, writer, &stop, &cancel, &opened, &startup),
                     };
                     if let Err(e) = result {
                         eprintln!("marin: receive {}: {e}", source.describe());
@@ -345,7 +345,7 @@ fn pump_seekable(
     Ok(())
 }
 
-/// Backoff delays before retrying an initial Mirakurun stream request that failed before any
+/// Backoff delays before retrying an initial stream request that failed before any
 /// bytes were received (e.g. a tuner briefly busy or warming up on first launch).
 const INITIAL_RETRY_BACKOFFS: [Duration; 2] = [Duration::from_millis(300), Duration::from_millis(800)];
 
@@ -358,7 +358,7 @@ const SUSTAINED_BYTES: usize = 188 * 1024;
 /// Appends the service's stream until `stop` (or pre-open `cancel`) is set, reopening it when it
 /// drops. Fails once the retries run out.
 fn receive_stream(
-    client: &Client,
+    backend: &Backend,
     service: &Service,
     mut writer: Writer,
     stop: &AtomicBool,
@@ -373,7 +373,7 @@ fn receive_stream(
             if should_stop(stop, cancel, opened) {
                 return Ok(());
             }
-            let Some(stream_res) = run_until_stop(stop, cancel, opened, client.stream(service.id, 0)).await else {
+            let Some(stream_res) = run_until_stop(stop, cancel, opened, backend.stream(service.id)).await else {
                 return Ok(());
             };
             let err = match stream_res {
@@ -437,7 +437,7 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::mpsc;
 
-    use marin_source::{BaseUrl, NetworkId, ServiceId, ServiceItemId};
+    use marin_source::{NetworkId, ServerUrl, ServiceId, ServiceItemId};
 
     use super::*;
 
@@ -484,7 +484,7 @@ mod tests {
         });
 
         let scratch = ScratchDir::new("cancel");
-        let client = Client::new(BaseUrl::parse(&format!("http://{addr}")).unwrap());
+        let backend = Backend::new(ServerUrl::parse(&format!("http://{addr}")).unwrap());
         let service = Service {
             id: ServiceItemId(1),
             service_id: ServiceId(1),
@@ -501,7 +501,7 @@ mod tests {
         let dir = scratch.0.clone();
 
         let tune = std::thread::spawn(move || {
-            Tuned::start_cancellable(Source::Mirakurun { client, service }, 1 << 20, dir, Selection::default(), |_| (), bg_cancel)
+            Tuned::start_cancellable(Source::Live { backend: Box::new(backend), service }, 1 << 20, dir, Selection::default(), |_| (), bg_cancel)
         });
 
         accepted_rx.recv_timeout(Duration::from_secs(5)).expect("client should connect to stream endpoint");
@@ -601,9 +601,9 @@ mod tests {
         });
         let scratch = ScratchDir::new(name);
         let (writer, buffer) = marin_buffer::create(&scratch.0.join("ring.buf"), NonZeroU64::new(20_000).unwrap()).unwrap();
-        let client = Client::new(BaseUrl::parse(&format!("http://{addr}")).unwrap());
+        let backend = Backend::new(ServerUrl::parse(&format!("http://{addr}")).unwrap());
         let idle = AtomicBool::new(false);
-        let result = receive_stream(&client, &service(), writer, &idle, &idle, &idle, &Startup::new(Instant::now()));
+        let result = receive_stream(&backend, &service(), writer, &idle, &idle, &idle, &Startup::new(Instant::now()));
         let mut received = Vec::new();
         buffer.stream(0, AtEnd::Stop).unwrap().read_to_end(&mut received).unwrap();
         (result, server.join().unwrap(), received)

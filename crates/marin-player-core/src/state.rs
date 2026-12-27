@@ -1,5 +1,5 @@
 //! What marin remembers between runs, in one folder: the last service watched on each
-//! Mirakurun (`last-service`) and the settings (`settings.json`).
+//! server (`last-service`) and the settings (`settings.json`).
 //!
 //! `MARIN_STATE_DIR` overrides the folder, so check scripts start from a known channel and
 //! default settings, and find plugins in `$MARIN_STATE_DIR/plugins`.
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, mpsc};
 
-use marin_source::{BaseUrl, RecorderClient, RecorderKind, ServiceItemId};
+use marin_source::{RecorderClient, RecorderKind, ServerUrl, ServiceItemId};
 use serde::{Deserialize, Serialize};
 
 use crate::command::Command;
@@ -657,23 +657,23 @@ pub fn save_settings(settings: &Settings) {
     });
 }
 
-/// One line per server: `<base url>\t<service id>`.
+/// One line per server: `<server url>\t<service id>`.
 fn read_last_services(dir: &Path) -> Vec<(String, String)> {
     let Some(text) = std::fs::read_to_string(dir.join(LAST_SERVICE)).ok() else { return Vec::new() };
     text.lines().filter_map(|l| l.split_once('\t')).map(|(a, b)| (a.to_owned(), b.to_owned())).collect()
 }
 
-pub fn last_service(base: &BaseUrl) -> Option<ServiceItemId> {
+pub fn last_service(server: &ServerUrl) -> Option<ServiceItemId> {
     flush();
-    let base = base.to_string();
+    let base = server.to_string();
     let dir = dir()?;
     read_last_services(&dir).into_iter().find(|(b, _)| *b == base).and_then(|(_, id)| id.parse().ok()).map(ServiceItemId)
 }
 
 /// Best effort: a read-only home folder only costs the memory of the channel.
-pub fn save_last_service(base: &BaseUrl, id: ServiceItemId) {
+pub fn save_last_service(server: &ServerUrl, id: ServiceItemId) {
     let Some(dir) = dir() else { return };
-    let base = base.to_string();
+    let base = server.to_string();
     write_later(move || {
         let mut lines = read_last_services(&dir);
         lines.retain(|(b, _)| *b != base);

@@ -8,7 +8,7 @@ use marin_capture::{DEFAULT_TEMPLATE, Meta, NameTemplate, Timestamp};
 use marin_core::Pts90k;
 use marin_player_core::prefs;
 use marin_player_core::state::{self, Format, MAX_JPEG_QUALITY, MIN_JPEG_QUALITY, Settings, SinkCaptionMode, ToolbarItem};
-use marin_source::{BaseUrl, RecorderClient, RecorderKind};
+use marin_source::{RecorderClient, RecorderKind, ServerUrl};
 use nsh_core::element::scroll;
 use nsh_core::prelude::*;
 
@@ -338,14 +338,14 @@ fn apply_connection(s: State) {
         s.connection.set(Probe::Done(Ok("接続設定をクリアしました".into())));
         return;
     }
-    if let Err(e) = BaseUrl::parse(&url) {
+    if let Err(e) = ServerUrl::parse(&url) {
         s.connection.set(Probe::Done(Err(format!("URLが不正です: {e}"))));
         return;
     }
     s.connection.set(Probe::Running);
     let core = super::core();
     probe(Test::Mirakurun, move || {
-        let services = marin_player_core::player::probe_mirakurun(&url).map_err(|e| format!("接続エラー: {e}"))?;
+        let services = marin_player_core::player::probe_server(&url).map_err(|e| format!("接続エラー: {e}"))?;
         core.edit(true, move |st| st.mirakurun = Some(url));
         Ok(format!("接続しました（テレビ {services} サービス）"))
     });

@@ -21,7 +21,7 @@ pub mod timeshift;
 pub mod tracks;
 pub mod tune;
 
-/// Process-wide Tokio runtime shared by Mirakurun REST, logo, guide feed, and stream tasks.
+/// Process-wide Tokio runtime shared by the server's metadata, logo, guide feed, and stream tasks.
 ///
 /// Keeping one long-lived runtime avoids dropping a temporary `current_thread` runtime while
 /// `reqwest::Client`'s connection pool still holds idle keep-alive connections tied to that

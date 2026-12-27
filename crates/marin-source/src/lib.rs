@@ -1,6 +1,7 @@
 //! Mirakurun client: services, programs, tuners, the TS stream, and the event stream. Also the
 //! external recorder client (EPGStation, KonomiTV) and an HTTP Range reader for recorded files.
 
+mod backend;
 pub mod epgstation;
 pub mod konomitv;
 pub mod range_stream;
@@ -16,6 +17,7 @@ use reqwest::StatusCode;
 use serde::de::DeserializeOwned;
 use url::Url;
 
+pub use backend::{Backend, ServerUrl};
 pub use range_stream::HttpRangeReader;
 pub use recorder::{
     RecordedProgram, RecorderClient, RecorderError, RecorderInfo, RecorderKind, Reservation,

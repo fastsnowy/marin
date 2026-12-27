@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use futures_util::future::{Either, select};
 use marin_guide::Guide;
-use marin_source::{Client, Event};
+use marin_source::{Backend, Client, Event};
 
 /// How long to wait before reconnecting after the server drops the event stream or fails.
 const RETRY: Duration = Duration::from_secs(5);
@@ -112,11 +112,11 @@ impl Drop for FeedHandle {
 }
 
 /// Starts the thread. Dropping the returned [`FeedHandle`] stops it promptly.
-pub fn spawn(client: Client, launched: Instant) -> FeedHandle {
-    spawn_inner(client, launched, RETRY).0
+pub fn spawn(backend: Backend, launched: Instant) -> FeedHandle {
+    spawn_inner(backend, launched, RETRY).0
 }
 
-fn spawn_inner(client: Client, launched: Instant, retry: Duration) -> (FeedHandle, JoinHandle<()>) {
+fn spawn_inner(backend: Backend, launched: Instant, retry: Duration) -> (FeedHandle, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel();
     let cancel = Cancel::new();
     let bg_cancel = cancel.clone();
@@ -125,7 +125,10 @@ fn spawn_inner(client: Client, launched: Instant, retry: Duration) -> (FeedHandl
         .spawn(move || {
             crate::tokio_runtime().block_on(async {
                 while !bg_cancel.is_cancelled() {
-                    let error = match follow(&client, &tx, launched, &bg_cancel).await {
+                    let gone = match &backend {
+                        Backend::Mirakurun(client) => follow(client, &tx, launched, &bg_cancel).await,
+                    };
+                    let error = match gone {
                         Ok(Gone::Receiver) => return,
                         Ok(Gone::Server) => "the server closed the event stream".to_owned(),
                         Err(e) => e.to_string(),
@@ -199,7 +202,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
 
-    use marin_source::BaseUrl;
+    use marin_source::ServerUrl;
 
     use super::*;
 
@@ -247,8 +250,8 @@ mod tests {
             }
         });
 
-        let client = Client::new(BaseUrl::parse(&format!("http://{addr}")).unwrap());
-        let (handle, thread) = spawn_inner(client, Instant::now(), Duration::from_secs(30));
+        let backend = Backend::new(ServerUrl::parse(&format!("http://{addr}")).unwrap());
+        let (handle, thread) = spawn_inner(backend, Instant::now(), Duration::from_secs(30));
 
         let msg = handle.rx.recv_timeout(Duration::from_secs(5)).expect("guide should load");
         assert!(matches!(msg, Feed::Loaded(_)));
@@ -273,8 +276,8 @@ mod tests {
             }
         });
 
-        let client = Client::new(BaseUrl::parse(&format!("http://{addr}")).unwrap());
-        let (handle, thread) = spawn_inner(client, Instant::now(), Duration::from_secs(30));
+        let backend = Backend::new(ServerUrl::parse(&format!("http://{addr}")).unwrap());
+        let (handle, thread) = spawn_inner(backend, Instant::now(), Duration::from_secs(30));
 
         let msg = handle.rx.recv_timeout(Duration::from_secs(5)).expect("expected failure before retry sleep");
         assert!(matches!(msg, Feed::Failed(_)));

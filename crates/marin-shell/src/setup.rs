@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use marin_player_core::player::Live;
 use marin_player_core::state;
-use marin_source::BaseUrl;
+use marin_source::ServerUrl;
 use nsh_core::prelude::*;
 use nsh_engine::{HostChannel, Root};
 
@@ -89,7 +89,7 @@ fn connect(url: String) {
             settings.mirakurun = Some(url);
             state::save_settings(&settings);
             let title = format!("{} - marin", live.service.name);
-            play(Origin::Mirakurun(Box::new(live)), title);
+            play(Origin::Live(Box::new(live)), title);
         }),
         Err(e) => {
             println!("setup: connect failed {url}: {e}");
@@ -120,7 +120,7 @@ fn Setup() -> impl IntoElement {
             probe.set(Probe::Done(Err("Mirakurun URL を入力してください".into())));
             return;
         }
-        if let Err(e) = BaseUrl::parse(&target) {
+        if let Err(e) = ServerUrl::parse(&target) {
             probe.set(Probe::Done(Err(format!("URLが不正です: {e}"))));
             return;
         }

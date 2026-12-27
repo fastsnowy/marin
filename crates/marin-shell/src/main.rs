@@ -113,8 +113,8 @@ fn main() -> std::process::ExitCode {
                 let title = match &origin {
                     core::Origin::File(path) => file_window_title(path),
                     core::Origin::Recorded(program) => format!("{} - marin", program.title),
-                    core::Origin::Mirakurun(live) if !live.service.name.is_empty() => format!("{} - marin", live.service.name),
-                    core::Origin::Mirakurun(_) => "marin".into(),
+                    core::Origin::Live(live) if !live.service.name.is_empty() => format!("{} - marin", live.service.name),
+                    core::Origin::Live(_) => "marin".into(),
                 };
                 let core = core::spawn(origin, settings, launched);
                 #[cfg(feature = "js")]
