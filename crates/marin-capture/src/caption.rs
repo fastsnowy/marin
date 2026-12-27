@@ -196,6 +196,7 @@ fn read_captions<R: Read>(
 ) -> CaptionTimeline {
     let mut chunk = vec![0u8; PACKET_LEN * 512];
     let mut pending: Vec<u8> = Vec::new();
+    let mut synced = false;
     'read: while !stop.load(Ordering::Acquire) {
         let n = match reader.read(&mut chunk) {
             Ok(0) => break,
@@ -210,8 +211,20 @@ fn read_captions<R: Read>(
         let mut i = 0;
         while pending.len() - i >= PACKET_LEN {
             if pending[i] != SYNC_BYTE {
+                synced = false;
                 i += 1;
                 continue;
+            }
+            // A payload byte can look like a sync byte; a packet has another one right after it.
+            if !synced {
+                match pending.get(i + PACKET_LEN) {
+                    Some(&SYNC_BYTE) => synced = true,
+                    Some(_) => {
+                        i += 1;
+                        continue;
+                    }
+                    None => break,
+                }
             }
             let offset = read_to.map_or(0, |pos| pos.saturating_sub((pending.len() - i) as u64));
             if span_end.is_some_and(|end| offset >= end) {
@@ -649,8 +662,8 @@ struct DrcsPlacement<'a> {
 ///
 /// The caption plane is stretched over the whole image, with the player overlay's layout:
 /// glyphs centred in their cells at the run's character size (scaled by the smaller axis),
-/// background boxes where the run has one, a drop shadow where it has none, and DRCS patterns
-/// tinted with the run's colour. An empty screen leaves the image untouched.
+/// background boxes where the run has one, a dark outline and drop shadow where it has none, and
+/// DRCS patterns tinted with the run's colour. An empty screen leaves the image untouched.
 pub fn burn_caption(image: &mut RgbImage, screen: &Screen, font_family: Option<&str>) {
     if image.data.len() < image.width as usize * image.height as usize * 3 {
         return;
@@ -759,7 +772,21 @@ fn rasterize(
         let run_x = f32::from(run.x) * sx;
         let run_y = f32::from(run.y) * sy;
         let font_size = glyph_h.max(1.0);
-        let shadow = (run.bg.a == 0).then(|| (font_size * 0.06).clamp(1.0, 2.5));
+        // Without a box, light text needs an edge of its own to stand out from a bright picture.
+        let boxless = run.bg.a == 0;
+        let shadow = boxless.then(|| (font_size * 0.06).clamp(1.0, 2.5));
+        let outline = if boxless {
+            format!(
+                " stroke=\"rgb(0,0,0)\" stroke-opacity=\"0.85\" stroke-width=\"{:.2}\" stroke-linejoin=\"round\" paint-order=\"stroke fill\"",
+                (font_size * 0.08).clamp(1.5, 6.0)
+            )
+        } else {
+            String::new()
+        };
+        let _ = write!(
+            svg,
+            "<g font-family=\"{families}\" font-size=\"{font_size:.2}\" font-weight=\"600\" text-anchor=\"middle\" dominant-baseline=\"central\">"
+        );
         for (i, glyph) in run.glyphs.iter().enumerate() {
             let cx = run_x + i as f32 * cell_w;
             match glyph {
@@ -772,12 +799,12 @@ fn rasterize(
                         if (scale_x - 1.0).abs() < 0.001 {
                             let _ = write!(
                                 svg,
-                                "<text x=\"{x:.2}\" y=\"{y:.2}\" font-family=\"{families}\" font-size=\"{font_size:.2}\" font-weight=\"600\" text-anchor=\"middle\" dominant-baseline=\"central\" {fill}>{text}</text>"
+                                "<text x=\"{x:.2}\" y=\"{y:.2}\" {fill}>{text}</text>"
                             );
                         } else {
                             let _ = write!(
                                 svg,
-                                "<text transform=\"translate({x:.2},{y:.2}) scale({scale_x:.4},1)\" font-family=\"{families}\" font-size=\"{font_size:.2}\" font-weight=\"600\" text-anchor=\"middle\" dominant-baseline=\"central\" {fill}>{text}</text>"
+                                "<text transform=\"translate({x:.2},{y:.2}) scale({scale_x:.4},1)\" {fill}>{text}</text>"
                             );
                         }
                     };
@@ -788,7 +815,7 @@ fn rasterize(
                             "fill=\"rgb(0,0,0)\" fill-opacity=\"0.8\"",
                         );
                     }
-                    glyph_svg(mid_x, mid_y, &svg_fill(run.fg));
+                    glyph_svg(mid_x, mid_y, &format!("{}{outline}", svg_fill(run.fg)));
                     has_vector = true;
                 }
                 Glyph::Drcs(drcs) => drcs_list.push(DrcsPlacement {
@@ -801,6 +828,7 @@ fn rasterize(
                 }),
             }
         }
+        svg.push_str("</g>");
     }
     svg.push_str("</svg>");
     if !has_vector && drcs_list.is_empty() {
@@ -1205,6 +1233,52 @@ mod tests {
             Pts90k::new(180_000),
             "must stamp unbounded PTS-less PES at PES-start video PTS, not EOF video PTS"
         );
+    }
+
+    #[test]
+    fn a_stray_sync_byte_before_the_first_packet_does_not_cost_the_tables() {
+        let (video_pid, caption_pid) = (0x101u16, 0x130u16);
+        let mut ts = vec![0xFFu8; 100];
+        ts[90] = SYNC_BYTE;
+        // Two PATs, which the table parser needs to lock: skipping one loses the tables.
+        let psi = synthetic_pat_pmt(video_pid, caption_pid);
+        ts.extend_from_slice(&psi[PACKET_LEN..]);
+        let mgmt = arib_data_group(0x00, &arib_with_units(&[0x01, 0x10, b'j', b'p', b'n', 0x80], &[]));
+        let stmt = arib_ascii_statement("kept");
+        for (cc, data) in [(0, &mgmt), (1, &stmt)] {
+            let pes = marin_ts::fixture::private_pes(Pts90k::new(90_000), data);
+            ts.extend_from_slice(&ts_packet(caption_pid, true, cc, &pes));
+        }
+        let timeline = extract_caption_timeline_reader(std::io::Cursor::new(ts), None, 0, &AtomicBool::new(false));
+        assert_eq!(timeline.spans().iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), ["kept"]);
+    }
+
+    #[test]
+    fn boxless_captions_have_a_dark_edge_on_a_white_picture_and_boxed_ones_do_not() {
+        use marin_caption::{Run, Size};
+        let white = Rgba { r: 255, g: 255, b: 255, a: 255 };
+        // How many dark bands a line down the middle of a horizontal bar crosses.
+        let dark_bands = |bg: Rgba| {
+            let screen = Screen {
+                plane: Size { width: 960, height: 540 },
+                runs: vec![Run {
+                    x: 100,
+                    y: 400,
+                    cell: Size { width: 40, height: 60 },
+                    glyph: Size { width: 36, height: 36 },
+                    fg: white,
+                    bg,
+                    glyphs: vec![Glyph::Char('一')],
+                }],
+            };
+            let mut image = RgbImage { width: 1920, height: 1080, data: vec![255; 1920 * 1080 * 3] };
+            burn_caption(&mut image, &screen, None);
+            let dark: Vec<bool> = (800..920).map(|y| image.data[(y * 1920 + 240) * 3] < 128).collect();
+            dark.windows(2).filter(|w| !w[0] && w[1]).count()
+        };
+        // A shadow alone would only darken below the bar.
+        assert_eq!(dark_bands(Rgba { r: 0, g: 0, b: 0, a: 0 }), 2);
+        assert_eq!(dark_bands(white), 0);
     }
 
     #[test]
