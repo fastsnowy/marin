@@ -71,6 +71,8 @@ fn play(origin: Origin, title: String) {
     if !crate::plugins::is_disabled() {
         crate::plugins::init(core.clone(), None);
     }
+    #[cfg(feature = "js")]
+    crate::update::check_at_start(core.clone());
     windows::open(PlayerScreen::new(core, title));
     windows::close(KIND);
 }
