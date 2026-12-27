@@ -85,15 +85,20 @@ impl Keystroke {
             } else if is("cmd") || is("super") || is("win") {
                 modifiers.platform = true;
             } else if let Some(next) = components.peek() {
-                if next.is_empty() && source.ends_with('-') {
+                if component.is_empty() && next.is_empty() {
+                    components.next();
+                    if components.peek().is_some() {
+                        return None;
+                    }
                     key = Some("-".to_owned());
-                    break;
                 } else if next.len() > 1 && next.starts_with('>') {
                     key = Some(component.to_owned());
                     components.next();
                 } else {
                     return None;
                 }
+            } else if component.is_empty() {
+                return None;
             } else {
                 if component.len() == 1 && component.as_bytes()[0].is_ascii_uppercase() {
                     modifiers.shift = true;
@@ -472,6 +477,19 @@ mod tests {
         assert_eq!(format_key("secondary-mouseback", Os::Mac), "⌘マウス戻る");
         assert_eq!(format_key("shift-mousemiddle", Os::Windows), "shift-マウス中ボタン");
         assert!(is_mouse_button("mouseback") && !is_mouse_button("m"));
+    }
+
+    #[test]
+    fn a_dash_is_a_key_only_on_its_own() {
+        for os in [Os::Mac, Os::Windows, Os::Linux] {
+            let bare = Keystroke { modifiers: Modifiers::default(), key: "-".into() };
+            assert_eq!(Keystroke::parse("-", os), Some(bare));
+            let ctrl = Keystroke { modifiers: Modifiers { control: true, ..Modifiers::default() }, key: "-".into() };
+            assert_eq!(Keystroke::parse("ctrl--", os), Some(ctrl));
+            for invalid in ["a-", "ctrl-a-", "ctrl-", "--", "ctrl---", ""] {
+                assert_eq!(Keystroke::parse(invalid, os), None, "{invalid:?}");
+            }
+        }
     }
 
     fn valid_entries(settings: &Settings, os: Os) -> Vec<(Command, &'static str, String)> {
