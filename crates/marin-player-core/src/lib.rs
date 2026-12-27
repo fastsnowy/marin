@@ -15,7 +15,10 @@ pub mod playback;
 pub mod player;
 pub mod prefs;
 pub mod record;
+mod service_filter;
 pub mod state;
+#[cfg(test)]
+mod test_edcb;
 pub mod text;
 pub mod timeshift;
 pub mod tracks;

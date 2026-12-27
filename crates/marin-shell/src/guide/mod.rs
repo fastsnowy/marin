@@ -767,7 +767,7 @@ pub fn Guide() -> impl IntoElement {
                     .flex_1()
                     .items_center()
                     .justify_center()
-                    .child(text("Mirakurun に接続していないため番組表を表示できません").text_size(px(13.)).text_color(c(TEXT_2)))
+                    .child(text("Mirakurun / EDCB に接続していないため番組表を表示できません").text_size(px(13.)).text_color(c(TEXT_2)))
                     .into_element();
             }
             view()

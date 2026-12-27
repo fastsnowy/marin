@@ -1,7 +1,9 @@
 //! Mirakurun client: services, programs, tuners, the TS stream, and the event stream. Also the
-//! external recorder client (EPGStation, KonomiTV) and an HTTP Range reader for recorded files.
+//! EDCB client, [`Backend`] over the two, the external recorder client (EPGStation, KonomiTV) and
+//! an HTTP Range reader for recorded files.
 
 mod backend;
+pub mod edcb;
 pub mod epgstation;
 pub mod konomitv;
 pub mod range_stream;
@@ -40,6 +42,8 @@ pub enum Error {
     Decode { url: Url, source: serde_json::Error },
     #[error("{url}: an event line exceeds {limit} bytes")]
     EventTooLong { url: Url, limit: usize },
+    #[error("EDCB {url}: {reason}")]
+    Edcb { url: String, reason: String },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

@@ -17,7 +17,7 @@
   <a href="README.md">日本語</a> | English
 </p>
 
-A desktop DTV app for watching terrestrial, BS, and CS broadcasts from a [Mirakurun](https://github.com/Chinachu/Mirakurun) server.
+A desktop DTV app for watching terrestrial, BS, and CS broadcasts from a [Mirakurun](https://github.com/Chinachu/Mirakurun) or [EDCB](https://github.com/xtne6f/EDCB) server.
 
 ![Player](docs/assets/screenshots/player.png)
 
@@ -53,7 +53,7 @@ A desktop DTV app for watching terrestrial, BS, and CS broadcasts from a [Miraku
 
 ## Requirements
 
-- **Required:** A [Mirakurun](https://github.com/Chinachu/Mirakurun) server with tuners on your network
+- **Required:** A [Mirakurun](https://github.com/Chinachu/Mirakurun) server with tuners, or EpgTimerSrv of [EDCB](https://github.com/xtne6f/EDCB) (the xtne6f fork), on your network
 - **OS:** macOS (Apple Silicon) or Windows (x86_64)
 - **Optional (Recording):** [EPGStation](https://github.com/l3tnun/EPGStation) v2 or [KonomiTV](https://github.com/tsukumijima/KonomiTV) (for recording playback and reservations)
 
@@ -94,9 +94,17 @@ Without a package manager, download a package from [Releases](https://github.com
 > [!TIP]
 > Downloaded archives can be verified against `SHA256SUMS.txt` attached to each release.
 
-### 2. Connect to Mirakurun
+### 2. Connect to Mirakurun or EDCB
 
-Open settings (gear icon) → **接続・録画サーバー** (Connection and recorders), enter your Mirakurun URL (e.g., `http://192.168.1.10:40772`), and click 接続テスト＆適用 (Test and apply). EPGStation / KonomiTV can be configured on the same page.
+Open settings (gear icon) → **接続・録画サーバー** (Connection and recorders), enter the URL of your Mirakurun (e.g., `http://192.168.1.10:40772`) or EDCB (e.g., `tcp://192.168.1.10:4510`), and click 接続テスト＆適用 (Test and apply). EPGStation / KonomiTV can be configured on the same page.
+
+EDCB needs three settings of its own first:
+
+- Allow network access in EpgTimerSrv, including from the PC that runs marin (the default port is 4510)
+- Set the BonDriver to view with in 視聴に使用するBonDriver in EpgTimerSrv
+- Add `SrvPipe` to the TCP destinations of EpgDataCap_Bon
+
+With EDCB, marin shows no station logos and reloads the guide every 5 minutes.
 
 ### Launch from CLI
 
@@ -104,6 +112,7 @@ On macOS, the binary is located at `/Applications/marin.app/Contents/MacOS/marin
 
 ```bash
 marin --mirakurun http://192.168.1.10:40772   # connect to Mirakurun
+marin --mirakurun tcp://192.168.1.10:4510     # connect to EDCB
 marin path/to/recording.ts                    # play a local MPEG-TS file
 marin --no-plugins                            # start in safe mode without loading plugins
 ```
@@ -182,7 +191,7 @@ marin builds on these projects and services.
 | [Chinachu/Mirakurun](https://github.com/Chinachu/Mirakurun) | Tuner server: broadcasts and program data |
 | [l3tnun/EPGStation](https://github.com/l3tnun/EPGStation) | Recording playback, reservations |
 | [tsukumijima/KonomiTV](https://github.com/tsukumijima/KonomiTV) | Recording playback, CM-section chapters, reservations |
-| [xtne6f/EDCB](https://github.com/xtne6f/EDCB) | Backend for reservations through KonomiTV |
+| [xtne6f/EDCB](https://github.com/xtne6f/EDCB) | Tuner server (broadcasts and program data), backend for reservations through KonomiTV |
 
 **Libraries and assets**
 

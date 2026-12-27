@@ -1,5 +1,6 @@
-//! Keeps the programme guide fresh on a background thread: one request for every programme, then
-//! Mirakurun's event stream. Playback never waits for it.
+//! Keeps the programme guide fresh on a background thread. A Mirakurun sends every programme at
+//! once, then change events. An EDCB is asked service by service, again every few minutes; it
+//! handles one request at a time, so tuning may wait for one service's programmes.
 
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,13 +12,18 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use futures_util::future::{Either, select};
 use marin_guide::Guide;
-use marin_source::{Backend, Client, Event};
+use marin_source::edcb::EdcbClient;
+use marin_source::{Backend, Client, Event, Program, Service};
 
 /// How long to wait before reconnecting after the server drops the event stream or fails.
 const RETRY: Duration = Duration::from_secs(5);
 
+/// How often the guide of an EDCB, which sends no change events, is loaded again.
+const RELOAD: Duration = Duration::from_secs(5 * 60);
+
 pub enum Feed {
-    /// A whole new guide: the first load, and every reload after a reconnect.
+    /// A whole new guide: the first load, every reload after a reconnect, and an EDCB's guide
+    /// whenever it changed.
     Loaded(Guide),
     /// A change after the last load, in the order the server sent it.
     Event(Event),
@@ -93,7 +99,7 @@ async fn run_or_cancel<F: Future>(cancel: &Cancel, fut: F) -> Option<F::Output> 
 }
 
 /// Receiver for [`Feed`] updates. Dropping it wakes and stops the background guide thread
-/// immediately so an idle `/api/events/stream` connection or retry sleep is never leaked.
+/// immediately so an idle `/api/events/stream` connection or a sleep is never leaked.
 pub struct FeedHandle {
     rx: mpsc::Receiver<Feed>,
     cancel: Cancel,
@@ -113,10 +119,10 @@ impl Drop for FeedHandle {
 
 /// Starts the thread. Dropping the returned [`FeedHandle`] stops it promptly.
 pub fn spawn(backend: Backend, launched: Instant) -> FeedHandle {
-    spawn_inner(backend, launched, RETRY).0
+    spawn_inner(backend, launched, RETRY, RELOAD).0
 }
 
-fn spawn_inner(backend: Backend, launched: Instant, retry: Duration) -> (FeedHandle, JoinHandle<()>) {
+fn spawn_inner(backend: Backend, launched: Instant, retry: Duration, reload: Duration) -> (FeedHandle, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel();
     let cancel = Cancel::new();
     let bg_cancel = cancel.clone();
@@ -127,6 +133,7 @@ fn spawn_inner(backend: Backend, launched: Instant, retry: Duration) -> (FeedHan
                 while !bg_cancel.is_cancelled() {
                     let gone = match &backend {
                         Backend::Mirakurun(client) => follow(client, &tx, launched, &bg_cancel).await,
+                        Backend::Edcb(client) => reload_every(reload, client, &tx, launched, &bg_cancel).await,
                     };
                     let error = match gone {
                         Ok(Gone::Receiver) => return,
@@ -150,6 +157,21 @@ fn spawn_inner(backend: Backend, launched: Instant, retry: Duration) -> (FeedHan
     (FeedHandle { rx, cancel }, thread)
 }
 
+fn build(services: Vec<Service>, programs: Vec<Program>, started: Instant, launched: Instant) -> Guide {
+    let fetched = started.elapsed();
+    let count = programs.len();
+    let built = Instant::now();
+    let guide = Guide::new(services, programs);
+    println!(
+        "guide: loaded {count} programs for {} services: fetch+parse {} ms, build {:.1} ms, at {} ms after launch",
+        guide.services().len(),
+        fetched.as_millis(),
+        built.elapsed().as_secs_f64() * 1e3,
+        launched.elapsed().as_millis()
+    );
+    guide
+}
+
 enum Gone {
     Receiver,
     Server,
@@ -171,18 +193,7 @@ async fn follow(client: &Client, tx: &mpsc::Sender<Feed>, launched: Instant, can
     let Some(programs) = run_or_cancel(cancel, client.programs()).await else {
         return Ok(Gone::Receiver);
     };
-    let programs = programs?;
-    let fetched = started.elapsed();
-    let count = programs.len();
-    let built = Instant::now();
-    let guide = Guide::new(services, programs);
-    println!(
-        "guide: loaded {count} programs for {} services: fetch+parse {} ms, build {:.1} ms, at {} ms after launch",
-        guide.services().len(),
-        fetched.as_millis(),
-        built.elapsed().as_secs_f64() * 1e3,
-        launched.elapsed().as_millis()
-    );
+    let guide = build(services, programs?, started, launched);
     if tx.send(Feed::Loaded(guide)).is_err() {
         return Ok(Gone::Receiver);
     }
@@ -197,14 +208,43 @@ async fn follow(client: &Client, tx: &mpsc::Sender<Feed>, launched: Instant, can
     Ok(Gone::Receiver)
 }
 
+/// Loads the guide every `every`, forwarding it when it is not the one last sent, until the
+/// receiver goes away or a load fails.
+async fn reload_every(every: Duration, client: &EdcbClient, tx: &mpsc::Sender<Feed>, launched: Instant, cancel: &Cancel) -> Result<Gone, marin_source::Error> {
+    let mut sent = None;
+    loop {
+        let started = Instant::now();
+        let Some(services) = run_or_cancel(cancel, client.services()).await else {
+            return Ok(Gone::Receiver);
+        };
+        let services = services?;
+        let Some(programs) = run_or_cancel(cancel, client.programs()).await else {
+            return Ok(Gone::Receiver);
+        };
+        let loaded = Some((services, programs?));
+        if loaded != sent {
+            let (services, programs) = loaded.clone().expect("just loaded");
+            if tx.send(Feed::Loaded(build(services, programs, started, launched))).is_err() {
+                return Ok(Gone::Receiver);
+            }
+            sent = loaded;
+        }
+        if run_or_cancel(cancel, tokio::time::sleep(every)).await.is_none() {
+            return Ok(Gone::Receiver);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::AtomicUsize;
 
     use marin_source::ServerUrl;
 
     use super::*;
+    use crate::test_edcb;
 
     fn read_request_line(stream: &mut TcpStream) -> String {
         let mut buf = Vec::new();
@@ -250,8 +290,8 @@ mod tests {
             }
         });
 
-        let backend = Backend::new(ServerUrl::parse(&format!("http://{addr}")).unwrap());
-        let (handle, thread) = spawn_inner(backend, Instant::now(), Duration::from_secs(30));
+        let backend = Backend::new(ServerUrl::parse(&format!("http://{addr}")).unwrap(), || 1);
+        let (handle, thread) = spawn_inner(backend, Instant::now(), Duration::from_secs(30), RELOAD);
 
         let msg = handle.rx.recv_timeout(Duration::from_secs(5)).expect("guide should load");
         assert!(matches!(msg, Feed::Loaded(_)));
@@ -276,8 +316,8 @@ mod tests {
             }
         });
 
-        let backend = Backend::new(ServerUrl::parse(&format!("http://{addr}")).unwrap());
-        let (handle, thread) = spawn_inner(backend, Instant::now(), Duration::from_secs(30));
+        let backend = Backend::new(ServerUrl::parse(&format!("http://{addr}")).unwrap(), || 1);
+        let (handle, thread) = spawn_inner(backend, Instant::now(), Duration::from_secs(30), RELOAD);
 
         let msg = handle.rx.recv_timeout(Duration::from_secs(5)).expect("expected failure before retry sleep");
         assert!(matches!(msg, Feed::Failed(_)));
@@ -287,5 +327,37 @@ mod tests {
         thread.join().unwrap();
         assert!(dropped_at.elapsed() < Duration::from_secs(1), "retry sleep was not cancelled: {:?}", dropped_at.elapsed());
         let _ = server.join();
+    }
+
+    #[test]
+    fn an_edcb_guide_is_sent_again_only_when_it_changed() {
+        let listed = Arc::new(Mutex::new(vec![1024]));
+        let loads = Arc::new(AtomicUsize::new(0));
+        let (served, counted) = (listed.clone(), loads.clone());
+        let backend = test_edcb::serve(move |command| match command {
+            test_edcb::FILE_COPY => Some(test_edcb::channels(&served.lock().unwrap())),
+            test_edcb::ENUM_PG_INFO_EX => {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Some(test_edcb::EMPTY_VECTOR.to_vec())
+            }
+            _ => None,
+        });
+        let (handle, thread) = spawn_inner(backend, Instant::now(), Duration::from_secs(30), Duration::from_millis(10));
+        let loaded = || match handle.rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Feed::Loaded(guide)) => guide.services().iter().map(|s| s.service_id.0).collect::<Vec<_>>(),
+            Ok(Feed::Failed(e)) => panic!("{e}"),
+            Ok(Feed::Event(_)) | Err(_) => panic!("expected a guide"),
+        };
+        assert_eq!(loaded(), [1024]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while loads.load(Ordering::SeqCst) < 5 {
+            assert!(Instant::now() < deadline, "the guide was not loaded again");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(handle.rx.try_recv().is_err(), "the same guide is not sent twice");
+        *listed.lock().unwrap() = vec![1024, 1025];
+        assert_eq!(loaded(), [1024, 1025]);
+        drop(handle);
+        thread.join().unwrap();
     }
 }

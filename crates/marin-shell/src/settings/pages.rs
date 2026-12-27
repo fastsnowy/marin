@@ -327,7 +327,7 @@ fn caption_preview(font: Memo<Option<String>>) -> View {
 // --- 接続・録画サーバー ------------------------------------------------------
 
 /// Tests the URL in the field and saves it once it answers; the player then switches to it. An
-/// empty field forgets the saved Mirakurun.
+/// empty field forgets the saved server.
 fn apply_connection(s: State) {
     if s.connection.get_untracked().running() {
         return;
@@ -382,21 +382,22 @@ pub fn connection(s: State) -> AnyElement {
     let both = s.read(|st| st.effective_epgstation_url().is_some() && st.effective_konomitv_url().is_some());
     let running = computed(move || s.connection.get().running());
     page()
-        .child(group_heading("Mirakurun"))
+        .child(group_heading("Mirakurun / EDCB"))
         .child(block(
             "サーバー URL",
-            Some(note("接続を確認してから保存し、プレーヤーをこの Mirakurun に切り替えます。空にして適用すると設定を消去します").into_element()),
+            Some(note("接続を確認してから保存し、プレーヤーをこのサーバーに切り替えます。空にして適用すると設定を消去します").into_element()),
             view()
                 .gap(px(8.))
                 .child(rows::field_row(
-                    text_input(s.mirakurun, "http://localhost:40772", move || apply_connection(s)),
+                    text_input(s.mirakurun, "http://localhost:40772 / tcp://localhost:4510", move || apply_connection(s)),
                     vec![
                         button("接続テスト＆適用", Some(Icon::Check), true, move || apply_connection(s))
                             .opacity(move || if running.get() { 0.5_f32 } else { 1.0 })
                             .into_element(),
                     ],
                 ))
-                .child(probe_note(s.connection)),
+                .child(probe_note(s.connection))
+                .child(note(rows::EDCB_NOTE)),
         ))
         .child(group_heading("録画サーバー"))
         .child(server(s, RecorderKind::EpgStation, Test::EpgStation, "番組表からの録画予約と録画一覧の取得に使用します"))

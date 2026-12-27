@@ -48,6 +48,9 @@ pub const NOTICE_FOR: Duration = Duration::from_secs(6);
 /// long: the player still holds decoded frames then.
 const DRAINED_AFTER: Duration = Duration::from_millis(500);
 
+/// How long quitting waits for a tune in progress to stop.
+const CANCELLED_TUNE_TIMEOUT: Duration = Duration::from_secs(1);
+
 #[derive(Clone, Debug)]
 pub struct Notice {
     pub text: String,
@@ -55,7 +58,7 @@ pub struct Notice {
     pub level: NotifyLevel,
 }
 
-/// A live TV server: the service playing and the guide, which fills in on a background thread.
+/// A Mirakurun or an EDCB: the service playing and the guide, which fills in on a background thread.
 pub struct Live {
     pub client: Backend,
     /// Starts with services only; programmes arrive from `feed`.
@@ -78,7 +81,7 @@ impl Live {
     /// Lists the services of the server at `url` and starts following its guide. Plays
     /// `want_service` (a name or an id), else the service last played there, else the first.
     pub fn connect(url: &str, want_service: Option<&str>, launched: Instant) -> Result<Live, String> {
-        let client = Backend::new(ServerUrl::parse(url).map_err(|e| e.to_string())?);
+        let client = open_backend(url)?;
         let services = crate::tokio_runtime().block_on(client.services()).map_err(|e| e.to_string())?;
         let guide = Guide::new(services, Vec::new());
         let services = guide.services();
@@ -121,9 +124,13 @@ impl Live {
     }
 }
 
+fn open_backend(url: &str) -> Result<Backend, String> {
+    Ok(Backend::new(ServerUrl::parse(url).map_err(|e| e.to_string())?, state::edcb_tuner_id))
+}
+
 /// Asks a server for its services, to test a connection. Returns how many TV services it lists.
 pub fn probe_server(url: &str) -> Result<usize, String> {
-    let client = Backend::new(ServerUrl::parse(url).map_err(|e| e.to_string())?);
+    let client = open_backend(url)?;
     let services = crate::tokio_runtime().block_on(client.services()).map_err(|e| e.to_string())?;
     Ok(Guide::new(services, Vec::new()).services().len())
 }
@@ -177,7 +184,7 @@ pub enum Command {
     /// Decodes the session around the frame on screen; [`CoreEvent::CaptureReady`] follows.
     Capture,
     SelectTracks(Selection),
-    /// Connects to the server at the URL, replacing the connected one.
+    /// Connects to the Mirakurun or EDCB at the URL, replacing the connected one.
     Reconnect(String),
     /// Chapters from elsewhere (a plugin) for the media `source` names. An empty list, or one
     /// for other media, changes nothing.
@@ -900,6 +907,12 @@ impl<F: Send + 'static> PlayerCore<F> {
         self.stop_playback();
         self.last_request = Some(OpenRequest::Live);
         let Some(live) = &self.live else { return };
+        // The reconnect releases this EDCB: a tuner opened now could outlive that, or be closed
+        // under the new connection, which has the same tuner id.
+        if self.reconnecting.is_some() && matches!(live.client, Backend::Edcb(_)) {
+            self.set_status(Some("接続中...".into()));
+            return;
+        }
         state::save_last_service(&live.client.url(), live.service.id);
         let source = Source::Live { backend: Box::new(live.client.clone()), service: live.service.clone() };
         let (buffer_bytes, buffer_dir) = self.buffer_config();
@@ -982,6 +995,7 @@ impl<F: Send + 'static> PlayerCore<F> {
             self.stop_playback();
         }
         let launched = self.launched;
+        let replaced = self.live().map(|l| l.client.clone());
         let (tx, rx) = mpsc::channel();
         let (cancel, bg_cancel) = CancelOnDrop::new();
         std::thread::Builder::new()
@@ -993,6 +1007,9 @@ impl<F: Send + 'static> PlayerCore<F> {
                 let live = Live::connect(&url, None, launched);
                 if bg_cancel.load(Ordering::Acquire) {
                     return;
+                }
+                if let (Ok(_), Some(replaced)) = (&live, replaced) {
+                    crate::tokio_runtime().block_on(replaced.release());
                 }
                 let _ = tx.send(live);
             })
@@ -1392,6 +1409,22 @@ impl<F: Send + 'static> PlayerCore<F> {
     }
 }
 
+impl<F> Drop for PlayerCore<F> {
+    /// Closes the EDCB tuner in use, which nothing else closes once marin has exited.
+    fn drop(&mut self) {
+        let Some(client @ Backend::Edcb(_)) = self.live.as_ref().map(|l| l.client.clone()) else { return };
+        // Stops the guide feed, whose requests the server would answer before the close.
+        self.live = None;
+        self.tuned = None;
+        if let Some(PendingJob { rx, _cancel: cancel }) = self.tuning.take() {
+            drop(cancel);
+            // The cancelled tune may be about to open a tuner; its result comes once it cannot.
+            drop(rx.recv_timeout(CANCELLED_TUNE_TIMEOUT));
+        }
+        crate::tokio_runtime().block_on(client.release());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1608,9 +1641,13 @@ mod tests {
         let a = ServerUrl::parse("http://localhost:40772").unwrap();
         let a_slash = ServerUrl::parse("http://localhost:40772/api/").unwrap();
         let b = ServerUrl::parse("http://192.168.0.10:40772").unwrap();
+        let edcb = ServerUrl::parse("tcp://localhost").unwrap();
+        let edcb_port = ServerUrl::parse("tcp://localhost:4510/").unwrap();
         assert!(!should_reconnect(&a, Some(&a_slash)));
         assert!(should_reconnect(&b, Some(&a)));
         assert!(should_reconnect(&a, None));
+        assert!(!should_reconnect(&edcb, Some(&edcb_port)));
+        assert!(should_reconnect(&edcb, Some(&a)));
     }
 
     #[test]

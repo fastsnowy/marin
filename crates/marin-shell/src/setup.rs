@@ -1,4 +1,4 @@
-//! The window shown when there is nothing to play: asks for a Mirakurun (and a capture folder),
+//! The window shown when there is nothing to play: asks for a server (and a capture folder),
 //! connects to it, saves it and opens the player, or opens a local MPEG-TS file instead.
 
 use std::path::PathBuf;
@@ -15,7 +15,7 @@ use crate::core::{self, Origin};
 use crate::icons::{Icon, icon};
 use crate::kit::{button, text_input};
 use crate::player::PlayerScreen;
-use crate::settings::rows::{self, Probe, probe_note};
+use crate::settings::rows::{self, EDCB_NOTE, Probe, probe_note};
 use crate::theme::{ACCENT, BODY, BORDER, CAPTION, CONTENT_BG, SMALL, TEXT, TEXT_2, TEXT_3, TITLE, c};
 use crate::windows::{self, AppView, Screen, TITLE_BAR, WindowSpec};
 
@@ -117,7 +117,7 @@ fn Setup() -> impl IntoElement {
         }
         let target = url.get_untracked().trim().to_owned();
         if target.is_empty() {
-            probe.set(Probe::Done(Err("Mirakurun URL を入力してください".into())));
+            probe.set(Probe::Done(Err("サーバーの URL を入力してください".into())));
             return;
         }
         if let Err(e) = ServerUrl::parse(&target) {
@@ -156,19 +156,26 @@ fn Setup() -> impl IntoElement {
         .border_color(c(BORDER))
         .child(icon(Icon::Channels, 15., ACCENT))
         .child(text("marin 初期設定").text_size(px(BODY)).font_weight(FontWeight::MEDIUM).text_color(c(TEXT)));
+    let for_edcb = computed(move || url.with(|u| u.trim_start().to_ascii_lowercase().starts_with("tcp:")));
     let body = view()
-        .flex_1()
         .p(px(24.))
         .gap(px(18.))
         .child(
             view()
                 .gap(px(6.))
-                .child(text("Mirakurun に接続").text_size(px(TITLE)).font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)))
+                .child(text("Mirakurun / EDCB に接続").text_size(px(TITLE)).font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)))
                 .child(
-                    text("視聴する Mirakurun サーバーの URL を入力してください。設定画面から後から変更できます。").text_size(px(BODY)).text_color(c(TEXT_2)),
+                    text("視聴する Mirakurun または EDCB サーバーの URL を入力してください。設定画面から後から変更できます。").text_size(px(BODY)).text_color(c(TEXT_2)),
                 ),
         )
-        .child(view().gap(px(6.)).child(label("Mirakurun URL")).child(text_input(url, "http://localhost:40772", submit).auto_focus(true)).child(probe_note(probe)))
+        .child(
+            view()
+                .gap(px(6.))
+                .child(label("サーバー URL（Mirakurun: http://ホスト:40772、EDCB: tcp://ホスト:4510）"))
+                .child(text_input(url, "http://localhost:40772", submit).auto_focus(true))
+                .child(when(move || for_edcb.get(), || text(EDCB_NOTE).text_size(px(CAPTION)).text_color(c(TEXT_3))))
+                .child(probe_note(probe)),
+        )
         .child(
             view()
                 .gap(px(6.))
@@ -195,5 +202,5 @@ fn Setup() -> impl IntoElement {
         .border_color(c(BORDER))
         .child(button("TS ファイルを開く...", Some(Icon::FolderOpen), false, open_file).opacity(dimmed))
         .child(button("接続して開始", Some(Icon::Play), true, submit).opacity(dimmed));
-    crate::theme::with_ui_font(view()).size_full().bg(c(CONTENT_BG)).child(title_bar).child(body).child(footer)
+    crate::theme::with_ui_font(view()).size_full().bg(c(CONTENT_BG)).child(title_bar).child(scroll().flex_1().min_h(px(0.)).child(body)).child(footer)
 }
