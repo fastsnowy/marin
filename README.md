@@ -19,7 +19,7 @@
 
 フレーム単位でシークしてキャプチャ可能なデスクトップ向け DTV アプリです。[Mirakurun](https://github.com/Chinachu/Mirakurun) または [EDCB](https://github.com/xtne6f/EDCB)（実機での動作は未確認）に接続して、地デジ・BS・CS を視聴します。
 
-![プレーヤー](docs/assets/screenshots/player.png)
+![ライブ視聴、巻き戻し、1 フレーム単位のキャプチャ、番組表、ライブラリ、プラグインの操作](docs/assets/demo.webp)
 
 ## 機能
 
@@ -49,7 +49,7 @@
 | ![ライブラリ](docs/assets/screenshots/library.png) | ![設定](docs/assets/screenshots/settings.png) |
 
 > [!NOTE]
-> スクリーンショットは実際の Mirakurun に接続して撮影したものです（設定画面のアドレスは例です）。
+> 冒頭の動画に映る放送局と番組は架空のものです。スクリーンショットは実際の Mirakurun に接続して撮影したものです（設定画面のアドレスは例です）。
 
 ## 必要なもの
 

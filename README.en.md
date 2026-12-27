@@ -19,7 +19,7 @@
 
 A desktop DTV app that lets you seek frame by frame and capture any frame. It plays terrestrial, BS, and CS broadcasts from a [Mirakurun](https://github.com/Chinachu/Mirakurun) or [EDCB](https://github.com/xtne6f/EDCB) server (not yet tested with a real EDCB).
 
-![Player](docs/assets/screenshots/player.png)
+![Live viewing, rewinding, frame-by-frame capture, the guide, the library and a plugin in use](docs/assets/demo.en.webp)
 
 ## Features
 
@@ -49,7 +49,7 @@ A desktop DTV app that lets you seek frame by frame and capture any frame. It pl
 | ![Library](docs/assets/screenshots/library.png) | ![Settings](docs/assets/screenshots/settings.png) |
 
 > [!NOTE]
-> Screenshots were taken against a live Mirakurun server (the addresses in the settings window are examples). The application UI is in Japanese.
+> The channels and programmes in the video at the top are fictional. Screenshots were taken against a live Mirakurun server (the addresses in the settings window are examples). The application UI is in Japanese.
 
 ## Requirements
 
