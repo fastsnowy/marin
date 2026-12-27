@@ -267,30 +267,32 @@ pub fn all_items<T: LibraryItem>(items: &[T], groups: &[SeriesGroup]) -> Vec<usi
 // Scanning
 // ---------------------------------------------------------------------------------------------
 
-/// Files in `root` and in its direct subfolders (depth 2) whose extension is one of `exts`, each
-/// with the subfolder it was found in. Hidden entries are skipped; an unreadable folder is empty.
-fn walk_depth2(root: &Path, exts: &[&str]) -> Vec<(PathBuf, Option<String>)> {
+/// How many folder levels a scan reads, counting the scanned folder itself: recordings are saved
+/// at most one series folder deep, captures as deep as the capture name template goes.
+const RECORDING_DEPTH: usize = 2;
+const CAPTURE_DEPTH: usize = 8;
+
+/// Files in `root` and its subfolders, `depth` levels in all, whose extension is one of `exts`,
+/// each with the direct subfolder of `root` it was found under. Hidden entries and symlinks are
+/// skipped; an unreadable folder is empty.
+fn walk(root: &Path, depth: usize, exts: &[&str]) -> Vec<(PathBuf, Option<String>)> {
     let wanted = |path: &Path| path.extension().and_then(|e| e.to_str()).is_some_and(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x)));
-    let hidden = |name: &std::ffi::OsStr| name.to_string_lossy().starts_with('.');
     let mut found = Vec::new();
-    let Ok(top) = std::fs::read_dir(root) else { return found };
-    for entry in top.flatten() {
-        if hidden(&entry.file_name()) {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(kind) = entry.file_type() else { continue };
-        if kind.is_dir() {
-            let series = entry.file_name().to_string_lossy().into_owned();
-            let Ok(inner) = std::fs::read_dir(&path) else { continue };
-            for file in inner.flatten() {
-                let file_path = file.path();
-                if !hidden(&file.file_name()) && file.file_type().is_ok_and(|t| t.is_file()) && wanted(&file_path) {
-                    found.push((file_path, Some(series.clone())));
-                }
+    let mut pending = vec![(root.to_owned(), None::<String>, 1)];
+    while let Some((dir, series, level)) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(kind) = entry.file_type() else { continue };
+            if name.starts_with('.') {
+                continue;
             }
-        } else if kind.is_file() && wanted(&path) {
-            found.push((path, None));
+            let path = entry.path();
+            if kind.is_dir() && level < depth {
+                pending.push((path, series.clone().or(Some(name)), level + 1));
+            } else if kind.is_file() && wanted(&path) {
+                found.push((path, series.clone()));
+            }
         }
     }
     found
@@ -304,7 +306,7 @@ fn modified_ms(meta: &std::fs::Metadata) -> Millis {
 /// the series the folder names; a file directly in `record_dir` (saved before series folders)
 /// gets its series from its name.
 pub fn scan_local_recordings(record_dir: &Path) -> Vec<RecordingEntry> {
-    walk_depth2(record_dir, &["ts", "m2ts"])
+    walk(record_dir, RECORDING_DEPTH, &["ts", "m2ts"])
         .into_iter()
         .filter_map(|(path, folder)| {
             let meta = std::fs::metadata(&path).ok()?;
@@ -331,10 +333,10 @@ pub fn scan_local_recordings(record_dir: &Path) -> Vec<RecordingEntry> {
         .collect()
 }
 
-/// Captures in `capture_dir` and its subfolders. A subfolder names the series; otherwise the file
+/// Captures in `capture_dir` and its subfolders. The outermost subfolder names the series; otherwise the file
 /// metadata's work, else its programme's series title, else [`UNSORTED`].
 pub fn scan_captures(capture_dir: &Path) -> Vec<CaptureEntry> {
-    walk_depth2(capture_dir, &["png", "jpg", "jpeg"])
+    walk(capture_dir, CAPTURE_DEPTH, &["png", "jpg", "jpeg"])
         .into_iter()
         .filter_map(|(path, folder)| {
             let modified_ms = modified_ms(&std::fs::metadata(&path).ok()?);
@@ -623,6 +625,26 @@ mod tests {
                 captured_at: Some("2026-12-05T21:34:00.000+09:00".into()),
             }
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn captures_in_nested_folders_belong_to_the_outermost_one() {
+        let dir = scratch("nested-captures");
+        let work = dir.join("灯台守のマリン");
+        touch(&work.join("#03").join("2026-12-05.png"), &png(&[], &[]));
+        touch(&work.join("#03").join("raw").join("2026-12-06.jpg"), &[0xFF, 0xD8, 0xFF, 0xD9]);
+        touch(&work.join(".cache").join("thumb.png"), &png(&[], &[]));
+        let deepest = (2..CAPTURE_DEPTH).fold(dir.join("深い"), |p, n| p.join(n.to_string()));
+        touch(&deepest.join("in.png"), &png(&[], &[]));
+        touch(&deepest.join("9").join("out.png"), &png(&[], &[]));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&dir, work.join("loop")).unwrap();
+
+        let mut found = scan_captures(&dir);
+        found.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+        let summary: Vec<(&str, &str)> = found.iter().map(|e| (e.file_name.as_str(), e.series_title.as_str())).collect();
+        assert_eq!(summary, [("2026-12-05.png", "灯台守のマリン"), ("2026-12-06.jpg", "灯台守のマリン"), ("in.png", "深い")]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
