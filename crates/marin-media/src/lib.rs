@@ -5,7 +5,8 @@
 //! (one frame per field, 29.97i to 59.94p), and passes each `VideoFrame` through the caller's
 //! `present` function, which turns it into whatever the display needs. Audio plays through cpal,
 //! and the position of the sample being heard is the master clock: the UI asks for the frame due
-//! against it, and frames that came due behind a newer one are dropped.
+//! against it, and frames that came due behind a newer one are dropped. A stream without audio runs
+//! the clock at real time from its video, and one without video plays its audio and captions.
 //!
 //! When the stream's timestamps jump back (a looping source, a splice), the demux thread starts a
 //! new epoch for each stream: the video thread finishes the frames before the jump and restarts
@@ -33,23 +34,23 @@ use ffmpeg_next as ffmpeg;
 pub use marin_caption::{Drcs, Glyph, Language, Rgba, Run, Screen};
 pub use marin_core::{Pts90k, VideoFrame};
 pub use marin_ts::Pid;
-use marin_ts::{Pmt, TsEvent, TsParser};
+use marin_ts::{Pmt, StreamKind, TsEvent, TsParser};
 pub use startup::{Mark, Startup};
 pub use sync::Due;
 pub use tracks::{AudioTrack, CaptionTrack, DualMono, Selection, Tracks, VideoTrack};
 
 use captions::CaptionQueue;
 use output::{AudioQueue, FALLBACK_FORMAT};
-use pipeline::{FieldDecoder, PacketQueue, VideoThread};
-use sync::{Clock, FrameQueue};
+use pipeline::{FieldDecoder, PacketQueue, Prefetched, VideoThread};
+use sync::{Clock, FrameQueue, VideoTimeline};
 use tracks::Known;
 
 /// Maximum packets read while waiting for a late PAT/PMT to declare video and audio streams on
 /// live non-seekable inputs (e.g. right after Mirakurun locks a tuner).
 const MAX_INITIAL_TRACK_PACKETS: usize = 4096;
-/// Maximum packets kept from initial track discovery to replay into the demux thread so the
-/// first keyframe and accompanying audio are never lost.
-const MAX_PREFETCHED_PACKETS: usize = 512;
+/// Maximum bytes kept from initial track discovery to replay into the demux thread so the first
+/// keyframe and accompanying audio are never lost: several seconds of the fastest broadcast.
+const MAX_PREFETCHED_BYTES: usize = 32 << 20;
 
 /// Deinterlaced frames held ahead of the clock (133 ms at 59.94p).
 const FRAME_QUEUE: usize = 8;
@@ -138,8 +139,10 @@ pub(crate) struct Shared<T> {
     /// Output gain as `f32` bits: 0 is silent, 1 plays the samples as decoded.
     volume: AtomicU32,
     /// Set once the UI has taken the first frame, so the clock starts when the window shows it
-    /// rather than while the window is still opening.
+    /// rather than while the window is still opening. Set from the start without video.
     viewer_ready: AtomicBool,
+    /// Whether audio drives the clock. Without it `video_timeline` does, until audio joins.
+    has_audio: AtomicBool,
     /// Set once initial audio preroll has been satisfied, shared across hardware and silent sinks.
     audio_primed: AtomicBool,
     startup: Startup,
@@ -147,6 +150,7 @@ pub(crate) struct Shared<T> {
     frames: FrameQueue<T>,
     audio: AudioQueue,
     clock: Clock,
+    video_timeline: VideoTimeline,
     stats: Counters,
     tracks: Mutex<Tracks>,
     selection: Mutex<Selection>,
@@ -174,21 +178,24 @@ impl<T: Send + 'static> Player<T> {
         let pmt = Arc::new(PmtWatch::default());
         let mut input = open_input(input, stop.clone(), Some(&startup), Some(pmt.clone()))?;
         let (tracks, prefetched) = discover_initial_tracks(&mut input, &pmt, selection, &stop)?;
-        let video_idx = tracks.video_for(selection.video).map(|t| t.index).ok_or(ffmpeg::Error::StreamNotFound)?;
-        let audio_idx = tracks.audio_for(selection.audio).map(|t| t.index).ok_or(ffmpeg::Error::StreamNotFound)?;
-        let video = pipeline::open_video(&input, video_idx)?;
-        let audio = pipeline::open_audio(&input, audio_idx, selection.dual_mono)?;
+        let video = tracks.video_for(selection.video).map(|t| pipeline::open_video(&input, t.index)).transpose()?;
+        let audio = tracks.audio_for(selection.audio).map(|t| pipeline::open_audio(&input, t.index, selection.dual_mono)).transpose()?;
+        if video.is_none() && audio.is_none() {
+            return Err(ffmpeg::Error::StreamNotFound.into());
+        }
         let shared = Arc::new(Shared {
             stop,
             paused: AtomicBool::new(false),
             volume: AtomicU32::new(1f32.to_bits()),
-            viewer_ready: AtomicBool::new(false),
+            viewer_ready: AtomicBool::new(video.is_none()),
+            has_audio: AtomicBool::new(audio.is_some()),
             audio_primed: AtomicBool::new(false),
             startup,
             packets: PacketQueue::default(),
             frames: FrameQueue::new(FRAME_QUEUE),
             audio: AudioQueue::new(FALLBACK_FORMAT),
             clock: Clock::default(),
+            video_timeline: VideoTimeline::default(),
             stats: Counters::default(),
             tracks: Mutex::new(tracks.clone()),
             selection: Mutex::new(selection),
@@ -196,18 +203,19 @@ impl<T: Send + 'static> Player<T> {
             captions: CaptionQueue::default(),
         });
         let audio_thread = output::spawn_output(shared.clone())?;
-        let video_stream = (video.index, video.time_base);
+        let video_stream = video.as_ref().map(|v| (v.index, v.time_base));
         let demux = {
             let shared = shared.clone();
             std::thread::Builder::new()
                 .name("marin-demux".into())
                 .spawn(move || pipeline::run_demux(input, pmt, tracks, selection, video_stream, audio, prefetched, shared))?
         };
-        let decode = {
+        let mut threads = vec![audio_thread, demux];
+        if let Some(video) = video {
             let thread = VideoThread { fields: FieldDecoder::new(video), present, shared: shared.clone() };
-            std::thread::Builder::new().name("marin-video".into()).spawn(move || thread.run())?
-        };
-        Ok(Self { tap: FrameTap { shared }, threads: vec![audio_thread, demux, decode] })
+            threads.push(std::thread::Builder::new().name("marin-video".into()).spawn(move || thread.run())?);
+        }
+        Ok(Self { tap: FrameTap { shared }, threads })
     }
 }
 
@@ -309,6 +317,7 @@ impl<T> FrameTap<T> {
     pub fn frame_for_display(&self) -> Option<Due<T>> {
         if !self.shared.viewer_ready.load(Ordering::Acquire) {
             let (at, frame) = self.shared.frames.take_first()?;
+            self.shared.video_timeline.start(at);
             self.shared.viewer_ready.store(true, Ordering::Release);
             self.shared.startup.mark_with(Mark::FirstShown, format_args!("pts={}", at.pts.ticks()));
             return Some(Due { pts: at.pts, clock: None, epoch: at.epoch, frame, dropped: 0 });
@@ -332,11 +341,12 @@ impl<T> FrameTap<T> {
     }
 }
 
-/// Ensures both a video and an audio stream have been registered by FFmpeg's MPEG-TS demuxer.
+/// Ensures FFmpeg's MPEG-TS demuxer has registered a video and an audio stream, or the one kind the
+/// PMT lists when it lists only one.
 ///
 /// On non-seekable live streams (such as Mirakurun right after tuner lock), `avformat_open_input`
 /// may identify MPEG-TS from sync bytes before the first PAT/PMT has arrived or been processed
-/// into `AVStream` entries. Reading ahead until both tracks appear avoids an immediate
+/// into `AVStream` entries. Reading ahead until the tracks appear avoids an immediate
 /// `StreamNotFound` failure while keeping the packets read so no initial keyframe is dropped.
 fn discover_initial_tracks(
     input: &mut ffmpeg::format::context::Input,
@@ -345,12 +355,21 @@ fn discover_initial_tracks(
     stop: &AtomicBool,
 ) -> Result<(Tracks, VecDeque<ffmpeg::Packet>), ffmpeg::Error> {
     let known = Known::default();
-    let has_both = |tracks: &Tracks| tracks.video_for(selection.video).is_some() && tracks.audio_for(selection.audio).is_some();
+    // FFmpeg registers the streams of a PMT together, so once a declared kind is there, any audio
+    // or video of a type only FFmpeg knows is too.
+    let complete = |tracks: &Tracks, pmt: Option<&Pmt>| {
+        let (video, audio) = (tracks.video_for(selection.video).is_some(), tracks.audio_for(selection.audio).is_some());
+        let declares = |kind: fn(StreamKind) -> bool| pmt.is_none_or(|p| p.streams.iter().any(|s| kind(s.kind)));
+        (video || audio)
+            && (video || !declares(|k| matches!(k, StreamKind::Video(_))))
+            && (audio || !declares(|k| k == StreamKind::Audio))
+    };
 
-    let mut tracks = Tracks::read(input, pmt.latest().as_ref(), &known);
-    let mut prefetched = VecDeque::new();
-    if has_both(&tracks) {
-        return Ok((tracks, prefetched));
+    let latest = pmt.latest();
+    let mut tracks = Tracks::read(input, latest.as_ref(), &known);
+    let mut prefetched = Prefetched::default();
+    if complete(&tracks, latest.as_ref()) {
+        return Ok((tracks, prefetched.into_packets()));
     }
 
     for _ in 0..MAX_INITIAL_TRACK_PACKETS {
@@ -358,25 +377,21 @@ fn discover_initial_tracks(
             return Err(ffmpeg::Error::Exit);
         }
         let Some(packet) = pipeline::read_packet(input) else { break };
-        if prefetched.len() == MAX_PREFETCHED_PACKETS {
-            prefetched.pop_front();
-        }
-        prefetched.push_back(packet);
-        tracks = Tracks::read(input, pmt.latest().as_ref(), &known);
-        if has_both(&tracks) {
-            return Ok((tracks, prefetched));
+        prefetched.push(packet);
+        let latest = pmt.latest();
+        tracks = Tracks::read(input, latest.as_ref(), &known);
+        if complete(&tracks, latest.as_ref()) {
+            return Ok((tracks, prefetched.into_packets()));
         }
     }
 
     // If `Counted::read` observed a newer PMT in AVIO lookahead before FFmpeg materialized all
     // streams for it, fall back to unfiltered streams already present in `input`.
-    if !has_both(&tracks) {
-        let fallback = Tracks::read(input, None, &known);
-        if has_both(&fallback) {
-            return Ok((fallback, prefetched));
-        }
+    let fallback = Tracks::read(input, None, &known);
+    if complete(&fallback, None) {
+        tracks = fallback;
     }
-    Ok((tracks, prefetched))
+    Ok((tracks, prefetched.into_packets()))
 }
 
 /// Decodes the video of an MPEG-TS byte stream to the frames playback would show: the same
@@ -392,12 +407,23 @@ pub fn decode_video_cancelable(
     stop: Arc<AtomicBool>,
     each: impl FnMut(VideoFrame) -> bool,
 ) -> Result<(), Error> {
+    decode_video_for_pid_cancelable(input, None, stop, each)
+}
+
+/// Like [`decode_video_cancelable`], for the video on `video_pid`. `None`, or a PID the stream does
+/// not carry as video, is the first video stream, as in [`Selection::video`].
+pub fn decode_video_for_pid_cancelable(
+    input: impl Read + Send + 'static,
+    video_pid: Option<Pid>,
+    stop: Arc<AtomicBool>,
+    each: impl FnMut(VideoFrame) -> bool,
+) -> Result<(), Error> {
     ffmpeg::init()?;
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
     let input = open_input(input, stop.clone(), None, None)?;
-    Ok(pipeline::decode_video(input, &stop, each)?)
+    Ok(pipeline::decode_video(input, video_pid, &stop, each)?)
 }
 
 /// Decodes only the first complete video picture from `input` without running bwdif deinterlacing.

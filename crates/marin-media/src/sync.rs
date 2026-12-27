@@ -141,6 +141,90 @@ impl ClockState {
     }
 }
 
+/// Neighbouring video timestamps further apart than this (1 s) are a gap to skip, not to wait out.
+const MAX_GAP_TICKS: i64 = Pts90k::HZ as i64;
+/// How long the last picture before a gap or the end stays up: one coded frame at 29.97 fps.
+const LAST_PICTURE_TICKS: i64 = 3003;
+
+/// The stretches of video read so far, which drive [`Clock`] at real time in a stream without
+/// audio. Like the queue of audio samples, they bound the clock: it waits at the end of what has
+/// been read instead of running ahead of a stalled input.
+#[derive(Default)]
+pub(crate) struct VideoTimeline {
+    state: Mutex<Timeline>,
+}
+
+#[derive(Default)]
+struct Timeline {
+    spans: VecDeque<Span>,
+    /// The first frame shown, where the clock starts.
+    start: Option<Stamp>,
+}
+
+/// Video without a jump in its timestamps.
+struct Span {
+    start: Stamp,
+    end: Pts90k,
+}
+
+impl VideoTimeline {
+    /// Records a packet's PTS, in stream order.
+    pub fn extend(&self, at: Stamp) {
+        let mut s = self.state.lock().unwrap();
+        let end = at.pts.add_ticks(LAST_PICTURE_TICKS);
+        match s.spans.back_mut() {
+            Some(span) if span.start.epoch == at.epoch && at.pts.since(span.end) <= MAX_GAP_TICKS => {
+                if end.since(span.end) > 0 {
+                    span.end = end;
+                }
+            }
+            _ => s.spans.push_back(Span { start: at, end }),
+        }
+    }
+
+    /// Starts the clock at `at`, the first frame shown, from the next [`tick`](Self::tick).
+    pub fn start(&self, at: Stamp) {
+        self.state.lock().unwrap().start = Some(at);
+    }
+
+    /// Milliseconds of video read past the clock.
+    pub fn ahead_ms(&self, clock: Option<Stamp>) -> u32 {
+        let s = self.state.lock().unwrap();
+        let ticks: i64 = s
+            .spans
+            .iter()
+            .map(|span| {
+                let from = match clock {
+                    Some(c) if c.epoch == span.start.epoch && c.pts.since(span.start.pts) > 0 => c.pts,
+                    _ => span.start.pts,
+                };
+                span.end.since(from).max(0)
+            })
+            .sum();
+        (ticks / (Pts90k::HZ as i64 / 1000)) as u32
+    }
+
+    /// Carries `clock` on at `now`, over the gap to the next stretch once it has reached the end
+    /// of one. Returns where it stands, or `None` before the first frame was shown.
+    pub fn tick(&self, now: Instant, clock: &Clock) -> Option<Stamp> {
+        let mut s = self.state.lock().unwrap();
+        let mut at = clock.at(now).or(s.start)?;
+        while let [span, next, ..] = s.spans.make_contiguous() {
+            let passed = at.epoch > span.start.epoch || (at.epoch == span.start.epoch && at.pts.since(span.end) >= 0);
+            if !passed {
+                break;
+            }
+            if at.epoch < next.start.epoch || (at.epoch == next.start.epoch && at.pts.since(next.start.pts) < 0) {
+                at = next.start;
+            }
+            s.spans.pop_front();
+        }
+        let end = s.spans.front().filter(|span| span.start.epoch == at.epoch && span.end.since(at.pts) > 0).map_or(at.pts, |span| span.end);
+        clock.set(Anchor { start: at, at: now, end });
+        Some(at)
+    }
+}
+
 fn secs_to_ticks(secs: f64) -> i64 {
     (secs * Pts90k::HZ as f64).round() as i64
 }
@@ -498,5 +582,47 @@ mod tests {
         assert_eq!(clock.at(t0 + ms(10)), None);
         callback(&clock, t0 + ms(20), 0, at(0, 90_000), 100);
         assert_eq!(clock.at(t0 + ms(30)), Some(at(0, 90_000 + 10 * MS)));
+    }
+
+    #[test]
+    fn video_alone_runs_the_clock_from_the_first_shown_frame_to_what_was_read() {
+        let (clock, video) = (Clock::default(), VideoTimeline::default());
+        let t0 = Instant::now();
+        // Decode order: the B picture's PTS is below the P picture's.
+        for pts in [90_000, 99_009, 93_003, 96_006] {
+            video.extend(at(0, pts));
+        }
+        assert_eq!(video.tick(t0, &clock), None, "nothing shown yet");
+        assert_eq!(video.ahead_ms(clock.at(t0)), 133);
+        video.start(at(0, 90_000));
+        assert_eq!(video.tick(t0, &clock), Some(at(0, 90_000)));
+        assert_eq!(clock.at(t0 + ms(50)), Some(at(0, 90_000 + 50 * MS)));
+        assert_eq!(video.ahead_ms(clock.at(t0 + ms(50))), 83);
+
+        // The input stalls: the clock waits where the video ends, and goes on from there.
+        assert_eq!(video.tick(t0 + ms(900), &clock), Some(at(0, 102_012)));
+        video.extend(at(0, 105_015));
+        assert_eq!(video.tick(t0 + ms(1_000), &clock), Some(at(0, 102_012)));
+        assert_eq!(clock.at(t0 + ms(1_020)), Some(at(0, 102_012 + 20 * MS)));
+
+        // A pause holds it, however long.
+        clock.set_paused(true, t0 + ms(1_020));
+        clock.set_paused(false, t0 + ms(9_000));
+        assert_eq!(video.tick(t0 + ms(9_000), &clock), Some(at(0, 102_012 + 20 * MS)));
+        assert_eq!(clock.at(t0 + ms(9_010)), Some(at(0, 102_012 + 30 * MS)));
+    }
+
+    #[test]
+    fn video_alone_crosses_jumps_back_and_forward_without_waiting_them_out() {
+        let (clock, video) = (Clock::default(), VideoTimeline::default());
+        let t0 = Instant::now();
+        // A loop to the start, then a splice an hour ahead.
+        for (epoch, pts) in [(0, 900_000), (1, 90_000), (1, 90_000 + 3600 * 90_000)] {
+            video.extend(at(epoch, pts));
+        }
+        video.start(at(0, 900_000));
+        assert_eq!(video.tick(t0, &clock), Some(at(0, 900_000)));
+        assert_eq!(video.tick(t0 + ms(40), &clock), Some(at(1, 90_000)));
+        assert_eq!(video.tick(t0 + ms(80), &clock), Some(at(1, 90_000 + 3600 * 90_000)));
     }
 }

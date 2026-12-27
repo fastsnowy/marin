@@ -84,9 +84,36 @@ pub(crate) fn open_audio(input: &format::context::Input, index: usize, dual_mono
     })
 }
 
-pub(crate) fn select_video(input: &format::context::Input) -> Result<VideoInput, ffmpeg::Error> {
-    let index = first_stream(input, media::Type::Video)?.index();
-    open_video(input, index)
+/// Opens the video stream on `pid`, or the first one for `None` or a PID that is not a video.
+fn select_video(input: &format::context::Input, pid: Option<Pid>) -> Result<VideoInput, ffmpeg::Error> {
+    let first = first_stream(input, media::Type::Video)?;
+    let picked = pid.and_then(|pid| {
+        input.streams().find(|s| s.id() as u16 == pid.value() && s.parameters().medium() == media::Type::Video)
+    });
+    open_video(input, picked.unwrap_or(first).index())
+}
+
+/// Packets read while looking for the streams, kept to be decoded afterwards. Past
+/// [`crate::MAX_PREFETCHED_BYTES`] the oldest go.
+#[derive(Default)]
+pub(crate) struct Prefetched {
+    packets: VecDeque<Packet>,
+    bytes: usize,
+}
+
+impl Prefetched {
+    pub fn push(&mut self, packet: Packet) {
+        self.bytes += packet.size();
+        self.packets.push_back(packet);
+        while self.bytes > crate::MAX_PREFETCHED_BYTES {
+            let Some(oldest) = self.packets.pop_front() else { break };
+            self.bytes -= oldest.size();
+        }
+    }
+
+    pub fn into_packets(self) -> VecDeque<Packet> {
+        self.packets
+    }
 }
 
 fn to_pts90k(ts: i64, time_base: Rational) -> Pts90k {
@@ -200,12 +227,13 @@ impl PacketQueue {
         }
     }
 
-    /// Blocks while both decoders have enough input. Returns `false` on stop.
+    /// Blocks while both decoders have enough input. Returns `false` on stop. Without video only
+    /// the audio counts.
     ///
     /// While the video thread is blocked (e.g. minimized or occluded window), prunes stale GOPs
     /// that have fallen behind `clock` so compressed packets never accumulate into a multi-second
     /// fast-forward backlog or stall audio at `MAX_VIDEO_BYTES`.
-    fn wait_for_room(&self, stop: &AtomicBool, clock: &Clock, audio_low: impl Fn() -> bool) -> bool {
+    fn wait_for_room(&self, stop: &AtomicBool, clock: &Clock, has_video: bool, clock_low: impl Fn() -> bool) -> bool {
         let mut s = self.state.lock().unwrap();
         loop {
             if stop.load(Ordering::Acquire) {
@@ -214,8 +242,8 @@ impl PacketQueue {
             if let Some(now_clock) = clock.at(Instant::now()) {
                 prune_behind_locked(&mut s, now_clock);
             }
-            let video_low = s.queue.len() < VIDEO_AHEAD_PACKETS;
-            if (video_low || audio_low()) && s.bytes < MAX_VIDEO_BYTES {
+            let video_low = has_video && s.queue.len() < VIDEO_AHEAD_PACKETS;
+            if (video_low || clock_low()) && s.bytes < MAX_VIDEO_BYTES {
                 return true;
             }
             // The audio callback never signals, so poll for the audio side draining.
@@ -348,7 +376,8 @@ struct DemuxState {
     stream_count: usize,
     selection: Selection,
     selection_gen: u64,
-    active_video: (usize, Rational),
+    /// `None` in a stream that was opened without video, which nothing would decode.
+    active_video: Option<(usize, Rational)>,
     pending_video: Option<usize>,
     active_dual_mono: DualMono,
     captions: HashMap<usize, (Pid, Rational, marin_caption::Decoder)>,
@@ -385,23 +414,21 @@ impl DemuxState {
     fn apply_selection(
         &mut self,
         input: &format::context::Input,
-        audio: &mut AudioInput,
+        audio: &mut Option<AudioInput>,
         resampler: &mut Option<AudioResampler>,
         audio_continuity: &mut Continuity,
     ) {
-        if let Some(v) = self.tracks.video_for(self.selection.video) {
-            if v.index == self.active_video.0 {
-                self.pending_video = None;
-            } else {
-                self.pending_video = Some(v.index);
-            }
+        if let Some(v) = self.tracks.video_for(self.selection.video)
+            && let Some((active, _)) = self.active_video
+        {
+            self.pending_video = (v.index != active).then_some(v.index);
         }
         if let Some(a) = self.tracks.audio_for(self.selection.audio)
-            && (a.index != audio.index || self.selection.dual_mono != self.active_dual_mono)
+            && (audio.as_ref().is_none_or(|active| a.index != active.index) || self.selection.dual_mono != self.active_dual_mono)
         {
             match open_audio(input, a.index, self.selection.dual_mono) {
                 Ok(next) => {
-                    *audio = next;
+                    *audio = Some(next);
                     self.active_dual_mono = self.selection.dual_mono;
                     *resampler = None;
                     *audio_continuity = Continuity::default();
@@ -412,9 +439,9 @@ impl DemuxState {
     }
 }
 
-/// Places a caption PTS in the epoch matching the audio stream's position: if a splice or loop
-/// jumped back on one stream before the other, adjusts by one epoch so the caption lands on the
-/// side of the jump its PTS belongs to.
+/// Places a caption PTS in the epoch matching the audio stream's position (the video's in a stream
+/// without audio): if a splice or loop jumped back on one stream before the other, adjusts by one
+/// epoch so the caption lands on the side of the jump its PTS belongs to.
 pub(crate) fn caption_epoch(audio_epoch: u32, last_audio: Option<Pts90k>, pts: Pts90k) -> u32 {
     const SPLICE_THRESHOLD: i64 = 3 * Pts90k::HZ as i64;
     let Some(last) = last_audio else { return audio_epoch };
@@ -436,8 +463,8 @@ pub(crate) fn run_demux<T>(
     pmt: Arc<PmtWatch>,
     initial_tracks: Tracks,
     initial_selection: Selection,
-    video: (usize, Rational),
-    mut audio: AudioInput,
+    video: Option<(usize, Rational)>,
+    mut audio: Option<AudioInput>,
     mut prefetched: VecDeque<Packet>,
     shared: Arc<Shared<T>>,
 ) {
@@ -459,8 +486,15 @@ pub(crate) fn run_demux<T>(
     let (mut video_continuity, mut audio_continuity) = (Continuity::default(), Continuity::default());
     let mut video_epoch = 0u32;
     let mut audio_epoch = 0u32;
-    let audio_low = || shared.audio.queued_ms() < AUDIO_AHEAD_MS;
-    while shared.packets.wait_for_room(&shared.stop, &shared.clock, audio_low) {
+    let clock_low = || {
+        let ahead_ms = if shared.has_audio.load(Ordering::Acquire) {
+            shared.audio.queued_ms()
+        } else {
+            shared.video_timeline.ahead_ms(shared.clock.at(Instant::now()))
+        };
+        ahead_ms < AUDIO_AHEAD_MS
+    };
+    while shared.packets.wait_for_room(&shared.stop, &shared.clock, video.is_some(), clock_low) {
         let mut need_apply = state.refresh_tracks(&input, &pmt, &shared, false);
         let sel_gen = shared.selection_gen.load(Ordering::Acquire);
         if sel_gen != state.selection_gen {
@@ -477,18 +511,28 @@ pub(crate) fn run_demux<T>(
         if state.refresh_tracks(&input, &pmt, &shared, false) {
             state.apply_selection(&input, &mut audio, &mut resampler, &mut audio_continuity);
         }
+        if audio.is_some() && !shared.has_audio.load(Ordering::Acquire) {
+            // Audio joined a stream that had none: it takes over the clock where the video is.
+            audio_epoch = video_epoch;
+            shared.has_audio.store(true, Ordering::Release);
+        }
 
         let stream_index = packet.stream();
         if state.pending_video == Some(stream_index) && packet.is_key() {
             match open_video(&input, stream_index) {
                 Ok(v) => {
-                    state.active_video = (v.index, v.time_base);
+                    state.active_video = Some((v.index, v.time_base));
                     state.pending_video = None;
                     video_continuity = Continuity::default();
                     if let Some(t) = packet_time(&packet, v.time_base) {
                         video_continuity.jumped_back(t);
                     }
                     let stamp = packet_display_time(&packet, v.time_base).map(|pts| Stamp { epoch: video_epoch, pts });
+                    if let Some(stamp) = stamp
+                        && audio.is_none()
+                    {
+                        shared.video_timeline.extend(stamp);
+                    }
                     shared.packets.push(VideoItem::Switch(v));
                     shared.packets.push(VideoItem::Packet { packet, stamp });
                 }
@@ -497,17 +541,22 @@ pub(crate) fn run_demux<T>(
             continue;
         }
 
-        if stream_index == state.active_video.0 {
-            let pts = packet.pts().map_or(0, |t| to_pts90k(t, state.active_video.1).ticks());
+        if let Some((_, time_base)) = state.active_video.filter(|(index, _)| *index == stream_index) {
+            let pts = packet.pts().map_or(0, |t| to_pts90k(t, time_base).ticks());
             shared.startup.mark_with(Mark::FirstVideoPacket, format_args!("pts={pts}"));
             if packet.is_key() {
                 shared.startup.mark_with(Mark::FirstKeyframe, format_args!("pts={pts}"));
             }
-            if packet_time(&packet, state.active_video.1).is_some_and(|t| video_continuity.jumped_back(t)) {
+            if packet_time(&packet, time_base).is_some_and(|t| video_continuity.jumped_back(t)) {
                 shared.packets.push(VideoItem::Discontinuity);
                 video_epoch += 1;
             }
-            let stamp = packet_display_time(&packet, state.active_video.1).map(|pts| Stamp { epoch: video_epoch, pts });
+            let stamp = packet_display_time(&packet, time_base).map(|pts| Stamp { epoch: video_epoch, pts });
+            if let Some(stamp) = stamp
+                && audio.is_none()
+            {
+                shared.video_timeline.extend(stamp);
+            }
             shared.packets.push(VideoItem::Packet { packet, stamp });
         } else if state.tracks.audio.iter().any(|a| a.index == stream_index) {
             if let Some(dm) = packet.data().and_then(adts_dual_mono)
@@ -515,23 +564,27 @@ pub(crate) fn run_demux<T>(
             {
                 state.refresh_tracks(&input, &pmt, &shared, true);
             }
-            if stream_index == audio.index {
+            if let Some(audio) = audio.as_mut().filter(|a| a.index == stream_index) {
                 if packet_time(&packet, audio.time_base).is_some_and(|t| audio_continuity.jumped_back(t)) {
                     audio.decoder.flush();
                     audio.next = None;
                     audio_epoch += 1;
                 }
-                decode_audio(&mut audio, audio_epoch, &packet, &mut resampler, &shared);
+                decode_audio(audio, audio_epoch, &packet, &mut resampler, &shared);
             }
         } else if let Some((pid, tb, dec)) = state.captions.get_mut(&stream_index) {
             let Some(data) = packet.data() else { continue };
             let (pid, tb) = (*pid, *tb);
             let decoded = dec.decode(data);
+            let (last, epoch) = match &audio {
+                Some(_) => (audio_continuity.last(), audio_epoch),
+                None => (video_continuity.last(), video_epoch),
+            };
             let langs_changed = state.known.set_languages(stream_index, dec.languages());
             if !decoded.is_empty()
-                && let Some(pts) = packet.pts().or(packet.dts()).map(|ts| to_pts90k(ts, tb)).or(audio_continuity.last())
+                && let Some(pts) = packet.pts().or(packet.dts()).map(|ts| to_pts90k(ts, tb)).or(last)
             {
-                let epoch = caption_epoch(audio_epoch, audio_continuity.last(), pts);
+                let epoch = caption_epoch(epoch, last, pts);
                 for cap in decoded {
                     shared.captions.push(pid, cap.language, Stamp { epoch, pts }, cap.screen);
                 }
@@ -910,13 +963,14 @@ fn deliver<T>(
     }
 }
 
-/// Finds the first video stream in `input`, reading ahead if PAT/PMT arrives late.
+/// Finds the video stream [`select_video`] picks, reading ahead if PAT/PMT arrives late.
 fn select_video_with_prefetch(
     input: &mut format::context::Input,
+    pid: Option<Pid>,
     stop: &AtomicBool,
 ) -> Result<(VideoInput, VecDeque<Packet>), ffmpeg::Error> {
-    let mut prefetched = VecDeque::new();
-    let video = match select_video(input) {
+    let mut prefetched = Prefetched::default();
+    let video = match select_video(input, pid) {
         Ok(v) => v,
         Err(ffmpeg::Error::StreamNotFound) => {
             let mut found = None;
@@ -925,11 +979,8 @@ fn select_video_with_prefetch(
                     return Err(ffmpeg::Error::Exit);
                 }
                 let Some(packet) = read_packet(input) else { break };
-                if prefetched.len() == crate::MAX_PREFETCHED_PACKETS {
-                    prefetched.pop_front();
-                }
-                prefetched.push_back(packet);
-                if let Ok(v) = select_video(input) {
+                prefetched.push(packet);
+                if let Ok(v) = select_video(input, pid) {
                     found = Some(v);
                     break;
                 }
@@ -938,16 +989,18 @@ fn select_video_with_prefetch(
         }
         Err(e) => return Err(e),
     };
-    Ok((video, prefetched))
+    Ok((video, prefetched.into_packets()))
 }
 
-/// Decodes the video of `input` through a [`FieldDecoder`], restarting it at each jump back.
+/// Decodes the video of `input` on `pid` (`None`: the first) through a [`FieldDecoder`], restarting
+/// it at each jump back.
 pub(crate) fn decode_video(
     mut input: format::context::Input,
+    pid: Option<Pid>,
     stop: &AtomicBool,
     mut out: impl FnMut(VideoFrame) -> bool,
 ) -> Result<(), ffmpeg::Error> {
-    let (video, mut prefetched) = match select_video_with_prefetch(&mut input, stop) {
+    let (video, mut prefetched) = match select_video_with_prefetch(&mut input, pid, stop) {
         Ok(v) => v,
         Err(ffmpeg::Error::Exit) if stop.load(Ordering::Acquire) => return Ok(()),
         Err(e) => return Err(e),
@@ -980,7 +1033,7 @@ pub(crate) fn decode_first_frame(
     stop: &AtomicBool,
 ) -> Result<Option<VideoFrame>, ffmpeg::Error> {
     const MAX_VIDEO_PACKETS: usize = 256;
-    let (mut video, mut prefetched) = match select_video_with_prefetch(&mut input, stop) {
+    let (mut video, mut prefetched) = match select_video_with_prefetch(&mut input, None, stop) {
         Ok(v) => v,
         Err(ffmpeg::Error::Exit) if stop.load(Ordering::Acquire) => return Ok(None),
         Err(e) => return Err(e),
@@ -1096,6 +1149,21 @@ mod tests {
             pkt.set_flags(ffmpeg::packet::Flags::KEY);
         }
         pkt
+    }
+
+    #[test]
+    fn prefetching_keeps_every_packet_until_the_byte_cap_and_then_the_newest() {
+        let mut few = Prefetched::default();
+        (0..4000).for_each(|_| few.push(make_packet(188, false)));
+        assert_eq!(few.into_packets().len(), 4000);
+
+        let quarter = crate::MAX_PREFETCHED_BYTES / 4;
+        let mut many = Prefetched::default();
+        many.push(make_packet(quarter, true));
+        (0..4).for_each(|_| many.push(make_packet(quarter, false)));
+        let kept = many.into_packets();
+        assert_eq!(kept.len(), 4);
+        assert!(kept.iter().all(|p| !p.is_key()), "the oldest went first");
     }
 
     fn push_pkt(s: &mut Packets, epoch: u32, pts_ms: u64, size: usize, key: bool) {
