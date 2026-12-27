@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use jiff::{SignedDuration, Timestamp};
 use marin_core::Pts90k;
 
-use crate::{Pid, TsEvent};
+use crate::{Pes, Pid, Pmt, StreamKind, TsEvent};
 
 /// One video PES start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,14 +37,65 @@ pub struct TimeAnchor {
     pub time: Timestamp,
 }
 
+/// The frames of one video track, in stream order.
+#[derive(Clone, Debug, Default)]
+struct Lane {
+    frames: VecDeque<IndexEntry>,
+    /// PTS and `elapsed` of the newest frame, kept when `drop_before` empties `frames`.
+    newest: Option<(Pts90k, i64)>,
+}
+
+impl Lane {
+    fn push(&mut self, pes: &Pes) {
+        let Some(pts) = pes.pts else { return };
+        let elapsed = match self.newest {
+            None => 0,
+            Some((last, e)) => {
+                let step = pts.since(last);
+                e + if step.abs() <= MAX_STEP_TICKS {
+                    step
+                } else {
+                    JUMP_TICKS
+                }
+            }
+        };
+        self.newest = Some((pts, elapsed));
+        self.frames.push_back(IndexEntry {
+            offset: pes.offset,
+            pts,
+            keyframe: pes.random_access,
+            elapsed,
+        });
+    }
+
+    fn locate(&self, pts: Pts90k, read_before: u64) -> Option<IndexEntry> {
+        let end = self.frames.partition_point(|f| f.offset < read_before);
+        self.frames
+            .range(..end)
+            .rev()
+            .take(LOCATE_REACH)
+            .find(|f| (0..MAX_FRAME_TICKS).contains(&pts.since(f.pts)))
+            .copied()
+    }
+
+    fn drop_before(&mut self, offset: u64) {
+        while self.frames.front().is_some_and(|f| f.offset < offset) {
+            self.frames.pop_front();
+        }
+    }
+}
+
 /// Video frames and TOT anchors of one stream, in stream order. Fed from [`TsEvent`]s.
+///
+/// Every method without a PID works on the primary video, the first one in the PMT.
 #[derive(Clone, Debug, Default)]
 pub struct StreamIndex {
     video_pid: Option<Pid>,
-    frames: VecDeque<IndexEntry>,
+    /// The primary video, carried on across PMTs that move it to another PID.
+    primary: Lane,
+    /// The other video tracks. One that left the PMT stays until its frames are dropped.
+    secondary: Vec<(Pid, Lane)>,
     anchors: VecDeque<TimeAnchor>,
-    /// PTS and `elapsed` of the newest frame, kept when `drop_before` empties `frames`.
-    newest: Option<(Pts90k, i64)>,
 }
 
 impl StreamIndex {
@@ -54,27 +105,11 @@ impl StreamIndex {
 
     pub fn push(&mut self, event: &TsEvent) {
         match event {
-            TsEvent::Pmt(pmt) => self.video_pid = pmt.video_pid(),
-            TsEvent::Pes(pes) if Some(pes.pid) == self.video_pid => {
-                if let Some(pts) = pes.pts {
-                    let elapsed = match self.newest {
-                        None => 0,
-                        Some((last, e)) => {
-                            let step = pts.since(last);
-                            e + if step.abs() <= MAX_STEP_TICKS {
-                                step
-                            } else {
-                                JUMP_TICKS
-                            }
-                        }
-                    };
-                    self.newest = Some((pts, elapsed));
-                    self.frames.push_back(IndexEntry {
-                        offset: pes.offset,
-                        pts,
-                        keyframe: pes.random_access,
-                        elapsed,
-                    });
+            TsEvent::Pmt(pmt) => self.set_videos(pmt),
+            TsEvent::Pes(pes) if Some(pes.pid) == self.video_pid => self.primary.push(pes),
+            TsEvent::Pes(pes) => {
+                if let Some((_, lane)) = self.secondary.iter_mut().find(|(p, _)| *p == pes.pid) {
+                    lane.push(pes);
                 }
             }
             TsEvent::Tot(tot) => {
@@ -90,8 +125,43 @@ impl StreamIndex {
         }
     }
 
+    fn set_videos(&mut self, pmt: &Pmt) {
+        self.video_pid = pmt.video_pid();
+        let videos: Vec<Pid> = pmt
+            .streams
+            .iter()
+            .filter(|s| matches!(s.kind, StreamKind::Video(_)))
+            .map(|s| s.pid)
+            .filter(|p| Some(*p) != self.video_pid)
+            .collect();
+        self.secondary.retain(|(p, lane)| {
+            Some(*p) != self.video_pid && (videos.contains(p) || !lane.frames.is_empty())
+        });
+        for pid in videos {
+            if self.secondary.iter().all(|(p, _)| *p != pid) {
+                self.secondary.push((pid, Lane::default()));
+            }
+        }
+    }
+
+    /// The lane of `pid`; the primary one for `None` or a PID that is not an indexed video, as a
+    /// track pick falls back to the main track.
+    fn lane(&self, pid: Option<Pid>) -> &Lane {
+        pid.and_then(|pid| self.secondary.iter().find(|(p, _)| *p == pid))
+            .map_or(&self.primary, |(_, lane)| lane)
+    }
+
     pub fn frames(&self) -> impl DoubleEndedIterator<Item = &IndexEntry> + ExactSizeIterator {
-        self.frames.iter()
+        self.primary.frames.iter()
+    }
+
+    /// The frames of the video on `pid`, or of the primary video for `None` or a PID that is not
+    /// an indexed video. `elapsed` counts from each track's own first frame.
+    pub fn frames_for_pid(
+        &self,
+        pid: Option<Pid>,
+    ) -> impl DoubleEndedIterator<Item = &IndexEntry> + ExactSizeIterator {
+        self.lane(pid).frames.iter()
     }
 
     pub fn anchors(&self) -> impl DoubleEndedIterator<Item = &TimeAnchor> + ExactSizeIterator {
@@ -100,7 +170,8 @@ impl StreamIndex {
 
     /// The latest keyframe whose PTS is at or before `pts`: where decoding must start to show `pts`.
     pub fn keyframe_at_or_before(&self, pts: Pts90k) -> Option<IndexEntry> {
-        self.frames
+        self.primary
+            .frames
             .iter()
             .rev()
             .filter(|f| f.keyframe)
@@ -112,13 +183,17 @@ impl StreamIndex {
     /// as the player's read position while the frame is on screen: the nearest one walking back.
     /// PTS repeat when a source loops; the read position says which occurrence is meant.
     pub fn locate(&self, pts: Pts90k, read_before: u64) -> Option<IndexEntry> {
-        let end = self.frames.partition_point(|f| f.offset < read_before);
-        self.frames
-            .range(..end)
-            .rev()
-            .take(LOCATE_REACH)
-            .find(|f| (0..MAX_FRAME_TICKS).contains(&pts.since(f.pts)))
-            .copied()
+        self.primary.locate(pts, read_before)
+    }
+
+    /// [`locate`](Self::locate) on the video [`frames_for_pid`](Self::frames_for_pid) picks.
+    pub fn locate_for_pid(
+        &self,
+        pid: Option<Pid>,
+        target: Pts90k,
+        read_before: u64,
+    ) -> Option<IndexEntry> {
+        self.lane(pid).locate(target, read_before)
     }
 
     /// `elapsed` of the oldest and newest frames: the stretch of stream the index covers. Frames
@@ -126,16 +201,17 @@ impl StreamIndex {
     /// and greatest `elapsed` near each end.
     pub fn elapsed_span(&self) -> Option<(i64, i64)> {
         let reach = MAX_REORDER + 1;
-        let oldest = self.frames.iter().take(reach).map(|f| f.elapsed).min()?;
-        let newest = self.frames.iter().rev().take(reach).map(|f| f.elapsed).max()?;
+        let oldest = self.primary.frames.iter().take(reach).map(|f| f.elapsed).min()?;
+        let newest = self.primary.frames.iter().rev().take(reach).map(|f| f.elapsed).max()?;
         Some((oldest, newest))
     }
 
     /// The latest keyframe at or before `elapsed`, else the oldest keyframe: where playback that
     /// should start at `elapsed` opens.
     pub fn keyframe_at_or_before_elapsed(&self, elapsed: i64) -> Option<IndexEntry> {
-        let first = self.frames.iter().find(|f| f.keyframe).copied();
-        self.frames
+        let first = self.primary.frames.iter().find(|f| f.keyframe).copied();
+        self.primary
+            .frames
             .iter()
             .rev()
             .find(|f| f.keyframe && f.elapsed <= elapsed)
@@ -146,13 +222,14 @@ impl StreamIndex {
     /// The retained keyframe whose `elapsed` is closest to `target_elapsed`, found by binary
     /// search across `frames` (accounting for [`MAX_REORDER`] B-frame reordering).
     pub fn nearest_keyframe_elapsed(&self, target_elapsed: i64) -> Option<IndexEntry> {
-        if self.frames.is_empty() {
+        if self.primary.frames.is_empty() {
             return None;
         }
         let mid = self
+            .primary
             .frames
             .partition_point(|f| f.elapsed < target_elapsed);
-        let back_end = (mid + MAX_REORDER + 1).min(self.frames.len());
+        let back_end = (mid + MAX_REORDER + 1).min(self.primary.frames.len());
         let fwd_start = mid.saturating_sub(MAX_REORDER + 1);
 
         let mut best: Option<IndexEntry> = None;
@@ -166,7 +243,7 @@ impl StreamIndex {
         };
 
         // Nearest keyframe at or before `target_elapsed` (plus reorder slack around `mid`).
-        for f in self.frames.range(..back_end).rev() {
+        for f in self.primary.frames.range(..back_end).rev() {
             if f.keyframe {
                 consider(*f);
                 if f.elapsed <= target_elapsed {
@@ -175,7 +252,7 @@ impl StreamIndex {
             }
         }
         // Nearest keyframe at or after `target_elapsed` (minus reorder slack around `mid`).
-        for f in self.frames.range(fwd_start..) {
+        for f in self.primary.frames.range(fwd_start..) {
             if f.keyframe {
                 consider(*f);
                 if f.elapsed >= target_elapsed {
@@ -206,8 +283,9 @@ impl StreamIndex {
     /// Forgets frames that start before `offset`. Keeps the newest anchor before `offset`, since it
     /// still dates the frames after it until the next TOT arrives.
     pub fn drop_before(&mut self, offset: u64) {
-        while self.frames.front().is_some_and(|f| f.offset < offset) {
-            self.frames.pop_front();
+        self.primary.drop_before(offset);
+        for (_, lane) in &mut self.secondary {
+            lane.drop_before(offset);
         }
         while self.anchors.get(1).is_some_and(|a| a.offset <= offset) {
             self.anchors.pop_front();
@@ -218,7 +296,7 @@ impl StreamIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ElementaryStream, Pes, Pmt, StreamKind, Tot, VideoCodec};
+    use crate::{ElementaryStream, Tot, VideoCodec};
 
     fn index_with(events: &[TsEvent]) -> StreamIndex {
         let mut index = StreamIndex::new();
@@ -397,5 +475,91 @@ mod tests {
                 "mismatch at query={query}"
             );
         }
+    }
+
+    fn pmt(pids: &[u16]) -> TsEvent {
+        TsEvent::Pmt(Pmt {
+            program: 1,
+            pcr_pid: Pid::new(pids[0]),
+            streams: pids
+                .iter()
+                .map(|&pid| ElementaryStream {
+                    pid: Pid::new(pid),
+                    stream_type: 0x02,
+                    component_tag: None,
+                    kind: StreamKind::Video(VideoCodec::Mpeg2),
+                })
+                .collect(),
+        })
+    }
+
+    fn frame_on(pid: u16, offset: u64, pts: u64) -> TsEvent {
+        TsEvent::Pes(Pes {
+            pid: Pid::new(pid),
+            offset,
+            pts: Some(Pts90k::new(pts)),
+            dts: None,
+            random_access: true,
+        })
+    }
+
+    fn offsets(index: &StreamIndex, pid: Option<u16>) -> Vec<u64> {
+        index
+            .frames_for_pid(pid.map(Pid::new))
+            .map(|f| f.offset)
+            .collect()
+    }
+
+    #[test]
+    fn each_video_pid_has_its_own_frames_and_the_first_stays_the_default() {
+        let mut index = StreamIndex::new();
+        for e in [
+            pmt(&[0x100, 0x101]),
+            frame_on(0x100, 0, 90_000),
+            frame_on(0x101, 188, 90_500),
+            frame_on(0x100, 376, 93_003),
+            frame_on(0x101, 564, 93_503),
+        ] {
+            index.push(&e);
+        }
+        assert_eq!(
+            index.frames().map(|f| f.offset).collect::<Vec<_>>(),
+            [0, 376]
+        );
+        assert_eq!(offsets(&index, None), [0, 376]);
+        assert_eq!(offsets(&index, Some(0x100)), [0, 376]);
+        assert_eq!(offsets(&index, Some(0x101)), [188, 564]);
+        assert_eq!(offsets(&index, Some(0x1AA)), [0, 376], "unknown PID");
+
+        let target = Pts90k::new(93_600);
+        let located = |pid: Option<u16>, before| {
+            index
+                .locate_for_pid(pid.map(Pid::new), target, before)
+                .map(|f| f.offset)
+        };
+        assert_eq!(located(None, 1000), Some(376));
+        assert_eq!(located(Some(0x101), 1000), Some(564));
+        assert_eq!(located(Some(0x101), 564), Some(188));
+
+        index.drop_before(200);
+        assert_eq!(offsets(&index, None), [376]);
+        assert_eq!(offsets(&index, Some(0x101)), [564]);
+    }
+
+    #[test]
+    fn a_video_that_left_the_pmt_is_kept_until_its_frames_are_dropped() {
+        let mut index = StreamIndex::new();
+        for e in [
+            pmt(&[0x100, 0x101]),
+            frame_on(0x101, 0, 90_000),
+            pmt(&[0x100]),
+            frame_on(0x100, 188, 90_000),
+        ] {
+            index.push(&e);
+        }
+        assert_eq!(offsets(&index, Some(0x101)), [0]);
+        index.drop_before(100);
+        index.push(&pmt(&[0x100]));
+        assert_eq!(offsets(&index, Some(0x101)), [188], "falls back");
     }
 }
