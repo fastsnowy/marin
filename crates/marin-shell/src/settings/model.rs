@@ -1,7 +1,9 @@
 //! The settings window's plain logic: the pages, the preset choices, font lists, recorder labels
 //! and turning a key press into a stored shortcut.
 
-use marin_player_core::keymap::{Keystroke, Modifiers, Os};
+use std::collections::HashMap;
+
+use marin_player_core::keymap::{self, BindingTarget, Command, Keystroke, Modifiers, Os, PluginBinding};
 use marin_player_core::prefs;
 use marin_player_core::state::{CaptureCaptionMode, CaptureSize, Settings, SinkCaptionMode};
 use marin_source::{RecorderInfo, RecorderKind};
@@ -232,6 +234,99 @@ pub fn recorder_connected_label(info: &RecorderInfo) -> String {
     format!("{}{version}{features}に接続しました", recorder_name(info.kind))
 }
 
+/// A command the ホットキー page gives keys to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Shortcut {
+    Command(Command),
+    Plugin(PluginBinding),
+}
+
+impl Shortcut {
+    pub fn target(&self) -> BindingTarget {
+        match self {
+            Shortcut::Command(command) => BindingTarget::Command(*command),
+            Shortcut::Plugin(binding) => binding.target(),
+        }
+    }
+
+    pub fn keys(&self, s: &Settings) -> Vec<String> {
+        match self {
+            Shortcut::Command(command) => keymap::effective_keys(s, *command),
+            Shortcut::Plugin(binding) => keymap::effective_plugin_command_keys(s, binding),
+        }
+    }
+
+    pub fn is_overridden(&self, s: &Settings) -> bool {
+        match self {
+            Shortcut::Command(command) => keymap::is_overridden(s, *command),
+            Shortcut::Plugin(binding) => keymap::effective_plugin_command_keys(s, binding) != binding.defaults,
+        }
+    }
+
+    fn set_keys(&self, s: &mut Settings, keys: Vec<String>) {
+        match self {
+            Shortcut::Command(command) => keymap::set_keys(s, *command, keys),
+            Shortcut::Plugin(binding) => keymap::set_plugin_command_keys(s, binding, keys),
+        }
+    }
+
+    pub fn add_key(&self, s: &mut Settings, raw: String) {
+        let mut keys = self.keys(s);
+        if !keys.contains(&raw) {
+            keys.push(raw);
+        }
+        self.set_keys(s, keys);
+    }
+
+    pub fn remove_key(&self, s: &mut Settings, raw: &str) {
+        let mut keys = self.keys(s);
+        keys.retain(|k| k != raw);
+        self.set_keys(s, keys);
+    }
+
+    pub fn reset(&self, s: &mut Settings) {
+        match self {
+            Shortcut::Command(command) => drop(s.keys.remove(command)),
+            Shortcut::Plugin(binding) => drop(s.plugin_command_keys.remove(&binding.settings_key())),
+        }
+    }
+}
+
+pub fn any_shortcut_overridden(s: &Settings) -> bool {
+    !s.keys.is_empty() || !s.plugin_command_keys.is_empty()
+}
+
+pub fn reset_shortcuts(s: &mut Settings) {
+    s.keys.clear();
+    s.plugin_command_keys.clear();
+}
+
+/// The keys shared by commands that run in the same window: per command, each such key and the
+/// labels of the others that have it.
+pub type Conflicts = HashMap<BindingTarget, Vec<(String, Vec<String>)>>;
+
+pub fn conflicts(s: &Settings, plugins: &[PluginBinding], os: Os) -> Conflicts {
+    let mut out = keymap::conflicts(s, os);
+    // `plugin_command_conflicts` lists only the plugin commands' side of each clash.
+    out.extend(keymap::plugin_command_conflicts(s, plugins, os));
+    for spec in keymap::COMMANDS.iter().filter(|spec| spec.context == keymap::PLUGIN_COMMAND_CONTEXT) {
+        for raw in keymap::effective_keys(s, spec.command) {
+            let Some(key) = keymap::normalize_key(&raw, os) else { continue };
+            let has_key = |b: &&PluginBinding| keymap::effective_plugin_command_keys(s, b).iter().any(|k| keymap::normalize_key(k, os).as_ref() == Some(&key));
+            let others: Vec<String> = plugins.iter().filter(has_key).map(|b| b.label.clone()).collect();
+            if others.is_empty() {
+                continue;
+            }
+            let list = out.entry(BindingTarget::Command(spec.command)).or_default();
+            match list.iter_mut().find(|(k, _)| *k == raw) {
+                Some((_, labels)) => labels.extend(others),
+                None => list.push((raw, others)),
+            }
+        }
+    }
+    out
+}
+
 /// What a key press records in the shortcut editor.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Recorded {
@@ -405,6 +500,59 @@ mod tests {
         assert_eq!(key("!", "Digit1", mods(false, false, true, false), Os::Windows), Recorded::Key("shift-1".into()));
         assert_eq!(key("{", "BracketLeft", mods(false, false, true, false), Os::Windows), Recorded::Key("shift-[".into()));
         assert_eq!(key("Escape", "Escape", mods(false, false, true, false), Os::Mac), Recorded::Key("shift-escape".into()));
+    }
+
+    fn plugin_command(command: &str, defaults: &[&str]) -> PluginBinding {
+        PluginBinding { plugin: "dev.example.a".into(), command: command.into(), label: format!("A {command}"), defaults: defaults.iter().map(|k| (*k).into()).collect() }
+    }
+
+    #[test]
+    fn a_plugin_commands_keys_are_added_removed_and_reset() {
+        let mut s = Settings::default();
+        let shortcut = Shortcut::Plugin(plugin_command("go", &["x"]));
+        assert_eq!(shortcut.keys(&s), ["x"]);
+        shortcut.add_key(&mut s, "mouseback".into());
+        shortcut.add_key(&mut s, "mouseback".into());
+        assert_eq!(shortcut.keys(&s), ["x", "mouseback"]);
+        assert!(shortcut.is_overridden(&s) && any_shortcut_overridden(&s));
+        shortcut.remove_key(&mut s, "mouseback");
+        assert!(!any_shortcut_overridden(&s), "back at its defaults");
+        shortcut.remove_key(&mut s, "x");
+        assert!(shortcut.keys(&s).is_empty() && shortcut.is_overridden(&s));
+        shortcut.reset(&mut s);
+        assert_eq!(shortcut.keys(&s), ["x"]);
+    }
+
+    #[test]
+    fn resetting_every_shortcut_covers_built_in_and_plugin_commands() {
+        let mut s = Settings::default();
+        let (built_in, plugin) = (Shortcut::Command(Command::TogglePause), Shortcut::Plugin(plugin_command("go", &["x"])));
+        built_in.add_key(&mut s, "f8".into());
+        plugin.add_key(&mut s, "f9".into());
+        reset_shortcuts(&mut s);
+        assert!(!any_shortcut_overridden(&s));
+        assert_eq!((built_in.keys(&s), plugin.keys(&s)), (vec!["space".to_owned()], vec!["x".to_owned()]));
+    }
+
+    #[test]
+    fn a_key_shared_with_a_plugin_command_conflicts_on_both_sides() {
+        let s = Settings::default();
+        let (go, stop) = (plugin_command("go", &["space"]), plugin_command("stop", &["x"]));
+        let found = conflicts(&s, &[go.clone(), stop.clone()], Os::Mac);
+        let pause = keymap::spec(Command::TogglePause).label;
+        assert_eq!(found.get(&BindingTarget::Command(Command::TogglePause)), Some(&vec![("space".to_owned(), vec!["A go".to_owned()])]));
+        assert_eq!(found.get(&go.target()), Some(&vec![("space".to_owned(), vec![pause.to_owned()])]));
+        assert_eq!(found.get(&stop.target()), None);
+        assert_eq!(conflicts(&s, &[stop], Os::Mac), keymap::conflicts(&s, Os::Mac));
+    }
+
+    #[test]
+    fn a_key_shared_by_two_built_in_commands_and_a_plugin_names_all_of_them() {
+        let mut s = Settings::default();
+        Shortcut::Command(Command::NextChannel).add_key(&mut s, "space".into());
+        let found = conflicts(&s, &[plugin_command("go", &["space"])], Os::Mac);
+        let next = keymap::spec(Command::NextChannel).label;
+        assert_eq!(found.get(&BindingTarget::Command(Command::TogglePause)), Some(&vec![("space".to_owned(), vec![next.to_owned(), "A go".to_owned()])]));
     }
 
     #[test]

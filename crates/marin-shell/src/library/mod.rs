@@ -9,6 +9,7 @@ mod model;
 mod rows;
 mod thumbs;
 
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -45,6 +46,8 @@ enum Loaded {
     Local(u64, Vec<RecordingEntry>),
     Captures(u64, Vec<CaptureEntry>),
     Remote(RecordingSource, u64, Result<Vec<RecordedProgram>, String>),
+    /// A capture's image as a `data:` URI, read for the clipboard.
+    ToCopy(PathBuf, Result<String, String>),
 }
 
 struct Context {
@@ -102,13 +105,19 @@ impl Screen for LibraryScreen {
     }
 }
 
-/// Starts `job` on a thread of its own; its result comes back as the `loaded` event.
-fn run(job: Job) {
-    let (core, host, inbox) = with_context(|c| (c.core.clone(), c.host.clone(), c.inbox.clone()));
-    let deliver = move |loaded: Loaded| {
+/// Hands a background thread's result to the window as the `loaded` event.
+fn deliver() -> impl FnOnce(Loaded) + Send + 'static {
+    let (host, inbox) = with_context(|c| (c.host.clone(), c.inbox.clone()));
+    move |loaded| {
         inbox.lock().unwrap().push(loaded);
         let _ = host.send("loaded", JsonValue::Null);
-    };
+    }
+}
+
+/// Starts `job` on a thread of its own; its result comes back as the `loaded` event.
+fn run(job: Job) {
+    let core = with_context(|c| c.core.clone());
+    let deliver = deliver();
     match job {
         Job::ScanLocal(generation, dir) => {
             std::thread::spawn(move || {
@@ -266,6 +275,7 @@ impl State {
                     Loaded::Remote(source, generation, result) => {
                         m.fetched(source, generation, result);
                     }
+                    Loaded::ToCopy(path, result) => rows::finish_copy(self, &path, result),
                 }
             }
             Vec::new()

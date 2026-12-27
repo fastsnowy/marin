@@ -24,13 +24,21 @@ const RECORDING_SCAN_STEP_MS: f64 = 120_000.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ThumbKey {
-    Buffer { buffer_id: u64, offset: u64 },
-    Recording { source_ptr: usize, total_bytes: u64, bucket_ms: u64 },
+    Buffer { buffer_id: u64, offset: u64, video_pid: Option<Pid> },
+    Recording { source_ptr: usize, total_bytes: u64, bucket_ms: u64, video_pid: Option<Pid> },
 }
 
 pub enum ThumbReq {
     Buffer { key: ThumbKey, buffer: RingBuffer, offset: u64 },
     Recording { key: ThumbKey, source: Arc<dyn TsSource>, probe: TsProbe, target_ms: u64 },
+}
+
+impl ThumbKey {
+    fn video_pid(&self) -> Option<Pid> {
+        match self {
+            ThumbKey::Buffer { video_pid, .. } | ThumbKey::Recording { video_pid, .. } => *video_pid,
+        }
+    }
 }
 
 impl ThumbReq {
@@ -40,6 +48,22 @@ impl ThumbReq {
             ThumbReq::Recording { key, .. } => *key,
         }
     }
+}
+
+/// The thumbnail `req` asks for.
+fn decode(req: ThumbReq, stop: Arc<AtomicBool>) -> Option<(u32, u32, Vec<u8>)> {
+    let video_pid = req.key().video_pid();
+    let frame = match req {
+        ThumbReq::Buffer { buffer, offset, .. } => {
+            marin_capture::decode_keyframe_preview_with_video(&buffer, offset, video_pid, stop)
+        }
+        ThumbReq::Recording { source, probe, target_ms, .. } => {
+            let seek = marin_ts::seek::seek_keyframe(&*source, &probe, target_ms).ok()?;
+            let reader = RecordingReader::new(source, seek.byte_offset, seek.psi_packets, 4 << 20, stop.clone());
+            marin_capture::decode_keyframe_preview_reader_with_video(reader, video_pid, stop)
+        }
+    };
+    thumbnail(&frame.ok()?)
 }
 
 struct CacheInner {
@@ -90,28 +114,7 @@ fn worker() -> &'static ThumbWorker {
                         (req, guard.generation, guard.cancel.clone())
                     };
                     let key = req.key();
-                    let decoded = match req {
-                        ThumbReq::Buffer { buffer, offset, .. } => {
-                            marin_capture::decode_keyframe_preview(&buffer, offset, stop)
-                                .ok()
-                                .and_then(|f| thumbnail(&f))
-                        }
-                        ThumbReq::Recording { source, probe, target_ms, .. } => {
-                            marin_ts::seek::seek_keyframe(&*source, &probe, target_ms)
-                                .ok()
-                                .and_then(|seek| {
-                                    let reader = RecordingReader::new(
-                                        source,
-                                        seek.byte_offset,
-                                        seek.psi_packets,
-                                        4 << 20,
-                                        stop.clone(),
-                                    );
-                                    marin_capture::decode_keyframe_preview_reader(reader, stop).ok()
-                                })
-                                .and_then(|f| thumbnail(&f))
-                        }
-                    };
+                    let decoded = decode(req, stop);
                     let mut guard = w_state.lock().unwrap();
                     if guard.generation != req_gen {
                         continue;
@@ -948,6 +951,34 @@ pub(crate) mod tests {
             }
             Ok(n)
         }
+    }
+
+    #[test]
+    fn filmstrip_tiles_show_the_picked_second_video() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/tracks.ts");
+        let ts = std::fs::read(&path).expect("fixtures/tracks.ts missing; run scripts/make-tracks-fixture.sh");
+        let buf_path = std::env::temp_dir().join(format!("marin-thumbs-sub-{}", std::process::id()));
+        let packets = NonZeroU64::new((ts.len() / PACKET_LEN + 1) as u64).unwrap();
+        let (mut writer, buffer) = marin_buffer::create(&buf_path, packets).unwrap();
+        ts.chunks(50_000).for_each(|c| writer.append(c).unwrap());
+        let source: Arc<dyn TsSource> = Arc::new(marin_ts::seek::SliceTsSource(ts));
+        let probe = marin_ts::seek::probe_ts(&*source).unwrap();
+
+        // smptebars' left bar is grey from the top; testsrc is black in that corner.
+        for (video_pid, size, luma) in [(None, (360, 270), 0..60), (Some(Pid::new(0x101)), (360, 240), 150..230)] {
+            let (offset, _, _) = timeshift::resolve_scrub_keyframe(&buffer, video_pid, 5 * timeshift::SECOND).unwrap();
+            let key = ThumbKey::Buffer { buffer_id: 1, offset, video_pid };
+            let from_buffer = ThumbReq::Buffer { key, buffer: buffer.clone(), offset };
+            let key = ThumbKey::Recording { source_ptr: 0, total_bytes: probe.total_bytes, bucket_ms: 5_000, video_pid };
+            let from_recording = ThumbReq::Recording { key, source: source.clone(), probe: probe.clone(), target_ms: 5_000 };
+            for req in [from_buffer, from_recording] {
+                let (w, h, rgba) = decode(req, Arc::default()).expect("a thumbnail");
+                assert_eq!((w, h), size, "{video_pid:?}");
+                let at = 4 * (10 * w as usize + 10);
+                assert!(rgba[at..at + 3].iter().all(|c| luma.contains(c)), "{video_pid:?} {:?}", &rgba[at..at + 3]);
+            }
+        }
+        let _ = std::fs::remove_file(&buf_path);
     }
 
     #[test]

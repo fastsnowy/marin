@@ -7,6 +7,7 @@
 use marin_buffer::RingBuffer;
 use marin_capture::Target;
 use marin_core::Pts90k;
+use marin_ts::{IndexEntry, Pid, StreamIndex};
 
 use crate::model::Playback;
 
@@ -17,6 +18,9 @@ const LIVE_SLACK: i64 = 3 * SECOND;
 /// Until the buffer holds this much, the bar spans this much, so the first seconds after a tune
 /// do not fill it.
 const MIN_WINDOW: i64 = 60 * SECOND;
+/// How much further from the wanted position than the main video's a picked video's picture may be;
+/// past it the track was not in the programme there, and the main video stands in.
+const TRACK_REACH: i64 = 2 * SECOND;
 
 /// The buffer as the seek bar shows it, in `elapsed` ticks.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,10 +43,15 @@ impl Timeline {
     /// Reads the buffer's index. `shown` is the PTS on screen and an offset it was read before;
     /// without it the position is the live edge.
     pub fn read(buffer: &RingBuffer, shown: Option<(Pts90k, u64)>) -> Option<Timeline> {
+        Self::read_for_pid(buffer, None, shown)
+    }
+
+    /// [`Timeline::read`] with `shown` a frame of the video on `video_pid`.
+    pub fn read_for_pid(buffer: &RingBuffer, video_pid: Option<Pid>, shown: Option<(Pts90k, u64)>) -> Option<Timeline> {
         let retained = buffer.retained();
         buffer.with_index(|index| {
             let (oldest, live) = index.elapsed_span()?;
-            let (at, at_offset) = match shown.and_then(|(pts, read)| Some((pts, index.locate(pts, read)?))) {
+            let (at, at_offset) = match shown.and_then(|(pts, read)| Some((pts, locate(index, video_pid, pts, read)?))) {
                 Some((pts, entry)) => (entry.elapsed + pts.since(entry.pts), entry.offset),
                 None => (live, retained.end),
             };
@@ -95,27 +104,65 @@ pub fn keyframe_at_or_before(buffer: &RingBuffer, elapsed: i64) -> Option<u64> {
     buffer.with_index(|index| index.keyframe_at_or_before_elapsed(elapsed).map(|k| k.offset))
 }
 
+/// The coded frame showing `pts` on the video on `video_pid`, else on the main video, which stands
+/// in where the picked one is missing.
+fn locate(index: &StreamIndex, video_pid: Option<Pid>, pts: Pts90k, read_before: u64) -> Option<IndexEntry> {
+    index.locate_for_pid(video_pid, pts, read_before).or_else(|| index.locate(pts, read_before))
+}
+
+/// The `elapsed` of `target`, a frame of the video on `video_pid`.
+pub fn elapsed_of(index: &StreamIndex, video_pid: Option<Pid>, target: Target) -> Option<i64> {
+    locate(index, video_pid, target.pts, target.read_before).map(|e| e.elapsed + target.pts.since(e.pts))
+}
+
 /// Resolves an `elapsed` tick inside `buffer` to a decodable capture [`Target`], clamped to frames
 /// at or after the earliest retained keyframe so decoding always has a starting keyframe.
 pub fn resolve_capture_target(buffer: &RingBuffer, target_elapsed: i64) -> Option<Target> {
+    resolve_capture_target_for_pid(buffer, None, target_elapsed)
+}
+
+/// [`resolve_capture_target`] to a frame of the video on `video_pid`, or of the main video where
+/// the picked one is missing.
+pub fn resolve_capture_target_for_pid(buffer: &RingBuffer, video_pid: Option<Pid>, target_elapsed: i64) -> Option<Target> {
     buffer.with_index(|index| {
-        let first_kf = index.frames().find(|f| f.keyframe)?;
-        let wanted = target_elapsed.max(first_kf.elapsed);
-        let best = index
-            .frames()
-            .filter(|f| f.offset >= first_kf.offset)
-            .min_by_key(|f| f.elapsed.abs_diff(wanted))?;
+        let nearest = |pid: Option<Pid>| {
+            let first_kf = index.frames_for_pid(pid).find(|f| f.keyframe)?;
+            let wanted = target_elapsed.max(first_kf.elapsed);
+            index
+                .frames_for_pid(pid)
+                .filter(|f| f.offset >= first_kf.offset)
+                .min_by_key(|f| f.elapsed.abs_diff(wanted))
+                .copied()
+        };
+        let best = picked_or_main(video_pid, target_elapsed, nearest)?;
         Some(Target { pts: best.pts, read_before: best.offset.saturating_add(1) })
     })
 }
 
+/// What `find` gives near `target_elapsed` for the video on `video_pid`, or for the main video when
+/// that is more than [`TRACK_REACH`] closer.
+fn picked_or_main(video_pid: Option<Pid>, target_elapsed: i64, find: impl Fn(Option<Pid>) -> Option<IndexEntry>) -> Option<IndexEntry> {
+    let main = find(None);
+    let Some(picked) = video_pid.and_then(|pid| find(Some(pid))) else { return main };
+    match main {
+        Some(main) if picked.elapsed.abs_diff(target_elapsed) > main.elapsed.abs_diff(target_elapsed) + TRACK_REACH as u64 => Some(main),
+        _ => Some(picked),
+    }
+}
+
 /// Resolves an `elapsed` tick inside `buffer` to the nearest retained keyframe's
-/// `(offset, pts, elapsed)` for single-frame scrubbing and filmstrip previews.
-pub fn resolve_scrub_keyframe(buffer: &RingBuffer, target_elapsed: i64) -> Option<(u64, Pts90k, i64)> {
+/// `(offset, pts, elapsed)` for single-frame scrubbing, as [`nearest_keyframe`] finds it.
+pub fn resolve_scrub_keyframe(buffer: &RingBuffer, video_pid: Option<Pid>, target_elapsed: i64) -> Option<(u64, Pts90k, i64)> {
     buffer.with_index(|index| {
-        let best = index.nearest_keyframe_elapsed(target_elapsed)?;
+        let best = nearest_keyframe(index, video_pid, target_elapsed)?;
         Some((best.offset, best.pts, best.elapsed))
     })
+}
+
+/// The keyframe nearest `target_elapsed` of the video on `video_pid`, or of the main video where the
+/// picked one is missing.
+pub fn nearest_keyframe(index: &StreamIndex, video_pid: Option<Pid>, target_elapsed: i64) -> Option<IndexEntry> {
+    picked_or_main(video_pid, target_elapsed, |pid| index.nearest_keyframe_elapsed_for_pid(pid, target_elapsed))
 }
 
 /// `-1:05` for 65 seconds behind; `0:00` at the live edge.
@@ -151,5 +198,36 @@ mod tests {
         assert_eq!(behind_label(30 * SECOND + SECOND / 3), "-0:30");
         assert_eq!(behind_label(65 * SECOND), "-1:05");
         assert_eq!(behind_label(3725 * SECOND), "-1:02:05");
+    }
+
+    #[test]
+    fn a_position_resolves_to_the_picked_video_and_to_the_main_one_where_it_is_missing() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/tracks.ts");
+        let ts = std::fs::read(&path).expect("fixtures/tracks.ts missing; run scripts/make-tracks-fixture.sh");
+        let file = std::env::temp_dir().join(format!("marin-timeshift-video-{}", std::process::id()));
+        let packets = std::num::NonZeroU64::new((ts.len() / marin_ts::PACKET_LEN + 1) as u64).unwrap();
+        let (mut writer, buffer) = marin_buffer::create(&file, packets).unwrap();
+        ts.chunks(50_000).for_each(|c| writer.append(c).unwrap());
+
+        let sub = Some(Pid::new(0x101));
+        for pid in [None, sub] {
+            let target = resolve_capture_target_for_pid(&buffer, pid, 5 * SECOND).unwrap();
+            let (offset, pts, _) = resolve_scrub_keyframe(&buffer, pid, 5 * SECOND).unwrap();
+            buffer.with_index(|index| {
+                assert!(index.frames_for_pid(pid).any(|f| f.pts == target.pts && f.offset + 1 == target.read_before), "{pid:?}");
+                assert!(index.frames_for_pid(pid).any(|f| f.keyframe && (f.offset, f.pts) == (offset, pts)), "{pid:?}");
+                assert!(elapsed_of(index, pid, target).unwrap().abs_diff(5 * SECOND) <= 3003, "{pid:?}");
+            });
+            let shown = Timeline::read_for_pid(&buffer, pid, Some((target.pts, target.read_before))).unwrap();
+            assert!(shown.at.abs_diff(5 * SECOND) <= 3003, "{pid:?} {shown:?}");
+        }
+
+        let entry = |elapsed| IndexEntry { offset: 0, pts: Pts90k::new(0), keyframe: true, elapsed };
+        let pick = |main: Option<i64>, picked: Option<i64>| picked_or_main(sub, 10 * SECOND, |pid| pid.map_or(main, |_| picked).map(entry)).map(|e| e.elapsed);
+        assert_eq!(pick(Some(10 * SECOND), Some(9 * SECOND)), Some(9 * SECOND));
+        assert_eq!(pick(Some(10 * SECOND), Some(5 * SECOND)), Some(10 * SECOND), "the track left the programme");
+        assert_eq!(pick(Some(10 * SECOND), None), Some(10 * SECOND));
+        assert_eq!(pick(Some(5 * SECOND), Some(9 * SECOND)), Some(9 * SECOND));
+        let _ = std::fs::remove_file(&file);
     }
 }

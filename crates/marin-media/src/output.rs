@@ -338,7 +338,7 @@ fn open_active_stream<T: Send + 'static>(shared: &Arc<Shared<T>>, supervisor: &s
                 let ts = info.timestamp();
                 let latency = ts.playback.duration_since(ts.callback);
                 shared_cb.stats.latency_us.store(latency.as_micros() as u64, Ordering::Relaxed);
-                if !update_primed(&shared_cb) || shared_cb.paused.load(Ordering::Relaxed) {
+                if !update_primed(&shared_cb) || shared_cb.paused.load(Ordering::Acquire) {
                     out.fill(0.0);
                     return;
                 }
@@ -370,7 +370,8 @@ fn open_active_stream<T: Send + 'static>(shared: &Arc<Shared<T>>, supervisor: &s
 
 /// Spawns the audio output supervisor thread. Opens the default cpal stream on that thread (or
 /// falls back to the silent wall-clock sink if unavailable) before returning, so `shared.audio`
-/// already reflects the active output format when the demux thread starts.
+/// already reflects the active output format when the demux thread starts. Without audio in the
+/// stream it runs the clock from the video instead, and opens the device once audio joins.
 pub(crate) fn spawn_output<T: Send + 'static>(shared: Arc<Shared<T>>) -> Result<JoinHandle<()>, Error> {
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     let handle = std::thread::Builder::new()
@@ -382,6 +383,13 @@ pub(crate) fn spawn_output<T: Send + 'static>(shared: Arc<Shared<T>>) -> Result<
 
 fn run_audio_loop<T: Send + 'static>(shared: Arc<Shared<T>>, ready: mpsc::SyncSender<()>) {
     let thread = std::thread::current();
+    if !shared.has_audio.load(Ordering::Acquire) {
+        let _ = ready.send(());
+        run_video_clock(&shared);
+        if shared.stop.load(Ordering::Acquire) {
+            return;
+        }
+    }
     let mut active = match open_active_stream(&shared, &thread) {
         Ok(stream) => Some(stream),
         Err(e) => {
@@ -389,7 +397,7 @@ fn run_audio_loop<T: Send + 'static>(shared: Arc<Shared<T>>, ready: mpsc::SyncSe
             None
         }
     };
-    let _ = ready.send(());
+    let _ = ready.try_send(());
 
     let mut silent = SilentClock::new();
     let mut reconnect = active.is_none().then(|| ReconnectSchedule::after_initial_failure(Instant::now()));
@@ -426,7 +434,7 @@ fn run_audio_loop<T: Send + 'static>(shared: Arc<Shared<T>>, ready: mpsc::SyncSe
         }
 
         shared.stats.latency_us.store(0, Ordering::Relaxed);
-        let running = update_primed(&shared) && !shared.paused.load(Ordering::Relaxed);
+        let running = update_primed(&shared) && !shared.paused.load(Ordering::Acquire);
         let wait = silent.tick(Instant::now(), running, &shared.audio, &shared.clock, &shared.startup);
         let wait = match &reconnect {
             Some(sched) => wait.min(sched.time_until(Instant::now())),
@@ -437,6 +445,18 @@ fn run_audio_loop<T: Send + 'static>(shared: Arc<Shared<T>>, ready: mpsc::SyncSe
         }
     }
     drop(active);
+}
+
+/// Runs the clock from the video while the stream has no audio.
+fn run_video_clock<T>(shared: &Shared<T>) {
+    while !shared.stop.load(Ordering::Acquire) && !shared.has_audio.load(Ordering::Acquire) {
+        if !shared.paused.load(Ordering::Acquire)
+            && let Some(at) = shared.video_timeline.tick(Instant::now(), &shared.clock)
+        {
+            shared.startup.mark_with(Mark::ClockStarted, format_args!("pts={}", at.pts.ticks()));
+        }
+        std::thread::park_timeout(SILENT_TICK);
+    }
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 //! The library's lists (series, recordings, captures) and the capture preview.
 
+use std::path::Path;
 use std::rc::Rc;
 
 use base64::Engine;
@@ -10,7 +11,7 @@ use nsh_core::element::{ImageSrc, scroll};
 use nsh_core::prelude::*;
 
 use super::thumbs::{Thumb, thumb_key};
-use super::{CONTENT_PAD, Listing, SERIES_PANE_W, State, WINDOW_BG, empty, play, play_in_new_window, thumbnail};
+use super::{CONTENT_PAD, Listing, Loaded, SERIES_PANE_W, State, WINDOW_BG, deliver, empty, play, play_in_new_window, thumbnail};
 use crate::icons::{Icon, icon};
 use crate::kit::{badge, button, icon_button, panel, popup_at_press, section_label};
 use crate::theme::{ACCENT, ACCENT_SOFT, BODY, BORDER, CAPTION, FILL, FILL_ACTIVE, FILL_HOVER, R_MD, SMALL, TEXT, TEXT_2, TEXT_3, c};
@@ -322,16 +323,30 @@ pub fn captures(st: State, listing: Memo<Listing>) -> AnyElement {
     .into_element()
 }
 
-/// Puts the capture's image on the clipboard.
+/// Reads the capture's image on a thread of its own; [`finish_copy`] puts it on the clipboard.
 fn copy_capture(st: State, entry: &CaptureEntry) {
-    let path = &entry.path;
+    st.preview_note.set(Some("コピーしています…".to_owned()));
+    let path = entry.path.clone();
+    let deliver = deliver();
+    std::thread::spawn(move || {
+        let result = image_uri(&path).map_err(|e| e.to_string());
+        deliver(Loaded::ToCopy(path, result));
+    });
+}
+
+fn image_uri(path: &Path) -> std::io::Result<String> {
     let mime = match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
         Some("jpg" | "jpeg") => "image/jpeg",
         _ => "image/png",
     };
-    st.preview_note.set(Some(match std::fs::read(path) {
-        Ok(bytes) => {
-            set_clipboard_image(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)));
+    Ok(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(std::fs::read(path)?)))
+}
+
+/// Puts the image [`copy_capture`] read on the clipboard, and says so while its preview is open.
+pub fn finish_copy(st: State, path: &Path, result: Result<String, String>) {
+    let note = match result {
+        Ok(uri) => {
+            set_clipboard_image(uri);
             println!("library: copied {}", path.display());
             "クリップボードにコピーしました".to_owned()
         }
@@ -339,7 +354,10 @@ fn copy_capture(st: State, entry: &CaptureEntry) {
             eprintln!("marin: library: {}: {e}", path.display());
             format!("コピーできません: {e}")
         }
-    }));
+    };
+    if st.preview.with_untracked(|p| p.as_ref().is_some_and(|p| p.path == path)) {
+        st.preview_note.set(Some(note));
+    }
 }
 
 /// The capture picked, large, with its metadata and what can be done with it.
@@ -409,4 +427,21 @@ pub fn preview(st: State) -> AnyElement {
         )
     })
     .into_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::image_uri;
+
+    #[test]
+    fn a_capture_is_copied_as_the_image_type_its_file_holds() {
+        let dir = std::env::temp_dir().join(format!("marin-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, uri) in [("a.JPG", "data:image/jpeg;base64,YWJj"), ("a.png", "data:image/png;base64,YWJj")] {
+            std::fs::write(dir.join(name), b"abc").unwrap();
+            assert_eq!(image_uri(&dir.join(name)).unwrap(), uri);
+        }
+        assert!(image_uri(&dir.join("gone.png")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

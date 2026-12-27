@@ -13,7 +13,6 @@ pub mod rows;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use marin_player_core::keymap::Command as Key;
 use marin_player_core::state::Settings;
 use nsh_core::JsonValue;
 use nsh_core::element::scroll;
@@ -24,7 +23,7 @@ use crate::core::{CoreHandle, SettingsView};
 use crate::icons::icon;
 use crate::theme::{ACCENT, ACCENT_SOFT, BORDER, CAPTION, CONTENT_BG, TEXT, TEXT_2, TEXT_3, TITLE, c};
 use crate::windows::{self, AppView, Screen, TITLE_BAR, WindowSpec};
-use model::{Category, FontTarget};
+use model::{Category, FontTarget, Shortcut};
 use rows::Probe;
 
 pub const KIND: &str = "settings";
@@ -168,7 +167,8 @@ pub struct State {
     fonts: Signal<Option<Rc<Vec<String>>>>,
     font_picker: Signal<Option<FontTarget>>,
     font_search: Signal<String>,
-    recording: Signal<Option<Key>>,
+    /// The command the ホットキー page is recording a key for.
+    recording: Signal<Option<Shortcut>>,
     /// The window's root owner: a popup menu shown under it survives a refresh of the view that
     /// opened it.
     #[cfg(feature = "js")]

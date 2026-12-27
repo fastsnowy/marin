@@ -41,12 +41,13 @@ struct Shared {
     picture: Option<Arc<Picture>>,
     caption: Option<Arc<Picture>>,
     size: Option<(u32, u32)>,
-    views: Vec<ComponentContext>,
+    views: Vec<(usize, ComponentContext)>,
+    next_view: usize,
 }
 
 impl Shared {
     fn redraw(&self) {
-        for view in &self.views {
+        for (_, view) in &self.views {
             view.redraw();
         }
     }
@@ -66,8 +67,7 @@ impl Preview {
         view.register_component(
             NAME,
             std::rc::Rc::new(move |context: ComponentContext| {
-                component.lock().unwrap().views.push(context);
-                Box::new(PreviewComponent { shared: component.clone(), cache: RefCell::new(Layers::default()) })
+                Box::new(PreviewComponent::new(component.clone(), context))
             }),
         );
         let state = Arc::new(Mutex::new(State::default()));
@@ -130,7 +130,27 @@ impl Preview {
 
 struct PreviewComponent {
     shared: Arc<Mutex<Shared>>,
+    id: usize,
     cache: RefCell<Layers>,
+}
+
+impl PreviewComponent {
+    fn new(shared: Arc<Mutex<Shared>>, context: ComponentContext) -> Self {
+        let id = {
+            let mut shared = shared.lock().unwrap();
+            let id = shared.next_view;
+            shared.next_view += 1;
+            shared.views.push((id, context));
+            id
+        };
+        Self { shared, id, cache: RefCell::new(Layers::default()) }
+    }
+}
+
+impl Drop for PreviewComponent {
+    fn drop(&mut self) {
+        self.shared.lock().unwrap().views.retain(|(id, _)| *id != self.id);
+    }
 }
 
 impl NativeComponent for PreviewComponent {

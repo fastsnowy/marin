@@ -460,10 +460,11 @@ fn handle(core: &mut PlayerCore<YuvFrame>, msg: Msg, band: &mut Option<Band>, fe
             if let Some(plugins) = crate::plugins::host() {
                 plugins.fill_meta(&mut meta);
             }
+            let video_pid = core.capture_video_track();
             let caption_track = core.capture_caption_track();
             let settings = core.settings().clone();
             let out = crate::capture::out();
-            crate::player::quick::spawn(this.clone(), meta, buffer, target, caption_track, settings, out, copy_only);
+            crate::player::quick::spawn(this.clone(), meta, buffer, target, video_pid, caption_track, settings, out, copy_only);
         }
         Msg::Presented { due, upload } => {
             core.presented(&due);

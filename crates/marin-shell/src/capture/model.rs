@@ -28,7 +28,7 @@ use marin_player_core::playback::{clock_label, ms_to_ticks};
 use marin_player_core::player::{CaptureReady, CaptureRecording};
 use marin_player_core::prefs::{Prefs, effective_caption_font};
 use marin_player_core::state::Settings;
-use marin_player_core::timeshift::{SECOND, Timeline, resolve_capture_target};
+use marin_player_core::timeshift::{SECOND, Timeline, elapsed_of, resolve_capture_target_for_pid};
 use marin_ts::Pid;
 use yuvutils_rs::{YuvPlanarImage, YuvRange, YuvStandardMatrix};
 
@@ -49,6 +49,7 @@ pub enum PendingTarget {
         buffer: RingBuffer,
         target: Target,
         meta: Meta,
+        video_pid: Option<Pid>,
         caption_track: (Option<Pid>, u8),
         recording: Option<CaptureRecording>,
     },
@@ -57,6 +58,7 @@ pub enum PendingTarget {
         target_ms: u64,
         buffer_dir: PathBuf,
         meta: Meta,
+        video_pid: Option<Pid>,
         caption_track: (Option<Pid>, u8),
     },
 }
@@ -67,6 +69,8 @@ pub struct Scene {
     pub buffer: RingBuffer,
     /// A buffer offset every frame of the session was read before.
     pub read_before: u64,
+    /// The video the session is of; `None` is the main one.
+    pub video_pid: Option<Pid>,
     pub caption_track: (Option<Pid>, u8),
     /// The filters' generation (`CoreHandle::filter_generation`) its frames were decoded through.
     pub filters: u64,
@@ -83,13 +87,14 @@ pub struct Scene {
 impl Scene {
     pub fn from_ready(ready: CaptureReady, filters: u64, kind: SceneKind, load_id: u64) -> Self {
         let expanding_window_ms = ready.expand.as_ref().map(|e| e.window.as_secs_f64() * 1000.0);
-        let CaptureReady { session, meta, buffer, caption_pid, caption_language, recording, .. } = ready;
+        let CaptureReady { session, meta, buffer, video_pid, caption_pid, caption_language, recording, .. } = ready;
         let read_before = session.read_before();
         Scene {
             session,
             meta,
             buffer,
             read_before,
+            video_pid,
             caption_track: (caption_pid, caption_language),
             filters,
             recording,
@@ -117,13 +122,9 @@ impl Scene {
         }
         let anchor = self.buffer.with_index(|idx| {
             let sel = self.session.selected.min(frames.len() - 1);
-            if let Some(e) = idx.locate(frames[sel].pts, self.read_before) {
-                return Some((sel, e.elapsed + frames[sel].pts.since(e.pts)));
-            }
-            frames.iter().enumerate().find_map(|(i, f)| {
-                idx.locate(f.pts, self.read_before)
-                    .map(|e| (i, e.elapsed + f.pts.since(e.pts)))
-            })
+            std::iter::once(sel)
+                .chain(0..frames.len())
+                .find_map(|i| Some((i, elapsed_of(idx, self.video_pid, self.target(i))?)))
         });
         if let Some(rec) = &self.recording {
             let duration = rec.probe.duration_ms as f64;
@@ -238,7 +239,7 @@ impl Scene {
         let frame = self.session.frames.get(index)?;
         // The frame itself, not `Timeline::read`, which falls back to the live edge once the
         // buffer has wrapped past `read_before`; then its PTS from the probe's start places it.
-        let located = self.buffer.with_index(|i| i.locate(frame.pts, self.read_before).map(|e| e.elapsed + frame.pts.since(e.pts)));
+        let located = self.buffer.with_index(|i| elapsed_of(i, self.video_pid, self.target(index)));
         let pos = match located {
             Some(elapsed) => (rec.base_elapsed_ms as i64 + elapsed * 1000 / SECOND).max(0) as u64,
             None => marin_ts::seek::elapsed_ms(&rec.probe, frame.pts),
@@ -252,7 +253,7 @@ impl Scene {
         if self.recording.is_some() {
             return None;
         }
-        Timeline::read(&self.buffer, Some((self.session.frames.get(index)?.pts, self.read_before)))
+        Timeline::read_for_pid(&self.buffer, self.video_pid, Some((self.session.frames.get(index)?.pts, self.read_before)))
     }
 
     pub fn info(&self, index: usize) -> Info {
@@ -280,6 +281,7 @@ impl Scene {
                 frame: self.session.frames[index].clone(),
                 buffer: self.buffer.clone(),
                 read_before: self.read_before,
+                video_pid: self.video_pid,
                 caption: self.caption(index),
                 meta: self.meta_at(index),
             },
@@ -446,17 +448,19 @@ fn extract_recording_caption_timeline(
     (!cancel.load(Ordering::Acquire) && !reader.had_error()).then_some(timeline)
 }
 
-/// Captions read from `rec`'s source from 20 seconds before `target` in `buffer` to `after_ms` past
+/// Captions read from `rec`'s source from 20 seconds before `target`, a frame of the video on
+/// `video_pid`, in `buffer` to `after_ms` past
 /// it, when `buffer` holds less than those 20 seconds; `None` when its own captions reach back.
 pub fn recording_caption_lookback(
     buffer: &RingBuffer,
     rec: &CaptureRecording,
     target: Target,
+    video_pid: Option<Pid>,
     after_ms: u64,
     caption: (Option<Pid>, u8),
     cancel: &Arc<AtomicBool>,
 ) -> Option<marin_capture::CaptionTimeline> {
-    let elapsed = buffer.with_index(|i| i.locate(target.pts, target.read_before).map(|e| e.elapsed + target.pts.since(e.pts)))?;
+    let elapsed = buffer.with_index(|i| elapsed_of(i, video_pid, target))?;
     let target_ms = (rec.base_elapsed_ms as i64 + elapsed * 1000 / SECOND).max(0) as u64;
     let from_ms = target_ms.saturating_sub(RECORDING_CAPTION_LOOKBACK_MS);
     let (first_kf_ms, _) = recording_span_ms(buffer, rec)?;
@@ -474,6 +478,7 @@ pub fn load_recording_target_fast(
     rec: &CaptureRecording,
     target_ms: u64,
     buffer_dir: &Path,
+    video_pid: Option<Pid>,
     caption: (Option<Pid>, u8),
     filter: Option<&FrameFilter>,
     cancel: &Arc<AtomicBool>,
@@ -486,9 +491,9 @@ pub fn load_recording_target_fast(
         buffer_dir,
         cancel,
     )?;
-    let target = resolve_capture_target(&scratch, ms_to_ticks(target_ms.saturating_sub(loaded_rec.base_elapsed_ms)))
+    let target = resolve_capture_target_for_pid(&scratch, video_pid, ms_to_ticks(target_ms.saturating_sub(loaded_rec.base_elapsed_ms)))
         .ok_or("no frame in the loaded slice")?;
-    let mut session = marin_capture::open_target_preview_with_caption(&scratch, target, cancel.clone(), caption.0, caption.1, filter)
+    let mut session = marin_capture::open_target_preview_with_tracks(&scratch, target, cancel.clone(), video_pid, caption.0, caption.1, filter)
         .map_err(|e| e.to_string())?;
     if let Some(tl) = extract_recording_caption_timeline(
         rec,
@@ -507,11 +512,13 @@ pub fn load_recording_target_fast(
 /// Loads a session around `target_ms` of `rec`'s recording into a scratch buffer holding the
 /// slice from the keyframe at or before `window` (and 1 s) before it. Blocks; checks `cancel`
 /// while reading.
+#[allow(clippy::too_many_arguments)]
 pub fn load_recording_session(
     rec: &CaptureRecording,
     target_ms: u64,
     window: Duration,
     buffer_dir: &Path,
+    video_pid: Option<Pid>,
     caption: (Option<Pid>, u8),
     filter: Option<&FrameFilter>,
     cancel: &Arc<AtomicBool>,
@@ -525,9 +532,9 @@ pub fn load_recording_session(
         buffer_dir,
         cancel,
     )?;
-    let target = resolve_capture_target(&scratch, ms_to_ticks(target_ms.saturating_sub(loaded_rec.base_elapsed_ms)))
+    let target = resolve_capture_target_for_pid(&scratch, video_pid, ms_to_ticks(target_ms.saturating_sub(loaded_rec.base_elapsed_ms)))
         .ok_or("no frame in the loaded slice")?;
-    let mut session = marin_capture::open_preview_session_immediate_with_caption(&scratch, target, window, cancel.clone(), caption.0, caption.1, filter)
+    let mut session = marin_capture::open_preview_session_immediate_with_tracks(&scratch, target, window, cancel.clone(), video_pid, caption.0, caption.1, filter)
         .map_err(|e| e.to_string())?;
     if window_ms < RECORDING_CAPTION_LOOKBACK_MS {
         if let Some(tl) = extract_recording_caption_timeline(
@@ -612,12 +619,14 @@ enum JobSource {
         frame: VideoFrame,
         buffer: RingBuffer,
         read_before: u64,
+        video_pid: Option<Pid>,
         caption: Option<Arc<Caption>>,
         meta: Meta,
     },
     PendingBuffer {
         buffer: RingBuffer,
         target: Target,
+        video_pid: Option<Pid>,
         caption_track: (Option<Pid>, u8),
         meta: Meta,
         recording: Option<CaptureRecording>,
@@ -626,6 +635,7 @@ enum JobSource {
         rec: CaptureRecording,
         target_ms: u64,
         buffer_dir: PathBuf,
+        video_pid: Option<Pid>,
         caption_track: (Option<Pid>, u8),
         meta: Meta,
     },
@@ -644,17 +654,19 @@ impl Job {
     /// decoding.
     pub fn from_pending(pending: &PendingTarget, settings: &Settings, out: Option<PathBuf>, filter: Option<FrameFilter>) -> Self {
         let source = match pending {
-            PendingTarget::Buffer { buffer, target, meta, caption_track, recording } => JobSource::PendingBuffer {
+            PendingTarget::Buffer { buffer, target, meta, video_pid, caption_track, recording } => JobSource::PendingBuffer {
                 buffer: buffer.clone(),
                 target: *target,
+                video_pid: *video_pid,
                 caption_track: *caption_track,
                 meta: meta.clone(),
                 recording: recording.clone(),
             },
-            PendingTarget::Recording { rec, target_ms, buffer_dir, meta, caption_track } => JobSource::PendingRecording {
+            PendingTarget::Recording { rec, target_ms, buffer_dir, meta, video_pid, caption_track } => JobSource::PendingRecording {
                 rec: rec.clone(),
                 target_ms: *target_ms,
                 buffer_dir: buffer_dir.clone(),
+                video_pid: *video_pid,
                 caption_track: *caption_track,
                 meta: meta.clone(),
             },
@@ -665,8 +677,8 @@ impl Job {
     /// Resolves the full-resolution frame, caption, and metadata for this job.
     fn resolve(&self) -> Result<(VideoFrame, Option<Arc<Caption>>, Meta), String> {
         match &self.source {
-            JobSource::SessionFrame { frame, buffer, read_before, caption, meta } => {
-                let full = match marin_capture::decode_frame_with(buffer, Target { pts: frame.pts, read_before: *read_before }, self.filter.as_ref()) {
+            JobSource::SessionFrame { frame, buffer, read_before, video_pid, caption, meta } => {
+                let full = match marin_capture::decode_frame_with_video(buffer, Target { pts: frame.pts, read_before: *read_before }, *video_pid, self.filter.as_ref()) {
                     Ok(full) => full,
                     Err(e) => {
                         eprintln!("marin: capture: full-res re-decode failed ({e}); falling back to preview frame");
@@ -675,18 +687,18 @@ impl Job {
                 };
                 Ok((full, caption.clone(), meta.clone()))
             }
-            JobSource::PendingBuffer { buffer, target, caption_track, meta, recording } => {
-                let full = marin_capture::decode_frame_with(buffer, *target, self.filter.as_ref()).map_err(|e| e.to_string())?;
+            JobSource::PendingBuffer { buffer, target, video_pid, caption_track, meta, recording } => {
+                let full = marin_capture::decode_frame_with_video(buffer, *target, *video_pid, self.filter.as_ref()).map_err(|e| e.to_string())?;
                 let cancel = Arc::new(AtomicBool::new(false));
-                let caption = match recording.as_ref().and_then(|rec| recording_caption_lookback(buffer, rec, *target, 0, *caption_track, &cancel)) {
+                let caption = match recording.as_ref().and_then(|rec| recording_caption_lookback(buffer, rec, *target, *video_pid, 0, *caption_track, &cancel)) {
                     Some(timeline) => timeline.shared_at(full.pts).cloned(),
-                    None => marin_capture::extract_caption_at(buffer, *target, caption_track.0, caption_track.1),
+                    None => marin_capture::extract_caption_at_with_video(buffer, *target, *video_pid, caption_track.0, caption_track.1),
                 };
                 let mut meta = meta.clone();
                 meta.broadcast_time = buffer.with_index(|i| i.broadcast_time(full.pts)).or(meta.broadcast_time);
                 Ok((full, caption, meta))
             }
-            JobSource::PendingRecording { rec, target_ms, buffer_dir, caption_track, meta } => {
+            JobSource::PendingRecording { rec, target_ms, buffer_dir, video_pid, caption_track, meta } => {
                 let cancel = Arc::new(AtomicBool::new(false));
                 let target_ms = (*target_ms).min(rec.probe.duration_ms);
                 let (scratch, loaded_rec) = load_recording_slice(
@@ -696,9 +708,9 @@ impl Job {
                     buffer_dir,
                     &cancel,
                 )?;
-                let target = resolve_capture_target(&scratch, ms_to_ticks(target_ms.saturating_sub(loaded_rec.base_elapsed_ms)))
+                let target = resolve_capture_target_for_pid(&scratch, *video_pid, ms_to_ticks(target_ms.saturating_sub(loaded_rec.base_elapsed_ms)))
                     .ok_or("no frame in the loaded slice")?;
-                let full = marin_capture::decode_frame_with(&scratch, target, self.filter.as_ref()).map_err(|e| e.to_string())?;
+                let full = marin_capture::decode_frame_with_video(&scratch, target, *video_pid, self.filter.as_ref()).map_err(|e| e.to_string())?;
                 let caption = extract_recording_caption_timeline(
                     rec,
                     target_ms.saturating_sub(RECORDING_CAPTION_LOOKBACK_MS),
@@ -707,7 +719,7 @@ impl Job {
                     &cancel,
                 )
                 .and_then(|tl| tl.shared_at(full.pts).cloned())
-                .or_else(|| marin_capture::extract_caption_at(&scratch, target, caption_track.0, caption_track.1));
+                .or_else(|| marin_capture::extract_caption_at_with_video(&scratch, target, *video_pid, caption_track.0, caption_track.1));
                 let mut meta = meta.clone();
                 meta.broadcast_time = scratch.with_index(|i| i.broadcast_time(full.pts)).or(meta.broadcast_time);
                 Ok((full, caption, meta))
@@ -901,6 +913,8 @@ pub fn thumbnail(frame: &VideoFrame) -> Option<(u32, u32, Vec<u8>)> {
 mod tests {
     use marin_core::{ColorInfo, Pts90k};
 
+    use marin_player_core::timeshift::resolve_capture_target;
+
     use super::*;
 
     #[test]
@@ -1019,6 +1033,7 @@ mod tests {
             meta: Meta::default(),
             buffer,
             read_before,
+            video_pid: None,
             caption_track: (None, 0),
             filters: 0,
             recording: Some(rec),
@@ -1072,7 +1087,7 @@ mod tests {
         let duration = rec.probe.duration_ms;
         let cancel = Arc::new(AtomicBool::new(false));
         for (target, base) in [(0, 0..=0), (6_000, 1..=4_000), (duration, 1..=duration - 2_000)] {
-            let loaded = load_recording_session(&rec, target, Duration::from_secs(1), &dir, (None, 0), None, &cancel).unwrap();
+            let loaded = load_recording_session(&rec, target, Duration::from_secs(1), &dir, None, (None, 0), None, &cancel).unwrap();
             assert!(base.contains(&loaded.recording.base_elapsed_ms), "{target}: base {}", loaded.recording.base_elapsed_ms);
             assert!(recording_buffer_covers(&loaded.buffer, &loaded.recording, target, 1000), "{target}: a reload would load the same slice");
 
@@ -1088,17 +1103,63 @@ mod tests {
         }
 
         cancel.store(true, Ordering::Release);
-        assert!(load_recording_session(&rec, 6_000, Duration::from_secs(1), &dir, (None, 0), None, &cancel).is_err());
+        assert!(load_recording_session(&rec, 6_000, Duration::from_secs(1), &dir, None, (None, 0), None, &cancel).is_err());
 
         // Fast 1-GOP target loader decodes the single target frame without reading the full window.
         let fast_cancel = Arc::new(AtomicBool::new(false));
-        let fast = load_recording_target_fast(&rec, 6_000, &dir, (None, 0), None, &fast_cancel).unwrap();
+        let fast = load_recording_target_fast(&rec, 6_000, &dir, None, (None, 0), None, &fast_cancel).unwrap();
         assert_eq!(fast.session.frames.len(), 1);
         assert_eq!(fast.session.selected, 0);
         let fast_scene = make_scene(fast.session, fast.buffer, fast.recording);
         let (fast_pos, _) = fast_scene.position_ms(0).unwrap();
         assert!(fast_pos.abs_diff(6_000) <= 100, "fast pos {fast_pos}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_picked_second_video_is_previewed_placed_and_saved_as_itself() {
+        let dir = scratch_dir("sub-video");
+        let ts = std::fs::read(fixture_path().with_file_name("tracks.ts")).expect("fixtures/tracks.ts missing; run scripts/make-tracks-fixture.sh");
+        let source: Arc<dyn marin_ts::seek::TsSource> = Arc::new(marin_ts::seek::SliceTsSource(ts));
+        let probe = marin_ts::seek::probe_ts(&*source).unwrap();
+        let rec = CaptureRecording { source, probe, chapters: Vec::new(), base_elapsed_ms: 0 };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let sub = Some(Pid::new(0x101));
+
+        let fast = load_recording_target_fast(&rec, 5_000, &dir, sub, (None, 0), None, &cancel).unwrap();
+        let wide = load_recording_session(&rec, 5_000, Duration::from_secs(1), &dir, sub, (None, 0), None, &cancel).unwrap();
+        for loaded in [fast, wide] {
+            assert!(loaded.session.frames.iter().all(|f| (f.width, f.height) == (360, 240)));
+            let selected = loaded.session.selected;
+            let scene = Scene { video_pid: sub, ..make_scene(loaded.session, loaded.buffer.clone(), loaded.recording.clone()) };
+            let (pos, _) = scene.position_ms(selected).unwrap();
+            assert!(pos.abs_diff(5_000) <= 100, "position {pos}");
+            assert!((scene.all_frame_ms()[selected] - 5_000.0).abs() <= 100.0);
+
+            let (full, _, _) = scene.job(selected, &Settings::default(), Some(dir.clone()), None).resolve().unwrap();
+            assert_eq!((full.pts, full.width, full.height), (scene.session.frames[selected].pts, 720, 480));
+
+            let live = Scene { recording: None, ..scene };
+            let base = loaded.recording.base_elapsed_ms as i64;
+            let at = live.timeline(selected).unwrap().at * 1000 / SECOND + base;
+            assert!(at.abs_diff(5_000) <= 100, "timeline position {at}");
+
+            let pending = PendingTarget::Buffer {
+                buffer: live.buffer.clone(),
+                target: live.target(selected),
+                meta: Meta::default(),
+                video_pid: sub,
+                caption_track: (None, 0),
+                recording: None,
+            };
+            let (full, _, _) = Job::from_pending(&pending, &Settings::default(), Some(dir.clone()), None).resolve().unwrap();
+            assert_eq!((full.width, full.height), (720, 480));
+        }
+
+        let pending = PendingTarget::Recording { rec, target_ms: 5_000, buffer_dir: dir.clone(), meta: Meta::default(), video_pid: sub, caption_track: (None, 0) };
+        let (full, _, _) = Job::from_pending(&pending, &Settings::default(), Some(dir.clone()), None).resolve().unwrap();
+        assert_eq!((full.width, full.height), (720, 480));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1135,6 +1196,7 @@ mod tests {
             buffer: buffer.clone(),
             target,
             meta: Meta::default(),
+            video_pid: None,
             caption_track: (None, 0),
             recording: None,
         };
@@ -1148,6 +1210,7 @@ mod tests {
             target_ms: 6_000,
             buffer_dir: dir.clone(),
             meta: Meta::default(),
+            video_pid: None,
             caption_track: (None, 0),
         };
         let job_rec = Job::from_pending(&pending_rec, &Settings::default(), Some(dir.clone()), None);
@@ -1182,8 +1245,8 @@ mod tests {
         let dir = scratch_dir("buf-id");
         let rec = recording();
         let cancel = Arc::new(AtomicBool::new(false));
-        let slice_a = load_recording_target_fast(&rec, 2_000, &dir, (None, 0), None, &cancel).unwrap();
-        let slice_b = load_recording_target_fast(&rec, 7_000, &dir, (None, 0), None, &cancel).unwrap();
+        let slice_a = load_recording_target_fast(&rec, 2_000, &dir, None, (None, 0), None, &cancel).unwrap();
+        let slice_b = load_recording_target_fast(&rec, 7_000, &dir, None, (None, 0), None, &cancel).unwrap();
         assert!(slice_a.buffer.same(&slice_a.buffer.clone()));
         assert!(!slice_a.buffer.same(&slice_b.buffer));
 
@@ -1212,7 +1275,7 @@ mod tests {
         };
         let cancel = Arc::new(AtomicBool::new(false));
 
-        let fast = load_recording_target_fast(&rec, 6_500, &dir, (None, 0), None, &cancel).unwrap();
+        let fast = load_recording_target_fast(&rec, 6_500, &dir, None, (None, 0), None, &cancel).unwrap();
         assert_eq!(
             fast.session.caption_at(0).map(|s| s.text()),
             Some("Held caption 20s lookback".to_owned()),
@@ -1220,7 +1283,7 @@ mod tests {
         );
 
         let full_session =
-            load_recording_session(&rec, 6_500, Duration::from_secs(1), &dir, (None, 0), None, &cancel)
+            load_recording_session(&rec, 6_500, Duration::from_secs(1), &dir, None, (None, 0), None, &cancel)
                 .unwrap();
         assert_eq!(
             full_session
@@ -1236,6 +1299,7 @@ mod tests {
             target_ms: 6_500,
             buffer_dir: dir.clone(),
             meta: Meta::default(),
+            video_pid: None,
             caption_track: (None, 0),
         };
         let job = Job::from_pending(&pending, &Settings::default(), Some(dir.clone()), None);
@@ -1266,6 +1330,7 @@ mod tests {
             buffer,
             target,
             meta: Meta::default(),
+            video_pid: None,
             caption_track: (None, 0),
             recording: Some(buffer_rec),
         };

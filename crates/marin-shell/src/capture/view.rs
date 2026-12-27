@@ -772,12 +772,12 @@ impl Cap {
 
     /// Opens the session around `elapsed` in the buffer, replacing this one when it is ready.
     pub(super) fn jump_to(self, elapsed: i64) {
-        let Some((buffer, meta, caption, recording)) =
-            self.with_scene(|s| (s.buffer.clone(), s.meta.clone(), s.caption_track, s.recording.clone()))
+        let Some((buffer, meta, video_pid, caption, recording)) =
+            self.with_scene(|s| (s.buffer.clone(), s.meta.clone(), s.video_pid, s.caption_track, s.recording.clone()))
         else {
             return;
         };
-        let Some(target) = timeshift::resolve_capture_target(&buffer, elapsed) else { return };
+        let Some(target) = timeshift::resolve_capture_target_for_pid(&buffer, video_pid, elapsed) else { return };
         self.shuttle_stop();
         self.exhausted_slide_edge.replace(None);
         self.clear_queued_steps();
@@ -788,6 +788,7 @@ impl Cap {
             buffer,
             target,
             meta,
+            video_pid,
             caption_track: caption,
             recording,
         }));
@@ -798,8 +799,8 @@ impl Cap {
     /// Opens the session around `target_ms` of the whole recording, on the current buffer when
     /// it covers the place, else on a slice loaded from the recording's source.
     pub(super) fn jump_to_recording(self, target_ms: u64) {
-        let Some((buffer, rec, meta, caption)) =
-            self.with_scene(|s| s.recording.clone().map(|r| (s.buffer.clone(), r, s.meta.clone(), s.caption_track))).flatten()
+        let Some((buffer, rec, meta, video_pid, caption)) =
+            self.with_scene(|s| s.recording.clone().map(|r| (s.buffer.clone(), r, s.meta.clone(), s.video_pid, s.caption_track))).flatten()
         else {
             return;
         };
@@ -810,11 +811,11 @@ impl Cap {
         let buffer_dir = self.settings.with_untracked(|v| v.settings.resolved_buffer_dir());
         if recording_buffer_covers(&buffer, &rec, target_ms, window_ms) {
             let elapsed = (target_ms as i64 - rec.base_elapsed_ms as i64) * SECOND / 1000;
-            let Some(target) = timeshift::resolve_capture_target(&buffer, elapsed) else { return };
+            let Some(target) = timeshift::resolve_capture_target_for_pid(&buffer, video_pid, elapsed) else { return };
             println!("capture: jump elapsed={elapsed} ms={target_ms} pts={}", target.pts.ticks());
             self.start_recording_jump(
                 target_ms,
-                PendingTarget::Buffer { buffer, target, meta, caption_track: caption, recording: Some(rec) },
+                PendingTarget::Buffer { buffer, target, meta, video_pid, caption_track: caption, recording: Some(rec) },
             );
             let _ = self.open_at(target, SceneKind::Jump);
         } else {
@@ -826,6 +827,7 @@ impl Cap {
                     target_ms,
                     buffer_dir,
                     meta,
+                    video_pid,
                     caption_track: caption,
                 },
             );
@@ -843,7 +845,7 @@ impl Cap {
 
     /// Background adjacent-window load during shuttle playback.
     fn slide_to_ms(self, target_ms: f64, dir: SlideDir, edge_ms: f64) {
-        let Some((buffer, rec)) = self.with_scene(|s| (s.buffer.clone(), s.recording.clone())) else {
+        let Some((buffer, video_pid, rec)) = self.with_scene(|s| (s.buffer.clone(), s.video_pid, s.recording.clone())) else {
             self.slide_in_flight.replace(None);
             return;
         };
@@ -852,14 +854,14 @@ impl Cap {
             let window_ms = u64::from(DEFAULT_CAPTURE_WINDOW_MS);
             if recording_buffer_covers(&buffer, &rec, target_ms, window_ms) {
                 let elapsed = (target_ms as i64 - rec.base_elapsed_ms as i64) * SECOND / 1000;
-                timeshift::resolve_capture_target(&buffer, elapsed)
+                timeshift::resolve_capture_target_for_pid(&buffer, video_pid, elapsed)
                     .and_then(|target| self.open_at(target, SceneKind::Slide))
             } else {
                 self.open_recording(rec, target_ms, SceneKind::Slide)
             }
         } else {
             let elapsed = (target_ms * 90.0).round() as i64;
-            timeshift::resolve_capture_target(&buffer, elapsed)
+            timeshift::resolve_capture_target_for_pid(&buffer, video_pid, elapsed)
                 .and_then(|target| self.open_at(target, SceneKind::Slide))
         };
         match started_load {
@@ -876,7 +878,7 @@ impl Cap {
 
     /// Loads the session around `target_ms` from `rec`'s source, replacing this one when ready.
     fn open_recording(self, rec: CaptureRecording, target_ms: u64, kind: SceneKind) -> Option<u64> {
-        let (meta, caption) = self.with_scene(|s| (s.meta.clone(), s.caption_track))?;
+        let (meta, video_pid, caption) = self.with_scene(|s| (s.meta.clone(), s.video_pid, s.caption_track))?;
         let window = Duration::from_millis(u64::from(DEFAULT_CAPTURE_WINDOW_MS));
         let buffer_dir = self.settings.with_untracked(|v| v.settings.resolved_buffer_dir());
         let (load, cancel) = supersede();
@@ -889,7 +891,7 @@ impl Cap {
                 let filter = core().capture_filter();
                 let window_ms = window.as_secs_f64() * 1000.0;
                 if kind == SceneKind::Jump {
-                    if let Ok(loaded) = load_recording_target_fast(&rec, target_ms, &buffer_dir, caption, filter.as_ref(), &cancel) {
+                    if let Ok(loaded) = load_recording_target_fast(&rec, target_ms, &buffer_dir, video_pid, caption, filter.as_ref(), &cancel) {
                         if LOADS.load(Ordering::Acquire) != load {
                             slide_guard.armed = false;
                             return;
@@ -901,6 +903,7 @@ impl Cap {
                             meta: meta.clone(),
                             buffer: loaded.buffer,
                             read_before,
+                            video_pid,
                             caption_track: caption,
                             filters,
                             recording: Some(loaded.recording),
@@ -917,7 +920,7 @@ impl Cap {
                         return;
                     }
                 }
-                let result = load_recording_session(&rec, target_ms, window, &buffer_dir, caption, filter.as_ref(), &cancel);
+                let result = load_recording_session(&rec, target_ms, window, &buffer_dir, video_pid, caption, filter.as_ref(), &cancel);
                 if LOADS.load(Ordering::Acquire) != load {
                     slide_guard.armed = false;
                     expand_guard.armed = false;
@@ -952,6 +955,7 @@ impl Cap {
                             meta,
                             buffer: loaded.buffer,
                             read_before,
+                            video_pid,
                             caption_track: caption,
                             filters,
                             recording: Some(loaded.recording),
@@ -996,8 +1000,8 @@ impl Cap {
 
     /// Opens the session around `target`, replacing this one when it is ready.
     fn open_at(self, target: Target, kind: SceneKind) -> Option<u64> {
-        let (buffer, meta, caption, recording) =
-            self.with_scene(|s| (s.buffer.clone(), s.meta.clone(), s.caption_track, s.recording.clone()))?;
+        let (buffer, meta, video_pid, caption, recording) =
+            self.with_scene(|s| (s.buffer.clone(), s.meta.clone(), s.video_pid, s.caption_track, s.recording.clone()))?;
         let window = Duration::from_millis(u64::from(DEFAULT_CAPTURE_WINDOW_MS));
         let (load, cancel) = supersede();
         std::thread::Builder::new()
@@ -1012,14 +1016,14 @@ impl Cap {
                 let lookback = recording
                     .as_ref()
                     .filter(|_| kind != SceneKind::Slide)
-                    .and_then(|rec| recording_caption_lookback(&buffer, rec, target, window_ms as u64, caption, &cancel));
+                    .and_then(|rec| recording_caption_lookback(&buffer, rec, target, video_pid, window_ms as u64, caption, &cancel));
                 let with_lookback = |session: marin_capture::Session| match &lookback {
                     Some(timeline) => session.with_captions(timeline.clone()),
                     None => session,
                 };
                 if kind == SceneKind::Jump {
                     if let Ok(session) =
-                        marin_capture::open_target_preview_with_caption(&buffer, target, cancel.clone(), caption.0, caption.1, filter.as_ref())
+                        marin_capture::open_target_preview_with_tracks(&buffer, target, cancel.clone(), video_pid, caption.0, caption.1, filter.as_ref())
                     {
                         if LOADS.load(Ordering::Acquire) != load {
                             slide_guard.armed = false;
@@ -1032,6 +1036,7 @@ impl Cap {
                             meta: meta.clone(),
                             buffer: buffer.clone(),
                             read_before,
+                            video_pid,
                             caption_track: caption,
                             filters,
                             recording: recording.clone(),
@@ -1048,11 +1053,12 @@ impl Cap {
                         return;
                     }
                 }
-                let result = marin_capture::open_preview_session_immediate_with_caption(
+                let result = marin_capture::open_preview_session_immediate_with_tracks(
                     &buffer,
                     target,
                     window,
                     cancel,
+                    video_pid,
                     caption.0,
                     caption.1,
                     filter.as_ref(),
@@ -1090,6 +1096,7 @@ impl Cap {
                             meta,
                             buffer,
                             read_before,
+                            video_pid,
                             caption_track: caption,
                             filters,
                             recording,
@@ -1243,23 +1250,23 @@ impl Cap {
         self.shuttle_stop();
         self.exhausted_slide_edge.replace(None);
         self.scrub.set(Some(frac));
-        let Some((buffer, rec)) = self.with_scene(|s| (s.buffer.clone(), s.recording.clone())) else { return };
+        let Some((buffer, video_pid, rec)) = self.with_scene(|s| (s.buffer.clone(), s.video_pid, s.recording.clone())) else { return };
         let Some(rec) = rec else {
             let Some(t) = self.timeline.get_untracked() else { return };
-            if let Some((offset, _, _)) = timeshift::resolve_scrub_keyframe(&buffer, t.at_fraction(frac)) {
-                super::scrubber().request(ScrubSource::Buffer(buffer), offset);
+            if let Some((offset, _, _)) = timeshift::resolve_scrub_keyframe(&buffer, video_pid, t.at_fraction(frac)) {
+                super::scrubber().request(ScrubSource::Buffer { buffer, video_pid }, offset);
             }
             return;
         };
         let target_ms = recording_ms(frac, rec.probe.duration_ms);
         if recording_span_ms(&buffer, &rec).is_some_and(|(first, newest)| (first..=newest).contains(&target_ms)) {
             let elapsed = (target_ms as i64 - rec.base_elapsed_ms as i64) * SECOND / 1000;
-            if let Some((offset, _, _)) = timeshift::resolve_scrub_keyframe(&buffer, elapsed) {
-                super::scrubber().request(ScrubSource::Buffer(buffer), offset);
+            if let Some((offset, _, _)) = timeshift::resolve_scrub_keyframe(&buffer, video_pid, elapsed) {
+                super::scrubber().request(ScrubSource::Buffer { buffer, video_pid }, offset);
             }
         } else {
             let key = (1 << 63) | (target_ms / 200);
-            super::scrubber().request(ScrubSource::Recording { source: rec.source, probe: rec.probe, target_ms }, key);
+            super::scrubber().request(ScrubSource::Recording { source: rec.source, probe: rec.probe, target_ms, video_pid }, key);
         }
     }
 
@@ -1312,22 +1319,22 @@ impl Cap {
         }
 
         self.scrub_ms.set(Some(target_ms));
-        let Some((buffer, rec)) = self.with_scene(|s| (s.buffer.clone(), s.recording.clone())) else { return };
+        let Some((buffer, video_pid, rec)) = self.with_scene(|s| (s.buffer.clone(), s.video_pid, s.recording.clone())) else { return };
         if let Some(rec) = rec {
             let ms = target_ms.max(0.0).round() as u64;
             if recording_span_ms(&buffer, &rec).is_some_and(|(first, newest)| (first..=newest).contains(&ms)) {
                 let elapsed = (ms as i64 - rec.base_elapsed_ms as i64) * SECOND / 1000;
-                if let Some((offset, _, _)) = timeshift::resolve_scrub_keyframe(&buffer, elapsed) {
-                    super::scrubber().request(ScrubSource::Buffer(buffer), offset);
+                if let Some((offset, _, _)) = timeshift::resolve_scrub_keyframe(&buffer, video_pid, elapsed) {
+                    super::scrubber().request(ScrubSource::Buffer { buffer, video_pid }, offset);
                 }
             } else {
                 let key = (1 << 63) | (ms / 200);
-                super::scrubber().request(ScrubSource::Recording { source: rec.source, probe: rec.probe, target_ms: ms }, key);
+                super::scrubber().request(ScrubSource::Recording { source: rec.source, probe: rec.probe, target_ms: ms, video_pid }, key);
             }
         } else {
             let elapsed = (target_ms * 90.0).round() as i64;
-            if let Some((offset, _, _)) = timeshift::resolve_scrub_keyframe(&buffer, elapsed) {
-                super::scrubber().request(ScrubSource::Buffer(buffer), offset);
+            if let Some((offset, _, _)) = timeshift::resolve_scrub_keyframe(&buffer, video_pid, elapsed) {
+                super::scrubber().request(ScrubSource::Buffer { buffer, video_pid }, offset);
             }
         }
     }
@@ -1782,7 +1789,7 @@ pub fn Capture() -> impl IntoElement {
     on_host_event("filters", move |_| {
         cap.filters_changed.replace(Some(Instant::now()));
         let selected = cap.selected.get_untracked();
-        cap.with_scene(|s| super::refilter::request(s.buffer.clone(), s.target(selected), overlay(s, selected)));
+        cap.with_scene(|s| super::refilter::request(s.buffer.clone(), s.target(selected), s.video_pid, overlay(s, selected)));
     });
     #[cfg(feature = "js")]
     effect(move || {

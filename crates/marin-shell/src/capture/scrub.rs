@@ -8,13 +8,15 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 
 use marin_buffer::RingBuffer;
+use marin_ts::Pid;
 use marin_ts::seek::{TsProbe, TsSource};
 
 /// What a scrub preview decodes from: a keyframe of a ring buffer (the request key is its
-/// offset), or a recording at `target_ms`, at the keyframe its source seeks to.
+/// offset), or a recording at `target_ms`, at the keyframe its source seeks to. The picture is of
+/// the video on `video_pid`, or the main one for `None`.
 pub enum ScrubSource {
-    Buffer(RingBuffer),
-    Recording { source: Arc<dyn TsSource>, probe: TsProbe, target_ms: u64 },
+    Buffer { buffer: RingBuffer, video_pid: Option<Pid> },
+    Recording { source: Arc<dyn TsSource>, probe: TsProbe, target_ms: u64, video_pid: Option<Pid> },
 }
 
 /// A reader of a recording from a keyframe: its PSI packets first, then the source's bytes, until

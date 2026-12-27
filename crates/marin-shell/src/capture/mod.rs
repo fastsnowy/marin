@@ -79,8 +79,8 @@ fn preview() -> Option<Arc<Preview>> {
     OPEN.lock().unwrap().as_ref().map(|(_, p)| p.clone())
 }
 
-/// A keyframe decoded from a recording, by source, probe and byte offset.
-type ShownRecording = ((usize, u64, u64, u64), marin_core::VideoFrame);
+/// A keyframe decoded from a recording, by source, probe, byte offset and video.
+type ShownRecording = ((usize, u64, u64, u64, Option<marin_ts::Pid>), marin_core::VideoFrame);
 /// The last keyframe a scrub decoded from a recording: a drag that comes back to it in another
 /// 200 ms bucket reuses its picture. Cleared by [`stop_scrub`].
 static SCRUB_SHOWN: Mutex<Option<ShownRecording>> = Mutex::new(None);
@@ -91,17 +91,17 @@ fn scrubber() -> &'static scrub::Scrub<scrub::ScrubSource> {
     SCRUB.get_or_init(|| {
         scrub::Scrub::spawn(
             |source: &scrub::ScrubSource, key, stop| match source {
-                scrub::ScrubSource::Buffer(buffer) => marin_capture::decode_keyframe_preview(buffer, key, stop).ok().map(|f| (key, f)),
-                scrub::ScrubSource::Recording { source, probe, target_ms } => {
+                scrub::ScrubSource::Buffer { buffer, video_pid } => marin_capture::decode_keyframe_preview_with_video(buffer, key, *video_pid, stop).ok().map(|f| (key, f)),
+                scrub::ScrubSource::Recording { source, probe, target_ms, video_pid } => {
                     let seek = marin_ts::seek::seek_keyframe(&**source, probe, *target_ms).ok()?;
-                    let identity = (Arc::as_ptr(source) as *const () as usize, probe.total_bytes, probe.start_pts.ticks(), seek.byte_offset);
+                    let identity = (Arc::as_ptr(source) as *const () as usize, probe.total_bytes, probe.start_pts.ticks(), seek.byte_offset, *video_pid);
                     if let Some((cached, frame)) = SCRUB_SHOWN.lock().unwrap().as_ref()
                         && *cached == identity
                     {
                         return Some((seek.byte_offset, frame.clone()));
                     }
                     let reader = scrub::RecordingReader::new(source.clone(), seek.byte_offset, seek.psi_packets, 4 << 20, stop.clone());
-                    let frame = marin_capture::decode_keyframe_preview_reader(reader, stop.clone()).ok()?;
+                    let frame = marin_capture::decode_keyframe_preview_reader_with_video(reader, *video_pid, stop.clone()).ok()?;
                     // Under the lock, so a `stop_scrub` that set `stop` also clears what this stores.
                     let mut shown = SCRUB_SHOWN.lock().unwrap();
                     if !stop.load(Ordering::Acquire) {
@@ -183,9 +183,10 @@ pub fn open(core: &CoreHandle, ready: CaptureReady) {
     let (load, cancel) = supersede();
     let expand = ready.expand;
     let scene = Scene::from_ready(ready, core.filter_generation(), SceneKind::Fresh, load);
-    let (buffer, meta, caption, recording) = (
+    let (buffer, meta, video_pid, caption, recording) = (
         scene.buffer.clone(),
         scene.meta.clone(),
+        scene.video_pid,
         scene.caption_track,
         scene.recording.clone(),
     );
@@ -198,21 +199,23 @@ pub fn open(core: &CoreHandle, ready: CaptureReady) {
                 let filters = self::core().filter_generation();
                 let filter = self::core().capture_filter();
                 let result = if exp.wait_after {
-                    marin_capture::open_preview_session_cancelable_with_caption(
+                    marin_capture::open_preview_session_cancelable_with_tracks(
                         &buffer,
                         exp.target,
                         exp.window,
                         cancel,
+                        video_pid,
                         caption.0,
                         caption.1,
                         filter.as_ref(),
                     )
                 } else {
-                    marin_capture::open_preview_session_immediate_with_caption(
+                    marin_capture::open_preview_session_immediate_with_tracks(
                         &buffer,
                         exp.target,
                         exp.window,
                         cancel,
+                        video_pid,
                         caption.0,
                         caption.1,
                         filter.as_ref(),
@@ -240,6 +243,7 @@ pub fn open(core: &CoreHandle, ready: CaptureReady) {
                             meta,
                             buffer,
                             read_before,
+                            video_pid,
                             caption_track: caption,
                             filters,
                             recording,
@@ -406,6 +410,7 @@ mod tests {
             meta: marin_capture::Meta::default(),
             buffer: buffer.clone(),
             read_before,
+            video_pid: None,
             caption_track: (None, 0),
             filters: 0,
             recording: None,
@@ -424,6 +429,7 @@ mod tests {
             meta: marin_capture::Meta::default(),
             buffer,
             read_before,
+            video_pid: None,
             caption_track: (None, 0),
             filters: 0,
             recording: None,

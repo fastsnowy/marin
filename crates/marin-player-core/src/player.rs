@@ -44,6 +44,10 @@ pub fn next_guide_generation() -> u64 {
 
 pub const NOTICE_FOR: Duration = Duration::from_secs(6);
 
+/// Once a dead stream's buffer is read to its end, playback stops when no frame has shown for this
+/// long: the player still holds decoded frames then.
+const DRAINED_AFTER: Duration = Duration::from_millis(500);
+
 #[derive(Clone, Debug)]
 pub struct Notice {
     pub text: String,
@@ -208,6 +212,8 @@ pub struct CaptureReady {
     pub session: Session,
     pub meta: Meta,
     pub buffer: RingBuffer,
+    /// The video `session` is of; `None` is the main one.
+    pub video_pid: Option<Pid>,
     pub caption_pid: Option<Pid>,
     pub caption_language: u8,
     pub recording: Option<CaptureRecording>,
@@ -294,6 +300,7 @@ impl Drop for CancelOnDrop {
 struct PendingCapture {
     meta: Meta,
     buffer: RingBuffer,
+    video_pid: Option<Pid>,
     caption_pid: Option<Pid>,
     caption_language: u8,
     recording: Option<CaptureRecording>,
@@ -360,6 +367,8 @@ pub struct PlayerCore<F> {
     /// The PTS of the frame on screen.
     shown_pts: Option<Pts90k>,
     first_shown: bool,
+    /// When a frame was last shown, or playback last resumed.
+    advanced_at: Instant,
     meter: Meter,
     title: String,
     events: Vec<CoreEvent>,
@@ -391,6 +400,7 @@ impl<F: Send + 'static> PlayerCore<F> {
             selection: Selection::default(),
             shown_pts: None,
             first_shown: false,
+            advanced_at: Instant::now(),
             meter: Meter::new(),
             title: String::new(),
             events: Vec::new(),
@@ -541,8 +551,11 @@ impl<F: Send + 'static> PlayerCore<F> {
                 events.push(CoreEvent::NoticeChanged);
             }
             Err(e) => {
-                self.status = Some(format!("録画エラー: {e}"));
+                let text = format!("録画エラー: {e}");
+                self.status = Some(text.clone());
                 events.push(CoreEvent::StatusChanged(self.status.clone()));
+                self.notice = Some(Notice { text, at: Instant::now(), level: NotifyLevel::Error });
+                events.push(CoreEvent::NoticeChanged);
             }
         }
         self.refresh_view();
@@ -570,6 +583,7 @@ impl<F: Send + 'static> PlayerCore<F> {
             self.meter.frame(due.pts, clock, due.epoch, due.dropped);
         }
         self.shown_pts = Some(due.pts);
+        self.advanced_at = Instant::now();
         if self.seeking.is_none() && self.relocating.is_none() {
             self.seek_hold_ms = None;
         }
@@ -758,6 +772,13 @@ impl<F: Send + 'static> PlayerCore<F> {
         Some((self.capture_meta(), tuned.buffer.clone(), target))
     }
 
+    /// The video a capture decodes: the track the viewer picked, or `None` for the main video.
+    pub fn capture_video_track(&self) -> Option<Pid> {
+        let tracks = self.tuned.as_ref()?.head.player.tracks();
+        let main = tracks.video_for(None)?.pid;
+        tracks.video_for(self.selection.video).map(|t| t.pid).filter(|&pid| pid != main)
+    }
+
     /// The caption stream and language a capture reads: the track the viewer picked, or `None`
     /// to let `marin-capture` take the first caption stream, in the language shown on screen.
     pub fn capture_caption_track(&self) -> (Option<Pid>, u8) {
@@ -944,7 +965,7 @@ impl<F: Send + 'static> PlayerCore<F> {
         if self.shown_pts.is_none() {
             self.stop_playback();
         }
-        let http = self.settings.recorder_client().map(|c| c.http_client().clone());
+        let http = self.settings.recorder_client_for(program.backend).map(|c| c.http_client().clone());
         let request = OpenRequest::Recorded(Box::new(program.clone()));
         self.open_seekable(request, move || {
             let reader = match http {
@@ -1046,12 +1067,23 @@ impl<F: Send + 'static> PlayerCore<F> {
         self.tuning = None;
     }
 
+    /// Stops playback once the stream has failed for good, but not before a paused or timeshifted
+    /// viewer has seen what the buffer holds and a recording has copied it.
     fn poll_receive_error(&mut self) {
-        if self.is_busy_tuning() || self.relocating.is_some() {
+        if self.is_busy_tuning() || self.relocating.is_some() || self.seeking.is_some() {
             return;
         }
-        let Some(err) = self.tuned.as_ref().and_then(Tuned::receive_error) else { return };
+        let Some(tuned) = &mut self.tuned else { return };
+        let Some(err) = tuned.receive_error() else { return };
         let msg = format!("受信エラー: {err}");
+        let shifted = tuned.head.mode == Playback::Shifted && (tuned.has_unread() || self.advanced_at.elapsed() < DRAINED_AFTER);
+        if tuned.head.player.is_paused() || shifted || self.recording.is_some() {
+            if !std::mem::replace(&mut tuned.receive_error_notified, true) {
+                eprintln!("marin: {msg}");
+                self.notify(msg, NotifyLevel::Error);
+            }
+            return;
+        }
         eprintln!("marin: {msg}");
         self.stop_playback();
         self.set_status(Some(msg.clone()));
@@ -1074,6 +1106,7 @@ impl<F: Send + 'static> PlayerCore<F> {
         if let Some(t) = &mut self.tuned {
             let paused = !t.head.player.is_paused();
             t.head.player.set_paused(paused);
+            self.advanced_at = Instant::now();
             if paused && t.live {
                 t.head.mode = Playback::Shifted;
             }
@@ -1144,7 +1177,8 @@ impl<F: Send + 'static> PlayerCore<F> {
 
     /// Seeks a recording to `target_ms` with a new buffer from the keyframe found in the source.
     fn relocate_ms(&mut self, target_ms: u64) {
-        let (Some(source), Some(probe), Some(describe)) = (self.playback.source().cloned(), self.playback.probe().cloned(), self.playback.describe()) else { return };
+        let (Some(source), Some(probe)) = (self.playback.source().cloned(), self.playback.probe().cloned()) else { return };
+        let origin = self.playback.clone();
         println!("seek: {target_ms} ms from the source");
         let (buffer_bytes, buffer_dir) = self.buffer_config();
         let (selection, present) = (self.selection, self.presenter());
@@ -1158,7 +1192,7 @@ impl<F: Send + 'static> PlayerCore<F> {
                         return Err("cancelled".into());
                     }
                     println!("seek: keyframe at {} ms, offset {}", target.actual_ms, target.byte_offset);
-                    let source = Source::Seekable { source, describe, start_offset: target.byte_offset, start_psi: target.psi_packets, start_ms: target.actual_ms };
+                    let source = origin.seekable_source(target.byte_offset, target.psi_packets, target.actual_ms).ok_or("not seekable")?;
                     Tuned::start_cancellable(source, buffer_bytes, buffer_dir, selection, present, bg_cancel)
                 });
                 let _ = tx.send(result);
@@ -1237,7 +1271,8 @@ impl<F: Send + 'static> PlayerCore<F> {
         match rx.try_recv() {
             Ok(Ok(head)) => {
                 if let Some(tuned) = &mut self.tuned {
-                    if !tuned.live {
+                    // Going live resumes; any other seek stays paused.
+                    if !tuned.live || head.mode == Playback::Shifted {
                         head.player.set_paused(tuned.head.player.is_paused());
                     }
                     tuned.replace_head(head);
@@ -1312,6 +1347,7 @@ impl<F: Send + 'static> PlayerCore<F> {
         let recording = self.capture_recording();
         println!("capture: shown pts={} read_before={}", target.pts.ticks(), target.read_before);
         let capture_window = Duration::from_millis(u64::from(DEFAULT_CAPTURE_WINDOW_MS));
+        let video_pid = self.capture_video_track();
         let (caption_pid, caption_language) = self.capture_caption_track();
         let bg_buffer = buffer.clone();
         let filter = self.capture_filter.clone();
@@ -1321,11 +1357,11 @@ impl<F: Send + 'static> PlayerCore<F> {
         std::thread::Builder::new()
             .name("marin-capture".into())
             .spawn(move || {
-                let session = marin_capture::open_target_preview_with_caption(&bg_buffer, target, bg_cancel, caption_pid, caption_language, filter.as_ref());
+                let session = marin_capture::open_target_preview_with_tracks(&bg_buffer, target, bg_cancel, video_pid, caption_pid, caption_language, filter.as_ref());
                 let _ = tx.send(session);
             })
             .expect("spawn capture thread");
-        self.opening_capture = Some(PendingCapture { meta, buffer, caption_pid, caption_language, recording, expand, rx, _cancel: cancel });
+        self.opening_capture = Some(PendingCapture { meta, buffer, video_pid, caption_pid, caption_language, recording, expand, rx, _cancel: cancel });
     }
 
     fn poll_capture(&mut self) {
@@ -1338,14 +1374,14 @@ impl<F: Send + 'static> PlayerCore<F> {
                 return;
             }
         };
-        let PendingCapture { meta, buffer, caption_pid, caption_language, recording, mut expand, .. } = self.opening_capture.take().expect("checked above");
+        let PendingCapture { meta, buffer, video_pid, caption_pid, caption_language, recording, mut expand, .. } = self.opening_capture.take().expect("checked above");
         match result {
             Ok(session) => {
                 if let Some(first) = session.frames.first() {
                     expand.target.pts = first.pts;
                     expand.target.read_before = session.read_before();
                 }
-                self.events.push(CoreEvent::CaptureReady(Box::new(CaptureReady { session, meta, buffer, caption_pid, caption_language, recording, expand: Some(expand) })));
+                self.events.push(CoreEvent::CaptureReady(Box::new(CaptureReady { session, meta, buffer, video_pid, caption_pid, caption_language, recording, expand: Some(expand) })));
             }
             Err(marin_capture::Error::Cancelled) => {}
             Err(e) => {
@@ -1500,6 +1536,33 @@ mod tests {
         assert!((3_000..=7_000).contains(&at), "{at}");
     }
 
+    #[test]
+    fn a_capture_is_of_the_video_the_viewer_picked() {
+        let scratch = Scratch::new("capture-video");
+        let mut core = player(&scratch);
+        core.command(Command::OpenFile(fixture_path().with_file_name("tracks.ts")));
+        assert_eq!(core.capture_video_track(), None, "nothing plays yet");
+        if run_until_opened(&mut core).is_none() {
+            return;
+        }
+        let (main, sub) = (Pid::new(0x100), Pid::new(0x101));
+        for (pick, expected, size) in [(None, None, (720, 540)), (Some(sub), Some(sub), (360, 240)), (Some(main), None, (720, 540)), (Some(Pid::new(0x1AA)), None, (720, 540))] {
+            core.command(Command::SelectTracks(Selection { video: pick, ..core.selection() }));
+            assert_eq!(core.capture_video_track(), expected, "{pick:?}");
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while core.present().is_none() {
+                assert!(Instant::now() < deadline, "the player showed no frame");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            core.command(Command::Capture);
+            let events = run_until(&mut core, |_, e| matches!(e, CoreEvent::CaptureReady(_)));
+            let Some(CoreEvent::CaptureReady(ready)) = events.last() else { unreachable!() };
+            assert_eq!(ready.video_pid, expected);
+            let frame = &ready.session.frames[0];
+            assert_eq!((frame.width, frame.height), size, "{pick:?}");
+        }
+    }
+
     /// Captures the frame on screen once the player shows one, returning its recording.
     fn capture_recording_now(core: &mut PlayerCore<()>) -> CaptureRecording {
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -1596,38 +1659,39 @@ mod tests {
         assert_eq!(rec_meta.episode.as_deref(), Some("#02"));
     }
 
+    /// Yields `data` up to `hold_at`, then waits for `fail_now` and fails.
+    struct FailingSource {
+        data: Vec<u8>,
+        hold_at: usize,
+        fail_now: Arc<AtomicBool>,
+    }
+
+    impl TsSource for FailingSource {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            let offset = offset as usize;
+            if offset < self.hold_at {
+                let end = (offset + buf.len()).min(self.hold_at).min(self.data.len());
+                let n = end.saturating_sub(offset);
+                buf[..n].copy_from_slice(&self.data[offset..offset + n]);
+                return Ok(n);
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !self.fail_now.load(Ordering::Acquire) {
+                if Instant::now() >= deadline {
+                    return Ok(0);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(std::io::Error::other("simulated disk full"))
+        }
+    }
+
     #[test]
     fn mid_playback_receive_error_transitions_to_failed_and_retry_recovers() {
-        struct FailingSource {
-            data: Vec<u8>,
-            hold_at: usize,
-            fail_now: Arc<AtomicBool>,
-        }
-
-        impl TsSource for FailingSource {
-            fn len(&self) -> u64 {
-                self.data.len() as u64
-            }
-
-            fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
-                let offset = offset as usize;
-                if offset < self.hold_at {
-                    let end = (offset + buf.len()).min(self.hold_at).min(self.data.len());
-                    let n = end.saturating_sub(offset);
-                    buf[..n].copy_from_slice(&self.data[offset..offset + n]);
-                    return Ok(n);
-                }
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while !self.fail_now.load(Ordering::Acquire) {
-                    if Instant::now() >= deadline {
-                        return Ok(0);
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(std::io::Error::other("simulated disk full"))
-            }
-        }
-
         struct TriggerOnDrop(Arc<AtomicBool>);
         impl Drop for TriggerOnDrop {
             fn drop(&mut self) {
@@ -1644,6 +1708,7 @@ mod tests {
         let source = Source::Seekable {
             source: Arc::new(FailingSource { data, hold_at: 188 * 5000, fail_now: fail_now.clone() }),
             describe: "test://failing".into(),
+            max_ahead: None,
             start_offset: 0,
             start_psi: Vec::new(),
             start_ms: 0,
@@ -1684,6 +1749,7 @@ mod tests {
         let source = Source::Seekable {
             source: Arc::new(marin_ts::seek::SliceTsSource(std::fs::read(fixture_path()).unwrap())),
             describe: "test://playing".into(),
+            max_ahead: None,
             start_offset: 0,
             start_psi: Vec::new(),
             start_ms: 0,
@@ -1738,6 +1804,7 @@ mod tests {
         core.opening_capture = Some(PendingCapture {
             meta: Meta::default(),
             buffer: buf,
+            video_pid: None,
             caption_pid: None,
             caption_language: 0,
             recording: None,
@@ -1759,5 +1826,117 @@ mod tests {
         let expand = ready.expand.expect("expand present");
         assert_eq!(expand.target.pts, expected_pts);
         assert_eq!(expand.target.read_before, expected_read_before);
+    }
+
+    /// A player on a live-like stream of the fixture's first `hold_at` bytes, all received, that
+    /// fails once the flag is set. `None` (and skipping) without an audio device.
+    fn live_player(scratch: &Scratch, hold_at: usize) -> Option<(PlayerCore<()>, Arc<AtomicBool>)> {
+        let data = std::fs::read(fixture_path()).unwrap();
+        let hold_at = hold_at.min(data.len());
+        let fail_now = Arc::new(AtomicBool::new(false));
+        let source = Source::Seekable {
+            source: Arc::new(FailingSource { data, hold_at, fail_now: fail_now.clone() }),
+            describe: "test://live".into(),
+            max_ahead: None,
+            start_offset: 0,
+            start_psi: Vec::new(),
+            start_ms: 0,
+        };
+        let mut tuned = match Tuned::start(source, 16 << 20, scratch.0.clone(), Selection::default(), |_| ()) {
+            Ok(tuned) => tuned,
+            Err(e) if e.contains("audio output:") => {
+                eprintln!("skipping player test (no audio device: {e})");
+                return None;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        tuned.live = true;
+        let mut core = player(scratch);
+        core.set_tuned(Some(tuned));
+        run_until(&mut core, |_, e| matches!(e, CoreEvent::FirstFrame));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while core.tuned().unwrap().buffer.retained().end < hold_at as u64 {
+            assert!(Instant::now() < deadline, "the stream was not received");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Some((core, fail_now))
+    }
+
+    fn notices(events: &[CoreEvent]) -> usize {
+        events.iter().filter(|e| matches!(e, CoreEvent::NoticeChanged)).count()
+    }
+
+    #[test]
+    fn a_receive_error_while_paused_keeps_the_buffer_until_it_is_played_out() {
+        let scratch = Scratch::new("error-paused");
+        let Some((mut core, fail_now)) = live_player(&scratch, 1 << 20) else { return };
+        core.command(Command::SetPaused(true));
+        fail_now.store(true, Ordering::Release);
+
+        let mut events = run_until(&mut core, |_, e| matches!(e, CoreEvent::NoticeChanged));
+        let notice = core.notice().unwrap();
+        assert_eq!((notice.text.as_str(), notice.level), ("受信エラー: simulated disk full", NotifyLevel::Error));
+        for _ in 0..100 {
+            events.extend(core.tick(Instant::now()));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(notices(&events), 1, "the viewer is told once");
+        assert!(core.view().playing && core.view().paused);
+
+        let live = core.current_timeline().unwrap().live;
+        let mut shown = core.current_timeline().unwrap().at;
+        assert!(live - shown > timeshift::SECOND, "{shown} of {live}");
+        core.command(Command::SetPaused(false));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !core.tick(Instant::now()).iter().any(|e| matches!(e, CoreEvent::TuneFailed(_))) {
+            assert!(Instant::now() < deadline, "playback did not stop");
+            if core.present().is_some() {
+                shown = core.current_timeline().unwrap().at;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(live - shown < timeshift::SECOND / 4, "stopped at {shown} of {live}");
+        assert!(core.view().failed);
+        assert_eq!(core.view().status.as_deref(), Some("受信エラー: simulated disk full"));
+    }
+
+    #[test]
+    fn a_receive_error_waits_for_the_recording_to_copy_the_buffer() {
+        let scratch = Scratch::new("error-recording");
+        let Some((mut core, fail_now)) = live_player(&scratch, 1 << 20) else { return };
+        let path = scratch.0.join("rec.ts");
+        core.recording = Some(Recording::start(&core.tuned().unwrap().buffer, 0, path.clone()).unwrap());
+        fail_now.store(true, Ordering::Release);
+        let events = run_until(&mut core, |_, e| matches!(e, CoreEvent::TuneFailed(_)));
+        let finished = events.iter().position(|e| matches!(e, CoreEvent::RecordingFinished { .. }));
+        assert!(finished.is_some(), "the recording ends before playback stops");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 1 << 20);
+    }
+
+    #[test]
+    fn a_failed_recording_is_an_error_notice() {
+        let scratch = Scratch::new("record-error");
+        let mut core = player(&scratch);
+        core.recording = Some(Recording::failed("write: no space left"));
+        let events = core.tick_recording();
+        assert!(events.iter().any(|e| matches!(e, CoreEvent::NoticeChanged)));
+        let notice = core.view().notice.as_ref().expect("a notice");
+        assert_eq!((notice.text.as_str(), notice.level), ("録画エラー: write: no space left", NotifyLevel::Error));
+        assert_eq!(core.status(), Some("録画エラー: write: no space left"));
+    }
+
+    #[test]
+    fn a_timeshift_seek_while_paused_stays_paused_and_going_live_resumes() {
+        let scratch = Scratch::new("shifted-pause");
+        let Some((mut core, _fail_now)) = live_player(&scratch, usize::MAX) else { return };
+        core.command(Command::SetPaused(true));
+        let oldest = core.current_timeline().unwrap().oldest;
+        core.command(Command::SeekTimeshift(Goal::At(oldest + timeshift::SECOND)));
+        run_until(&mut core, |_, e| matches!(e, CoreEvent::FrameSourceChanged));
+        assert!(core.view().paused && !core.view().at_live);
+
+        core.command(Command::SeekTimeshift(Goal::Live));
+        run_until(&mut core, |_, e| matches!(e, CoreEvent::FrameSourceChanged));
+        assert!(!core.view().paused && core.view().at_live);
     }
 }

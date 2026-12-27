@@ -380,6 +380,8 @@ pub fn init(core: CoreHandle, install: Option<&Path>) {
             Ok(id) => println!("plugins: installed {id} from {}", dir.display()),
             Err(e) => println!("plugins: install {} failed: {e}", dir.display()),
         },
+        // The process that started this one checks.
+        None if crate::start::is_child_process() => {}
         None => host.check_updates(false),
     }
     std::thread::Builder::new().name("marin-plugins".into()).spawn(|| pump(HOST.get().expect("set"))).expect("spawn plugin pump");
@@ -1179,8 +1181,8 @@ impl Host {
             changed = true;
         }
         for (plugin, values) in settings {
-            let fields = self.plugin(&plugin).map(|p| p.manifest.settings.clone()).unwrap_or_default();
-            let result = marin_plugins::settings::from_plugin(&fields, &Map::new(), values)
+            let Some(p) = self.plugin(&plugin) else { continue };
+            let result = marin_plugins::settings::from_plugin(&p.manifest.settings, &p.settings(), values)
                 .map_err(|e| vec![e])
                 .and_then(|values| self.merge_settings(&plugin, values));
             if let Err(e) = result {

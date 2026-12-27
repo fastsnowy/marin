@@ -43,7 +43,7 @@ use nsh_platform_windows::windows::core::{HSTRING, PCWSTR, w};
 use nsh_platform_windows::{AppOptions, AppView};
 
 use super::place::{Desk, Frame};
-use super::{ON_TOP_EVENT, Screen, on_top, set_on_top};
+use super::{ON_TOP_EVENT, Screen, floats, on_top, set_auto_on_top};
 
 const CLASS: PCWSTR = w!("MarinShell");
 const MSG_CLASS: PCWSTR = w!("MarinShellMsg");
@@ -240,7 +240,7 @@ pub fn open(screen: impl Screen + 'static) {
             active: true,
         })
     });
-    let desk = desk(spec.kind).filter(|_| !spec.keeps_app);
+    let desk = desk(spec.kind, floats).filter(|_| !spec.keeps_app);
     if let Some(desk) = &desk {
         // On the player's monitor first: the size below is at the DPI of the window's monitor.
         let _ = unsafe { SetWindowPos(window, None, desk.area.x as i32, desk.area.y as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
@@ -285,9 +285,21 @@ fn frame_of(window: HWND) -> Option<Frame> {
     Some(frame(rect))
 }
 
+/// Whether the window of `kind` is in the topmost band now: full screen leaves it.
+#[cfg_attr(not(feature = "js"), allow(dead_code))]
+pub fn is_topmost(kind: &str) -> bool {
+    floats(kind) && WINDOWS.with_borrow(|w| w.iter().any(|e| e.kind == kind && e.restore.is_none()))
+}
+
+/// Whether a pinned window hides the window of `kind`.
+pub(super) fn is_hidden(kind: &'static str) -> bool {
+    let Some(at) = window_of(kind).and_then(frame_of) else { return false };
+    desk(kind, on_top).is_some_and(|d| d.hides(at))
+}
+
 /// The desktop the window of `kind` opens on, in pixels, while the player's (or the setup's) is
-/// on it.
-fn desk(kind: &str) -> Option<Desk> {
+/// on it, with the other windows `floating` says are above it.
+fn desk(kind: &str, floating: impl Fn(&str) -> bool) -> Option<Desk> {
     let open = WINDOWS.with_borrow(|w| {
         w.iter().filter(|e| e.kind != kind && e.restore.is_none()).map(|e| (e.kind, e.keeps_app, e.window)).collect::<Vec<_>>()
     });
@@ -301,7 +313,7 @@ fn desk(kind: &str) -> Option<Desk> {
     Some(Desk {
         area: frame(monitor.rcWork),
         player,
-        floating: open.iter().filter(|(kind, ..)| on_top(kind)).map(|(.., f)| *f).collect(),
+        floating: open.iter().filter(|(kind, ..)| floating(kind)).map(|(.., f)| *f).collect(),
         others: open.iter().map(|(.., f)| *f).collect(),
         header: (CAPTION_H * scale(window)).round(),
     })
@@ -312,9 +324,7 @@ fn settle(kind: &'static str, window: HWND, desk: &Desk) {
     let Some(now) = frame_of(window) else { return };
     let at = desk.place((now.w, now.h));
     let _ = unsafe { SetWindowPos(window, None, at.x as i32, at.y as i32, at.w as i32, at.h as i32, SWP_NOZORDER | SWP_NOACTIVATE) };
-    if desk.hides(at) {
-        set_on_top(kind, true);
-    }
+    set_auto_on_top(kind, desk.hides(at));
 }
 
 /// Brings the window of `kind` forward, from under a floating window too; false when none is open.
@@ -325,8 +335,8 @@ pub fn raise(kind: &'static str) -> bool {
         if IsIconic(window).as_bool() {
             let _ = ShowWindow(window, SW_RESTORE);
         }
-        if let Some(desk) = desk(kind)
-            && !on_top(kind)
+        if let Some(desk) = desk(kind, floats)
+            && !floats(kind)
             && frame_of(window).is_some_and(|f| desk.hides(f))
         {
             settle(kind, window, &desk);
@@ -364,8 +374,10 @@ pub(super) fn apply_on_top(kind: &'static str) {
     };
     // Full screen leaves the topmost band; leaving it comes back to the one chosen.
     if !full {
-        let after = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        let after = if floats(kind) { HWND_TOPMOST } else { HWND_NOTOPMOST };
         let _ = unsafe { SetWindowPos(window, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+        #[cfg(feature = "js")]
+        crate::plugins::follow();
     }
     if pin {
         invalidate_caption(window);
@@ -381,7 +393,7 @@ pub fn toggle_fullscreen(kind: &'static str) {
         let Some((window, restore)) = WINDOWS.with_borrow_mut(|w| w.iter_mut().find(|e| e.kind == kind).map(|e| (e.window, e.restore.take()))) else {
             return;
         };
-        let always_on_top = on_top(kind);
+        let always_on_top = floats(kind);
         unsafe {
             match restore {
                 Some((style, frame)) => {
@@ -423,6 +435,9 @@ pub fn toggle_fullscreen(kind: &'static str) {
                 }
             }
         }
+        // `WM_SIZE` came while the window was still changing bands.
+        #[cfg(feature = "js")]
+        crate::plugins::follow();
     });
 }
 
@@ -765,6 +780,7 @@ fn closing(window: HWND) {
     });
     let Some(entry) = entry else { return };
     let keeps_app = entry.keeps_app;
+    set_auto_on_top(entry.kind, false);
     teardown(entry);
     let running = WINDOWS.with_borrow(|w| w.iter().any(|e| e.keeps_app));
     if keeps_app && !running {

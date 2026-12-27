@@ -89,6 +89,11 @@ pub fn recording_args(source: RecordingSource, id: &str, out: Option<PathBuf>) -
 /// Environment variable set on child processes spawned by [`play_in_new_process`].
 pub const CHILD_PROCESS_ENV: &str = "MARIN_CHILD_PROCESS";
 
+/// Whether this process plays a library recording for another marin process.
+pub fn is_child_process() -> bool {
+    std::env::var_os(CHILD_PROCESS_ENV).is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 /// Starts another marin process that plays a library recording in a player window of its own.
 pub fn play_in_new_process(source: RecordingSource, id: &str, out: Option<PathBuf>) -> std::io::Result<()> {
     let mut child = std::process::Command::new(std::env::current_exe()?)

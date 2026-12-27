@@ -83,6 +83,25 @@ impl Recording {
         Ok(Recording { path, program: None, started: Instant::now(), written, stop, stopped_by: EndReason::Stopped, thread: Some(thread) })
     }
 
+    /// A recording whose copy has already ended with `error`.
+    #[cfg(test)]
+    pub(crate) fn failed(error: &str) -> Self {
+        let error = error.to_owned();
+        let thread = std::thread::spawn(move || Err(error));
+        while !thread.is_finished() {
+            std::thread::yield_now();
+        }
+        Recording {
+            path: PathBuf::from("failed.ts"),
+            program: None,
+            started: Instant::now(),
+            written: Arc::default(),
+            stop: Arc::default(),
+            stopped_by: EndReason::Stopped,
+            thread: Some(thread),
+        }
+    }
+
     pub fn elapsed(&self) -> Duration {
         self.started.elapsed()
     }

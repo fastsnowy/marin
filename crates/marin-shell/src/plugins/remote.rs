@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use marin_plugins::Manifest;
@@ -106,8 +107,25 @@ pub struct Release {
     pub assets: BTreeMap<String, String>,
 }
 
+/// The client for whole answers, each cut off after a minute.
 fn client() -> Result<reqwest::Client, String> {
-    builder().timeout(Duration::from_secs(60)).build().map_err(|e| e.to_string())
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    shared(&CLIENT, |b| b.timeout(Duration::from_secs(60)))
+}
+
+/// The client for downloads of any length, cut off only while they stall.
+fn stream_client() -> Result<reqwest::Client, String> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    shared(&CLIENT, |b| b.read_timeout(Duration::from_secs(30)))
+}
+
+/// The client in `cell`, built on first use; its connections and TLS setup are kept for the next.
+fn shared(cell: &OnceLock<reqwest::Client>, configure: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder) -> Result<reqwest::Client, String> {
+    if let Some(client) = cell.get() {
+        return Ok(client.clone());
+    }
+    let client = configure(builder()).build().map_err(|e| e.to_string())?;
+    Ok(cell.get_or_init(|| client).clone())
 }
 
 fn builder() -> reqwest::ClientBuilder {
@@ -120,8 +138,7 @@ fn builder() -> reqwest::ClientBuilder {
 /// fails, a slow one is not cut off.
 pub fn stream(url: &str, mut chunk: impl FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
     marin_player_core::tokio_runtime().block_on(async {
-        let client = builder().read_timeout(Duration::from_secs(30)).build().map_err(|e| e.to_string())?;
-        let mut response = client.get(url).send().await.map_err(|e| format!("{url}: {e}"))?;
+        let mut response = stream_client()?.get(url).send().await.map_err(|e| format!("{url}: {e}"))?;
         if !response.status().is_success() {
             return Err(format!("{url}: HTTP {}", response.status()));
         }
@@ -132,11 +149,20 @@ pub fn stream(url: &str, mut chunk: impl FnMut(&[u8]) -> Result<(), String>) -> 
     })
 }
 
+/// Whether GitHub refused the request because its hourly quota for this address is used up.
+fn is_rate_limited(response: &reqwest::Response) -> bool {
+    matches!(response.status(), reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::TOO_MANY_REQUESTS)
+        && response.headers().get("x-ratelimit-remaining").is_some_and(|v| v == "0")
+}
+
 fn get(url: &str) -> Result<Vec<u8>, String> {
     marin_player_core::tokio_runtime().block_on(async {
         let mut response = client()?.get(url).header("Accept", "application/vnd.github+json").send().await.map_err(|e| e.to_string())?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Err("見つかりません（リリースがないか、非公開のリポジトリです）".into());
+        }
+        if is_rate_limited(&response) {
+            return Err("GitHub API のレート制限に達しました。しばらく待ってから再度お試しください".into());
         }
         if !response.status().is_success() {
             return Err(format!("{url}: HTTP {}", response.status()));
@@ -233,6 +259,8 @@ pub mod fake {
         pub api: String,
         /// Path to body; `/repos/<o>/<r>/releases/latest` and `/dl/<name>`.
         pub files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+        /// While set, the status line and headers (each ending in CRLF) every request is refused with.
+        pub refusal: Arc<Mutex<Option<String>>>,
     }
 
     impl Github {
@@ -240,7 +268,8 @@ pub mod fake {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let api = format!("http://{}", listener.local_addr().unwrap());
             let files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::default();
-            let served = files.clone();
+            let refusal: Arc<Mutex<Option<String>>> = Arc::default();
+            let (served, refused) = (files.clone(), refusal.clone());
             std::thread::spawn(move || {
                 for stream in listener.incoming().flatten() {
                     let mut reader = BufReader::new(&stream);
@@ -255,13 +284,17 @@ pub mod fake {
                     }
                     let body = served.lock().unwrap().get(&path).cloned();
                     let mut out = &stream;
+                    if let Some(head) = &*refused.lock().unwrap() {
+                        let _ = out.write_all(format!("HTTP/1.1 {head}Content-Length: 0\r\nConnection: close\r\n\r\n").as_bytes());
+                        continue;
+                    }
                     let _ = match body {
                         Some(b) => out.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len()).as_bytes()).and_then(|_| out.write_all(&b)),
                         None => out.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
                     };
                 }
             });
-            Github { api, files }
+            Github { api, files, refusal }
         }
 
         /// Publishes `assets` as the latest release of `repo` (`owner/name`).
@@ -425,6 +458,26 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(installed, bytes);
         assert!(!Manifest::parse(std::str::from_utf8(&installed).unwrap()).unwrap().capabilities.clipboard);
+    }
+
+    #[test]
+    fn a_used_up_api_quota_is_told_apart_from_other_refusals() {
+        let github = fake::Github::start();
+        github.release("o/r", "v1", &[]);
+        let refused = |head: &str| {
+            *github.refusal.lock().unwrap() = Some(head.to_owned());
+            latest(&github.api, &parse_repo("o/r").unwrap()).unwrap_err()
+        };
+        for head in ["403 Forbidden\r\nX-RateLimit-Remaining: 0\r\n", "429 Too Many Requests\r\nx-ratelimit-remaining: 0\r\n"] {
+            let err = refused(head);
+            assert!(err.contains("GitHub API のレート制限に達しました。しばらく待ってから再度お試しください"), "{err}");
+        }
+        for head in ["403 Forbidden\r\nx-ratelimit-remaining: 12\r\n", "403 Forbidden\r\n"] {
+            let err = refused(head);
+            assert!(err.contains("HTTP 403") && !err.contains("レート制限"), "{err}");
+        }
+        *github.refusal.lock().unwrap() = None;
+        assert_eq!(latest(&github.api, &parse_repo("o/r").unwrap()).unwrap().tag, "v1");
     }
 
     #[test]

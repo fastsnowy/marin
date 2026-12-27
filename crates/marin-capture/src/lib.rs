@@ -19,7 +19,8 @@ use marin_core::{Plane, Pts90k, VideoFrame};
 use marin_ts::{IndexEntry, StreamIndex};
 
 pub use caption::{
-    CaptionSpan, CaptionTimeline, burn_caption, extract_caption_at, extract_caption_timeline,
+    CaptionSpan, CaptionTimeline, burn_caption, extract_caption_at,
+    extract_caption_at_with_video, extract_caption_timeline,
     extract_caption_timeline_cancelable, extract_caption_timeline_reader, render_caption,
 };
 pub use jiff::Timestamp;
@@ -235,6 +236,31 @@ pub fn open_preview_session_cancelable_with_caption(
     caption_language: u8,
     filter: Option<&FrameFilter>,
 ) -> Result<Session, Error> {
+    open_preview_session_cancelable_with_tracks(
+        buffer,
+        target,
+        window,
+        stop,
+        None,
+        caption_pid,
+        caption_language,
+        filter,
+    )
+}
+
+/// Like [`open_preview_session_cancelable_with_caption`], with the pictures of the video on
+/// `video_pid` (`None`: the first video stream). `target` is a frame of that video.
+#[allow(clippy::too_many_arguments)]
+pub fn open_preview_session_cancelable_with_tracks(
+    buffer: &RingBuffer,
+    target: Target,
+    window: Duration,
+    stop: Arc<AtomicBool>,
+    video_pid: Option<marin_ts::Pid>,
+    caption_pid: Option<marin_ts::Pid>,
+    caption_language: u8,
+    filter: Option<&FrameFilter>,
+) -> Result<Session, Error> {
     let pick = CaptionPick {
         pid: caption_pid,
         language: caption_language,
@@ -243,7 +269,10 @@ pub fn open_preview_session_cancelable_with_caption(
         buffer,
         target,
         window,
-        Mode::FULL,
+        Mode {
+            video_pid,
+            ..Mode::FULL
+        },
         pick,
         stop,
         filtered(filter, downsample_half),
@@ -261,15 +290,41 @@ pub fn open_target_preview_with_caption(
     caption_language: u8,
     filter: Option<&FrameFilter>,
 ) -> Result<Session, Error> {
+    open_target_preview_with_tracks(
+        buffer,
+        target,
+        stop,
+        None,
+        caption_pid,
+        caption_language,
+        filter,
+    )
+}
+
+/// Like [`open_target_preview_with_caption`], from the video on `video_pid` (`None`: the first
+/// video stream). `target` is a frame of that video.
+pub fn open_target_preview_with_tracks(
+    buffer: &RingBuffer,
+    target: Target,
+    stop: Arc<AtomicBool>,
+    video_pid: Option<marin_ts::Pid>,
+    caption_pid: Option<marin_ts::Pid>,
+    caption_language: u8,
+    filter: Option<&FrameFilter>,
+) -> Result<Session, Error> {
     if stop.load(Ordering::Acquire) {
         return Err(Error::Cancelled);
     }
-    let start = buffer.with_index(|index| start_point(index, &target, MAX_FRAME_TICKS))?;
+    let (video_pid, start) = buffer.with_index(|index| {
+        let pid = video_with(index, video_pid, &target);
+        start_point(index, pid, &target, MAX_FRAME_TICKS).map(|start| (pid, start))
+    })?;
     let mut best: Option<VideoFrame> = None;
     let mut prev_pts: Option<Pts90k> = None;
     let decode_stop = stop.clone();
-    if let Err(e) = marin_media::decode_video_cancelable(
+    if let Err(e) = marin_media::decode_video_for_pid_cancelable(
         buffer.stream(start.offset, AtEnd::Stop)?,
+        video_pid,
         decode_stop,
         |frame| {
             if stop.load(Ordering::Acquire) {
@@ -310,7 +365,7 @@ pub fn open_target_preview_with_caption(
         filter(&mut frame);
     }
     let frame = downsample_half(frame);
-    let read_before = end_offset_for(buffer, start.offset, start.pts, frame.pts);
+    let read_before = end_offset_for(buffer, video_pid, start.offset, start.pts, frame.pts);
     let target_time = buffer.with_index(|index| index.broadcast_time(frame.pts));
     let caption_target = Target {
         pts: frame.pts,
@@ -318,6 +373,7 @@ pub fn open_target_preview_with_caption(
     };
     let captions = caption::extract(
         buffer,
+        video_pid,
         caption_target,
         Duration::ZERO,
         caption_pid,
@@ -358,6 +414,31 @@ pub fn open_preview_session_immediate_with_caption(
     caption_language: u8,
     filter: Option<&FrameFilter>,
 ) -> Result<Session, Error> {
+    open_preview_session_immediate_with_tracks(
+        buffer,
+        target,
+        window,
+        stop,
+        None,
+        caption_pid,
+        caption_language,
+        filter,
+    )
+}
+
+/// Like [`open_preview_session_immediate_with_caption`], with the pictures of the video on
+/// `video_pid` (`None`: the first video stream). `target` is a frame of that video.
+#[allow(clippy::too_many_arguments)]
+pub fn open_preview_session_immediate_with_tracks(
+    buffer: &RingBuffer,
+    target: Target,
+    window: Duration,
+    stop: Arc<AtomicBool>,
+    video_pid: Option<marin_ts::Pid>,
+    caption_pid: Option<marin_ts::Pid>,
+    caption_language: u8,
+    filter: Option<&FrameFilter>,
+) -> Result<Session, Error> {
     let pick = CaptionPick {
         pid: caption_pid,
         language: caption_language,
@@ -366,7 +447,10 @@ pub fn open_preview_session_immediate_with_caption(
         buffer,
         target,
         window,
-        Mode::IMMEDIATE,
+        Mode {
+            video_pid,
+            ..Mode::IMMEDIATE
+        },
         pick,
         stop,
         filtered(filter, downsample_half),
@@ -376,16 +460,20 @@ pub fn open_preview_session_immediate_with_caption(
 /// How a session waits for live data and resolves its target.
 #[derive(Clone, Copy)]
 struct Mode {
+    /// The video the target is a frame of; `None` is the first one.
+    video_pid: Option<marin_ts::Pid>,
     wait_after: bool,
     allow_nearest_target: bool,
 }
 
 impl Mode {
     const FULL: Mode = Mode {
+        video_pid: None,
         wait_after: true,
         allow_nearest_target: false,
     };
     const IMMEDIATE: Mode = Mode {
+        video_pid: None,
         wait_after: false,
         allow_nearest_target: true,
     };
@@ -405,11 +493,22 @@ pub fn decode_keyframe_preview(
     keyframe_offset: u64,
     stop: Arc<AtomicBool>,
 ) -> Result<VideoFrame, Error> {
+    decode_keyframe_preview_with_video(buffer, keyframe_offset, None, stop)
+}
+
+/// Like [`decode_keyframe_preview`], from the video on `video_pid` (`None`: the first video
+/// stream). `keyframe_offset` is a keyframe of that video.
+pub fn decode_keyframe_preview_with_video(
+    buffer: &RingBuffer,
+    keyframe_offset: u64,
+    video_pid: Option<marin_ts::Pid>,
+    stop: Arc<AtomicBool>,
+) -> Result<VideoFrame, Error> {
     if stop.load(Ordering::Acquire) {
         return Err(Error::Cancelled);
     }
     let stream = buffer.stream(keyframe_offset, AtEnd::Stop)?;
-    decode_keyframe_preview_reader(stream, stop)
+    decode_keyframe_preview_reader_with_video(stream, video_pid, stop)
 }
 
 /// Like [`decode_keyframe_preview`], from a reader of the stream at a keyframe (its PAT and PMT
@@ -418,10 +517,20 @@ pub fn decode_keyframe_preview_reader<R: std::io::Read + Send + 'static>(
     reader: R,
     stop: Arc<AtomicBool>,
 ) -> Result<VideoFrame, Error> {
+    decode_keyframe_preview_reader_with_video(reader, None, stop)
+}
+
+/// Like [`decode_keyframe_preview_reader`], from the video on `video_pid` (`None`: the first video
+/// stream).
+pub fn decode_keyframe_preview_reader_with_video<R: std::io::Read + Send + 'static>(
+    reader: R,
+    video_pid: Option<marin_ts::Pid>,
+    stop: Arc<AtomicBool>,
+) -> Result<VideoFrame, Error> {
     if stop.load(Ordering::Acquire) {
         return Err(Error::Cancelled);
     }
-    let frame = match marin_media::decode_first_frame(reader, stop.clone()) {
+    let frame = match marin_media::decode_first_frame_for_pid(reader, video_pid, stop.clone()) {
         Ok(frame) => frame,
         Err(_) if stop.load(Ordering::Acquire) => return Err(Error::Cancelled),
         Err(e) => return Err(Error::Decode(e)),
@@ -441,12 +550,27 @@ pub fn decode_frame(buffer: &RingBuffer, target: Target) -> Result<VideoFrame, E
 
 /// [`decode_frame`], with the frame through `filter`.
 pub fn decode_frame_with(buffer: &RingBuffer, target: Target, filter: Option<&FrameFilter>) -> Result<VideoFrame, Error> {
+    decode_frame_with_video(buffer, target, None, filter)
+}
+
+/// [`decode_frame_with`], from the video on `video_pid` (`None`: the first video stream). `target`
+/// is a frame of that video.
+pub fn decode_frame_with_video(
+    buffer: &RingBuffer,
+    target: Target,
+    video_pid: Option<marin_ts::Pid>,
+    filter: Option<&FrameFilter>,
+) -> Result<VideoFrame, Error> {
     // Step back at least one coded frame so bwdif has temporal context even when `target.pts`
     // sits directly on a keyframe boundary.
-    let start = buffer.with_index(|index| start_point(index, &target, MAX_FRAME_TICKS))?;
+    let (video_pid, start) = buffer.with_index(|index| {
+        let pid = video_with(index, video_pid, &target);
+        start_point(index, pid, &target, MAX_FRAME_TICKS).map(|start| (pid, start))
+    })?;
     let mut found: Option<VideoFrame> = None;
     let mut prev_pts: Option<Pts90k> = None;
-    marin_media::decode_video(buffer.stream(start.offset, AtEnd::Stop)?, |frame| {
+    let stream = buffer.stream(start.offset, AtEnd::Stop)?;
+    marin_media::decode_video_for_pid_cancelable(stream, video_pid, Arc::default(), |frame| {
         if frame.pts.since(start.pts) < 0 {
             return true;
         }
@@ -477,6 +601,7 @@ fn open_session_with(
     mut transform: impl FnMut(VideoFrame) -> VideoFrame,
 ) -> Result<Session, Error> {
     let Mode {
+        video_pid,
         wait_after,
         allow_nearest_target,
     } = mode;
@@ -485,14 +610,16 @@ fn open_session_with(
     }
     let window_ticks = (window.as_secs_f64() * Pts90k::HZ as f64) as i64;
     if wait_after {
-        wait_for_window(buffer, target.pts, window_ticks, window * 2, &stop);
+        wait_for_window(buffer, video_pid, target.pts, window_ticks, window * 2, &stop);
     }
     if stop.load(Ordering::Acquire) {
         return Err(Error::Cancelled);
     }
-    let (start, target_time) = buffer.with_index(|index| {
+    let (video_pid, start, target_time) = buffer.with_index(|index| {
+        let pid = video_with(index, video_pid, &target);
         Ok::<_, Error>((
-            start_point(index, &target, window_ticks)?,
+            pid,
+            start_point(index, pid, &target, window_ticks)?,
             index.broadcast_time(target.pts),
         ))
     })?;
@@ -501,8 +628,9 @@ fn open_session_with(
     let mut frames: Vec<VideoFrame> = Vec::new();
     let mut span = Span::new(start.pts, target.pts, window_ticks);
     let decode_stop = stop.clone();
-    if let Err(e) = marin_media::decode_video_cancelable(
+    if let Err(e) = marin_media::decode_video_for_pid_cancelable(
         buffer.stream(start.offset, AtEnd::Stop)?,
+        video_pid,
         decode_stop,
         |frame| {
             if stop.load(Ordering::Acquire) {
@@ -534,13 +662,14 @@ fn open_session_with(
         None => return Err(Error::FrameMissing(target.pts)),
     };
     let last_pts = frames.last().expect("selected is in bounds").pts;
-    let read_before = end_offset_for(buffer, start.offset, start.pts, last_pts);
+    let read_before = end_offset_for(buffer, video_pid, start.offset, start.pts, last_pts);
     let caption_target = Target {
         pts: frames[selected].pts,
         read_before,
     };
     let captions = caption::extract(
         buffer,
+        video_pid,
         caption_target,
         window,
         caption.pid,
@@ -701,23 +830,35 @@ fn downsample_plane_even_rows(plane: &Plane, out_w: usize, out_h: usize) -> Plan
 /// on its way. Waits until the buffer holds a picture past it, the buffer closes (the end of a file
 /// or a dropped stream), or `timeout` runs out, as it does when the buffer has stopped growing or
 /// jumped back after the target.
-fn wait_for_window(buffer: &RingBuffer, target: Pts90k, window: i64, timeout: Duration, stop: &AtomicBool) {
+fn wait_for_window(buffer: &RingBuffer, video_pid: Option<marin_ts::Pid>, target: Pts90k, window: i64, timeout: Duration, stop: &AtomicBool) {
     let deadline = Instant::now() + timeout;
-    let held = || buffer.with_index(|index| index.frames().next_back().is_some_and(|f| f.pts.since(target) > window + MAX_FRAME_TICKS));
+    let held = || buffer.with_index(|index| index.frames_for_pid(video_pid).next_back().is_some_and(|f| f.pts.since(target) > window + MAX_FRAME_TICKS));
     while !stop.load(Ordering::Acquire) && !held() && !buffer.is_closed() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
 
-fn end_offset_for(buffer: &RingBuffer, start_offset: u64, start_pts: Pts90k, last_pts: Pts90k) -> u64 {
-    buffer.with_index(|index| end_offset_in_index(index, start_offset, start_pts, last_pts))
+/// `pid` if the index holds the target's picture on it, else the first video: a picked track that
+/// left the programme plays as the main one.
+fn video_with(index: &StreamIndex, pid: Option<marin_ts::Pid>, target: &Target) -> Option<marin_ts::Pid> {
+    pid.filter(|_| index.locate_for_pid(pid, target.pts, target.read_before).is_some())
 }
 
-fn end_offset_in_index(index: &StreamIndex, start_offset: u64, start_pts: Pts90k, last_pts: Pts90k) -> u64 {
+fn end_offset_for(
+    buffer: &RingBuffer,
+    video_pid: Option<marin_ts::Pid>,
+    start_offset: u64,
+    start_pts: Pts90k,
+    last_pts: Pts90k,
+) -> u64 {
+    buffer.with_index(|index| end_offset_in_index(index.frames_for_pid(video_pid), start_offset, start_pts, last_pts))
+}
+
+fn end_offset_in_index<'a>(frames: impl Iterator<Item = &'a IndexEntry>, start_offset: u64, start_pts: Pts90k, last_pts: Pts90k) -> u64 {
     let mut prev_pts = start_pts;
     let mut end_offset = start_offset.saturating_add(1);
     let mut past = 0usize;
-    for f in index.frames().skip_while(|f| f.offset < start_offset) {
+    for f in frames.skip_while(|f| f.offset < start_offset) {
         if f.pts.since(prev_pts).abs() > MAX_STEP_TICKS {
             break;
         }
@@ -738,9 +879,9 @@ fn end_offset_in_index(index: &StreamIndex, start_offset: u64, start_pts: Pts90k
 /// Where to start decoding: walking back from the read position, find the coded frame that shows
 /// the target, then the latest keyframe at or before `target - window`. If the walk reaches a
 /// timestamp jump or the start of the buffer first, the earliest keyframe it passed.
-fn start_point(index: &StreamIndex, target: &Target, window: i64) -> Result<IndexEntry, Error> {
+fn start_point(index: &StreamIndex, video_pid: Option<marin_ts::Pid>, target: &Target, window: i64) -> Result<IndexEntry, Error> {
     let mut back = index
-        .frames()
+        .frames_for_pid(video_pid)
         .rev()
         .skip_while(|f| f.offset >= target.read_before)
         .skip_while(|f| !(0..MAX_FRAME_TICKS).contains(&target.pts.since(f.pts)));
@@ -810,7 +951,7 @@ mod tests {
         ]);
         // Target is B4 (12012): P6 (18018) appears before B4 in stream order and exceeds
         // last_pts + MAX_FRAME_TICKS, so end_offset must scan past P6 and include B4 (offset 600).
-        let read_before = end_offset_in_index(&idx, 100, Pts90k::new(0), Pts90k::new(12012));
+        let read_before = end_offset_in_index(idx.frames(), 100, Pts90k::new(0), Pts90k::new(12012));
         assert!(read_before > 600, "read_before={read_before} must cover B4 at offset 600");
         assert!(read_before <= 800, "read_before={read_before} must not include P9 at offset 800");
         let located = idx.locate(Pts90k::new(12012), read_before).unwrap();
@@ -840,7 +981,7 @@ mod tests {
         let idx = build_index(&frames);
 
         // Target is B5 (15015): P8 (24024) precedes B5 in decode order.
-        let read_before = end_offset_in_index(&idx, 100, Pts90k::new(0), Pts90k::new(15015));
+        let read_before = end_offset_in_index(idx.frames(), 100, Pts90k::new(0), Pts90k::new(15015));
         assert_eq!(read_before, 801);
         assert_eq!(idx.locate(Pts90k::new(15015), read_before).unwrap().offset, 700);
     }
@@ -874,12 +1015,12 @@ mod tests {
         let (writer, buffer) = marin_buffer::create(&path, std::num::NonZeroU64::new(16).unwrap()).unwrap();
         let stop = AtomicBool::new(false);
         let open_wait = Instant::now();
-        wait_for_window(&buffer, Pts90k::new(0), 0, Duration::from_millis(100), &stop);
+        wait_for_window(&buffer, None, Pts90k::new(0), 0, Duration::from_millis(100), &stop);
         assert!(open_wait.elapsed() >= Duration::from_millis(100));
 
         drop(writer);
         let closed_wait = Instant::now();
-        wait_for_window(&buffer, Pts90k::new(0), 0, Duration::from_secs(10), &stop);
+        wait_for_window(&buffer, None, Pts90k::new(0), 0, Duration::from_secs(10), &stop);
         assert!(closed_wait.elapsed() < Duration::from_secs(1));
         let _ = std::fs::remove_file(&path);
     }
@@ -896,7 +1037,7 @@ mod tests {
             (500, 0, true),
             (600, 3003, false),
         ]);
-        let read_before = end_offset_in_index(&idx, 100, Pts90k::new(891_000), Pts90k::new(894_003));
+        let read_before = end_offset_in_index(idx.frames(), 100, Pts90k::new(891_000), Pts90k::new(894_003));
         assert_eq!(read_before, 401, "must not cross PTS jump into lap 2 at offset 500");
     }
 }

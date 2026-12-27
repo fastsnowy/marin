@@ -47,12 +47,30 @@ pub struct WindowSpec {
     pub own_caption: bool,
 }
 
-/// Whether the windows of a kind float above others. It outlives the window, so one opened again
-/// (a plugin's from a new bundle, too) keeps what was chosen for it.
+/// Whether the windows of a kind float above others. What was chosen outlives the window, so one
+/// opened again (a plugin's from a new bundle, too) keeps it.
 #[derive(Clone, Copy, Default)]
 struct Pin {
     default: bool,
     chosen: Option<bool>,
+    /// Floated by marin because a pinned window hides every place for it, until none does or it
+    /// closes.
+    auto: bool,
+}
+
+impl Pin {
+    fn on_top(self) -> bool {
+        self.chosen.unwrap_or(self.default)
+    }
+
+    fn floats(self) -> bool {
+        self.on_top() || self.auto
+    }
+
+    fn choose(&mut self, on_top: bool) {
+        self.chosen = Some(on_top);
+        self.auto = false;
+    }
 }
 
 static PINS: Mutex<BTreeMap<&'static str, Pin>> = Mutex::new(BTreeMap::new());
@@ -67,10 +85,15 @@ pub fn set_default_on_top(kind: &'static str, on_top: bool) {
     PINS.lock().unwrap().entry(kind).or_default().default = on_top;
 }
 
-/// Whether the window of `kind` floats above others outside full screen. From any thread.
+/// Whether the window of `kind` is pinned above others outside full screen. From any thread.
 pub fn on_top(kind: &str) -> bool {
-    let pin = pin(kind);
-    pin.chosen.unwrap_or(pin.default)
+    pin(kind).on_top()
+}
+
+/// Whether the window of `kind` floats above others outside full screen: pinned, or
+/// [`set_auto_on_top`].
+fn floats(kind: &str) -> bool {
+    pin(kind).floats()
 }
 
 /// What [`set_on_top`] last chose for `kind`, if anything. From any thread.
@@ -82,8 +105,28 @@ pub fn chosen_on_top(kind: &str) -> Option<bool> {
 /// Floats the window of `kind` above others outside full screen, or stops it. While none is open,
 /// the next one opens so. From any thread.
 pub fn set_on_top(kind: &'static str, on_top: bool) {
-    PINS.lock().unwrap().entry(kind).or_default().chosen = Some(on_top);
-    on_main(move || apply_on_top(kind));
+    PINS.lock().unwrap().entry(kind).or_default().choose(on_top);
+    on_main(move || {
+        apply_on_top(kind);
+        release_auto(is_hidden);
+    });
+}
+
+/// Floats the window of `kind` for as long as a pinned window would hide it, or stops it.
+fn set_auto_on_top(kind: &'static str, auto: bool) {
+    let was = std::mem::replace(&mut PINS.lock().unwrap().entry(kind).or_default().auto, auto);
+    if was != auto {
+        println!("window: auto float {kind}={auto}");
+        on_main(move || apply_on_top(kind));
+    }
+}
+
+/// Stops floating the windows marin floated that no pinned window hides any more.
+fn release_auto(is_hidden: impl Fn(&'static str) -> bool) {
+    let auto: Vec<&'static str> = PINS.lock().unwrap().iter().filter(|(_, pin)| pin.auto).map(|(kind, _)| *kind).collect();
+    for kind in auto.into_iter().filter(|kind| !is_hidden(kind)) {
+        set_auto_on_top(kind, false);
+    }
 }
 
 /// What a press on the pin button of the window of `kind` does.
@@ -164,4 +207,37 @@ pub trait Screen {
 
     /// The window closed.
     fn closed(&self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_marin_floated_is_not_shown_as_pinned_and_stops_when_nothing_hides_it() {
+        set_auto_on_top("test-guide", true);
+        set_auto_on_top("test-library", true);
+        assert!(floats("test-guide") && !on_top("test-guide"));
+        assert_eq!(chosen_on_top("test-guide"), None);
+        release_auto(|kind| kind != "test-guide");
+        assert!(!floats("test-guide"));
+        assert!(floats("test-library"), "a pinned window still hides it");
+    }
+
+    #[test]
+    fn a_pinned_window_keeps_floating_when_the_automatic_float_ends() {
+        set_default_on_top("test-plugin", true);
+        set_auto_on_top("test-plugin", true);
+        set_auto_on_top("test-plugin", false);
+        assert!(floats("test-plugin") && on_top("test-plugin"));
+    }
+
+    #[test]
+    fn a_choice_replaces_the_automatic_float() {
+        set_auto_on_top("test-settings", true);
+        set_on_top("test-settings", true);
+        assert!(on_top("test-settings"));
+        set_on_top("test-settings", false);
+        assert!(!floats("test-settings"));
+    }
 }

@@ -415,6 +415,16 @@ impl Settings {
         self.konomitv_client().or_else(|| self.epgstation_client())
     }
 
+    /// The client of the recorder a recording came from, else [`Self::recorder_client`].
+    pub fn recorder_client_for(&self, backend: RecorderKind) -> Option<RecorderClient> {
+        match backend {
+            RecorderKind::EpgStation => self.epgstation_client(),
+            RecorderKind::KonomiTv => self.konomitv_client(),
+            RecorderKind::None => None,
+        }
+        .or_else(|| self.recorder_client())
+    }
+
     /// The client for recording reservations: EPGStation first (native Mirakurun support),
     /// falling back to KonomiTV (EDCB backend).
     pub fn reservation_client(&self) -> Option<RecorderClient> {
@@ -746,6 +756,18 @@ mod tests {
 
         assert_eq!(SinkCaptionMode::FollowSave.resolve(CaptureCaptionMode::Both), CaptureCaptionMode::Both);
         assert_eq!(SinkCaptionMode::Burned.resolve(CaptureCaptionMode::None), CaptureCaptionMode::Burned);
+    }
+
+    #[test]
+    fn a_recording_opens_with_the_client_of_its_own_recorder() {
+        let kind = |settings: &Settings, backend| settings.recorder_client_for(backend).map(|c| c.kind());
+        let konomitv = Settings { konomitv_url: Some("http://konomi.local:7000".into()), ..Settings::default() };
+        let both = Settings { epgstation_url: Some("http://epg.local:8888".into()), ..konomitv.clone() };
+        assert_eq!(kind(&both, RecorderKind::EpgStation), Some(RecorderKind::EpgStation));
+        assert_eq!(kind(&both, RecorderKind::KonomiTv), Some(RecorderKind::KonomiTv));
+        assert_eq!(kind(&both, RecorderKind::None), Some(RecorderKind::KonomiTv));
+        assert_eq!(kind(&konomitv, RecorderKind::EpgStation), Some(RecorderKind::KonomiTv));
+        assert_eq!(kind(&Settings::default(), RecorderKind::EpgStation), None);
     }
 
     #[test]

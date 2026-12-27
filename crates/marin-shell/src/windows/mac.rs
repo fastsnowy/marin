@@ -17,7 +17,7 @@ use objc2_app_kit::{
 use objc2_foundation::{NSArray, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 
 use super::place::{Desk, Frame};
-use super::{ON_TOP_EVENT, Screen, on_top, set_on_top};
+use super::{ON_TOP_EVENT, Screen, floats, on_top, set_auto_on_top};
 
 struct Entry {
     kind: &'static str,
@@ -125,7 +125,7 @@ pub fn open(screen: impl Screen + 'static) {
     window.setTitle(&NSString::from_str(&spec.title));
     window.setContentMinSize(NSSize::new(spec.min_size.0, spec.min_size.1));
     window.setContentView(Some(&view.view()));
-    match desk(spec.kind) {
+    match desk(spec.kind, floats) {
         Some(desk) if !spec.keeps_app => settle(spec.kind, &window, &desk),
         _ => window.center(),
     }
@@ -154,8 +154,8 @@ pub fn view_of(kind: &str) -> Option<Rc<AppView>> {
 /// Brings the window of `kind` forward, from under a floating window too; false when none is open.
 pub fn raise(kind: &'static str) -> bool {
     with(kind, |w| {
-        if let Some(desk) = desk(kind)
-            && !on_top(kind)
+        if let Some(desk) = desk(kind, floats)
+            && !floats(kind)
             && desk.hides(frame(w.frame()))
         {
             settle(kind, w, &desk);
@@ -170,8 +170,14 @@ fn frame(rect: NSRect) -> Frame {
     Frame { x: rect.origin.x, y: -(rect.origin.y + rect.size.height), w: rect.size.width, h: rect.size.height }
 }
 
-/// The desktop the window of `kind` opens on, while the player's (or the setup's) is on it.
-fn desk(kind: &str) -> Option<Desk> {
+/// Whether a pinned window hides the window of `kind`.
+pub(super) fn is_hidden(kind: &'static str) -> bool {
+    with(kind, |w| desk(kind, on_top).is_some_and(|d| d.hides(frame(w.frame())))).unwrap_or(false)
+}
+
+/// The desktop the window of `kind` opens on, while the player's (or the setup's) is on it, with
+/// the other windows `floating` says are above it.
+fn desk(kind: &str, floating: impl Fn(&str) -> bool) -> Option<Desk> {
     let open = WINDOWS.with_borrow(|w| w.iter().filter(|e| e.kind != kind).map(|e| (e.kind, e.keeps_app, e.window.clone())).collect::<Vec<_>>());
     let shown = |w: &NSWindow| w.isVisible() && !w.isMiniaturized() && !w.styleMask().contains(NSWindowStyleMask::FullScreen);
     let open: Vec<_> = open.into_iter().filter(|(_, _, w)| shown(w)).collect();
@@ -180,7 +186,7 @@ fn desk(kind: &str) -> Option<Desk> {
     Some(Desk {
         area: frame(screen.visibleFrame()),
         player: frame(player.frame()),
-        floating: open.iter().filter(|(kind, _, _)| on_top(kind)).map(|(_, _, w)| frame(w.frame())).collect(),
+        floating: open.iter().filter(|(kind, _, _)| floating(kind)).map(|(_, _, w)| frame(w.frame())).collect(),
         others: open.iter().map(|(_, _, w)| frame(w.frame())).collect(),
         header: f64::from(super::TITLE_BAR),
     })
@@ -191,9 +197,7 @@ fn settle(kind: &'static str, window: &NSWindow, desk: &Desk) {
     let size = window.frame().size;
     let at = desk.place((size.width, size.height));
     window.setFrame_display(NSRect::new(NSPoint::new(at.x, -(at.y + at.h)), NSSize::new(at.w, at.h)), false);
-    if desk.hides(at) {
-        set_on_top(kind, true);
-    }
+    set_auto_on_top(kind, desk.hides(at));
 }
 
 /// Puts the pin button at the right end of `window`'s title bar.
@@ -275,7 +279,7 @@ pub fn toggle_fullscreen(kind: &'static str) {
 }
 
 fn level(kind: &str) -> NSWindowLevel {
-    if on_top(kind) { NSFloatingWindowLevel } else { NSNormalWindowLevel }
+    if floats(kind) { NSFloatingWindowLevel } else { NSNormalWindowLevel }
 }
 
 pub fn hide_cursor_until_moved() {
@@ -310,6 +314,7 @@ fn closing(window: &NSWindow) {
     });
     let Some(entry) = entry else { return };
     let keeps_app = entry.keeps_app;
+    set_auto_on_top(entry.kind, false);
     teardown(entry);
     let running = WINDOWS.with_borrow(|w| w.iter().any(|e| e.keeps_app));
     if keeps_app && !running {
