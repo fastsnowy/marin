@@ -110,6 +110,8 @@ pub fn open_panel(place: Place, plugin: String, panel: String) {
                 platform::place_panel(&mount, body(place));
                 println!("plugins: opened {plugin} panel {panel} in {place:?}");
                 MOUNTED.with_borrow_mut(|m| m.panels.push(mount));
+                #[cfg(windows)]
+                follow();
             }
             Err(e) => {
                 println!("plugins: panel {plugin}/{panel} does not open: {e}");
@@ -126,6 +128,8 @@ pub fn close_panel(place: Place) {
 fn close_panel_now(place: Place) {
     let gone = MOUNTED.with_borrow_mut(|m| m.panels.extract_if(.., |p| p.place == place).collect::<Vec<_>>());
     gone.into_iter().for_each(Mount::close);
+    #[cfg(windows)]
+    follow();
 }
 
 /// Runs the bundle of the panel open at `place` again, read from disk, in the same view.
@@ -172,6 +176,8 @@ pub fn sync() {
         })
         .collect();
     stale_panels.into_iter().chain(stale_overlays).for_each(Mount::close);
+    #[cfg(windows)]
+    follow();
     for (place, plugin, panel) in reopen {
         open_panel(place, plugin, panel);
     }
@@ -200,8 +206,8 @@ pub fn sync() {
     }
 }
 
-/// Places the views again after a window changed size or moved (Windows; AppKit resizes them
-/// itself).
+/// Places the views again after a window changed size, moved or changed its z-order band, or a
+/// panel opened or closed (Windows; AppKit keeps them in place itself).
 #[cfg(windows)]
 pub fn follow() {
     MOUNTED.with_borrow(|m| {
@@ -320,12 +326,12 @@ mod platform {
     use std::rc::Rc;
 
     use nsh_platform_windows::windows::Win32::Foundation::{HWND, POINT, RECT};
-    use nsh_platform_windows::windows::Win32::Graphics::Gdi::ClientToScreen;
+    use nsh_platform_windows::windows::Win32::Graphics::Gdi::{ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, RGN_DIFF, RGN_ERROR, SetWindowRgn};
     use nsh_platform_windows::windows::Win32::UI::HiDpi::GetDpiForWindow;
     use nsh_platform_windows::windows::Win32::UI::WindowsAndMessaging::{
-        DestroyWindow, GWL_EXSTYLE, GWLP_HWNDPARENT, GetClientRect, GetWindowLongPtrW, HWND_TOP, IsIconic, MoveWindow, SW_HIDE, SW_SHOWNOACTIVATE,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TRANSPARENT,
+        DestroyWindow, GWL_EXSTYLE, GWLP_HWNDPARENT, GetClientRect, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IsIconic, MoveWindow,
+        SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     };
 
     pub use nsh_platform_windows::{AppOptions, set_ui_sets};
@@ -366,20 +372,27 @@ mod platform {
         Some((rect, f64::from(unsafe { GetDpiForWindow(window) }) / 96.0))
     }
 
+    /// Where a panel is in `owner`'s client area.
+    fn panel_rect(owner: HWND, body: Body) -> Option<RECT> {
+        let (rect, scale) = client(owner)?;
+        let px = |pt: f64| (pt * scale).round() as i32;
+        let left = rect.right - px(body.right + body.width);
+        let top = windows::content_top(owner) + px(body.top);
+        Some(RECT { left, top, right: left + px(body.width), bottom: (rect.bottom - px(body.bottom)).max(top) })
+    }
+
     pub fn place_panel(mount: &Mount, body: Body) {
         let Some(owner) = owner(mount) else { return };
-        let Some((rect, scale)) = client(owner) else { return };
-        let px = |pt: f64| (pt * scale).round() as i32;
-        let x = rect.right - px(body.right + body.width);
-        let y = windows::content_top(owner) + px(body.top);
-        let h = (rect.bottom - y - px(body.bottom)).max(0);
+        let Some(r) = panel_rect(owner, body) else { return };
         unsafe {
-            let _ = MoveWindow(mount.app.hwnd(), x, y, px(body.width), h, true);
+            let _ = MoveWindow(mount.app.hwnd(), r.left, r.top, r.right - r.left, r.bottom - r.top, true);
             let _ = SetWindowPos(mount.app.hwnd(), Some(HWND_TOP), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
         }
     }
 
-    /// Hidden while the player is minimized; its restore (`WM_SIZE`) places it again.
+    /// Over the owner's content, in its z-order band. The popup is above every child window of its
+    /// owner, so an open panel is cut out of it. Hidden while the player is minimized; its restore
+    /// (`WM_SIZE`) places it again.
     pub fn place_overlay(mount: &Mount) {
         let Some(owner) = owner(mount) else { return };
         let hwnd = mount.app.hwnd();
@@ -388,13 +401,45 @@ mod platform {
             return;
         }
         let Some((rect, _)) = client(owner) else { return };
-        let mut origin = POINT { x: 0, y: 0 };
+        let top = windows::content_top(owner);
+        let mut origin = POINT { x: 0, y: top };
         if !unsafe { ClientToScreen(owner, &mut origin) }.as_bool() {
             return;
         }
+        let (w, h) = (rect.right - rect.left, (rect.bottom - rect.top - top).max(0));
+        let panel = super::MOUNTED.with_borrow(|m| m.panels.iter().any(|p| p.place == mount.place));
+        let hole = panel.then(|| panel_rect(owner, super::body(mount.place))).flatten();
+        let topmost = windows::is_topmost(super::kind(mount.place));
         unsafe {
-            let _ = SetWindowPos(hwnd, None, origin.x, origin.y, rect.right - rect.left, rect.bottom - rect.top, SWP_NOACTIVATE | SWP_NOZORDER);
+            // Only on a change of band: entering it again would lift the overlay over the other
+            // floating windows on every move.
+            let was = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0;
+            let (after, order) = match (was, topmost) {
+                (false, true) => (Some(HWND_TOPMOST), SWP_NOACTIVATE),
+                (true, false) => (Some(HWND_NOTOPMOST), SWP_NOACTIVATE),
+                _ => (None, SWP_NOACTIVATE | SWP_NOZORDER),
+            };
+            let _ = SetWindowPos(hwnd, after, origin.x, origin.y, w, h, order);
+            cut_out(hwnd, (w, h), hole.map(|r| RECT { top: r.top - top, bottom: r.bottom - top, ..r }));
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    /// Leaves `hole` out of the window of `size`; `None` shows all of it.
+    fn cut_out(hwnd: HWND, size: (i32, i32), hole: Option<RECT>) {
+        unsafe {
+            let Some(r) = hole else {
+                SetWindowRgn(hwnd, None, true);
+                return;
+            };
+            let region = CreateRectRgn(0, 0, size.0, size.1);
+            let cut = CreateRectRgn(r.left, r.top, r.right, r.bottom);
+            let combined = CombineRgn(Some(region), Some(region), Some(cut), RGN_DIFF);
+            let _ = DeleteObject(cut.into());
+            // The window owns the region once it is set.
+            if combined == RGN_ERROR || SetWindowRgn(hwnd, Some(region), true) == 0 {
+                let _ = DeleteObject(region.into());
+            }
         }
     }
 

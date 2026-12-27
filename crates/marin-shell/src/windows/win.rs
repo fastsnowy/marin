@@ -285,6 +285,12 @@ fn frame_of(window: HWND) -> Option<Frame> {
     Some(frame(rect))
 }
 
+/// Whether the window of `kind` is in the topmost band now: full screen leaves it.
+#[cfg_attr(not(feature = "js"), allow(dead_code))]
+pub fn is_topmost(kind: &str) -> bool {
+    floats(kind) && WINDOWS.with_borrow(|w| w.iter().any(|e| e.kind == kind && e.restore.is_none()))
+}
+
 /// Whether a pinned window hides the window of `kind`.
 pub(super) fn is_hidden(kind: &'static str) -> bool {
     let Some(at) = window_of(kind).and_then(frame_of) else { return false };
@@ -370,6 +376,8 @@ pub(super) fn apply_on_top(kind: &'static str) {
     if !full {
         let after = if floats(kind) { HWND_TOPMOST } else { HWND_NOTOPMOST };
         let _ = unsafe { SetWindowPos(window, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+        #[cfg(feature = "js")]
+        crate::plugins::follow();
     }
     if pin {
         invalidate_caption(window);
@@ -427,6 +435,9 @@ pub fn toggle_fullscreen(kind: &'static str) {
                 }
             }
         }
+        // `WM_SIZE` came while the window was still changing bands.
+        #[cfg(feature = "js")]
+        crate::plugins::follow();
     });
 }
 
