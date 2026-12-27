@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 use marin_source::{ChannelType, Program, ProgramId, Service};
 
-use crate::{Guide, Millis, fold};
+use crate::{Guide, Millis, fold, folded_contains};
 
 /// ARIB content_nibble_level_1. The reserved values 0xC and 0xD and the extension value 0xE
 /// name no genre and are left out.
@@ -195,7 +195,7 @@ pub struct Filter {
     pub matching_only: bool,
     reserved: BTreeSet<ProgramId>,
     text: String,
-    /// `text` folded once, so matching a programme folds only its name.
+    /// `text` folded once, so matching a programme folds only its own text.
     needle: String,
 }
 
@@ -204,8 +204,8 @@ impl Filter {
         &self.text
     }
 
-    /// Matched against programme names, ignoring ASCII case and full-width/half-width
-    /// differences ([`fold`]). Empty matches every name.
+    /// Matched against programme names, descriptions and extended items, ignoring ASCII case and
+    /// full-width/half-width differences ([`fold`]). Empty matches every programme.
     pub fn set_text(&mut self, text: &str) {
         self.text = text.to_owned();
         self.needle = fold(text.trim());
@@ -236,8 +236,16 @@ impl Filter {
             && (!self.airing_now || (p.start_at <= now && now < p.end_at()))
             && (!self.new_series || p.name.as_deref().is_some_and(is_new_series))
             && (!self.reserved_only || self.reserved.contains(&p.id))
-            && (self.needle.is_empty()
-                || p.name.as_deref().is_some_and(|n| fold(n).contains(&self.needle)))
+            && (self.needle.is_empty() || self.text_matches(p))
+    }
+
+    fn text_matches(&self, p: &Program) -> bool {
+        let extended = p.extended.iter().flatten();
+        [&p.name, &p.description]
+            .into_iter()
+            .flatten()
+            .chain(extended.flat_map(|(heading, text)| [heading, text]))
+            .any(|text| folded_contains(text, &self.needle))
     }
 
     pub fn preset_on(&self, preset: Preset) -> bool {

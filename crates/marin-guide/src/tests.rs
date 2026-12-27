@@ -496,3 +496,45 @@ fn reserved_preset_filters_and_keeps_known_reservations_on_clear() {
     assert!(!f.narrows() && !f.preset_on(Preset::Reserved));
     assert!(f.reserved().contains(&target));
 }
+
+#[test]
+fn shared_copies_take_the_extended_items_of_the_main_programme_unless_they_have_their_own() {
+    let items = |v: &str| Some([("出演者".to_owned(), v.to_owned())].into_iter().collect());
+    let mut main = program(MAIN, 0, 30, "潮騒ニュース", 0);
+    main.extended = items("港 花子");
+    let mut other = program(MAIN, 30, 30, "灯台守のマリン #7", 7);
+    other.extended = items("灯 太郎");
+    let mut own = shared(SUB, 30, 30, MAIN);
+    own.extended = items("別の出演者");
+    let g = Guide::new(
+        vec![service(MAIN, 1), service(SUB, 1)],
+        vec![main, other, shared(SUB, 0, 30, MAIN), own],
+    );
+    let copies = g.programs(id(SUB));
+    assert_eq!(copies[0].extended, items("港 花子"));
+    assert_eq!(copies[1].extended, items("別の出演者"));
+}
+
+#[test]
+fn fold_unifies_kana_width_and_wave_dashes() {
+    assert_eq!(fold("ｶﾞﾝﾀﾞﾑ ﾊﾟﾋﾟﾌﾟﾍﾟﾎﾟ ｳﾞｧ"), "ガンダム パピプペポ ヴァ");
+    assert_eq!(fold("ｱｲｳｴｵ｡｢ﾂ｣､･ｰ"), "アイウエオ。「ツ」、・ー");
+    // A mark the kana before it does not take stays a mark.
+    assert_eq!(fold("ｱﾞﾅﾟﾞｯﾞ"), "ア゛ナ゜゛ッ゛");
+    assert_eq!(fold("ﾀﾁﾂﾃﾄ ﾀﾞﾁﾞﾂﾞﾃﾞﾄﾞ"), "タチツテト ダヂヅデド");
+    assert_eq!(fold("Ａ〜Ｂ～C~"), "a~b~c~");
+}
+
+#[test]
+fn search_reads_descriptions_and_extended_items_in_any_width() {
+    let mut p = program(MAIN, 0, 30, "ｶﾞﾝﾀﾞﾑ〜序章～", 7);
+    p.description = Some("海辺の町のＳＦ物語".into());
+    p.extended = Some([("出演者".to_owned(), "ﾏﾘﾝ役 港花子".to_owned())].into_iter().collect());
+    for hit in ["ガンダム～序章", "ｶﾞﾝﾀﾞﾑ〜", "sf物語", "出演者", "マリン役"] {
+        assert!(text(hit).matches(&p, T0), "{hit}");
+    }
+    // Text does not run on from one field into the next.
+    for miss in ["カンタム", "序章～海辺", "声優"] {
+        assert!(!text(miss).matches(&p, T0), "{miss}");
+    }
+}

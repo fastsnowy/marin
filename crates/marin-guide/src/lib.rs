@@ -198,47 +198,37 @@ impl Guide {
     }
 
     /// Gives every shared event in these networks the name, description and genres of the
-    /// programme it shares, so a subchannel's grid cells and now/next read like its main
-    /// channel's. Copies again on every call, so a renamed main programme reaches its copies.
+    /// programme it shares, and the extended text and streams it lacks, so a subchannel's grid
+    /// cells and now/next read like its main channel's. Copies again on every call, so a renamed
+    /// main programme reaches its copies.
     fn resolve_shared(&mut self, networks: &HashSet<NetworkId>) {
         if networks.is_empty() {
             return;
         }
         let in_networks = |c: &usize| networks.contains(&self.services[*c].network_id);
         let columns: Vec<usize> = (0..self.services.len()).filter(in_networks).collect();
-        let mut sources = HashMap::new();
-        for &c in &columns {
-            for p in self.programs[c]
-                .iter()
-                .filter(|p| p.shared_with().is_none())
-            {
-                sources.insert(
-                    p.id,
-                    (
-                        p.name.clone(),
-                        p.description.clone(),
-                        p.genres.clone(),
-                        p.video.clone(),
-                        p.audios.clone(),
-                    ),
-                );
-            }
-        }
+        let programs = || columns.iter().flat_map(|&c| &self.programs[c]);
+        let wanted: HashSet<ProgramId> = programs().filter_map(Program::shared_with).collect();
+        let sources: HashMap<ProgramId, Program> = programs()
+            .filter(|p| wanted.contains(&p.id) && p.shared_with().is_none())
+            .map(|p| (p.id, p.clone()))
+            .collect();
         for &c in &columns {
             for p in &mut self.programs[c] {
-                let Some((name, description, genres, video, audios)) =
-                    p.shared_with().and_then(|id| sources.get(&id))
-                else {
+                let Some(main) = p.shared_with().and_then(|id| sources.get(&id)) else {
                     continue;
                 };
-                p.name = name.clone();
-                p.description = description.clone();
-                p.genres = genres.clone();
+                p.name = main.name.clone();
+                p.description = main.description.clone();
+                p.genres = main.genres.clone();
+                if p.extended.is_none() {
+                    p.extended = main.extended.clone();
+                }
                 if p.video.is_none() {
-                    p.video = video.clone();
+                    p.video = main.video.clone();
                 }
                 if p.audios.is_empty() {
-                    p.audios = audios.clone();
+                    p.audios = main.audios.clone();
                 }
             }
         }
@@ -256,16 +246,73 @@ fn service_of(id: ProgramId) -> ServiceItemId {
 }
 
 /// Lower-cases ASCII and maps full-width ASCII (U+FF01..U+FF5E) and the ideographic space to
-/// half-width, so `ＮＨＫ` matches `nhk`. EPG names mix both widths freely.
+/// half-width, so `ＮＨＫ` matches `nhk`; half-width katakana to full-width with its voiced marks
+/// composed, so `ｶﾞﾝﾀﾞﾑ` matches `ガンダム`; and both wave dashes (`〜`, `～`) to `~`. EPG names mix
+/// these spellings freely.
 pub fn fold(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+    folded(s).collect()
+}
+
+/// U+FF61..=U+FF9F in full width.
+const FULL_KANA: [char; 63] = [
+    '。', '「', '」', '、', '・', 'ヲ', 'ァ', 'ィ', 'ゥ', 'ェ', 'ォ', 'ャ', 'ュ', 'ョ', 'ッ', 'ー',
+    'ア', 'イ', 'ウ', 'エ', 'オ', 'カ', 'キ', 'ク', 'ケ', 'コ', 'サ', 'シ', 'ス', 'セ', 'ソ', 'タ',
+    'チ', 'ツ', 'テ', 'ト', 'ナ', 'ニ', 'ヌ', 'ネ', 'ノ', 'ハ', 'ヒ', 'フ', 'ヘ', 'ホ', 'マ', 'ミ',
+    'ム', 'メ', 'モ', 'ヤ', 'ユ', 'ヨ', 'ラ', 'リ', 'ル', 'レ', 'ロ', 'ワ', 'ン', '゛', '゜',
+];
+
+/// The characters of [`fold`], without allocating.
+fn folded(s: &str) -> impl Iterator<Item = char> + Clone {
+    let mut chars = s.chars();
+    std::iter::from_fn(move || {
+        let c = chars.next()?;
+        Some(match c {
+            '\u{FF61}'..='\u{FF9F}' => {
+                let full = FULL_KANA[c as usize - 0xFF61];
+                match chars.clone().next().and_then(|mark| compose(full, mark)) {
+                    Some(composed) => {
+                        chars.next();
+                        composed
+                    }
+                    None => full,
+                }
+            }
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0)
+                .unwrap_or(c)
+                .to_ascii_lowercase(),
             '\u{3000}' => ' ',
-            _ => c,
+            '\u{301C}' => '~',
+            _ => c.to_ascii_lowercase(),
         })
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
+    })
+}
+
+/// `kana` with the half-width voiced (`ﾞ`) or semi-voiced (`ﾟ`) mark after it, if it takes one.
+fn compose(kana: char, mark: char) -> Option<char> {
+    let offset = match (kana, mark) {
+        ('ッ', _) => return None,
+        ('ウ', 'ﾞ') => return Some('ヴ'),
+        ('カ'..='ト' | 'ハ'..='ホ', 'ﾞ') => 1,
+        ('ハ'..='ホ', 'ﾟ') => 2,
+        _ => return None,
+    };
+    char::from_u32(kana as u32 + offset)
+}
+
+/// Whether `text` holds `needle`, which is already folded, once folded itself.
+fn folded_contains(text: &str, needle: &str) -> bool {
+    let mut needle = needle.chars();
+    let Some(first) = needle.next() else {
+        return true;
+    };
+    let mut rest = folded(text);
+    while rest.any(|c| c == first) {
+        let mut at = rest.clone();
+        if needle.clone().all(|c| at.next() == Some(c)) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
