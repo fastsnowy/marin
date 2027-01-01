@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.1](https://github.com/fastsnowy/marin/compare/v0.4.0...v0.4.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **shell:** let the mouse through plugin overlays on Windows ([2e83be7](https://github.com/fastsnowy/marin/commit/2e83be778a8828f2cd5e2524774c12887681776a))
+* **shell:** let the mouse through plugin overlays on Windows ([f8e62de](https://github.com/fastsnowy/marin/commit/f8e62dec42bc7377e6495d74b7a98083ab928407))
+
 ## [0.4.0](https://github.com/fastsnowy/marin/compare/v0.3.0...v0.4.0) (2026-12-27)
 
 
