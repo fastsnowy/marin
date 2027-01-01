@@ -325,13 +325,13 @@ mod platform {
 mod platform {
     use std::rc::Rc;
 
-    use nsh_platform_windows::windows::Win32::Foundation::{HWND, POINT, RECT};
+    use nsh_platform_windows::windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT};
     use nsh_platform_windows::windows::Win32::Graphics::Gdi::{ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, RGN_DIFF, RGN_ERROR, SetWindowRgn};
     use nsh_platform_windows::windows::Win32::UI::HiDpi::GetDpiForWindow;
     use nsh_platform_windows::windows::Win32::UI::WindowsAndMessaging::{
-        DestroyWindow, GWL_EXSTYLE, GWLP_HWNDPARENT, GetClientRect, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IsIconic, MoveWindow,
-        SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        DestroyWindow, GWL_EXSTYLE, GWLP_HWNDPARENT, GetClientRect, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IsIconic, LWA_ALPHA,
+        MoveWindow, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     };
 
     pub use nsh_platform_windows::{AppOptions, set_ui_sets};
@@ -358,7 +358,11 @@ mod platform {
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner.0 as isize);
                 let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0) as isize);
+                // `WS_EX_TRANSPARENT` passes the mouse to the player only on a layered window, and a
+                // layered window draws nothing until it is given an opacity.
+                let add = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | add.0 as isize);
+                SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA).map_err(|e| e.to_string())?;
             }
             Ok((app, ()))
         } else {
